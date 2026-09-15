@@ -1,4 +1,5 @@
 import sys
+from telegram import BotCommand
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -18,6 +19,34 @@ async def post_init(application) -> None:
     config.logger.info("Initializing SQLite database at %s", config.DB_PATH)
     await db.init_db()
     config.logger.info("Database initialized successfully.")
+
+    config.logger.info("Registering bot commands menu to Telegram...")
+    commands_list = [
+        BotCommand("start", "Tampilkan overview bot dan ringkasan fitur"),
+        BotCommand("help", "Panduan gestur dan penggunaan bot"),
+        BotCommand("new", "Buat folder workspace baru di VPS & buka topic"),
+        BotCommand("bind", "Hubungkan topic dengan folder workspace yang ada"),
+        BotCommand("delete", "Hapus thread topic & hancurkan memori sesi"),
+        BotCommand("model", "Ganti tier model AI (flash_lite, flash, pro)"),
+        BotCommand("clear", "Reset riwayat percakapan di topic ini"),
+        BotCommand("stop", "Batalkan secara paksa eksekusi agen yang berjalan"),
+        BotCommand("list", "Tampilkan daftar workspace/topic aktif"),
+        BotCommand("status", "Monitor beban CPU, RAM, & antrean proses"),
+        
+        BotCommand("goal", "Bekerja mandiri tanpa henti sampai target tercapai"),
+        BotCommand("schedule", "Jadwalkan pekerjaan background/buat pengingat"),
+        BotCommand("plan", "Riset & buat proposal Markdown sebelum koding"),
+        BotCommand("browser", "Gunakan agen untuk riset & baca web"),
+        BotCommand("boost", "Penalaran ketat & simulasi untuk bug sulit"),
+        BotCommand("grill_me", "Wawancara saya satu per satu mematangkan ide"),
+        BotCommand("teamwork", "Panggil banyak subagent paralel"),
+        BotCommand("learn", "Pelajari dan ingat pola koding proyek ini"),
+    ]
+    try:
+        await application.bot.set_my_commands(commands_list)
+        config.logger.info("Bot commands successfully registered.")
+    except Exception as e:
+        config.logger.error("Gagal mendaftarkan bot commands: %s", e)
 
 def main() -> None:
     if not config.TELEGRAM_BOT_TOKEN:
@@ -66,7 +95,6 @@ def main() -> None:
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.VOICE | filters.PHOTO | filters.Document.ALL)
-            & ~filters.COMMAND
             & ~filters.StatusUpdate.ALL,
             messages.message_router
         )

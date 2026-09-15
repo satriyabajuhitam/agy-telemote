@@ -225,6 +225,12 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not prompt:
         return
 
+    # Translate specific bot menu slash commands to Antigravity IDE format
+    if prompt.startswith("/grill_me"):
+        prompt = "/grill-me" + prompt[9:]
+    elif prompt.startswith("/teamwork"):
+        prompt = "/teamwork-preview" + prompt[9:]
+
     # Enqueue for sequential processing
     from ..tasks import QueueItem
 
