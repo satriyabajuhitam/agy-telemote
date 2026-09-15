@@ -30,6 +30,41 @@ Gateway kontrol jarak jauh (*remote-control*) native untuk Google Antigravity AI
 5. **Daemon Service (Systemd User Unit)**
    - Dikelola sebagai background service `agy-telegram.service` di bawah systemd user session dengan auto-restart on failure.
 
+## 🚀 Instalasi & Quick Start
+
+### Prasyarat
+- Server Linux dengan instalasi **Google Antigravity CLI** (`agy`) yang sudah terkonfigurasi.
+- Python 3.10+ & paket `python3-venv`.
+- Token bot Telegram (dapatkan dari [@BotFather](https://t.me/BotFather)).
+
+### Cara Install
+
+1. **Clone repositori ini:**
+   ```bash
+   git clone <URL_REPO> tele-gateway
+   cd tele-gateway
+   ```
+
+2. **Jalankan Script Instalasi Otomatis:**
+   ```bash
+   ./install.sh
+   ```
+   Script ini akan membuat *virtual environment*, mengunduh dependensi (termasuk model STT), dan membuat profil systemd yang disesuaikan dengan path direktori saat ini.
+
+3. **Konfigurasi `.env`:**
+   Buka file `.env` yang baru dibuat dan isi kredensial Telegram Anda:
+   ```bash
+   nano .env
+   # Isi TELEGRAM_BOT_TOKEN="xxxx"
+   # Isi TELEGRAM_ALLOWED_USERS="id_telegram_anda"
+   ```
+
+4. **Nyalakan Service Bot:**
+   ```bash
+   systemctl --user start agy-telegram
+   systemctl --user status agy-telegram
+   ```
+
 ---
 
 ## 📁 Struktur Direktori
