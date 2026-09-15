@@ -1,0 +1,14 @@
+[Unit]
+Description=Antigravity Telegram Gateway (tele-gateway)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/agy-workspaces/tele-gateway
+ExecStart=/srv/agy-workspaces/tele-gateway/.venv/bin/python -m src.bot
+Restart=always
+RestartSec=5
+EnvironmentFile=/srv/agy-workspaces/tele-gateway/.env
+
+[Install]
+WantedBy=default.target

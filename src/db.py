@@ -1,0 +1,131 @@
+import aiosqlite
+from pathlib import Path
+from typing import Optional, Dict, List, Any
+from contextlib import asynccontextmanager
+from . import config
+
+@asynccontextmanager
+async def get_db_connection(db_path: Optional[Path] = None):
+    path = db_path or config.DB_PATH
+    async with aiosqlite.connect(path) as conn:
+        conn.row_factory = aiosqlite.Row
+        yield conn
+
+async def init_db(db_path: Optional[Path] = None) -> None:
+    async with get_db_connection(db_path) as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS topics (
+                thread_id INTEGER PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                topic_name TEXT NOT NULL,
+                workspace_path TEXT NOT NULL,
+                conversation_id TEXT,
+                model TEXT DEFAULT 'flash',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_topics_chat_id ON topics(chat_id)
+        """)
+        await conn.commit()
+
+async def get_topic(chat_id: int, thread_id: int, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    async with get_db_connection(db_path) as conn:
+        async with conn.execute(
+            "SELECT * FROM topics WHERE chat_id = ? AND thread_id = ?",
+            (chat_id, thread_id)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row:
+                return dict(row)
+            return None
+
+async def save_topic(
+    thread_id: int,
+    chat_id: int,
+    topic_name: str,
+    workspace_path: str,
+    conversation_id: Optional[str] = None,
+    model: str = "flash",
+    db_path: Optional[Path] = None
+) -> None:
+    async with get_db_connection(db_path) as conn:
+        await conn.execute("""
+            INSERT INTO topics (thread_id, chat_id, topic_name, workspace_path, conversation_id, model, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(thread_id) DO UPDATE SET
+                chat_id = excluded.chat_id,
+                topic_name = excluded.topic_name,
+                workspace_path = excluded.workspace_path,
+                conversation_id = excluded.conversation_id,
+                model = excluded.model,
+                updated_at = CURRENT_TIMESTAMP
+        """, (thread_id, chat_id, topic_name, workspace_path, conversation_id, model))
+        await conn.commit()
+
+async def update_conversation_id(
+    thread_id: int,
+    conversation_id: str,
+    db_path: Optional[Path] = None
+) -> None:
+    async with get_db_connection(db_path) as conn:
+        await conn.execute("""
+            UPDATE topics
+            SET conversation_id = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE thread_id = ?
+        """, (conversation_id, thread_id))
+        await conn.commit()
+
+async def update_topic_model(
+    thread_id: int,
+    model: str,
+    db_path: Optional[Path] = None
+) -> None:
+    async with get_db_connection(db_path) as conn:
+        await conn.execute("""
+            UPDATE topics
+            SET model = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE thread_id = ?
+        """, (model, thread_id))
+        await conn.commit()
+
+async def update_topic_name(
+    thread_id: int,
+    topic_name: str,
+    db_path: Optional[Path] = None
+) -> None:
+    async with get_db_connection(db_path) as conn:
+        await conn.execute("""
+            UPDATE topics
+            SET topic_name = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE thread_id = ?
+        """, (topic_name, thread_id))
+        await conn.commit()
+
+async def update_workspace_path(
+    thread_id: int,
+    workspace_path: str,
+    db_path: Optional[Path] = None
+) -> None:
+    async with get_db_connection(db_path) as conn:
+        await conn.execute("""
+            UPDATE topics
+            SET workspace_path = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE thread_id = ?
+        """, (workspace_path, thread_id))
+        await conn.commit()
+
+async def list_topics(chat_id: int, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    async with get_db_connection(db_path) as conn:
+        async with conn.execute(
+            "SELECT * FROM topics WHERE chat_id = ? ORDER BY thread_id ASC",
+            (chat_id,)
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]
+
+async def delete_topic(thread_id: int, db_path: Optional[Path] = None) -> None:
+    async with get_db_connection(db_path) as conn:
+        await conn.execute("DELETE FROM topics WHERE thread_id = ?", (thread_id,))
+        await conn.commit()

@@ -1,0 +1,75 @@
+import sys
+import asyncio
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    filters
+)
+
+from . import config
+from . import db
+from .handlers import commands
+from .handlers import messages
+from .handlers import topics
+
+async def post_init(application) -> None:
+    config.logger.info("Initializing SQLite database at %s", config.DB_PATH)
+    await db.init_db()
+    config.logger.info("Database initialized successfully.")
+
+def main() -> None:
+    if not config.TELEGRAM_BOT_TOKEN:
+        config.logger.error("TELEGRAM_BOT_TOKEN belum diset di .env!")
+        print("ERROR: Harap isi TELEGRAM_BOT_TOKEN dan TELEGRAM_ALLOWED_USERS di /srv/agy-workspaces/tele-gateway/.env")
+        sys.exit(1)
+
+    config.logger.info("Starting Antigravity Telegram Gateway...")
+    config.logger.info("Allowed users: %s", config.TELEGRAM_ALLOWED_USERS)
+    config.logger.info("Default model: %s", config.DEFAULT_MODEL)
+
+    app = (
+        ApplicationBuilder()
+        .token(config.TELEGRAM_BOT_TOKEN)
+        .post_init(post_init)
+        .build()
+    )
+
+    # Command Handlers
+    app.add_handler(CommandHandler("start", commands.start_handler))
+    app.add_handler(CommandHandler("help", commands.help_handler))
+    app.add_handler(CommandHandler("new", commands.new_handler))
+    app.add_handler(CommandHandler("model", commands.model_handler))
+    app.add_handler(CommandHandler("bind", commands.bind_handler))
+    app.add_handler(CommandHandler("stop", commands.stop_handler))
+    app.add_handler(CommandHandler("clear", commands.clear_handler))
+    app.add_handler(CommandHandler("delete", commands.delete_handler))
+    app.add_handler(CommandHandler("list", commands.list_handler))
+    app.add_handler(CommandHandler("status", commands.status_handler))
+
+    # Native Telegram Topic Event Handlers
+    app.add_handler(MessageHandler(filters.StatusUpdate.FORUM_TOPIC_CREATED, topics.topic_created_handler))
+    app.add_handler(MessageHandler(filters.StatusUpdate.FORUM_TOPIC_EDITED, topics.topic_edited_handler))
+    app.add_handler(MessageHandler(filters.StatusUpdate.FORUM_TOPIC_CLOSED, topics.topic_closed_handler))
+
+    # Callback Query Handlers
+    app.add_handler(CallbackQueryHandler(commands.model_callback_handler, pattern=r"^model_select:"))
+    app.add_handler(CallbackQueryHandler(topics.topic_bind_callback_handler, pattern=r"^bind_thread_ws:"))
+
+    # Message Router (Text, Voice, Photos, Documents)
+    app.add_handler(
+        MessageHandler(
+            (filters.TEXT | filters.VOICE | filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND,
+            messages.message_router
+        )
+    )
+
+    # Periodic background job: Auto-prune deleted topics and cleanup Remote-Antigravity sessions
+    if app.job_queue:
+        app.job_queue.run_repeating(topics.periodic_prune_job, interval=30, first=10)
+
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
