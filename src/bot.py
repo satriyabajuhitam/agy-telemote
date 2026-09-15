@@ -51,7 +51,7 @@ async def post_init(application) -> None:
 def main() -> None:
     if not config.TELEGRAM_BOT_TOKEN:
         config.logger.error("TELEGRAM_BOT_TOKEN belum diset di .env!")
-        print("ERROR: Harap isi TELEGRAM_BOT_TOKEN dan TELEGRAM_ALLOWED_USERS di /srv/agy-workspaces/tele-gateway/.env")
+        print("ERROR: Harap isi TELEGRAM_BOT_TOKEN dan TELEGRAM_ALLOWED_USERS di file .env di root direktori project")
         sys.exit(1)
 
     config.logger.info("Starting Antigravity Telegram Gateway...")

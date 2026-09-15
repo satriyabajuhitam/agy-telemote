@@ -83,7 +83,7 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "📖 *Panduan Penggunaan Antigravity Gateway*\n"
         "────────────────────────\n\n"
         "1️⃣ *Mode Default: No Project (Scratch)*\n"
-        "Anda TIDAK wajib menggunakan `/bind` atau `/new`. Kapan saja Anda mengirim pesan atau membuat thread baru, bot otomatis berjalan di direktori scratch (`/srv/agy-workspaces/scratch`).\n\n"
+        "Anda TIDAK wajib menggunakan `/bind` atau `/new`. Kapan saja Anda mengirim pesan atau membuat thread baru, bot otomatis berjalan di direktori scratch (`default workspace root`).\n\n"
         "2️⃣ *Bekerja pada Project Tertentu (Opsional)*\n"
         "• Hubungkan project yang ada: ketik `/bind <nama_folder>` (contoh: `/bind tele-gateway`).\n"
         "• Buat project baru di VPS: ketik `/new <nama_folder>`.\n\n"

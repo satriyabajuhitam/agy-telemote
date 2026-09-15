@@ -8,3 +8,4 @@ gateway.db*
 *.log
 uploads/
 scratch/
+systemd/
