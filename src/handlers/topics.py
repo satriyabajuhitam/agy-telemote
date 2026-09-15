@@ -2,7 +2,6 @@ import asyncio
 import logging
 from pathlib import Path
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
 
@@ -34,7 +33,7 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     # 1. Check if an existing workspace matches this name
     target_path = commands.resolve_workspace_path(raw_name)
 
-    if target_path:
+    if target_path and target_path != config.SCRATCH_WORKSPACE:
         model = config.DEFAULT_MODEL
         await db.save_topic(
             thread_id=thread_id,
@@ -45,11 +44,11 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
             model=model
         )
         msg = (
-            f"👋 *Thread '{raw_name}' Siap!*\n\n"
-            f"🔗 Otomatis terhubung ke workspace:\n"
-            f"• **Path**: `{target_path}`\n"
-            f"• **Model**: `{model}`\n\n"
-            f"Ketik pesan atau kirim Voice Note di sini untuk mulai coding."
+            f"👋 *Thread '{raw_name}' Siap!*\n"
+            "────────────────────────\n"
+            f"Terhubung ke workspace: `{target_path}`\n\n"
+            "Silakan langsung ketik instruksi atau kirim Voice Note untuk mulai coding.\n\n"
+            "💡 Ketik `/help` untuk panduan fitur & perintah."
         )
         await context.bot.send_message(
             chat_id=chat_id,
@@ -58,37 +57,35 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
             parse_mode=ParseMode.MARKDOWN
         )
     else:
-        # No matching workspace folder. Do NOT create any folder on VPS.
-        # Find existing workspaces in DEFAULT_WORKSPACE_ROOT to offer quick bind
-        available_workspaces = []
-        if config.DEFAULT_WORKSPACE_ROOT.is_dir():
-            for entry in sorted(config.DEFAULT_WORKSPACE_ROOT.iterdir()):
-                if entry.is_dir() and not entry.name.startswith("."):
-                    available_workspaces.append(entry.name)
+        # Default to Scratch workspace (No Project)
+        model = config.DEFAULT_MODEL
+        default_topic_name = raw_name if raw_name.lower() not in ["/start", "start", "new topic", ""] else "Scratch"
 
-        keyboard = []
-        row = []
-        for ws in available_workspaces:
-            row.append(InlineKeyboardButton(f"📁 {ws}", callback_data=f"bind_thread_ws:{ws}"))
-            if len(row) == 2:
-                keyboard.append(row)
-                row = []
-        if row:
-            keyboard.append(row)
+        await db.save_topic(
+            thread_id=thread_id,
+            chat_id=chat_id,
+            topic_name=default_topic_name,
+            workspace_path=str(config.SCRATCH_WORKSPACE),
+            conversation_id=None,
+            model=model
+        )
 
-        reply_markup = InlineKeyboardMarkup(keyboard) if keyboard else None
+        # If user created topic with /start, let start_handler handle the single greeting
+        if raw_name.lower() in ["/start", "start"]:
+            return
 
+        display_title = f"'{raw_name}'" if raw_name.lower() not in ["new topic", ""] else "Baru"
         msg = (
-            f"👋 *Thread '{raw_name}' Terbuka!*\n\n"
-            f"Thread ini belum terhubung ke workspace. "
-            f"Pilih salah satu workspace yang ada di bawah ini, atau gunakan perintah `/bind <nama_folder>`.\n\n"
-            f"_(Catatan: Untuk membuat project folder baru di VPS, gunakan `/new <nama>`.)_"
+            f"👋 *Thread {display_title} Siap!*\n"
+            "────────────────────────\n"
+            "Berjalan di mode *No Project (Scratch)*.\n\n"
+            "Silakan langsung ketik instruksi atau kirim Voice Note untuk mulai coding.\n\n"
+            "💡 Ketik `/help` untuk panduan fitur & perintah."
         )
         await context.bot.send_message(
             chat_id=chat_id,
             message_thread_id=thread_id,
             text=msg,
-            reply_markup=reply_markup,
             parse_mode=ParseMode.MARKDOWN
         )
 
@@ -159,6 +156,40 @@ async def topic_bind_callback_handler(update: Update, context: ContextTypes.DEFA
     topic_name = topic["topic_name"] if topic else ws_name
     model = topic.get("model", config.DEFAULT_MODEL) if topic else config.DEFAULT_MODEL
 
+    if ws_name.lower() == "scratch":
+        topic_name = "Scratch"
+        if thread_id > 0 and topic_name.lower() in ["/start", "start", "new topic", ""]:
+            try:
+                await context.bot.edit_forum_topic(chat_id=chat_id, message_thread_id=thread_id, name="Scratch")
+            except Exception:
+                pass
+
+        await db.save_topic(
+            thread_id=thread_id,
+            chat_id=chat_id,
+            topic_name=topic_name,
+            workspace_path=str(target_path),
+            conversation_id=None,
+            model=model
+        )
+
+        await query.edit_message_text(
+            f"📝 *Mode No Project (Scratch) Aktif!*\n\n"
+            f"• **Workspace**: `{target_path}`\n"
+            f"• **Model**: `{model}`\n\n"
+            f"Thread ini berjalan bebas di scratch. Silakan langsung ketik instruksi atau kirim Voice Note.",
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    # If the thread was given a temporary/placeholder name (like /start), rename it to workspace name in Telegram
+    if topic_name.lower() in ["/start", "start", "new topic", ""] or not topic:
+        topic_name = ws_name
+        try:
+            await context.bot.edit_forum_topic(chat_id=chat_id, message_thread_id=thread_id, name=ws_name)
+        except Exception as e:
+            logger.debug("Could not rename placeholder forum topic: %s", e)
+
     await db.save_topic(
         thread_id=thread_id,
         chat_id=chat_id,
@@ -169,42 +200,10 @@ async def topic_bind_callback_handler(update: Update, context: ContextTypes.DEFA
     )
 
     await query.edit_message_text(
-        f"🔗 *Thread Terhubung!*\n\n"
+        f"🔗 *Thread Terhubung ke Project!*\n\n"
         f"• **Workspace**: `{target_path}`\n"
         f"• **Model**: `{model}`\n\n"
-        f"Silakan ketik instruksi atau kirim Voice Note untuk mulai coding di thread ini.",
+        f"Silakan ketik instruksi atau kirim Voice Note untuk mulai coding di project ini.",
         parse_mode=ParseMode.MARKDOWN
     )
-
-async def periodic_prune_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Periodically checks if any registered topic has been deleted in Telegram.
-    If deleted, auto-prunes from DB and deletes the session in Remote-Antigravity.
-    """
-    for allowed_chat_id in config.TELEGRAM_ALLOWED_USERS:
-        try:
-            topics = await db.list_topics(allowed_chat_id)
-            if not topics:
-                continue
-
-            async def _check_and_prune(t):
-                tid = t["thread_id"]
-                if tid == 0:
-                    return
-                try:
-                    await context.bot.edit_forum_topic(chat_id=allowed_chat_id, message_thread_id=tid, name=t["topic_name"])
-                except BadRequest as e:
-                    err_str = str(e).lower()
-                    if "topic_id_invalid" in err_str or "not found" in err_str:
-                        conv_id = t.get("conversation_id")
-                        if conv_id:
-                            await agentapi.delete_conversation(conv_id)
-                        await db.delete_topic(tid)
-                        logger.info("Auto-pruned dead topic %d (%s) and removed Antigravity session %s", tid, t["topic_name"], conv_id)
-                except Exception:
-                    pass
-
-            await asyncio.gather(*(_check_and_prune(t) for t in topics))
-        except Exception as e:
-            logger.debug("Error in periodic_prune_job: %s", e)
 

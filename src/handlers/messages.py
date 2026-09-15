@@ -2,7 +2,7 @@ import os
 import asyncio
 from pathlib import Path
 from typing import Optional
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import ContextTypes
 
@@ -113,37 +113,38 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not _check_auth(update) or not update.message:
         return
 
+    # Ignore Telegram forum topic status events
+    if (
+        update.message.forum_topic_created
+        or update.message.forum_topic_edited
+        or update.message.forum_topic_closed
+    ):
+        return
+
     chat_id = update.effective_chat.id
     raw_thread_id = update.message.message_thread_id
     effective_thread_id = raw_thread_id if raw_thread_id is not None else 0
     send_thread_id = effective_thread_id if effective_thread_id > 0 else None
 
     topic = await db.get_topic(chat_id, effective_thread_id)
+
+    # Race condition grace check: If newly created thread, give callback query a moment
+    if not topic and effective_thread_id > 0:
+        await asyncio.sleep(0.6)
+        topic = await db.get_topic(chat_id, effective_thread_id)
+
     if not topic:
-        if effective_thread_id == 0:
-            # User sent message in General thread without direct bind
-            all_topics = await db.list_topics(chat_id)
-            if all_topics:
-                topic_lines = "\n".join([f"• *{t['topic_name']}* (`{t['workspace_path']}`)" for t in all_topics])
-                await update.message.reply_text(
-                    f"ℹ️ Kamu sedang mengirim pesan di thread *General*.\n\n"
-                    f"*Topic workspace yang aktif:*\n{topic_lines}\n\n"
-                    f"_Buka salah satu topic di atas untuk coding, atau ketik `/bind <nama_folder>` untuk menghubungkan thread General ke folder workspace._",
-                    parse_mode=ParseMode.MARKDOWN
-                )
-            else:
-                await update.message.reply_text(
-                    "ℹ️ Selamat datang! Belum ada workspace yang aktif.\n"
-                    "Buat project workspace baru dengan `/new <nama_project>` atau hubungkan dengan `/bind <nama_folder>`.",
-                    parse_mode=ParseMode.MARKDOWN
-                )
-        else:
-            await update.message.reply_text(
-                f"⚠️ Topic ini (ID: `{effective_thread_id}`) belum terhubung ke workspace.\n"
-                "Ketik `/bind <nama_folder>` untuk menghubungkannya.",
-                parse_mode=ParseMode.MARKDOWN
-            )
-        return
+        default_name = "General" if effective_thread_id == 0 else f"Thread-{effective_thread_id}"
+        await db.save_topic(
+            thread_id=effective_thread_id,
+            chat_id=chat_id,
+            topic_name=default_name,
+            workspace_path=str(config.SCRATCH_WORKSPACE),
+            conversation_id=None,
+            model=config.DEFAULT_MODEL
+        )
+        topic = await db.get_topic(chat_id, effective_thread_id)
+        config.logger.info("Auto-registered thread %d with default No-Project (Scratch)", effective_thread_id)
 
     if agentapi.is_task_active(effective_thread_id):
         await update.message.reply_text(

@@ -1,7 +1,6 @@
 import os
 import json
 import asyncio
-import httpx
 from pathlib import Path
 from typing import Optional, Callable, Dict, Any
 from . import config
@@ -115,33 +114,6 @@ async def send_message(
         return True
     except Exception:
         return True
-
-async def delete_conversation(conversation_id: str) -> bool:
-    """
-    Deletes a conversation from Antigravity runtime, removing it from the
-    Remote-Antigravity UI, summaries database, and trajectory files.
-    """
-    if not conversation_id:
-        return False
-    url = f"http://{config.ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory"
-    headers = {
-        "x-codeium-csrf-token": config.ANTIGRAVITY_CSRF_TOKEN,
-        "Content-Type": "application/json",
-        "Connect-Protocol-Version": "1"
-    }
-    data = {"cascadeId": conversation_id}
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(url, headers=headers, json=data)
-            if resp.status_code == 200:
-                config.logger.info("Successfully deleted Antigravity conversation: %s", conversation_id)
-                return True
-            else:
-                config.logger.warning("Failed to delete conversation %s: HTTP %d %s", conversation_id, resp.status_code, resp.text)
-                return False
-    except Exception as e:
-        config.logger.error("Error deleting conversation %s from Antigravity LS: %s", conversation_id, e)
-        return False
 
 def get_transcript_path(conversation_id: str) -> Path:
     return config.BRAIN_DIR / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"

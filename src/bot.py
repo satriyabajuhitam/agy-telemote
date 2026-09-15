@@ -57,17 +57,15 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(commands.model_callback_handler, pattern=r"^model_select:"))
     app.add_handler(CallbackQueryHandler(topics.topic_bind_callback_handler, pattern=r"^bind_thread_ws:"))
 
-    # Message Router (Text, Voice, Photos, Documents)
+    # Message Router (Text, Voice, Photos, Documents) - Excludes commands and status updates
     app.add_handler(
         MessageHandler(
-            (filters.TEXT | filters.VOICE | filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND,
+            (filters.TEXT | filters.VOICE | filters.PHOTO | filters.Document.ALL)
+            & ~filters.COMMAND
+            & ~filters.StatusUpdate.ALL,
             messages.message_router
         )
     )
-
-    # Periodic background job: Auto-prune deleted topics and cleanup Remote-Antigravity sessions
-    if app.job_queue:
-        app.job_queue.run_repeating(topics.periodic_prune_job, interval=30, first=10)
 
     app.run_polling()
 

@@ -17,6 +17,8 @@ def _check_auth(update: Update) -> bool:
     user = update.effective_user
     if not user or not config.is_user_allowed(user.id):
         return False
+    if update.message and update.message.forum_topic_created:
+        return False
     return True
 
 def resolve_workspace_path(raw_path: str) -> Optional[Path]:
@@ -29,6 +31,9 @@ def resolve_workspace_path(raw_path: str) -> Optional[Path]:
     raw_path = raw_path.strip()
     if not raw_path:
         return None
+
+    if raw_path.lower() in ["scratch", "no project", "none", "noproject", "default"]:
+        return config.SCRATCH_WORKSPACE
 
     candidate = Path(raw_path)
     if candidate.is_absolute() and candidate.is_dir():
@@ -51,23 +56,9 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     msg = (
         "🤖 *Antigravity Telegram Gateway*\n"
         "────────────────────────\n"
-        "Remote-control Antigravity AI Agent langsung dari Telegram DM secara native, privat, dan sinkron.\n\n"
-        "⚡ *Fitur Utama:*\n"
-        "• **Native Runtime** — Langsung terhubung ke daemon Antigravity VPS tanpa API key eksternal.\n"
-        "• **Topic DM Multi-Thread** — Setiap thread adalah sesi kerja mandiri yang sinkron 2 arah dengan Remote-Antigravity UI.\n"
-        "• **Local Voice Note (STT)** — Rekam suara, langsung ditranskripsikan di CPU VPS (Faster-Whisper).\n\n"
-        "🛠️ *Manajemen Thread & Workspace:*\n"
-        "• `/new <nama>` — Buat project baru di VPS & buka thread Telegram\n"
-        "• `/bind <nama>` — Hubungkan thread ke folder workspace yang sudah ada\n"
-        "• `/delete` — Hapus thread Telegram & bersihkan sesi di Antigravity UI\n"
-        "• `/list` — Daftar thread aktif (auto-prune jika thread dihapus)\n\n"
-        "⚙️ *Kontrol Agent:*\n"
-        "• `/model` — Ganti model AI (`⚡ Flash Lite` | `🚀 Flash` | `🧠 Pro`)\n"
-        "• `/clear` — Reset konteks percakapan di thread saat ini\n"
-        "• `/stop` — Batalkan eksekusi proses agent yang sedang aktif\n"
-        "• `/status` — Monitor beban VPS (CPU, RAM, Disk, Active Tasks)\n"
-        "• `/help` — Panduan lengkap fitur & gestur Telegram\n\n"
-        "💡 *Tips:* Anda juga bisa langsung tap tombol **New Topic** bawaan Telegram untuk membuat thread baru!"
+        "Siap digunakan! Sesi ini berjalan di mode *No Project (Scratch)*.\n\n"
+        "Silakan langsung ketik instruksi atau kirim Voice Note untuk mulai coding.\n\n"
+        "💡 Ketik `/help` untuk panduan fitur & perintah."
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
 
@@ -78,20 +69,20 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     msg = (
         "📖 *Panduan Penggunaan Antigravity Gateway*\n"
         "────────────────────────\n\n"
-        "1️⃣ *Membuat Project Baru*\n"
-        "Ketik `/new my-app` di chat. Bot akan membuat folder `/srv/agy-workspaces/my-app` dan otomatis membuka topic baru *my-app* di DM Telegram.\n\n"
-        "2️⃣ *Menghubungkan Workspace yang Sudah Ada*\n"
-        "Ketik `/bind test-tele` (cukup nama foldernya). Bot otomatis membuat forum topic dan menghubungkannya ke folder tersebut.\n\n"
-        "3️⃣ *Integrasi Gestur & Tombol Native Telegram*\n"
-        "• **Tombol 'New Topic'**: Tap tombol bawaan Telegram untuk membuat thread. Bot akan menawarkan pilihan workspace yang tersedia.\n"
-        "• **Rename Topic**: Ubah nama topic di Telegram kapan saja, bot langsung menyinkronkan nama thread ke database tanpa menyentuh file project.\n"
-        "• **Hapus Topic**: Gunakan `/delete` di dalam topic atau hapus via Telegram. Bot otomatis membersihkan thread dan sesi di Remote-Antigravity (project VPS tetap aman).\n\n"
-        "4️⃣ *Voice Note (Speech-to-Text)*\n"
-        "Kirim rekaman suara (Voice Note) langsung di dalam topic. Audio ditranskripsikan secara on-device di VPS tanpa kirim data ke pihak ketiga.\n\n"
+        "1️⃣ *Mode Default: No Project (Scratch)*\n"
+        "Anda TIDAK wajib menggunakan `/bind` atau `/new`. Kapan saja Anda mengirim pesan atau membuat thread baru, bot otomatis berjalan di direktori scratch (`/srv/agy-workspaces/scratch`).\n\n"
+        "2️⃣ *Bekerja pada Project Tertentu (Opsional)*\n"
+        "• Hubungkan project yang ada: ketik `/bind <nama_folder>` (contoh: `/bind tele-gateway`).\n"
+        "• Buat project baru di VPS: ketik `/new <nama_folder>`.\n\n"
+        "3️⃣ *Voice Note (Speech-to-Text)*\n"
+        "Kirim rekaman suara (Voice Note) langsung di dalam topic. Audio ditranskripsikan secara on-device di CPU VPS tanpa kirim data ke pihak ketiga.\n\n"
+        "4️⃣ *Gestur Native Telegram*\n"
+        "• **Tombol 'New Topic'**: Buat thread baru kapan saja. Bot langsung siap di mode Scratch dengan opsi tombol project.\n"
+        "• **Hapus Topic**: Gunakan `/delete` di dalam topic atau hapus thread di Telegram.\n\n"
         "5️⃣ *Mengganti Model AI*\n"
         "Ketik `/model` di dalam topic untuk memilih model AI (`flash_lite`, `flash`, `pro`) via tombol interaktif.\n\n"
         "6️⃣ *Membatalkan Eksekusi*\n"
-        "Jika agent sedang berpikir atau proses memakan waktu, ketik `/stop` untuk membatalkan proses dengan aman."
+        "Ketik `/stop` kapan saja untuk membatalkan proses agent yang sedang aktif."
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
 
@@ -404,14 +395,9 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     topic = await db.get_topic(chat_id, thread_id)
     topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"
-    conv_id = topic.get("conversation_id") if topic else None
 
     # Stop active agent task if any
     agentapi.cancel_active_task(thread_id)
-
-    # Delete conversation session from Antigravity runtime (UI, summaries, & disk)
-    if conv_id:
-        await agentapi.delete_conversation(conv_id)
 
     # Delete topic from database
     await db.delete_topic(thread_id)
@@ -426,7 +412,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         await context.bot.send_message(
             chat_id=chat_id,
-            text=f"🗑️ Thread *{topic_name}* (ID: `{thread_id}`) berhasil dihapus dari Telegram & Remote-Antigravity.\n"
+            text=f"🗑️ Thread *{topic_name}* (ID: `{thread_id}`) berhasil dihapus dari Telegram.\n"
                  f"_(File project di VPS tetap tersimpan aman)._",
             parse_mode=ParseMode.MARKDOWN
         )
@@ -439,30 +425,6 @@ async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     chat_id = update.effective_chat.id
     topics = await db.list_topics(chat_id)
-
-    # Healthcheck: Auto-prune topics that were deleted in Telegram app and cleanup Antigravity sessions
-    async def _validate_topic(t):
-        tid = t["thread_id"]
-        if tid == 0:
-            return t
-        try:
-            await context.bot.edit_forum_topic(chat_id=chat_id, message_thread_id=tid, name=t["topic_name"])
-            return t
-        except BadRequest as e:
-            if "topic_id_invalid" in str(e).lower() or "not found" in str(e).lower():
-                conv_id = t.get("conversation_id")
-                if conv_id:
-                    await agentapi.delete_conversation(conv_id)
-                await db.delete_topic(tid)
-                config.logger.info("Auto-pruned deleted topic %d (%s) from DB and Antigravity runtime", tid, t["topic_name"])
-                return None
-            return t
-        except Exception:
-            return t
-
-    if topics:
-        results = await asyncio.gather(*(_validate_topic(t) for t in topics))
-        topics = [r for r in results if r is not None]
 
     if not topics:
         await update.message.reply_text(
