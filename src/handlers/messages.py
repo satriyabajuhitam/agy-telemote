@@ -111,7 +111,7 @@ async def _process_agent_prompt(
             await heartbeat_typing()
             if chunk.get("type") == "action":
                 action_name = chunk.get("action_name", "Bekerja")
-                new_text = f"⚙️ Menjalankan: `{action_name}`...\n_(/stop untuk batal)_"
+                new_text = f"⚙️ Menjalankan: `{action_name}`..."
                 if new_text != last_action_text:
                     now = time.time()
                     if now - last_edit_time >= 1.5:
@@ -304,7 +304,7 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     send_thread_id = effective_thread_id if effective_thread_id > 0 else None
     
     position = task_registry.queue_size(effective_thread_id)
-    status_text = "☕ Lagi diproses ya... (/stop untuk batal)"
+    status_text = "🤔 Lagi mikir..."
     if position > 0:
         status_text = f"📥 Antrean #{position}. Tunggu giliran ya!"
         
