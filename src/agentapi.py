@@ -159,6 +159,7 @@ async def stream_agent_response(
     start_time = asyncio.get_event_loop().time()
     current_line_idx = start_line_idx
     last_known_content = ""
+    collected_artifacts = set()
 
     while True:
         now = asyncio.get_event_loop().time()
@@ -168,7 +169,8 @@ async def stream_agent_response(
                 "type": "final",
                 "content": last_known_content + "\
 \
-_[⚠️ Output terpotong karena batas waktu tunggu 10 menit]_"
+_[⚠️ Output terpotong karena batas waktu tunggu 10 menit]_",
+                "artifacts": list(collected_artifacts)
             }
             return
 
@@ -200,11 +202,19 @@ _[⚠️ Output terpotong karena batas waktu tunggu 10 menit]_"
                                         "type": "action",
                                         "action_name": summary
                                     }
+                                    
+                                    if tool.get("name") == "write_to_file":
+                                        args = tool.get("args", {})
+                                        if "ArtifactMetadata" in args:
+                                            target = args.get("TargetFile")
+                                            if target:
+                                                collected_artifacts.add(target)
                             
                             if not tool_calls and content:
                                 yield {
                                     "type": "final",
-                                    "content": content
+                                    "content": content,
+                                    "artifacts": list(collected_artifacts)
                                 }
                                 return
                                 
