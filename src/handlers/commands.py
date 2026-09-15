@@ -353,13 +353,13 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     if drained > 0:
         await update.message.reply_text(
-            f"🛑 Pekerjaan dihentikan dan {drained} pesan dalam antrean sudah dibersihkan."
+            f"🛑 Tugas & {drained} antrean dibatalkan."
         )
     elif task_registry.is_active(thread_id):
         task_registry.cancel(thread_id)
-        await update.message.reply_text("🛑 Sip, tugas di topik ini sudah disetop! Silakan kirim instruksi baru kapan saja.")
+        await update.message.reply_text("🛑 Tugas berhasil disetop.")
     else:
-        await update.message.reply_text("ℹ️ Aman, lagi nggak ada tugas yang aktif di topik ini kok.")
+        await update.message.reply_text("ℹ️ Tidak ada tugas aktif.")
 
 async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
@@ -381,11 +381,11 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         new_conv_id = await agentapi.new_conversation(prompt=init_prompt, model=model, cwd=workspace)
         await db.update_conversation_id(thread_id, new_conv_id)
         await update.message.reply_text(
-            f"✨ *Obrolan di topik ini sudah bersih kembali!*\n• Sesi Baru: `{new_conv_id}`\n• Workspace: `{workspace}`\n\nYuk, mau ngerjain apa sekarang?",
+            f"✨ Obrolan dibersihkan! Siap untuk topik baru.\n`{new_conv_id}`",
             parse_mode=ParseMode.MARKDOWN
         )
     except Exception as e:
-        await update.message.reply_text(f"❌ Gagal reset percakapan: `{e}`")
+        await update.message.reply_text(f"❌ Gagal reset: `{e}`")
 
 async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:

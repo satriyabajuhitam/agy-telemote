@@ -111,7 +111,7 @@ async def _process_agent_prompt(
             await heartbeat_typing()
             if chunk.get("type") == "action":
                 action_name = chunk.get("action_name", "Bekerja")
-                new_text = f"🏃‍♂️ Lagi dikerjain nih...\n🛠️ Sedang: `{action_name}`\n\n_(Tips: Ketik /stop kalau mau dibatalkan)_"
+                new_text = f"⚙️ Menjalankan: `{action_name}`...\n_(/stop untuk batal)_"
                 if new_text != last_action_text:
                     now = time.time()
                     if now - last_edit_time >= 1.5:
@@ -151,7 +151,7 @@ async def _process_agent_prompt(
                     await context.bot.send_message(
                         chat_id=chat_id,
                         message_thread_id=send_thread_id,
-                        text="✅ Beres! Tugasnya sudah selesai dieksekusi ya. Ada lagi yang mau dibantu?"
+                        text="✅ Selesai!"
                     )
                 
                 for artifact_path in artifacts:
@@ -173,7 +173,7 @@ async def _process_agent_prompt(
         await context.bot.send_message(
             chat_id=chat_id,
             message_thread_id=send_thread_id,
-            text="⏱️ _Waktu tunggu habis (lewat 10 menit nih). Coba bagi tugasmu jadi langkah yang lebih kecil, atau ketik /status untuk cek server ya._",
+            text="⏱️ Waktu habis (>10 mnt). Coba persingkat perintahmu ya.",
             parse_mode=ParseMode.MARKDOWN
         )
     except Exception as e:
@@ -181,7 +181,7 @@ async def _process_agent_prompt(
         await context.bot.send_message(
             chat_id=chat_id,
             message_thread_id=send_thread_id,
-            text=f"💥 *Ups, ada kendala pas ngerjain*:\n`{e}`\n\nCoba kirim ulang instruksinya, atau ketik /clear kalau mau mulai obrolan baru yang bersih.",
+            text=f"💥 Gagal:\n`{e}`\n\n_(Kirim ulang atau /clear)_",
             parse_mode=ParseMode.MARKDOWN
         )
     finally:
@@ -233,7 +233,7 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         voice_path = None
         try:
             status_msg = await update.message.reply_text(
-                "🎧 _Lagi dengerin VN kamu bentar ya..._",
+                "🎧 _Mendengarkan VN..._",
                 parse_mode=ParseMode.MARKDOWN
             )
             file = await context.bot.get_file(update.message.voice.file_id)
@@ -245,7 +245,7 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await file.download_to_drive(custom_path=voice_path)
             prompt = await stt.transcribe_audio(voice_path)
 
-            await status_msg.edit_text(f"🗣️ *Catatan suara kamu*: \"_{prompt}_\"", parse_mode=ParseMode.MARKDOWN)
+            await status_msg.edit_text(f"🗣️ \"_{prompt}_\"", parse_mode=ParseMode.MARKDOWN)
         except Exception as e:
             config.logger.error("Failed to transcribe voice: %s", e)
             await update.message.reply_text(f"❌ Gagal mentranskripsikan audio: `{e}`")
@@ -304,9 +304,9 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     send_thread_id = effective_thread_id if effective_thread_id > 0 else None
     
     position = task_registry.queue_size(effective_thread_id)
-    status_text = "☕ Siap, pesanmu lagi dicerna nih... Tunggu sebentar ya, atau ketik /stop kalau mau batal."
+    status_text = "☕ Lagi diproses ya... (/stop untuk batal)"
     if position > 0:
-        status_text = f"📥 Pesanmu sudah masuk antrean (ada *{position}* tugas di depan). Santai dulu ya, nanti bakal dikerjain otomatis!"
+        status_text = f"📥 Antrean #{position}. Tunggu giliran ya!"
         
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
