@@ -1,4 +1,5 @@
 import os
+import time
 import asyncio
 from pathlib import Path
 from typing import Optional
@@ -67,7 +68,8 @@ async def _process_agent_prompt(
     chat_id: int,
     thread_id: int,
     topic: dict,
-    prompt: str
+    prompt: str,
+    status_msg_id: int
 ) -> None:
     raw_ws = topic.get("workspace_path", "")
     workspace = raw_ws if (raw_ws and os.path.isdir(raw_ws)) else None
@@ -99,21 +101,70 @@ async def _process_agent_prompt(
             config.logger.info("Sending message to existing conversation %s (from line %d, cwd=%s)", conv_id, start_line, workspace or "outside-of-project")
             await agentapi.send_message(conv_id, prompt, cwd=workspace)
 
-        response_text = await agentapi.wait_for_response(
+        last_action_text = ""
+        last_edit_time = 0.0
+        async for chunk in agentapi.stream_agent_response(
             conversation_id=conv_id,
             start_line_idx=start_line,
-            on_heartbeat=heartbeat_typing,
             timeout=600.0
-        )
-
-        if response_text:
-            await _send_long_message(context, chat_id, thread_id, response_text)
-        else:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                message_thread_id=send_thread_id,
-                text="ℹ️ Selesai tanpa teks balasan."
-            )
+        ):
+            await heartbeat_typing()
+            if chunk.get("type") == "action":
+                action_name = chunk.get("action_name", "Bekerja")
+                new_text = f"🏃‍♂️ Lagi dikerjain nih...\n🛠️ Sedang: `{action_name}`\n\n_(Tips: Ketik /stop kalau mau dibatalkan)_"
+                if new_text != last_action_text:
+                    now = time.time()
+                    if now - last_edit_time >= 1.5:
+                        try:
+                            await context.bot.edit_message_text(
+                                chat_id=chat_id,
+                                message_id=status_msg_id,
+                                text=new_text,
+                                parse_mode=ParseMode.MARKDOWN
+                            )
+                            last_action_text = new_text
+                            last_edit_time = now
+                        except Exception:
+                            try:
+                                await context.bot.edit_message_text(
+                                    chat_id=chat_id,
+                                    message_id=status_msg_id,
+                                    text=new_text.replace("`", "").replace("_", "")
+                                )
+                                last_action_text = new_text
+                                last_edit_time = now
+                            except Exception:
+                                pass
+            
+            elif chunk.get("type") == "final":
+                try:
+                    await context.bot.delete_message(chat_id=chat_id, message_id=status_msg_id)
+                except Exception:
+                    pass
+                
+                response_text = chunk.get("content", "")
+                artifacts = chunk.get("artifacts", [])
+                
+                if response_text:
+                    await _send_long_message(context, chat_id, thread_id, response_text)
+                else:
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        message_thread_id=send_thread_id,
+                        text="✅ Beres! Tugasnya sudah selesai dieksekusi ya. Ada lagi yang mau dibantu?"
+                    )
+                
+                for artifact_path in artifacts:
+                    if os.path.isfile(artifact_path):
+                        try:
+                            with open(artifact_path, "rb") as f:
+                                await context.bot.send_document(
+                                    chat_id=chat_id,
+                                    message_thread_id=send_thread_id,
+                                    document=f
+                                )
+                        except Exception as e:
+                            config.logger.error("Failed to send artifact %s: %s", artifact_path, e)
 
     except asyncio.CancelledError:
         config.logger.info("Task for thread %d was cancelled.", thread_id)
@@ -122,7 +173,7 @@ async def _process_agent_prompt(
         await context.bot.send_message(
             chat_id=chat_id,
             message_thread_id=send_thread_id,
-            text="⏱️ _Waktu tunggu habis (timeout 10 menit). Agent sedang sibuk atau operasi memakan waktu lama._",
+            text="⏱️ _Waktu tunggu habis (lewat 10 menit nih). Coba bagi tugasmu jadi langkah yang lebih kecil, atau ketik /status untuk cek server ya._",
             parse_mode=ParseMode.MARKDOWN
         )
     except Exception as e:
@@ -130,9 +181,14 @@ async def _process_agent_prompt(
         await context.bot.send_message(
             chat_id=chat_id,
             message_thread_id=send_thread_id,
-            text=f"❌ *Error eksekusi agent*:\n`{e}`",
+            text=f"💥 *Ups, ada kendala pas ngerjain*:\n`{e}`\n\nCoba kirim ulang instruksinya, atau ketik /clear kalau mau mulai obrolan baru yang bersih.",
             parse_mode=ParseMode.MARKDOWN
         )
+    finally:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=status_msg_id)
+        except Exception:
+            pass
 
 async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
@@ -174,9 +230,10 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # 1. Voice Note STT
     if update.message.voice:
+        voice_path = None
         try:
             status_msg = await update.message.reply_text(
-                "🎙️ _Mentranskripsikan suara..._",
+                "🎧 _Lagi dengerin VN kamu bentar ya..._",
                 parse_mode=ParseMode.MARKDOWN
             )
             file = await context.bot.get_file(update.message.voice.file_id)
@@ -188,14 +245,17 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await file.download_to_drive(custom_path=voice_path)
             prompt = await stt.transcribe_audio(voice_path)
 
-            if voice_path.exists():
-                voice_path.unlink()
-
-            await status_msg.edit_text(f"🎤 *Transkripsi*: \"_{prompt}_\"", parse_mode=ParseMode.MARKDOWN)
+            await status_msg.edit_text(f"🗣️ *Catatan suara kamu*: \"_{prompt}_\"", parse_mode=ParseMode.MARKDOWN)
         except Exception as e:
             config.logger.error("Failed to transcribe voice: %s", e)
             await update.message.reply_text(f"❌ Gagal mentranskripsikan audio: `{e}`")
             return
+        finally:
+            if voice_path and voice_path.exists():
+                try:
+                    voice_path.unlink()
+                except Exception:
+                    pass
 
     # 2. Text Message
     elif update.message.text:
@@ -212,7 +272,14 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if update.message.document:
             doc = update.message.document
             file = await context.bot.get_file(doc.file_id)
-            target_path = uploads_dir / doc.file_name
+            safe_name = Path(doc.file_name).name if doc.file_name else f"doc_{doc.file_id}.bin"
+            target_path = (uploads_dir / safe_name).resolve()
+            
+            # Prevent path traversal outside uploads_dir
+            if not target_path.is_relative_to(uploads_dir.resolve()):
+                config.logger.warning("Path traversal attempt blocked: %s", target_path)
+                return
+                
             await file.download_to_drive(custom_path=target_path)
             prompt = f"User uploaded document to '{target_path}'. Caption: {caption}".strip()
         else:
@@ -237,9 +304,9 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     send_thread_id = effective_thread_id if effective_thread_id > 0 else None
     
     position = task_registry.queue_size(effective_thread_id)
-    status_text = "⏳ Agent sedang menyiapkan memori..."
+    status_text = "☕ Siap, pesanmu lagi dicerna nih... Tunggu sebentar ya, atau ketik /stop kalau mau batal."
     if position > 0:
-        status_text = f"📥 Pesan diterima. Antrean: *{position}* pesan sebelumnya sedang diproses."
+        status_text = f"📥 Pesanmu sudah masuk antrean (ada *{position}* tugas di depan). Santai dulu ya, nanti bakal dikerjain otomatis!"
         
     status_msg = await context.bot.send_message(
         chat_id=chat_id,

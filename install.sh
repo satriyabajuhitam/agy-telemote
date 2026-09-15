@@ -31,6 +31,8 @@ else
     echo "✅ File .env sudah ada."
 fi
 
+chmod 600 .env
+
 # 4. Generate Systemd Service File Dinamis
 echo "⚙️  Membuat file systemd service..."
 mkdir -p systemd
@@ -57,6 +59,7 @@ mkdir -p ~/.config/systemd/user/
 cp systemd/agy-telegram.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable agy-telegram.service
+loginctl enable-linger "$USER"
 
 echo "=========================================================="
 echo "🎉 Instalasi Selesai!"

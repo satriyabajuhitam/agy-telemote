@@ -50,19 +50,22 @@ class TaskRegistry:
 
     async def _worker(self, thread_id: int) -> None:
         """Consumes the queue for a given thread sequentially."""
-        q = self._queues[thread_id]
+        try:
+            q = self._queues[thread_id]
 
-        while not q.empty():
-            item = await q.get() # type: QueueItem
+            while not q.empty():
+                item = await q.get() # type: QueueItem
 
-            # Notify position to any items still waiting behind
-            remaining = q.qsize()
-            if remaining > 0:
-                logger.info("Thread %d: processing item, %d still queued", thread_id, remaining)
+                # Notify position to any items still waiting behind
+                remaining = q.qsize()
+                if remaining > 0:
+                    logger.info("Thread %d: processing item, %d still queued", thread_id, remaining)
 
-            # Acquire global semaphore to limit total CPU pressure
-            async with self._semaphore:
-                task = asyncio.create_task(item.execute_fn())
+                async def _execute_wrapped():
+                    async with self._semaphore:
+                        await item.execute_fn()
+
+                task = asyncio.create_task(_execute_wrapped())
                 self._active_task[thread_id] = task
                 try:
                     await task
@@ -73,10 +76,10 @@ class TaskRegistry:
                 finally:
                     self._active_task.pop(thread_id, None)
                     q.task_done()
-
-        # Cleanup empty queue and worker reference
-        self._queues.pop(thread_id, None)
-        self._workers.pop(thread_id, None)
+        finally:
+            # Cleanup empty queue and worker reference
+            self._queues.pop(thread_id, None)
+            self._workers.pop(thread_id, None)
 
     def cancel(self, thread_id: int) -> bool:
         """Cancel the currently executing task for a thread."""
@@ -119,7 +122,7 @@ class TaskRegistry:
         for thread_id in list(self._active_task):
             self.drain(thread_id)
         # Also cancel worker tasks
-        for w in self._workers.values():
+        for w in list(self._workers.values()):
             if not w.done():
                 w.cancel()
 

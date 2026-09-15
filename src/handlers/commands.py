@@ -45,23 +45,6 @@ def resolve_workspace_path(raw_path: str) -> Optional[Path]:
 
     return None
 
-    if raw_path.lower() in ["scratch", "no project", "none", "noproject", "default"]:
-        return config.SCRATCH_WORKSPACE
-
-    candidate = Path(raw_path)
-    if candidate.is_absolute() and candidate.is_dir():
-        return candidate
-
-    root_candidate = config.DEFAULT_WORKSPACE_ROOT / raw_path
-    if root_candidate.is_dir():
-        return root_candidate
-
-    resolved = candidate.resolve()
-    if resolved.is_dir():
-        return resolved
-
-    return None
-
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
         return
@@ -370,13 +353,13 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     if drained > 0:
         await update.message.reply_text(
-            f"🛑 Eksekusi agent dihentikan dan {drained} pesan dalam antrean dibersihkan."
+            f"🛑 Pekerjaan dihentikan dan {drained} pesan dalam antrean sudah dibersihkan."
         )
     elif task_registry.is_active(thread_id):
         task_registry.cancel(thread_id)
-        await update.message.reply_text("🛑 Eksekusi agent pada topic ini berhasil dihentikan.")
+        await update.message.reply_text("🛑 Sip, tugas di topik ini sudah disetop! Silakan kirim instruksi baru kapan saja.")
     else:
-        await update.message.reply_text("ℹ️ Tidak ada proses agent yang sedang aktif di topic ini.")
+        await update.message.reply_text("ℹ️ Aman, lagi nggak ada tugas yang aktif di topik ini kok.")
 
 async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
@@ -398,7 +381,7 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         new_conv_id = await agentapi.new_conversation(prompt=init_prompt, model=model, cwd=workspace)
         await db.update_conversation_id(thread_id, new_conv_id)
         await update.message.reply_text(
-            f"🧹 Percakapan di-reset!\n• Sesi Baru ID: `{new_conv_id}`\n• Workspace: `{workspace}`",
+            f"✨ *Obrolan di topik ini sudah bersih kembali!*\n• Sesi Baru: `{new_conv_id}`\n• Workspace: `{workspace}`\n\nYuk, mau ngerjain apa sekarang?",
             parse_mode=ParseMode.MARKDOWN
         )
     except Exception as e:
@@ -487,7 +470,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     mem = psutil.virtual_memory()
     disk = psutil.disk_usage("/")
 
-    active_tasks_count = sum(1 for t in task_registry._tasks.values() if not t.done())
+    active_tasks_count = task_registry.count()
 
     msg = (
         "📊 *Status Gateway & Server VPS*\n\n"

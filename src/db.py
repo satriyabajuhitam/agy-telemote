@@ -8,6 +8,8 @@ from . import config
 async def get_db_connection(db_path: Optional[Path] = None):
     path = db_path or config.DB_PATH
     async with aiosqlite.connect(path) as conn:
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA busy_timeout=5000;")
         conn.row_factory = aiosqlite.Row
         yield conn
 

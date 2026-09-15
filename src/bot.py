@@ -1,5 +1,5 @@
 import sys
-from telegram import BotCommand
+from telegram import BotCommand, Update
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -62,6 +62,16 @@ def main() -> None:
         config.logger.info('Shutting down... cancelling active agent tasks.')
         task_registry.cancel_all()
 
+    async def error_handler(update: object, context) -> None:
+        config.logger.error("Exception while handling an update:", exc_info=context.error)
+        if isinstance(update, Update) and update.effective_message:
+            try:
+                await update.effective_message.reply_text(
+                    "⚠️ Maaf, terjadi kesalahan internal pada sistem (Uncaught Exception)."
+                )
+            except Exception:
+                pass
+
     app = (
         ApplicationBuilder()
         .token(config.TELEGRAM_BOT_TOKEN)
@@ -69,6 +79,8 @@ def main() -> None:
         .post_shutdown(on_shutdown)
         .build()
     )
+
+    app.add_error_handler(error_handler)
 
     # Command Handlers
     app.add_handler(CommandHandler("start", commands.start_handler))

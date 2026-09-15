@@ -53,15 +53,31 @@ async def new_conversation(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
-        stdout, stderr = await proc.communicate()
-        if proc.returncode == 0:
-            break
-        elif attempt == 0:
-            config.logger.warning("new-conversation attempt 1 failed, retrying...")
-            await asyncio.sleep(1)
-            # Re-fetch credentials just in case
-            cred_manager.get_credentials()
-            env = get_antigravity_env(workspace_path=working_dir if has_valid_dir else None)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+            if proc.returncode == 0:
+                break
+            elif attempt == 0:
+                config.logger.warning("new-conversation attempt 1 failed, retrying...")
+                await asyncio.sleep(1)
+                # Re-fetch credentials just in case
+                cred_manager.get_credentials()
+                env = get_antigravity_env(workspace_path=working_dir if has_valid_dir else None)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            try:
+                if proc.returncode is None:
+                    proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except ProcessLookupError:
+                pass
+            except asyncio.TimeoutError:
+                try:
+                    if proc.returncode is None:
+                        proc.kill()
+                    await proc.wait()
+                except ProcessLookupError:
+                    pass
+            raise
 
     if proc.returncode != 0:
         err_msg = stderr.decode("utf-8", errors="replace").strip()
@@ -105,14 +121,30 @@ async def send_message(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
-        stdout, stderr = await proc.communicate()
-        if proc.returncode == 0:
-            break
-        elif attempt == 0:
-            config.logger.warning("send-message attempt 1 failed, retrying...")
-            await asyncio.sleep(1)
-            cred_manager.get_credentials()
-            env = get_antigravity_env(workspace_path=working_dir if has_valid_dir else None)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+            if proc.returncode == 0:
+                break
+            elif attempt == 0:
+                config.logger.warning("send-message attempt 1 failed, retrying...")
+                await asyncio.sleep(1)
+                cred_manager.get_credentials()
+                env = get_antigravity_env(workspace_path=working_dir if has_valid_dir else None)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            try:
+                if proc.returncode is None:
+                    proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except ProcessLookupError:
+                pass
+            except asyncio.TimeoutError:
+                try:
+                    if proc.returncode is None:
+                        proc.kill()
+                    await proc.wait()
+                except ProcessLookupError:
+                    pass
+            raise
 
     if proc.returncode != 0:
         err_msg = stderr.decode("utf-8", errors="replace").strip()

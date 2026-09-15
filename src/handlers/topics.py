@@ -9,6 +9,8 @@ from .. import config
 from .. import db
 from .. import agentapi
 from . import commands
+from ..auth import check_auth
+from ..tasks import registry as task_registry
 
 logger = logging.getLogger("tele-gateway.topics")
 
