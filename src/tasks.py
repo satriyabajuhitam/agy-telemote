@@ -1,39 +1,127 @@
 import asyncio
 import logging
+from typing import Optional, Callable, Any
 
 logger = logging.getLogger("tele-gateway.tasks")
 
+# Maximum concurrent agent executions across all topics
+MAX_CONCURRENT_AGENTS = 2
+
+class QueueItem:
+    """A single queued prompt waiting to be processed."""
+    __slots__ = ("prompt", "execute_fn", "position_callback")
+
+    def __init__(
+        self,
+        prompt: str,
+        execute_fn: Callable[[], Any],
+        position_callback: Optional[Callable[[int], Any]] = None,
+    ):
+        self.prompt = prompt
+        self.execute_fn = execute_fn
+        self.position_callback = position_callback
+
+
 class TaskRegistry:
-    def __init__(self):
-        self._tasks = {}
+    def __init__(self, max_concurrent: int = MAX_CONCURRENT_AGENTS):
+        self._semaphore = asyncio.Semaphore(max_concurrent)
+        self._queues = {}  # type: dict[int, asyncio.Queue]
+        self._workers = {} # type: dict[int, asyncio.Task]
+        self._active_task = {} # type: dict[int, asyncio.Task]
 
-    def register(self, thread_id: int, task: asyncio.Task) -> None:
-        self._tasks[thread_id] = task
+    def _get_or_create_queue(self, thread_id: int) -> asyncio.Queue:
+        if thread_id not in self._queues:
+            self._queues[thread_id] = asyncio.Queue()
+        return self._queues[thread_id]
 
-    def unregister(self, thread_id: int) -> None:
-        self._tasks.pop(thread_id, None)
+    async def enqueue(self, thread_id: int, item: QueueItem) -> int:
+        """Add a prompt to the topic's queue. Returns queue position (0-based)."""
+        q = self._get_or_create_queue(thread_id)
+        position = q.qsize()  # 0 = will be processed next
+        await q.put(item)
+
+        # Start worker if not already running
+        if thread_id not in self._workers or self._workers[thread_id].done():
+            self._workers[thread_id] = asyncio.create_task(
+                self._worker(thread_id)
+            )
+
+        return position
+
+    async def _worker(self, thread_id: int) -> None:
+        """Consumes the queue for a given thread sequentially."""
+        q = self._queues[thread_id]
+
+        while not q.empty():
+            item = await q.get() # type: QueueItem
+
+            # Notify position to any items still waiting behind
+            remaining = q.qsize()
+            if remaining > 0:
+                logger.info("Thread %d: processing item, %d still queued", thread_id, remaining)
+
+            # Acquire global semaphore to limit total CPU pressure
+            async with self._semaphore:
+                task = asyncio.create_task(item.execute_fn())
+                self._active_task[thread_id] = task
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    logger.info("Thread %d: active task was cancelled.", thread_id)
+                except Exception as e:
+                    logger.error("Thread %d: task failed: %s", thread_id, e, exc_info=True)
+                finally:
+                    self._active_task.pop(thread_id, None)
+                    q.task_done()
+
+        # Cleanup empty queue and worker reference
+        self._queues.pop(thread_id, None)
+        self._workers.pop(thread_id, None)
 
     def cancel(self, thread_id: int) -> bool:
-        task = self._tasks.get(thread_id)
+        """Cancel the currently executing task for a thread."""
+        task = self._active_task.get(thread_id)
         if task and not task.done():
             task.cancel()
             return True
         return False
 
+    def drain(self, thread_id: int) -> int:
+        """Cancel current task AND clear all pending items in the queue. Returns items drained."""
+        self.cancel(thread_id)
+        q = self._queues.get(thread_id)
+        if not q:
+            return 0
+        drained = 0
+        while not q.empty():
+            try:
+                q.get_nowait()
+                q.task_done()
+                drained += 1
+            except asyncio.QueueEmpty:
+                break
+        return drained
+
     def is_active(self, thread_id: int) -> bool:
-        task = self._tasks.get(thread_id)
-        if not task or task.done():
-            return False
-        if hasattr(task, "cancelling") and task.cancelling() > 0:
-            return False
-        return True
+        task = self._active_task.get(thread_id)
+        if task and not task.done():
+            return True
+        return False
+
+    def queue_size(self, thread_id: int) -> int:
+        q = self._queues.get(thread_id)
+        return q.qsize() if q else 0
 
     def count(self) -> int:
-        return sum(1 for t in self._tasks.values() if not t.done())
+        return sum(1 for t in self._active_task.values() if not t.done())
 
     def cancel_all(self) -> None:
-        for t in self._tasks.values():
-            if not t.done():
-                t.cancel()
+        for thread_id in list(self._active_task):
+            self.drain(thread_id)
+        # Also cancel worker tasks
+        for w in self._workers.values():
+            if not w.done():
+                w.cancel()
+
 
 registry = TaskRegistry()

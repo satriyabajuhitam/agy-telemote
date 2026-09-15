@@ -170,14 +170,6 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         topic = await db.get_topic(chat_id, effective_thread_id)
         config.logger.info("Auto-registered thread %d with default No-Project", effective_thread_id)
 
-    if task_registry.is_active(effective_thread_id):
-        await update.message.reply_text(
-            "⏳ Agent sedang memproses pesan sebelumnya di topic ini.\n"
-            "Gunakan `/stop` jika ingin membatalkannya.",
-            parse_mode=ParseMode.MARKDOWN
-        )
-        return
-
     prompt = ""
 
     # 1. Voice Note STT
@@ -233,13 +225,21 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not prompt:
         return
 
-    # Run agent execution task in background
-    task = asyncio.create_task(
-        _process_agent_prompt(context, chat_id, effective_thread_id, topic, prompt)
-    )
-    task_registry.register(effective_thread_id, task)
+    # Enqueue for sequential processing
+    from ..tasks import QueueItem
 
-    def cleanup_task(t):
-        task_registry.unregister(effective_thread_id)
+    send_thread_id = effective_thread_id if effective_thread_id > 0 else None
 
-    task.add_done_callback(cleanup_task)
+    async def execute():
+        await _process_agent_prompt(context, chat_id, effective_thread_id, topic, prompt)
+
+    item = QueueItem(prompt=prompt, execute_fn=execute)
+    position = await task_registry.enqueue(effective_thread_id, item)
+
+    if position > 0:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            message_thread_id=send_thread_id,
+            text=f"📥 Pesan diterima. Antrean: *{position}* pesan sebelumnya sedang diproses.",
+            parse_mode=ParseMode.MARKDOWN
+        )

@@ -365,9 +365,15 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     thread_id = update.message.message_thread_id or 0
-    cancelled = task_registry.cancel(thread_id)
+    drained = task_registry.drain(thread_id)
+    cancelled = drained >= 0
 
-    if cancelled:
+    if drained > 0:
+        await update.message.reply_text(
+            f"🛑 Eksekusi agent dihentikan dan {drained} pesan dalam antrean dibersihkan."
+        )
+    elif task_registry.is_active(thread_id):
+        task_registry.cancel(thread_id)
         await update.message.reply_text("🛑 Eksekusi agent pada topic ini berhasil dihentikan.")
     else:
         await update.message.reply_text("ℹ️ Tidak ada proses agent yang sedang aktif di topic ini.")
