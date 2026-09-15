@@ -2,7 +2,7 @@ import os
 import json
 import asyncio
 from pathlib import Path
-from typing import Optional, Callable, Any
+from typing import Optional, Callable, Any, AsyncGenerator
 
 from . import config
 from .discovery import manager as cred_manager
@@ -146,39 +146,31 @@ def get_transcript_line_count(conversation_id: str) -> int:
         config.logger.debug("Failed to read transcript line count: %s", e)
         return 0
 
-async def wait_for_response(
+async def stream_agent_response(
     conversation_id: str,
     start_line_idx: int = 0,
-    on_heartbeat: Optional[Callable[[], Any]] = None,
-    poll_interval: float = 0.5,
-    heartbeat_interval: float = 3.5,
     timeout: float = 600.0
-) -> str:
+) -> AsyncGenerator[dict, None]:
+    """
+    Tails the transcript and yields intermediate tool actions and the final response.
+    Yields dicts with type: 'action' or 'final'
+    """
     path = get_transcript_path(conversation_id)
     start_time = asyncio.get_event_loop().time()
-    last_heartbeat_time = 0.0
-
     current_line_idx = start_line_idx
     last_known_content = ""
 
     while True:
         now = asyncio.get_event_loop().time()
         
-        # Periodic progress heartbeat to avoid full silence on long tasks
         if now - start_time > timeout:
-            if last_known_content:
-                config.logger.warning("Timeout in conversation %s, returning partial content", conversation_id)
-                return last_known_content + "\n\n_[⚠️ Output terpotong karena batas waktu tunggu 10 menit]_"
-            raise asyncio.TimeoutError(f"Timed out waiting for response in conversation {conversation_id}")
-
-        if on_heartbeat and (now - last_heartbeat_time >= heartbeat_interval):
-            last_heartbeat_time = now
-            try:
-                res = on_heartbeat()
-                if asyncio.iscoroutine(res):
-                    await res
-            except Exception as e:
-                config.logger.debug("Heartbeat error: %s", e)
+            yield {
+                "type": "final",
+                "content": last_known_content + "\
+\
+_[⚠️ Output terpotong karena batas waktu tunggu 10 menit]_"
+            }
+            return
 
         if path.exists():
             try:
@@ -195,20 +187,29 @@ async def wait_for_response(
                         except Exception:
                             continue
 
-                        # Check for terminal planner response
                         if item.get("type") == "PLANNER_RESPONSE" and item.get("status") == "DONE":
                             tool_calls = item.get("tool_calls", [])
                             content = item.get("content", "")
                             if content:
                                 last_known_content = content
+
+                            if tool_calls:
+                                for tool in tool_calls:
+                                    summary = tool.get("args", {}).get("toolSummary", tool.get("name", "Bekerja"))
+                                    yield {
+                                        "type": "action",
+                                        "action_name": summary
+                                    }
                             
-                            # Bug fix 2.1: Check if this step has no actual tools executed.
-                            # Even if tool_calls is empty list [], we want to return the content!
                             if not tool_calls and content:
-                                return content
+                                yield {
+                                    "type": "final",
+                                    "content": content
+                                }
+                                return
                                 
                     current_line_idx = len(all_lines)
             except Exception as e:
                 config.logger.debug("Error reading transcript: %s", e)
 
-        await asyncio.sleep(poll_interval)
+        await asyncio.sleep(0.5)

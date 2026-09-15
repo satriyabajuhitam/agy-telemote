@@ -229,17 +229,21 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     from ..tasks import QueueItem
 
     send_thread_id = effective_thread_id if effective_thread_id > 0 else None
+    
+    position = task_registry.queue_size(effective_thread_id)
+    status_text = "⏳ Agent sedang menyiapkan memori..."
+    if position > 0:
+        status_text = f"📥 Pesan diterima. Antrean: *{position}* pesan sebelumnya sedang diproses."
+        
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        message_thread_id=send_thread_id,
+        text=status_text,
+        parse_mode=ParseMode.MARKDOWN
+    )
 
     async def execute():
-        await _process_agent_prompt(context, chat_id, effective_thread_id, topic, prompt)
+        await _process_agent_prompt(context, chat_id, effective_thread_id, topic, prompt, status_msg.message_id)
 
     item = QueueItem(prompt=prompt, execute_fn=execute)
-    position = await task_registry.enqueue(effective_thread_id, item)
-
-    if position > 0:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            message_thread_id=send_thread_id,
-            text=f"📥 Pesan diterima. Antrean: *{position}* pesan sebelumnya sedang diproses.",
-            parse_mode=ParseMode.MARKDOWN
-        )
+    await task_registry.enqueue(effective_thread_id, item)
