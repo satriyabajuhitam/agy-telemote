@@ -21,7 +21,7 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     user = update.effective_user
-    if not user or not config.is_user_allowed(user.id):
+    if not user or not check_auth(update):
         return
 
     chat_id = update.effective_chat.id
@@ -33,7 +33,7 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     # 1. Check if an existing workspace matches this name
     target_path = commands.resolve_workspace_path(raw_name)
 
-    if target_path and target_path != config.SCRATCH_WORKSPACE:
+    if target_path:
         model = config.DEFAULT_MODEL
         await db.save_topic(
             thread_id=thread_id,
@@ -44,11 +44,10 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
             model=model
         )
         msg = (
-            f"👋 *Thread '{raw_name}' Siap!*\n"
-            "────────────────────────\n"
-            f"Terhubung ke workspace: `{target_path}`\n\n"
-            "Silakan langsung ketik instruksi atau kirim Voice Note untuk mulai coding.\n\n"
-            "💡 Ketik `/help` untuk panduan fitur & perintah."
+            "🤖 *Antigravity Telegram*\n"
+            f"• Workspace: `{raw_name}`\n"
+            "• Status: 🟢 Ready\n\n"
+            "Gunakan `/help` untuk melihat daftar perintah."
         )
         await context.bot.send_message(
             chat_id=chat_id,
@@ -57,15 +56,15 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
             parse_mode=ParseMode.MARKDOWN
         )
     else:
-        # Default to Scratch workspace (No Project)
+        # Default to No Project (unattached)
         model = config.DEFAULT_MODEL
-        default_topic_name = raw_name if raw_name.lower() not in ["/start", "start", "new topic", ""] else "Scratch"
+        default_topic_name = raw_name if raw_name.lower() not in ["/start", "start", "new topic", ""] else "General"
 
         await db.save_topic(
             thread_id=thread_id,
             chat_id=chat_id,
             topic_name=default_topic_name,
-            workspace_path=str(config.SCRATCH_WORKSPACE),
+            workspace_path="",
             conversation_id=None,
             model=model
         )
@@ -76,11 +75,10 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
         display_title = f"'{raw_name}'" if raw_name.lower() not in ["new topic", ""] else "Baru"
         msg = (
-            f"👋 *Thread {display_title} Siap!*\n"
-            "────────────────────────\n"
-            "Berjalan di mode *No Project (Scratch)*.\n\n"
-            "Silakan langsung ketik instruksi atau kirim Voice Note untuk mulai coding.\n\n"
-            "💡 Ketik `/help` untuk panduan fitur & perintah."
+            "🤖 *Antigravity Telegram*\n"
+            "• Workspace: No Project\n"
+            "• Status: 🟢 Ready\n\n"
+            "Gunakan `/help` untuk melihat daftar perintah."
         )
         await context.bot.send_message(
             chat_id=chat_id,
@@ -98,7 +96,7 @@ async def topic_edited_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     user = update.effective_user
-    if not user or not config.is_user_allowed(user.id):
+    if not user or not check_auth(update):
         return
 
     chat_id = update.effective_chat.id
@@ -127,7 +125,7 @@ async def topic_closed_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
     thread_id = update.message.message_thread_id
     if thread_id:
-        cancelled = agentapi.cancel_active_task(thread_id)
+        cancelled = task_registry.cancel(thread_id)
         if cancelled:
             logger.info("Topic %d closed by user. Active agent task cancelled.", thread_id)
 
@@ -141,7 +139,7 @@ async def topic_bind_callback_handler(update: Update, context: ContextTypes.DEFA
 
     await query.answer()
     user = update.effective_user
-    if not user or not config.is_user_allowed(user.id):
+    if not user or not check_auth(update):
         return
 
     ws_name = query.data.split(":", 1)[1]

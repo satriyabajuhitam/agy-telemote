@@ -1,6 +1,5 @@
 import os
 import asyncio
-import shutil
 from pathlib import Path
 from typing import Optional
 import psutil
@@ -12,25 +11,39 @@ from telegram.constants import ParseMode
 from .. import config
 from .. import db
 from .. import agentapi
+from ..auth import check_auth
+from ..tasks import registry as task_registry
 
-def _check_auth(update: Update) -> bool:
-    user = update.effective_user
-    if not user or not config.is_user_allowed(user.id):
-        return False
-    if update.message and update.message.forum_topic_created:
-        return False
-    return True
+
+
+import re
+
+def sanitize_workspace_name(name: str) -> str:
+    clean = re.sub(r'[^a-zA-Z0-9_\-]', '', name.replace(' ', '-'))
+    return clean.lower()
 
 def resolve_workspace_path(raw_path: str) -> Optional[Path]:
-    """
-    Resolves a workspace path flexibly:
-    1. Absolute path if it exists
-    2. Subfolder in DEFAULT_WORKSPACE_ROOT (/srv/agy-workspaces/<raw_path>)
-    3. Relative path from current directory
-    """
     raw_path = raw_path.strip()
     if not raw_path:
         return None
+
+    if raw_path.lower() in ["scratch", "no project", "none", "noproject", "default", "general"]:
+        return None
+
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        if candidate.is_dir() and str(candidate).startswith(str(config.DEFAULT_WORKSPACE_ROOT)):
+            return candidate
+        return None
+
+    root_candidate = (config.DEFAULT_WORKSPACE_ROOT / raw_path).resolve()
+    if not str(root_candidate).startswith(str(config.DEFAULT_WORKSPACE_ROOT)):
+        return None
+        
+    if root_candidate.is_dir():
+        return root_candidate
+
+    return None
 
     if raw_path.lower() in ["scratch", "no project", "none", "noproject", "default"]:
         return config.SCRATCH_WORKSPACE
@@ -50,7 +63,7 @@ def resolve_workspace_path(raw_path: str) -> Optional[Path]:
     return None
 
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message:
         return
 
     msg = (
@@ -63,7 +76,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
 
 async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message:
         return
 
     msg = (
@@ -87,7 +100,7 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
 
 async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message:
         return
 
     args = context.args or []
@@ -99,7 +112,10 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     raw_name = " ".join(args).strip()
-    slug_name = raw_name.replace(" ", "-").lower()
+    slug_name = sanitize_workspace_name(raw_name)
+    if not slug_name:
+        await update.message.reply_text("⚠️ Nama workspace tidak valid.", parse_mode=ParseMode.MARKDOWN)
+        return
 
     # Workspace directory
     workspace_path = config.DEFAULT_WORKSPACE_ROOT / slug_name
@@ -163,7 +179,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
 
 async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message:
         return
 
     args = context.args or []
@@ -275,7 +291,7 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
 
 async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message:
         return
 
     chat_id = update.effective_chat.id
@@ -326,7 +342,7 @@ async def model_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     await query.answer()
-    if not _check_auth(update):
+    if not check_auth(update):
         return
 
     data = query.data
@@ -345,11 +361,11 @@ async def model_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         )
 
 async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message:
         return
 
     thread_id = update.message.message_thread_id or 0
-    cancelled = agentapi.cancel_active_task(thread_id)
+    cancelled = task_registry.cancel(thread_id)
 
     if cancelled:
         await update.message.reply_text("🛑 Eksekusi agent pada topic ini berhasil dihentikan.")
@@ -357,7 +373,7 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text("ℹ️ Tidak ada proses agent yang sedang aktif di topic ini.")
 
 async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message:
         return
 
     chat_id = update.effective_chat.id
@@ -383,7 +399,7 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.message.reply_text(f"❌ Gagal reset percakapan: `{e}`")
 
 async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message:
         return
 
     chat_id = update.effective_chat.id
@@ -397,7 +413,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"
 
     # Stop active agent task if any
-    agentapi.cancel_active_task(thread_id)
+    task_registry.cancel(thread_id)
 
     # Delete topic from database
     await db.delete_topic(thread_id)
@@ -420,7 +436,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         pass
 
 async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message:
         return
 
     chat_id = update.effective_chat.id
@@ -458,14 +474,14 @@ async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
 async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message:
         return
 
     cpu_pct = psutil.cpu_percent(interval=0.5)
     mem = psutil.virtual_memory()
     disk = psutil.disk_usage("/")
 
-    active_tasks_count = sum(1 for t in agentapi.active_tasks.values() if not t.done())
+    active_tasks_count = sum(1 for t in task_registry._tasks.values() if not t.done())
 
     msg = (
         "📊 *Status Gateway & Server VPS*\n\n"

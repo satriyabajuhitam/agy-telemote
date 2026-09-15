@@ -2,7 +2,7 @@ import os
 import asyncio
 from pathlib import Path
 from typing import Optional
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import ContextTypes
 
@@ -10,34 +10,58 @@ from .. import config
 from .. import db
 from .. import agentapi
 from .. import stt
-
-def _check_auth(update: Update) -> bool:
-    user = update.effective_user
-    if not user or not config.is_user_allowed(user.id):
-        return False
-    return True
+from ..auth import check_auth
+from ..formatting import markdown_to_telegram_html
+from ..tasks import registry as task_registry
 
 async def _send_long_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, thread_id: Optional[int], text: str) -> None:
-    """Splits and sends long messages within Telegram's 4096 character limit."""
+    """Splits and sends long messages within Telegram's 4096 character limit using HTML formatting."""
     send_thread_id = thread_id if thread_id and thread_id > 0 else None
-    chunk_size = 4000
-    for i in range(0, len(text), chunk_size):
-        chunk = text[i:i + chunk_size]
+    
+    # 2.5 Fix: Splitting text logically before converting to HTML to avoid breaking tags
+    chunk_size = 3500
+    paragraphs = text.split('\n\n')
+    
+    chunks = []
+    current_chunk = ""
+    
+    for p in paragraphs:
+        if len(current_chunk) + len(p) + 2 > chunk_size:
+            if current_chunk:
+                chunks.append(current_chunk)
+            # If a single paragraph is too huge, hard split it
+            if len(p) > chunk_size:
+                for i in range(0, len(p), chunk_size):
+                    chunks.append(p[i:i+chunk_size])
+                current_chunk = ""
+            else:
+                current_chunk = p
+        else:
+            if current_chunk:
+                current_chunk += "\n\n" + p
+            else:
+                current_chunk = p
+                
+    if current_chunk:
+        chunks.append(current_chunk)
+        
+    for chunk in chunks:
+        formatted_html = markdown_to_telegram_html(chunk)
         try:
             await context.bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=send_thread_id,
-                text=chunk,
-                parse_mode=ParseMode.MARKDOWN
+                text=formatted_html,
+                parse_mode=ParseMode.HTML
             )
-        except Exception:
-            # Fallback to plain text if Markdown format is malformed
+        except Exception as e:
+            config.logger.warning("HTML send failed (%s), falling back to plain text", e)
             await context.bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=send_thread_id,
                 text=chunk
             )
-
+            
 async def _process_agent_prompt(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
@@ -45,7 +69,8 @@ async def _process_agent_prompt(
     topic: dict,
     prompt: str
 ) -> None:
-    workspace = topic["workspace_path"]
+    raw_ws = topic.get("workspace_path", "")
+    workspace = raw_ws if (raw_ws and os.path.isdir(raw_ws)) else None
     model = topic.get("model", config.DEFAULT_MODEL)
     conv_id = topic.get("conversation_id")
     send_thread_id = thread_id if thread_id > 0 else None
@@ -65,14 +90,14 @@ async def _process_agent_prompt(
 
     try:
         if not conv_id:
-            config.logger.info("Initializing new conversation for thread %d in %s", thread_id, workspace)
+            config.logger.info("Initializing new conversation for thread %d in %s", thread_id, workspace or "outside-of-project")
             conv_id = await agentapi.new_conversation(prompt=prompt, model=model, cwd=workspace)
             await db.update_conversation_id(thread_id, conv_id)
             start_line = 0
         else:
             start_line = agentapi.get_transcript_line_count(conv_id)
-            config.logger.info("Sending message to existing conversation %s (from line %d)", conv_id, start_line)
-            await agentapi.send_message(conv_id, prompt)
+            config.logger.info("Sending message to existing conversation %s (from line %d, cwd=%s)", conv_id, start_line, workspace or "outside-of-project")
+            await agentapi.send_message(conv_id, prompt, cwd=workspace)
 
         response_text = await agentapi.wait_for_response(
             conversation_id=conv_id,
@@ -110,7 +135,7 @@ async def _process_agent_prompt(
         )
 
 async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message:
         return
 
     # Ignore Telegram forum topic status events
@@ -124,7 +149,6 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.effective_chat.id
     raw_thread_id = update.message.message_thread_id
     effective_thread_id = raw_thread_id if raw_thread_id is not None else 0
-    send_thread_id = effective_thread_id if effective_thread_id > 0 else None
 
     topic = await db.get_topic(chat_id, effective_thread_id)
 
@@ -139,14 +163,14 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             thread_id=effective_thread_id,
             chat_id=chat_id,
             topic_name=default_name,
-            workspace_path=str(config.SCRATCH_WORKSPACE),
+            workspace_path="",
             conversation_id=None,
             model=config.DEFAULT_MODEL
         )
         topic = await db.get_topic(chat_id, effective_thread_id)
-        config.logger.info("Auto-registered thread %d with default No-Project (Scratch)", effective_thread_id)
+        config.logger.info("Auto-registered thread %d with default No-Project", effective_thread_id)
 
-    if agentapi.is_task_active(effective_thread_id):
+    if task_registry.is_active(effective_thread_id):
         await update.message.reply_text(
             "⏳ Agent sedang memproses pesan sebelumnya di topic ini.\n"
             "Gunakan `/stop` jika ingin membatalkannya.",
@@ -187,7 +211,9 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # 3. Document or Photo
     elif update.message.document or update.message.photo:
-        uploads_dir = Path(topic["workspace_path"]) / "uploads"
+        base_ws = topic.get("workspace_path", "")
+        base_dir = Path(base_ws) if (base_ws and os.path.isdir(base_ws)) else config.USER_HOME_DIR
+        uploads_dir = base_dir / "uploads"
         os.makedirs(uploads_dir, exist_ok=True)
 
         caption = update.message.caption or ""
@@ -211,9 +237,9 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     task = asyncio.create_task(
         _process_agent_prompt(context, chat_id, effective_thread_id, topic, prompt)
     )
-    agentapi.register_active_task(effective_thread_id, task)
+    task_registry.register(effective_thread_id, task)
 
     def cleanup_task(t):
-        agentapi.unregister_active_task(effective_thread_id)
+        task_registry.unregister(effective_thread_id)
 
     task.add_done_callback(cleanup_task)

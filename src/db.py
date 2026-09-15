@@ -11,24 +11,36 @@ async def get_db_connection(db_path: Optional[Path] = None):
         conn.row_factory = aiosqlite.Row
         yield conn
 
-async def init_db(db_path: Optional[Path] = None) -> None:
+
+async def apply_migrations(db_path: Optional[Path] = None):
     async with get_db_connection(db_path) as conn:
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS topics (
-                thread_id INTEGER PRIMARY KEY,
-                chat_id INTEGER NOT NULL,
-                topic_name TEXT NOT NULL,
-                workspace_path TEXT NOT NULL,
-                conversation_id TEXT,
-                model TEXT DEFAULT 'flash',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        await conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_topics_chat_id ON topics(chat_id)
-        """)
-        await conn.commit()
+        await conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+        )
+        
+        # Get current version
+        async with conn.execute("SELECT MAX(version) as v FROM schema_migrations") as cursor:
+            row = await cursor.fetchone()
+            current_version = row["v"] if row and row["v"] is not None else 0
+            
+        migrations_dir = config.BASE_DIR / "migrations"
+        if migrations_dir.exists():
+            files = sorted(migrations_dir.glob("*.sql"))
+            for f in files:
+                try:
+                    version = int(f.name.split("_")[0])
+                    if version > current_version:
+                        config.logger.info("Applying migration %s", f.name)
+                        sql = f.read_text(encoding="utf-8")
+                        await conn.executescript(sql)
+                        await conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
+                        await conn.commit()
+                except Exception as e:
+                    config.logger.error("Failed to apply migration %s: %s", f.name, e)
+                    raise
+
+async def init_db(db_path: Optional[Path] = None) -> None:
+    await apply_migrations(db_path)
 
 async def get_topic(chat_id: int, thread_id: int, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     async with get_db_connection(db_path) as conn:

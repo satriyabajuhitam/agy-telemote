@@ -1,5 +1,4 @@
 import sys
-import asyncio
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -13,6 +12,7 @@ from . import db
 from .handlers import commands
 from .handlers import messages
 from .handlers import topics
+from .tasks import registry as task_registry
 
 async def post_init(application) -> None:
     config.logger.info("Initializing SQLite database at %s", config.DB_PATH)
@@ -29,10 +29,15 @@ def main() -> None:
     config.logger.info("Allowed users: %s", config.TELEGRAM_ALLOWED_USERS)
     config.logger.info("Default model: %s", config.DEFAULT_MODEL)
 
+    async def on_shutdown(app) -> None:
+        config.logger.info('Shutting down... cancelling active agent tasks.')
+        task_registry.cancel_all()
+
     app = (
         ApplicationBuilder()
         .token(config.TELEGRAM_BOT_TOKEN)
         .post_init(post_init)
+        .post_shutdown(on_shutdown)
         .build()
     )
 
