@@ -563,13 +563,17 @@ async def stream_agent_response(
                                         waiting_step_idx = item.get("step_index")
                                         await asyncio.sleep(0.3)
                                         waiting_info = await get_waiting_step_info(conversation_id)
-                                        if waiting_info and waiting_info.get("step_index") is not None:
-                                            waiting_step_idx = waiting_info["step_index"]
+                                        traj_id = None
+                                        if waiting_info:
+                                            if waiting_info.get("step_index") is not None:
+                                                waiting_step_idx = waiting_info["step_index"]
+                                            traj_id = waiting_info.get("trajectory_id")
 
                                         last_yielded_waiting_step = waiting_step_idx
                                         yield {
                                             "type": "question",
                                             "step_index": waiting_step_idx,
+                                            "trajectory_id": traj_id,
                                             "questions": normalized_questions,
                                             "tool_summary": summary
                                         }
@@ -582,13 +586,17 @@ async def stream_agent_response(
                                         waiting_step_idx = item.get("step_index")
                                         await asyncio.sleep(0.3)
                                         waiting_info = await get_waiting_step_info(conversation_id)
-                                        if waiting_info and waiting_info.get("step_index") is not None:
-                                            waiting_step_idx = waiting_info["step_index"]
+                                        traj_id = None
+                                        if waiting_info:
+                                            if waiting_info.get("step_index") is not None:
+                                                waiting_step_idx = waiting_info["step_index"]
+                                            traj_id = waiting_info.get("trajectory_id")
 
                                         last_yielded_waiting_step = waiting_step_idx
                                         yield {
                                             "type": "approval",
                                             "step_index": waiting_step_idx,
+                                            "trajectory_id": traj_id,
                                             "action": args.get("Action", args.get("action", "Tindakan")),
                                             "target": args.get("Target", args.get("target", "")),
                                             "reason": args.get("Reason", args.get("reason", "")),
@@ -639,12 +647,14 @@ async def stream_agent_response(
             waiting_info = await get_waiting_step_info(conversation_id)
             if waiting_info:
                 w_step_idx = waiting_info.get("step_index")
+                traj_id = waiting_info.get("trajectory_id")
                 if w_step_idx != last_yielded_waiting_step:
                     last_yielded_waiting_step = w_step_idx
                     if waiting_info.get("type") == "question":
                         yield {
                             "type": "question",
                             "step_index": w_step_idx,
+                            "trajectory_id": traj_id,
                             "questions": waiting_info.get("questions", []),
                             "tool_summary": waiting_info.get("tool_summary", "Pertanyaan dari Agent")
                         }
@@ -652,6 +662,7 @@ async def stream_agent_response(
                         yield {
                             "type": "approval",
                             "step_index": w_step_idx,
+                            "trajectory_id": traj_id,
                             "action": waiting_info.get("action", "Tindakan"),
                             "target": waiting_info.get("target", ""),
                             "reason": waiting_info.get("reason", ""),
@@ -692,6 +703,13 @@ async def respond_user_interaction(
         if waiting_info.get("step_index") is not None:
             step_index = waiting_info["step_index"]
         detected_type = waiting_info.get("interaction_type") or waiting_info.get("type")
+    elif not trajectory_id:
+        try:
+            all_trajs = await get_all_cascade_trajectories()
+            if conversation_id in all_trajs:
+                trajectory_id = all_trajs[conversation_id].get("trajectoryId")
+        except Exception:
+            pass
 
     # Determine effective interaction type
     effective_type = detected_type or interaction_type
@@ -825,15 +843,15 @@ def clean_user_prompt(text: str) -> str:
     text = re.sub(r"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>", "", text)
     return text.strip()
 
-async def get_initial_user_prompt(conversation_id: str) -> Optional[str]:
+async def get_cascade_trajectory_steps(conversation_id: str) -> list[dict]:
     """
-    Retrieves the initial user message/prompt that started a conversation.
-    Checks Language Server GetCascadeTrajectorySteps first, then falls back to transcript.jsonl.
+    Fetches all trajectory steps for a conversation from Language Server GetCascadeTrajectorySteps.
+    Falls back to parsing transcript.jsonl from disk if ConnectRPC fails.
     """
     if not conversation_id:
-        return None
+        return []
 
-    # 1. Try Language Server GetCascadeTrajectorySteps
+    # 1. Try ConnectRPC GetCascadeTrajectorySteps
     try:
         ls_addr, csrf_token = cred_manager.get_credentials()
         steps_url = f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps"
@@ -842,42 +860,144 @@ async def get_initial_user_prompt(conversation_id: str) -> Optional[str]:
             "x-codeium-csrf-token": csrf_token,
             "Connect-Protocol-Version": "1"
         }
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.post(steps_url, headers=headers, json={"cascadeId": conversation_id})
+        body = {
+            "cascade_id": conversation_id
+        }
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(steps_url, headers=headers, json=body)
             if resp.status_code == 200:
                 steps = resp.json().get("steps", [])
-                for s in steps:
-                    user_input = s.get("userInput")
-                    if user_input:
-                        raw_text = user_input.get("userResponse")
-                        if not raw_text:
-                            items = user_input.get("items", [])
-                            if items and items[0].get("text"):
-                                raw_text = items[0]["text"]
-                        if raw_text and raw_text.strip():
-                            cleaned = clean_user_prompt(raw_text)
-                            if cleaned:
-                                return cleaned
+                if steps:
+                    return steps
     except Exception as e:
-        config.logger.debug("Failed to get initial user prompt via LS for %s: %s", conversation_id, e)
+        config.logger.debug("Failed to fetch trajectory steps via LS for %s: %s", conversation_id, e)
 
     # 2. Fallback to transcript.jsonl
+    steps = []
     try:
-        transcript_path = config.BRAIN_DIR / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
-        if transcript_path.exists():
-            with open(transcript_path, "r", encoding="utf-8") as f:
+        path = get_transcript_path(conversation_id)
+        if path.exists():
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
                 for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
                     try:
-                        data = json.loads(line)
-                        if data.get("type") == "USER_INPUT":
-                            content = data.get("content", "")
-                            if content:
-                                cleaned = clean_user_prompt(content)
-                                if cleaned:
-                                    return cleaned
+                        step_data = json.loads(line)
+                        steps.append(step_data)
                     except Exception:
                         continue
     except Exception as e:
-        config.logger.debug("Failed to get initial user prompt via transcript for %s: %s", conversation_id, e)
+        config.logger.debug("Failed to read transcript fallback for %s: %s", conversation_id, e)
+
+    return steps
+
+
+def extract_step_content(step: dict) -> dict:
+    """
+    Extracts consistent information from a step dictionary, whether from
+    ConnectRPC GetCascadeTrajectorySteps or transcript.jsonl.
+
+    Returns:
+      {
+        "type": "USER_INPUT" | "PLANNER_RESPONSE" | "OTHER",
+        "step_index": int,
+        "status": str,            # "DONE", "WAITING", "RUNNING", "ERROR", etc.
+        "content": str,           # user prompt or final model text
+        "has_tool_calls": bool,
+        "is_waiting": bool,
+        "trajectory_id": Optional[str]
+      }
+    """
+    raw_type = step.get("type", "")
+    raw_status = step.get("status", "")
+
+    # Normalize status (e.g. CORTEX_STEP_STATUS_DONE -> DONE)
+    status = raw_status.replace("CORTEX_STEP_STATUS_", "") if raw_status.startswith("CORTEX_STEP_STATUS_") else raw_status
+    if not status:
+        status = "DONE"
+
+    # Step index
+    source_info = step.get("metadata", {}).get("sourceTrajectoryStepInfo", {})
+    step_index = source_info.get("stepIndex")
+    if step_index is None:
+        step_index = step.get("step_index", 0)
+    try:
+        step_index = int(step_index)
+    except (ValueError, TypeError):
+        step_index = 0
+
+    traj_id = source_info.get("trajectoryId") or step.get("trajectory_id")
+    is_waiting = (status == "WAITING")
+
+    # 1. User Input
+    if raw_type in ("CORTEX_STEP_TYPE_USER_INPUT", "USER_INPUT"):
+        user_input = step.get("userInput") or {}
+        raw_text = user_input.get("userResponse")
+        if not raw_text:
+            items = user_input.get("items", [])
+            if items and isinstance(items, list):
+                texts = [it.get("text", "") for it in items if isinstance(it, dict) and it.get("text")]
+                if texts:
+                    raw_text = "\n".join(texts)
+        if not raw_text:
+            raw_text = step.get("content", "")
+
+        cleaned_text = clean_user_prompt(raw_text) if raw_text else ""
+        return {
+            "type": "USER_INPUT",
+            "step_index": step_index,
+            "status": status,
+            "content": cleaned_text,
+            "has_tool_calls": False,
+            "is_waiting": is_waiting,
+            "trajectory_id": traj_id
+        }
+
+    # 2. Planner Response
+    if raw_type in ("CORTEX_STEP_TYPE_PLANNER_RESPONSE", "PLANNER_RESPONSE"):
+        pr = step.get("plannerResponse") or {}
+        content = pr.get("response") or pr.get("modifiedResponse") or ""
+        if not content:
+            content = step.get("content", "")
+
+        tool_calls = pr.get("toolCalls") or step.get("tool_calls") or []
+        has_tool_calls = bool(tool_calls)
+
+        return {
+            "type": "PLANNER_RESPONSE",
+            "step_index": step_index,
+            "status": status,
+            "content": content.strip() if content else "",
+            "has_tool_calls": has_tool_calls,
+            "is_waiting": is_waiting,
+            "trajectory_id": traj_id
+        }
+
+    # 3. Other steps (Tool calls, ephemeral, errors, etc.)
+    return {
+        "type": "OTHER",
+        "step_index": step_index,
+        "status": status,
+        "content": "",
+        "has_tool_calls": False,
+        "is_waiting": is_waiting,
+        "trajectory_id": traj_id
+    }
+
+
+async def get_initial_user_prompt(conversation_id: str) -> Optional[str]:
+    """
+    Retrieves the initial user message/prompt that started a conversation.
+    Checks Language Server GetCascadeTrajectorySteps first, then falls back to transcript.jsonl.
+    """
+    if not conversation_id:
+        return None
+
+    steps = await get_cascade_trajectory_steps(conversation_id)
+    for s in steps:
+        info = extract_step_content(s)
+        if info["type"] == "USER_INPUT" and info["content"]:
+            return info["content"]
 
     return None

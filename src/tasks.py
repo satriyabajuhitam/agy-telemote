@@ -25,9 +25,29 @@ class QueueItem:
 class TaskRegistry:
     def __init__(self, max_concurrent: int = MAX_CONCURRENT_AGENTS):
         self._semaphore = asyncio.Semaphore(max_concurrent)
+        self._holding_semaphore: set[int] = set()
+        self._lock = asyncio.Lock()
         self._queues = {}  # type: dict[int, asyncio.Queue]
         self._workers = {} # type: dict[int, asyncio.Task]
         self._active_task = {} # type: dict[int, asyncio.Task]
+
+    def pause_concurrency(self, thread_id: int) -> None:
+        """Safely release the concurrency semaphore slot when waiting for user response."""
+        if thread_id in self._holding_semaphore:
+            self._holding_semaphore.remove(thread_id)
+            self._semaphore.release()
+            logger.info("Thread %d: concurrency paused (semaphore released)", thread_id)
+
+    async def resume_concurrency(self, thread_id: int) -> None:
+        """Re-acquire the concurrency semaphore slot before continuing LLM execution."""
+        if thread_id in self._holding_semaphore:
+            return
+        async with self._lock:
+            if thread_id in self._holding_semaphore:
+                return
+            await self._semaphore.acquire()
+            self._holding_semaphore.add(thread_id)
+            logger.info("Thread %d: concurrency resumed (semaphore acquired)", thread_id)
 
     def _get_or_create_queue(self, thread_id: int) -> asyncio.Queue:
         if thread_id not in self._queues:
@@ -62,8 +82,11 @@ class TaskRegistry:
                     logger.info("Thread %d: processing item, %d still queued", thread_id, remaining)
 
                 async def _execute_wrapped():
-                    async with self._semaphore:
+                    await self.resume_concurrency(thread_id)
+                    try:
                         await item.execute_fn()
+                    finally:
+                        self.pause_concurrency(thread_id)
 
                 task = asyncio.create_task(_execute_wrapped())
                 self._active_task[thread_id] = task
@@ -92,6 +115,7 @@ class TaskRegistry:
     def drain(self, thread_id: int) -> int:
         """Cancel current task AND clear all pending items in the queue. Returns items drained."""
         self.cancel(thread_id)
+        self.pause_concurrency(thread_id)
         q = self._queues.get(thread_id)
         if not q:
             return 0

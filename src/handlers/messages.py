@@ -166,9 +166,11 @@ async def dispatch_waiting_interaction(
             "selected_multi_ids": set(),
             "msg_id": 0,
             "chat_id": chat_id,
-            "step_index": chunk.get("step_index")
+            "step_index": chunk.get("step_index"),
+            "trajectory_id": chunk.get("trajectory_id")
         }
         active_interactions[thread_id] = inter_data
+        task_registry.pause_concurrency(thread_id)
 
         class _BotHolder:
             def __init__(self, b):
@@ -224,10 +226,12 @@ async def dispatch_waiting_interaction(
             "msg_id": appr_msg.message_id,
             "chat_id": chat_id,
             "step_index": chunk.get("step_index"),
+            "trajectory_id": chunk.get("trajectory_id"),
             "action": action,
             "target": target,
             "tool_summary": tool_summary
         }
+        task_registry.pause_concurrency(thread_id)
         return True
 
     return False
@@ -387,6 +391,7 @@ async def _process_agent_prompt(
             if chunk_type == "action":
                 if is_waiting_interaction:
                     is_waiting_interaction = False
+                    await task_registry.resume_concurrency(thread_id)
                     inter = active_interactions.pop(thread_id, None)
                     if inter:
                         await resolve_interaction_remotely(context.bot, thread_id, inter, {"approved": True})
@@ -453,6 +458,7 @@ async def _process_agent_prompt(
             elif chunk_type == "final":
                 if is_waiting_interaction:
                     is_waiting_interaction = False
+                    await task_registry.resume_concurrency(thread_id)
                     inter = active_interactions.pop(thread_id, None)
                     if inter:
                         await resolve_interaction_remotely(context.bot, thread_id, inter, {"approved": True})
@@ -513,6 +519,16 @@ async def _process_agent_prompt(
                         "msg_id": feedback_msg.message_id,
                         "chat_id": chat_id
                     }
+
+        # Update last_synced_step_index so poller does not repeat messages
+        if conv_id:
+            try:
+                steps = await agentapi.get_cascade_trajectory_steps(conv_id)
+                if steps:
+                    max_step = max(agentapi.extract_step_content(s)["step_index"] for s in steps)
+                    await db.update_last_synced_step(thread_id, max_step)
+            except Exception as e:
+                config.logger.debug("Could not update last_synced_step for thread %d: %s", thread_id, e)
 
     except asyncio.CancelledError:
         config.logger.info("Task for thread %d was cancelled.", thread_id)
@@ -695,10 +711,15 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     active_interactions.pop(effective_thread_id, None)
                     payload = {
                         "responses": inter.get("recorded_responses", []),
-                        "step_index": inter.get("step_index")
+                        "step_index": inter.get("step_index"),
+                        "trajectory_id": inter.get("trajectory_id")
                     }
+                    if task_registry.is_active(effective_thread_id):
+                        await task_registry.resume_concurrency(effective_thread_id)
                     success = await agentapi.respond_user_interaction(conv_id, "ask_question", payload)
                     if not success:
+                        if task_registry.is_active(effective_thread_id):
+                            task_registry.pause_concurrency(effective_thread_id)
                         send_thread_id = effective_thread_id if effective_thread_id > 0 else None
                         await context.bot.send_message(
                             chat_id=chat_id,
@@ -735,10 +756,15 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
                     payload = {
                         "confirm": is_appr,
-                        "step_index": inter.get("step_index")
+                        "step_index": inter.get("step_index"),
+                        "trajectory_id": inter.get("trajectory_id")
                     }
+                    if task_registry.is_active(effective_thread_id):
+                        await task_registry.resume_concurrency(effective_thread_id)
                     success = await agentapi.respond_user_interaction(conv_id, "approval_interaction", payload)
                     if not success:
+                        if task_registry.is_active(effective_thread_id):
+                            task_registry.pause_concurrency(effective_thread_id)
                         send_thread_id = effective_thread_id if effective_thread_id > 0 else None
                         await context.bot.send_message(
                             chat_id=chat_id,
@@ -915,10 +941,15 @@ async def interaction_callback_handler(update: Update, context: ContextTypes.DEF
             conv_id = inter.get("conv_id")
             payload = {
                 "responses": inter.get("recorded_responses", []),
-                "step_index": inter.get("step_index")
+                "step_index": inter.get("step_index"),
+                "trajectory_id": inter.get("trajectory_id")
             }
+            if task_registry.is_active(thread_id):
+                await task_registry.resume_concurrency(thread_id)
             success = await agentapi.respond_user_interaction(conv_id, "ask_question", payload)
             if not success:
+                if task_registry.is_active(thread_id):
+                    task_registry.pause_concurrency(thread_id)
                 await context.bot.send_message(
                     chat_id=chat_id,
                     message_thread_id=send_thread_id,
@@ -931,10 +962,12 @@ async def interaction_callback_handler(update: Update, context: ContextTypes.DEF
         approved = (val == "1")
         conv_id = None
         step_index = None
+        traj_id = None
 
         if inter and inter.get("type") == "approval":
             conv_id = inter.get("conv_id")
             step_index = inter.get("step_index")
+            traj_id = inter.get("trajectory_id")
             res = await agentapi.get_step_resolution(conv_id, step_index)
             if res and not res.get("is_waiting"):
                 await resolve_interaction_remotely(context.bot, thread_id, inter, res)
@@ -946,15 +979,9 @@ async def interaction_callback_handler(update: Update, context: ContextTypes.DEF
             if topic:
                 conv_id = topic.get("conversation_id")
                 waiting_info = await agentapi.get_waiting_step_info(conv_id)
-                if not waiting_info:
-                    try:
-                        await query.edit_message_text(
-                            "ℹ️ Sesi persetujuan ini sudah selesai atau telah diselesaikan melalui Remote Control.",
-                            reply_markup=None
-                        )
-                    except Exception:
-                        pass
-                    return
+                if waiting_info:
+                    step_index = waiting_info.get("step_index")
+                    traj_id = waiting_info.get("trajectory_id")
 
         if not conv_id:
             try:
@@ -972,9 +999,15 @@ async def interaction_callback_handler(update: Update, context: ContextTypes.DEF
         payload = {"confirm": approved}
         if step_index is not None:
             payload["step_index"] = step_index
+        if traj_id:
+            payload["trajectory_id"] = traj_id
 
+        if task_registry.is_active(thread_id):
+            await task_registry.resume_concurrency(thread_id)
         success = await agentapi.respond_user_interaction(conv_id, "approval_interaction", payload)
         if not success:
+            if task_registry.is_active(thread_id):
+                task_registry.pause_concurrency(thread_id)
             await context.bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=send_thread_id,

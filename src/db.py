@@ -62,20 +62,38 @@ async def save_topic(
     workspace_path: str,
     conversation_id: Optional[str] = None,
     model: str = "flash",
+    last_synced_step_index: Optional[int] = None,
     db_path: Optional[Path] = None
 ) -> None:
     async with get_db_connection(db_path) as conn:
         await conn.execute("""
-            INSERT INTO topics (thread_id, chat_id, topic_name, workspace_path, conversation_id, model, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            INSERT INTO topics (thread_id, chat_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, 0), CURRENT_TIMESTAMP)
             ON CONFLICT(thread_id) DO UPDATE SET
                 chat_id = excluded.chat_id,
                 topic_name = excluded.topic_name,
                 workspace_path = excluded.workspace_path,
                 conversation_id = excluded.conversation_id,
                 model = excluded.model,
+                last_synced_step_index = CASE
+                    WHEN ? IS NOT NULL THEN ?
+                    ELSE topics.last_synced_step_index
+                END,
                 updated_at = CURRENT_TIMESTAMP
-        """, (thread_id, chat_id, topic_name, workspace_path, conversation_id, model))
+        """, (thread_id, chat_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index, last_synced_step_index, last_synced_step_index))
+        await conn.commit()
+
+async def update_last_synced_step(
+    thread_id: int,
+    step_index: int,
+    db_path: Optional[Path] = None
+) -> None:
+    async with get_db_connection(db_path) as conn:
+        await conn.execute("""
+            UPDATE topics
+            SET last_synced_step_index = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE thread_id = ?
+        """, (step_index, thread_id))
         await conn.commit()
 
 async def update_conversation_id(

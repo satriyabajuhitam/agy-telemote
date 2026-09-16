@@ -449,6 +449,9 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     thread_id = update.message.message_thread_id or 0
+    from .messages import active_interactions
+    active_interactions.pop(thread_id, None)
+    task_registry.pause_concurrency(thread_id)
     drained = task_registry.drain(thread_id)
     cancelled = drained >= 0
 
@@ -469,10 +472,24 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or 0
 
+    from .messages import active_interactions
+    active_interactions.pop(thread_id, None)
+    task_registry.drain(thread_id)
+    task_registry.pause_concurrency(thread_id)
+
     topic = await db.get_topic(chat_id, thread_id)
     if not topic:
         await update.message.reply_text("⚠️ Topic ini belum terdaftar di gateway. Gunakan `/new` atau `/bind`.")
         return
+
+    old_conv_id = topic.get("conversation_id")
+    if old_conv_id:
+        try:
+            await agentapi.delete_conversation(old_conv_id)
+        except Exception as e:
+            config.logger.warning("Failed to delete old conversation %s: %s", old_conv_id, e)
+
+    await db.update_last_synced_step(thread_id, 0)
 
     workspace = topic["workspace_path"]
     model = topic.get("model", config.DEFAULT_MODEL)

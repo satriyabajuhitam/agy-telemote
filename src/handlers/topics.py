@@ -216,19 +216,25 @@ async def topic_bind_callback_handler(update: Update, context: ContextTypes.DEFA
 
 
 async def get_sync_chat_id() -> Optional[int]:
-    """Determines the active supergroup or user chat_id for syncing forum topics."""
+    """Determines the active supergroup or user DM chat_id for syncing forum topics."""
+    # 1. Prefer user DM (chat_id > 0) from TELEGRAM_ALLOWED_USERS
+    if config.TELEGRAM_ALLOWED_USERS:
+        for uid in config.TELEGRAM_ALLOWED_USERS:
+            if uid > 0:
+                return uid
+
     async with db.get_db_connection() as conn:
-        # 1. Prefer supergroup forum chats (negative chat_id)
-        async with conn.execute("SELECT chat_id FROM topics WHERE chat_id < 0 ORDER BY updated_at DESC LIMIT 1") as cursor:
-            row = await cursor.fetchone()
-            if row and row["chat_id"]:
-                return int(row["chat_id"])
         # 2. Prefer any chat with existing forum topics (thread_id > 0)
         async with conn.execute("SELECT chat_id FROM topics WHERE thread_id > 0 ORDER BY updated_at DESC LIMIT 1") as cursor:
             row = await cursor.fetchone()
             if row and row["chat_id"]:
                 return int(row["chat_id"])
-        # 3. Any recorded chat in topics
+        # 3. Supergroup forum chats (negative chat_id)
+        async with conn.execute("SELECT chat_id FROM topics WHERE chat_id < 0 ORDER BY updated_at DESC LIMIT 1") as cursor:
+            row = await cursor.fetchone()
+            if row and row["chat_id"]:
+                return int(row["chat_id"])
+        # 4. Any recorded chat in topics
         async with conn.execute("SELECT chat_id FROM topics ORDER BY updated_at DESC LIMIT 1") as cursor:
             row = await cursor.fetchone()
             if row and row["chat_id"]:
@@ -236,9 +242,6 @@ async def get_sync_chat_id() -> Optional[int]:
 
     # Fallback to configured allowed users
     if config.TELEGRAM_ALLOWED_USERS:
-        for uid in config.TELEGRAM_ALLOWED_USERS:
-            if uid < 0:
-                return uid
         return next(iter(config.TELEGRAM_ALLOWED_USERS))
     return None
 
@@ -247,7 +250,7 @@ async def sync_remote_trajectories(bot) -> None:
     """
     Polls Language Server GetAllCascadeTrajectories and creates Telegram forum topics
     for new sessions initiated in Remote Control Antigravity.
-    Also syncs pending waiting steps (approvals/questions) into threads.
+    Also syncs subsequent messages, responses, and pending waiting steps (approvals/questions) into threads.
     """
     try:
         trajectories = await agentapi.get_all_cascade_trajectories()
@@ -296,13 +299,28 @@ async def sync_remote_trajectories(bot) -> None:
                 logger.warning("Failed to create forum topic for cascade %s: %s", cid, e)
                 continue
 
+            # Discover initial user prompt and step index
+            initial_prompt = None
+            initial_step_index = 0
+            try:
+                steps = await agentapi.get_cascade_trajectory_steps(cid)
+                for s in steps:
+                    info = agentapi.extract_step_content(s)
+                    if info["type"] == "USER_INPUT" and info["content"]:
+                        initial_prompt = info["content"]
+                        initial_step_index = info["step_index"]
+                        break
+            except Exception as e:
+                logger.debug("Failed to retrieve initial step info for cascade %s: %s", cid, e)
+
             await db.save_topic(
                 thread_id=thread_id,
                 chat_id=target_chat_id,
                 topic_name=title,
                 workspace_path=ws_path,
                 conversation_id=cid,
-                model=config.DEFAULT_MODEL
+                model=config.DEFAULT_MODEL,
+                last_synced_step_index=initial_step_index
             )
             registered_conv_ids.add(cid)
 
@@ -328,10 +346,16 @@ async def sync_remote_trajectories(bot) -> None:
 
             # Retrieve and forward the user's initial prompt from Remote Control as a separate message bubble
             try:
-                initial_prompt = await agentapi.get_initial_user_prompt(cid)
                 if not initial_prompt:
                     await asyncio.sleep(0.8)
-                    initial_prompt = await agentapi.get_initial_user_prompt(cid)
+                    retry_steps = await agentapi.get_cascade_trajectory_steps(cid)
+                    for s in retry_steps:
+                        info = agentapi.extract_step_content(s)
+                        if info["type"] == "USER_INPUT" and info["content"]:
+                            initial_prompt = info["content"]
+                            initial_step_index = info["step_index"]
+                            await db.update_last_synced_step(thread_id, initial_step_index)
+                            break
 
                 if initial_prompt:
                     prompt_msg = f"💬 **Pesan Pengguna (Remote Control):**\n\n{initial_prompt}"
@@ -352,10 +376,11 @@ async def sync_remote_trajectories(bot) -> None:
 
         # 2. Check existing synced topics:
         # a) If deleted in Remote Control -> delete Telegram forum topic and purge local DB
-        # b) Check for newly appeared waiting steps (questions/approvals)
+        # b) Step-milestone sync for subsequent user prompts & final agent responses
+        # c) Check for newly appeared or resolved waiting steps (questions/approvals)
         async with db.get_db_connection() as conn:
             async with conn.execute(
-                "SELECT thread_id, chat_id, conversation_id FROM topics WHERE conversation_id IS NOT NULL AND conversation_id != '' AND thread_id > 0"
+                "SELECT thread_id, chat_id, conversation_id, last_synced_step_index FROM topics WHERE conversation_id IS NOT NULL AND conversation_id != '' AND thread_id > 0"
             ) as cursor:
                 active_topics = await cursor.fetchall()
 
@@ -365,8 +390,7 @@ async def sync_remote_trajectories(bot) -> None:
             c_chat_id = top["chat_id"]
 
             # Check if this cascade was deleted in Remote Control
-            brain_dir = config.BRAIN_DIR / c_id
-            if c_id not in trajectories and not brain_dir.exists():
+            if trajectories and c_id not in trajectories:
                 logger.info("Cascade %s was deleted from Remote Control. Deleting Telegram forum topic %d...", c_id, t_id)
                 task_registry.cancel(t_id)
                 await db.delete_topic(t_id)
@@ -376,11 +400,8 @@ async def sync_remote_trajectories(bot) -> None:
                     logger.warning("Failed to delete_forum_topic %d for deleted cascade %s: %s", t_id, c_id, e)
                 continue
 
-            if t_id not in msg_module.active_interactions:
-                waiting_info = await agentapi.get_waiting_step_info(c_id)
-                if waiting_info:
-                    await msg_module.dispatch_waiting_interaction(bot, c_chat_id, t_id, c_id, waiting_info)
-            else:
+            # Check if an active waiting interaction was resolved remotely
+            if t_id in msg_module.active_interactions:
                 inter = msg_module.active_interactions.get(t_id)
                 if inter:
                     res = await agentapi.get_step_resolution(c_id, inter.get("step_index"))
@@ -388,10 +409,48 @@ async def sync_remote_trajectories(bot) -> None:
                         logger.info("Interaction for topic %d resolved remotely (approved=%s). Syncing to Telegram...", t_id, res.get("approved"))
                         await msg_module.resolve_interaction_remotely(bot, t_id, inter, res)
 
-                        # Immediately check if there is a subsequent waiting step
-                        next_waiting = await agentapi.get_waiting_step_info(c_id)
-                        if next_waiting:
-                            await msg_module.dispatch_waiting_interaction(bot, c_chat_id, t_id, c_id, next_waiting)
+            # Step-Milestone Poller for subsequent messages (only when not actively running a local Telegram prompt)
+            if not task_registry.is_active(t_id):
+                try:
+                    steps = await agentapi.get_cascade_trajectory_steps(c_id)
+                    last_synced = top["last_synced_step_index"] if top["last_synced_step_index"] is not None else 0
+
+                    for s in steps:
+                        info = agentapi.extract_step_content(s)
+                        s_idx = info["step_index"]
+                        if s_idx <= last_synced:
+                            continue
+                        if info["status"] in ("WAITING", "RUNNING", "PENDING"):
+                            # In-progress or waiting step: do not advance past it
+                            break
+
+                        if info["type"] == "USER_INPUT":
+                            if info["content"]:
+                                user_msg = f"💬 **Pesan Pengguna (Remote Control):**\n\n{info['content']}"
+                                await msg_module.send_long_message(bot, c_chat_id, t_id, user_msg)
+                                logger.info("Synced remote user message (step %d) to thread %d", s_idx, t_id)
+                            last_synced = s_idx
+                            await db.update_last_synced_step(t_id, s_idx)
+
+                        elif info["type"] == "PLANNER_RESPONSE":
+                            # Only sync real agent responses, NOT internal tool calls
+                            if info["content"] and not info["has_tool_calls"]:
+                                await msg_module.send_long_message(bot, c_chat_id, t_id, info["content"])
+                                logger.info("Synced remote agent response (step %d) to thread %d", s_idx, t_id)
+                            last_synced = s_idx
+                            await db.update_last_synced_step(t_id, s_idx)
+
+                        else:
+                            last_synced = s_idx
+                            await db.update_last_synced_step(t_id, s_idx)
+                except Exception as e:
+                    logger.error("Failed to sync trajectory steps for thread %d (cascade %s): %s", t_id, c_id, e)
+
+            # Check for newly appeared waiting steps (questions/approvals)
+            if t_id not in msg_module.active_interactions:
+                waiting_info = await agentapi.get_waiting_step_info(c_id)
+                if waiting_info:
+                    await msg_module.dispatch_waiting_interaction(bot, c_chat_id, t_id, c_id, waiting_info)
 
 
     except Exception as e:
