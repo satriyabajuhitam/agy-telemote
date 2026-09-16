@@ -143,3 +143,23 @@ async def delete_topic(thread_id: int, db_path: Optional[Path] = None) -> None:
     async with get_db_connection(db_path) as conn:
         await conn.execute("DELETE FROM topics WHERE thread_id = ?", (thread_id,))
         await conn.commit()
+
+async def get_registered_conversation_ids(db_path: Optional[Path] = None) -> set[str]:
+    async with get_db_connection(db_path) as conn:
+        async with conn.execute(
+            "SELECT conversation_id FROM topics WHERE conversation_id IS NOT NULL AND conversation_id != ''"
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return {r["conversation_id"] for r in rows}
+
+async def get_topic_by_conversation_id(conversation_id: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    async with get_db_connection(db_path) as conn:
+        async with conn.execute(
+            "SELECT * FROM topics WHERE conversation_id = ? LIMIT 1",
+            (conversation_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row:
+                return dict(row)
+            return None
+

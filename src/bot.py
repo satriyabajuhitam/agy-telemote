@@ -1,4 +1,5 @@
 import sys
+import asyncio
 from telegram import BotCommand, Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -20,11 +21,16 @@ async def post_init(application) -> None:
     await db.init_db()
     config.logger.info("Database initialized successfully.")
 
+    # Start background remote trajectory synchronization poller
+    sync_task = asyncio.create_task(topics.start_remote_sync_poller(application.bot))
+    application.bot_data["sync_task"] = sync_task
+
     config.logger.info("Registering bot commands menu to Telegram...")
     commands_list = [
         BotCommand("start", "Tampilkan overview bot dan ringkasan fitur"),
         BotCommand("help", "Panduan gestur dan penggunaan bot"),
-        BotCommand("new", "Buat folder workspace baru di VPS & buka topic"),
+        BotCommand("create", "Buat folder project baru di VPS & buka topic"),
+        BotCommand("new", "Buat sesi thread baru (ikut project aktif / conversations)"),
         BotCommand("bind", "Hubungkan topic dengan folder workspace yang ada"),
         BotCommand("delete", "Hapus thread topic & hancurkan memori sesi"),
         BotCommand("model", "Ganti tier model AI (flash_lite, flash, pro)"),
@@ -61,6 +67,13 @@ def main() -> None:
     async def on_shutdown(app) -> None:
         config.logger.info('Shutting down... cancelling active agent tasks.')
         task_registry.cancel_all()
+        sync_task = app.bot_data.get("sync_task")
+        if sync_task:
+            sync_task.cancel()
+            try:
+                await sync_task
+            except asyncio.CancelledError:
+                pass
 
     async def error_handler(update: object, context) -> None:
         config.logger.error("Exception while handling an update:", exc_info=context.error)
@@ -85,6 +98,7 @@ def main() -> None:
     # Command Handlers
     app.add_handler(CommandHandler("start", commands.start_handler))
     app.add_handler(CommandHandler("help", commands.help_handler))
+    app.add_handler(CommandHandler("create", commands.create_handler))
     app.add_handler(CommandHandler("new", commands.new_handler))
     app.add_handler(CommandHandler("model", commands.model_handler))
     app.add_handler(CommandHandler("bind", commands.bind_handler))
@@ -102,6 +116,7 @@ def main() -> None:
     # Callback Query Handlers
     app.add_handler(CallbackQueryHandler(commands.model_callback_handler, pattern=r"^model_select:"))
     app.add_handler(CallbackQueryHandler(topics.topic_bind_callback_handler, pattern=r"^bind_thread_ws:"))
+    app.add_handler(CallbackQueryHandler(messages.interaction_callback_handler, pattern=r"^(q:|appr:|plan_appr:)"))
 
     # Message Router (Text, Voice, Photos, Documents) - Excludes commands and status updates
     app.add_handler(

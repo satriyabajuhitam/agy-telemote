@@ -2,10 +2,14 @@ import os
 import time
 import asyncio
 from pathlib import Path
-from typing import Optional
-from telegram import Update
+from typing import Optional, Any
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import ContextTypes
+
+# State tracker for interactive prompts (questions, approvals, plan feedback)
+# thread_id -> {"type": "question"|"approval"|"plan_feedback", "conv_id": str, ...}
+active_interactions: dict[int, dict] = {}
 
 from .. import config
 from .. import db
@@ -15,11 +19,264 @@ from ..auth import check_auth
 from ..formatting import markdown_to_telegram_html
 from ..tasks import registry as task_registry
 
-async def _send_long_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, thread_id: Optional[int], text: str) -> None:
+def _build_question_keyboard(thread_id: int, q_idx: int, q_obj: dict, selected_multi_ids: set) -> InlineKeyboardMarkup:
+    options = q_obj.get("options", [])
+    is_multi = q_obj.get("is_multi_select", False)
+    number_emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+    rows = []
+    if is_multi:
+        for idx, opt in enumerate(options):
+            opt_id = str(opt.get("id", idx + 1))
+            opt_text = opt.get("text", f"Opsi {idx + 1}")
+            check = "☑️" if opt_id in selected_multi_ids else "⬜"
+            btn_label = f"{check} {opt_text}"
+            if len(btn_label) > 60:
+                btn_label = btn_label[:57] + "..."
+            cb_data = f"q:{thread_id}:{q_idx}:t:{opt_id}"
+            rows.append([InlineKeyboardButton(btn_label, callback_data=cb_data)])
+        rows.append([
+            InlineKeyboardButton("💾 Selesai / Kirim", callback_data=f"q:{thread_id}:{q_idx}:done"),
+            InlineKeyboardButton("⏭️ Lewati", callback_data=f"q:{thread_id}:{q_idx}:skip")
+        ])
+    else:
+        for idx, opt in enumerate(options):
+            opt_id = str(opt.get("id", idx + 1))
+            opt_text = opt.get("text", f"Opsi {idx + 1}")
+            prefix = number_emojis[idx] if idx < len(number_emojis) else f"[{idx + 1}]"
+            btn_label = f"{prefix} {opt_text}"
+            if len(btn_label) > 60:
+                btn_label = btn_label[:57] + "..."
+            cb_data = f"q:{thread_id}:{q_idx}:s:{opt_id}"
+            rows.append([InlineKeyboardButton(btn_label, callback_data=cb_data)])
+        rows.append([InlineKeyboardButton("⏭️ Lewati", callback_data=f"q:{thread_id}:{q_idx}:skip")])
+    return InlineKeyboardMarkup(rows)
+
+def _format_question_text(tool_summary: str, q_idx: int, total_q: int, q_obj: dict) -> str:
+    q_text = q_obj.get("question", "Silakan pilih salah satu opsi berikut:")
+    is_multi = q_obj.get("is_multi_select", False)
+    step_indicator = f" ({q_idx + 1}/{total_q})" if total_q > 1 else ""
+    hint = (
+        "_💡 Centang satu atau beberapa opsi di atas lalu klik Selesai, atau ketik langsung jawabanmu._"
+        if is_multi else
+        "_💡 Klik salah satu tombol pilihan di bawah, atau ketik langsung jawabanmu di topik ini._"
+    )
+    return f"❓ *{tool_summary}*{step_indicator}\n\n{q_text}\n\n{hint}"
+
+async def _safe_edit_message_text(query, text: str, reply_markup=None):
+    try:
+        await query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    except Exception:
+        try:
+            await query.edit_message_text(
+                text=text.replace("*", "").replace("_", "").replace("`", ""),
+                reply_markup=reply_markup,
+                parse_mode=None
+            )
+        except Exception:
+            try:
+                await query.edit_message_reply_markup(reply_markup=reply_markup)
+            except Exception:
+                pass
+
+async def _safe_bot_edit_message_text(bot, chat_id: int, message_id: int, text: str, reply_markup=None):
+    try:
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode=ParseMode.MARKDOWN
+        )
+    except Exception:
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text.replace("*", "").replace("_", "").replace("`", ""),
+                reply_markup=reply_markup,
+                parse_mode=None
+            )
+        except Exception:
+            try:
+                await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=reply_markup)
+            except Exception:
+                pass
+
+async def _send_question_step(context, chat_id: int, send_thread_id: Optional[int], inter: dict):
+    questions = inter.get("questions", [])
+    q_idx = inter.get("current_q_idx", 0)
+    if q_idx >= len(questions):
+        return None
+    q_obj = questions[q_idx]
+    tool_summary = inter.get("tool_summary", "Pertanyaan dari Agent")
+    full_text = _format_question_text(tool_summary, q_idx, len(questions), q_obj)
+    kb = _build_question_keyboard(
+        thread_id=send_thread_id or 0,
+        q_idx=q_idx,
+        q_obj=q_obj,
+        selected_multi_ids=inter.get("selected_multi_ids", set())
+    )
+    try:
+        q_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            message_thread_id=send_thread_id,
+            text=full_text,
+            reply_markup=kb,
+            parse_mode=ParseMode.MARKDOWN
+        )
+    except Exception:
+        q_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            message_thread_id=send_thread_id,
+            text=full_text.replace("*", "").replace("_", ""),
+            reply_markup=kb,
+            parse_mode=None
+        )
+    inter["msg_id"] = q_msg.message_id
+    return q_msg
+
+
+async def dispatch_waiting_interaction(
+    bot,
+    chat_id: int,
+    thread_id: int,
+    conv_id: str,
+    chunk: dict
+) -> bool:
+    """Dispatches an interactive question or approval prompt to a Telegram thread."""
+    if thread_id in active_interactions:
+        return False
+
+    send_thread_id = thread_id if thread_id > 0 else None
+    chunk_type = chunk.get("type")
+
+    if chunk_type == "question":
+        questions = chunk.get("questions", [])
+        tool_summary = chunk.get("tool_summary", "Pertanyaan dari Agent")
+        if not questions:
+            return False
+
+        inter_data = {
+            "type": "question",
+            "conv_id": conv_id,
+            "questions": questions,
+            "tool_summary": tool_summary,
+            "current_q_idx": 0,
+            "recorded_responses": [],
+            "selected_multi_ids": set(),
+            "msg_id": 0,
+            "chat_id": chat_id,
+            "step_index": chunk.get("step_index")
+        }
+        active_interactions[thread_id] = inter_data
+
+        class _BotHolder:
+            def __init__(self, b):
+                self.bot = b
+
+        await _send_question_step(_BotHolder(bot), chat_id, send_thread_id, inter_data)
+        return True
+
+    elif chunk_type == "approval":
+        action = chunk.get("action", "Tindakan")
+        target = chunk.get("target", "")
+        reason = chunk.get("reason", "")
+        tool_summary = chunk.get("tool_summary", "Permintaan Persetujuan")
+
+        appr_text = (
+            f"🔐 *{tool_summary}*\n\n"
+            f"Agent meminta persetujuan untuk menjalankan aksi berikut:\n"
+            f"• **Aksi:** `{action}`\n"
+        )
+        if target:
+            appr_text += f"• **Target:** `{target}`\n"
+        if reason:
+            appr_text += f"• **Alasan:** {reason}\n"
+        appr_text += "\n_Apakah Anda mengizinkan tindakan ini?_"
+
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ Setujui (Approve)", callback_data=f"appr:{thread_id}:1"),
+                InlineKeyboardButton("❌ Tolak (Reject)", callback_data=f"appr:{thread_id}:0")
+            ]
+        ])
+
+        try:
+            appr_msg = await bot.send_message(
+                chat_id=chat_id,
+                message_thread_id=send_thread_id,
+                text=appr_text,
+                reply_markup=keyboard,
+                parse_mode=ParseMode.MARKDOWN
+            )
+        except Exception:
+            appr_msg = await bot.send_message(
+                chat_id=chat_id,
+                message_thread_id=send_thread_id,
+                text=appr_text.replace("*", "").replace("`", ""),
+                reply_markup=keyboard,
+                parse_mode=None
+            )
+
+        active_interactions[thread_id] = {
+            "type": "approval",
+            "conv_id": conv_id,
+            "msg_id": appr_msg.message_id,
+            "chat_id": chat_id,
+            "step_index": chunk.get("step_index"),
+            "action": action,
+            "target": target,
+            "tool_summary": tool_summary
+        }
+        return True
+
+    return False
+
+
+async def resolve_interaction_remotely(bot, thread_id: int, inter: dict, res: dict) -> None:
+    """
+    Cleans up an active interaction that was resolved externally via Remote Control
+    and updates the Telegram prompt message to remove inline buttons and show status.
+    """
+    active_interactions.pop(thread_id, None)
+    chat_id = inter.get("chat_id")
+    msg_id = inter.get("msg_id")
+    itype = inter.get("type", "approval")
+
+    if not chat_id or not msg_id:
+        return
+
+    is_approved = res.get("approved", True)
+
+    if itype == "approval":
+        action = inter.get("action", "")
+        target = inter.get("target", "")
+        summary = inter.get("tool_summary", "Persetujuan Tindakan")
+        if is_approved:
+            text = f"🔐 *{summary}*\n\n✅ *Tindakan telah disetujui (via Remote Control).*"
+        else:
+            text = f"🔐 *{summary}*\n\n❌ *Tindakan ditolak (via Remote Control).*"
+        if action:
+            text += f"\n• **Aksi:** `{action}`"
+        if target:
+            text += f"\n• **Target:** `{target}`"
+    elif itype == "question":
+        summary = inter.get("tool_summary", "Pertanyaan dari Agent")
+        text = f"❓ *{summary}*\n\n✅ *Pertanyaan telah dijawab (via Remote Control).*"
+    elif itype == "plan_feedback":
+        text = "📋 *Rencana telah ditindaklanjuti (via Remote Control).*"
+    else:
+        text = "✅ *Interaksi telah diselesaikan (via Remote Control).*"
+
+    await _safe_bot_edit_message_text(bot, chat_id, msg_id, text, reply_markup=None)
+
+
+async def send_long_message(bot_or_context: Any, chat_id: int, thread_id: Optional[int], text: str) -> None:
     """Splits and sends long messages within Telegram's 4096 character limit using HTML formatting."""
+    bot = bot_or_context if hasattr(bot_or_context, "send_message") else bot_or_context.bot
     send_thread_id = thread_id if thread_id and thread_id > 0 else None
     
-    # 2.5 Fix: Splitting text logically before converting to HTML to avoid breaking tags
+    # Splitting text logically before converting to HTML to avoid breaking tags
     chunk_size = 3500
     paragraphs = text.split('\n\n')
     
@@ -49,7 +306,7 @@ async def _send_long_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, t
     for chunk in chunks:
         formatted_html = markdown_to_telegram_html(chunk)
         try:
-            await context.bot.send_message(
+            await bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=send_thread_id,
                 text=formatted_html,
@@ -57,11 +314,14 @@ async def _send_long_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, t
             )
         except Exception as e:
             config.logger.warning("HTML send failed (%s), falling back to plain text", e)
-            await context.bot.send_message(
+            await bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=send_thread_id,
                 text=chunk
             )
+
+_send_long_message = send_long_message
+
             
 async def _process_agent_prompt(
     context: ContextTypes.DEFAULT_TYPE,
@@ -77,8 +337,18 @@ async def _process_agent_prompt(
     conv_id = topic.get("conversation_id")
     send_thread_id = thread_id if thread_id > 0 else None
 
+    last_typing_time = 0.0
+    is_waiting_interaction = False
+
     async def heartbeat_typing():
+        nonlocal last_typing_time
+        if is_waiting_interaction:
+            return
+        now = time.time()
+        if now - last_typing_time < 4.0:
+            return
         try:
+            last_typing_time = now
             await context.bot.send_chat_action(
                 chat_id=chat_id,
                 message_thread_id=send_thread_id,
@@ -90,6 +360,8 @@ async def _process_agent_prompt(
     # Initial typing heartbeat
     await heartbeat_typing()
 
+    current_status_msg_id: Optional[int] = status_msg_id
+
     try:
         if not conv_id:
             config.logger.info("Initializing new conversation for thread %d in %s", thread_id, workspace or "outside-of-project")
@@ -98,53 +370,106 @@ async def _process_agent_prompt(
             start_line = 0
         else:
             start_line = agentapi.get_transcript_line_count(conv_id)
-            config.logger.info("Sending message to existing conversation %s (from line %d, cwd=%s)", conv_id, start_line, workspace or "outside-of-project")
+            config.logger.info("Sending message to existing conversation %s from line %d, cwd=%s", conv_id, start_line, workspace or "outside-of-project")
             await agentapi.send_message(conv_id, prompt, cwd=workspace)
 
         last_action_text = ""
         last_edit_time = 0.0
+
         async for chunk in agentapi.stream_agent_response(
             conversation_id=conv_id,
             start_line_idx=start_line,
             timeout=600.0
         ):
             await heartbeat_typing()
-            if chunk.get("type") == "action":
+            chunk_type = chunk.get("type")
+
+            if chunk_type == "action":
+                if is_waiting_interaction:
+                    is_waiting_interaction = False
+                    inter = active_interactions.pop(thread_id, None)
+                    if inter:
+                        await resolve_interaction_remotely(context.bot, thread_id, inter, {"approved": True})
+
                 action_name = chunk.get("action_name", "Bekerja")
                 new_text = f"⚙️ Menjalankan: `{action_name}`..."
-                if new_text != last_action_text:
-                    now = time.time()
-                    if now - last_edit_time >= 1.5:
-                        try:
-                            await context.bot.edit_message_text(
-                                chat_id=chat_id,
-                                message_id=status_msg_id,
-                                text=new_text,
-                                parse_mode=ParseMode.MARKDOWN
-                            )
-                            last_action_text = new_text
-                            last_edit_time = now
-                        except Exception:
+
+                if current_status_msg_id is None:
+                    try:
+                        new_status = await context.bot.send_message(
+                            chat_id=chat_id,
+                            message_thread_id=send_thread_id,
+                            text=new_text,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
+                        current_status_msg_id = new_status.message_id
+                        last_action_text = new_text
+                        last_edit_time = time.time()
+                    except Exception:
+                        pass
+                else:
+                    if new_text != last_action_text:
+                        now = time.time()
+                        if now - last_edit_time >= 1.5:
                             try:
                                 await context.bot.edit_message_text(
                                     chat_id=chat_id,
-                                    message_id=status_msg_id,
-                                    text=new_text.replace("`", "").replace("_", "")
+                                    message_id=current_status_msg_id,
+                                    text=new_text,
+                                    parse_mode=ParseMode.MARKDOWN
                                 )
                                 last_action_text = new_text
                                 last_edit_time = now
                             except Exception:
-                                pass
-            
-            elif chunk.get("type") == "final":
-                try:
-                    await context.bot.delete_message(chat_id=chat_id, message_id=status_msg_id)
-                except Exception:
-                    pass
-                
+                                try:
+                                    await context.bot.edit_message_text(
+                                        chat_id=chat_id,
+                                        message_id=current_status_msg_id,
+                                        text=new_text.replace("`", "").replace("_", "")
+                                    )
+                                    last_action_text = new_text
+                                    last_edit_time = now
+                                    pass
+                                except Exception:
+                                    pass
+
+            elif chunk_type in ("question", "approval"):
+                is_waiting_interaction = True
+                if current_status_msg_id:
+                    try:
+                        await context.bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
+                    except Exception:
+                        pass
+                    current_status_msg_id = None
+
+                await dispatch_waiting_interaction(
+                    bot=context.bot,
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    conv_id=conv_id,
+                    chunk=chunk
+                )
+
+            elif chunk_type == "final":
+                if is_waiting_interaction:
+                    is_waiting_interaction = False
+                    inter = active_interactions.pop(thread_id, None)
+                    if inter:
+                        await resolve_interaction_remotely(context.bot, thread_id, inter, {"approved": True})
+                else:
+                    active_interactions.pop(thread_id, None)
+
+                if current_status_msg_id:
+                    try:
+                        await context.bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
+                    except Exception:
+                        pass
+                    current_status_msg_id = None
+
                 response_text = chunk.get("content", "")
                 artifacts = chunk.get("artifacts", [])
-                
+                needs_feedback = chunk.get("needs_feedback", False)
+
                 if response_text:
                     await _send_long_message(context, chat_id, thread_id, response_text)
                 else:
@@ -153,7 +478,7 @@ async def _process_agent_prompt(
                         message_thread_id=send_thread_id,
                         text="✅ Selesai!"
                     )
-                
+
                 for artifact_path in artifacts:
                     if os.path.isfile(artifact_path):
                         try:
@@ -161,10 +486,33 @@ async def _process_agent_prompt(
                                 await context.bot.send_document(
                                     chat_id=chat_id,
                                     message_thread_id=send_thread_id,
-                                    document=f
+                                    document=f,
+                                    caption=f"📄 **Artefak:** `{os.path.basename(artifact_path)}`",
+                                    parse_mode=ParseMode.MARKDOWN
                                 )
                         except Exception as e:
                             config.logger.error("Failed to send artifact %s: %s", artifact_path, e)
+
+                if needs_feedback:
+                    plan_kb = InlineKeyboardMarkup([
+                        [
+                            InlineKeyboardButton("🚀 Setujui Rencana & Lanjutkan", callback_data=f"plan_appr:{thread_id}:1"),
+                            InlineKeyboardButton("✏️ Beri Masukan / Revisi", callback_data=f"plan_appr:{thread_id}:0")
+                        ]
+                    ])
+                    feedback_msg = await context.bot.send_message(
+                        chat_id=chat_id,
+                        message_thread_id=send_thread_id,
+                        text="📋 *Rencana implementasi telah dibuat.*\n\nApakah rencana di atas disetujui untuk dieksekusi sekarang?",
+                        reply_markup=plan_kb,
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                    active_interactions[thread_id] = {
+                        "type": "plan_feedback",
+                        "conv_id": conv_id,
+                        "msg_id": feedback_msg.message_id,
+                        "chat_id": chat_id
+                    }
 
     except asyncio.CancelledError:
         config.logger.info("Task for thread %d was cancelled.", thread_id)
@@ -173,7 +521,7 @@ async def _process_agent_prompt(
         await context.bot.send_message(
             chat_id=chat_id,
             message_thread_id=send_thread_id,
-            text="⏱️ Waktu habis (>10 mnt). Coba persingkat perintahmu ya.",
+            text="⏱️  Waktu habis >10 mnt. Coba persingkat perintahmu ya.",
             parse_mode=ParseMode.MARKDOWN
         )
     except Exception as e:
@@ -181,14 +529,15 @@ async def _process_agent_prompt(
         await context.bot.send_message(
             chat_id=chat_id,
             message_thread_id=send_thread_id,
-            text=f"💥 Gagal:\n`{e}`\n\n_(Kirim ulang atau /clear)_",
+            text=f"💥 Gagal:\n`{e}`\n\n_Kirim ulang atau /clear_",
             parse_mode=ParseMode.MARKDOWN
         )
     finally:
-        try:
-            await context.bot.delete_message(chat_id=chat_id, message_id=status_msg_id)
-        except Exception:
-            pass
+        if current_status_msg_id:
+            try:
+                await context.bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
+            except Exception:
+                pass
 
 async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
@@ -298,13 +647,119 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     elif prompt.startswith("/teamwork"):
         prompt = "/teamwork-preview" + prompt[9:]
 
+    # Check if there is an active interaction waiting for user response
+    if effective_thread_id in active_interactions:
+        inter = active_interactions[effective_thread_id]
+        conv_id = inter.get("conv_id")
+
+        # Check if the interaction was already resolved remotely (e.g. approved on Remote Control)
+        res = await agentapi.get_step_resolution(conv_id, inter.get("step_index"))
+        if res and not res.get("is_waiting"):
+            await resolve_interaction_remotely(context.bot, effective_thread_id, inter, res)
+        else:
+            itype = inter.get("type")
+
+            # 1. Active Question Write-in
+            if itype == "question":
+                conv_id = inter.get("conv_id")
+                questions = inter.get("questions", [])
+                q_idx = inter.get("current_q_idx", 0)
+                q_obj = questions[q_idx] if q_idx < len(questions) else {}
+                q_text = q_obj.get("question", "")
+                prev_msg_id = inter.get("msg_id")
+
+                if prev_msg_id:
+                    await _safe_bot_edit_message_text(
+                        context.bot,
+                        chat_id,
+                        prev_msg_id,
+                        f"{q_text}\n\n✍️ *Jawaban Pengguna:* {prompt}",
+                        reply_markup=None
+                    )
+
+                inter.setdefault("recorded_responses", []).append({
+                    "question": q_text,
+                    "selected_option_ids": [],
+                    "write_in_response": prompt,
+                    "skipped": False
+                })
+
+                next_idx = q_idx + 1
+                if next_idx < len(questions):
+                    inter["current_q_idx"] = next_idx
+                    inter["selected_multi_ids"] = set()
+                    send_thread_id = effective_thread_id if effective_thread_id > 0 else None
+                    await _send_question_step(context, chat_id, send_thread_id, inter)
+                    return
+                else:
+                    active_interactions.pop(effective_thread_id, None)
+                    payload = {
+                        "responses": inter.get("recorded_responses", []),
+                        "step_index": inter.get("step_index")
+                    }
+                    success = await agentapi.respond_user_interaction(conv_id, "ask_question", payload)
+                    if not success:
+                        send_thread_id = effective_thread_id if effective_thread_id > 0 else None
+                        await context.bot.send_message(
+                            chat_id=chat_id,
+                            message_thread_id=send_thread_id,
+                            text="⚠️ Gagal mengirimkan jawaban ke agent. Coba ulangi perintahmu."
+                        )
+                    return
+
+            # 2. Active Approval Write-in (Prevents task queue deadlock!)
+            elif itype == "approval":
+                conv_id = inter.get("conv_id")
+                prev_msg_id = inter.get("msg_id")
+                lower = prompt.lower().strip()
+                affirmative_words = {"ya", "yes", "y", "ok", "oke", "setuju", "approve", "lanjut", "gas", "boleh", "izinkan", "acc"}
+                negative_words = {"tidak", "nggak", "gak", "no", "n", "tolak", "reject", "batal", "cancel", "jangan", "stop"}
+
+                is_appr = None
+                if lower in affirmative_words or any(lower.startswith(w) for w in ("setuju", "approve", "izinkan", "ya")):
+                    is_appr = True
+                elif lower in negative_words or any(lower.startswith(w) for w in ("tolak", "reject", "jangan", "tidak", "batal")):
+                    is_appr = False
+
+                if is_appr is not None:
+                    active_interactions.pop(effective_thread_id, None)
+                    res_text = "✅ *Tindakan telah disetujui (via teks).*" if is_appr else "❌ *Tindakan ditolak (via teks).*"
+                    if prev_msg_id:
+                        await _safe_bot_edit_message_text(
+                            context.bot,
+                            chat_id,
+                            prev_msg_id,
+                            res_text,
+                            reply_markup=None
+                        )
+
+                    payload = {
+                        "confirm": is_appr,
+                        "step_index": inter.get("step_index")
+                    }
+                    success = await agentapi.respond_user_interaction(conv_id, "approval_interaction", payload)
+                    if not success:
+                        send_thread_id = effective_thread_id if effective_thread_id > 0 else None
+                        await context.bot.send_message(
+                            chat_id=chat_id,
+                            message_thread_id=send_thread_id,
+                            text="⚠️ Gagal mengirimkan respon persetujuan ke agent."
+                        )
+                    return
+                else:
+                    await update.message.reply_text(
+                        "⚠️ Agent sedang menunggu persetujuan tindakan di atas.\n"
+                        "Silakan klik tombol pada pesan persetujuan, atau ketik 'setuju' / 'tolak'."
+                    )
+                    return
+
     # Enqueue for sequential processing
     from ..tasks import QueueItem
 
     send_thread_id = effective_thread_id if effective_thread_id > 0 else None
     
     position = task_registry.queue_size(effective_thread_id)
-    status_text = "🤔 Lagi mikir..."
+    status_text = "🤔 ..."
     if position > 0:
         status_text = f"📥 Antrean #{position}. Tunggu giliran ya!"
         
@@ -320,3 +775,244 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     item = QueueItem(prompt=prompt, execute_fn=execute)
     await task_registry.enqueue(effective_thread_id, item)
+
+async def interaction_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles Telegram inline keyboard callbacks for questions, approvals, and plan feedback."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    await query.answer()
+
+    data = query.data
+    chat_id = update.effective_chat.id
+    parts = data.split(":")
+
+    if len(parts) < 3:
+        return
+
+    prefix, thread_id_str = parts[0], parts[1]
+    try:
+        thread_id = int(thread_id_str)
+    except ValueError:
+        thread_id = 0
+
+    inter = active_interactions.get(thread_id)
+    send_thread_id = thread_id if thread_id > 0 else None
+
+    # 1. Pertanyaan Pilihan (q:<thread_id>:<q_idx>:<action>[:<opt_id>] or legacy q:<thread_id>:<val>)
+    if prefix == "q":
+        if not inter or inter.get("type") != "question":
+            try:
+                await query.edit_message_text("⚠️ Sesi pertanyaan ini sudah selesai atau telah kedaluwarsa.", reply_markup=None)
+            except Exception:
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+            return
+
+        # Check if already resolved remotely
+        conv_id = inter.get("conv_id")
+        res = await agentapi.get_step_resolution(conv_id, inter.get("step_index"))
+        if res and not res.get("is_waiting"):
+            await resolve_interaction_remotely(context.bot, thread_id, inter, res)
+            return
+
+        # Parse callback parts
+        if len(parts) >= 4:
+            try:
+                q_idx = int(parts[2])
+            except ValueError:
+                q_idx = 0
+            action = parts[3]
+            opt_id = parts[4] if len(parts) > 4 else ""
+        else:
+            # Legacy format: q:<thread_id>:<val>
+            q_idx = 0
+            val = parts[2]
+            action = "skip" if val == "skip" else "s"
+            opt_id = val
+
+        questions = inter.get("questions", [])
+        if q_idx >= len(questions):
+            q_idx = inter.get("current_q_idx", 0)
+        q_obj = questions[q_idx] if q_idx < len(questions) else {}
+        q_text = q_obj.get("question", "")
+
+        # Action: toggle multi-select
+        if action == "t":
+            sel = inter.setdefault("selected_multi_ids", set())
+            if opt_id in sel:
+                sel.remove(opt_id)
+            else:
+                sel.add(opt_id)
+            kb = _build_question_keyboard(thread_id, q_idx, q_obj, sel)
+            try:
+                await query.edit_message_reply_markup(reply_markup=kb)
+            except Exception:
+                pass
+            return
+
+        # Action: done (multi-select submit)
+        elif action == "done":
+            sel_ids = sorted(list(inter.get("selected_multi_ids", set())))
+            opt_map = {str(o.get("id", idx + 1)): o.get("text", "") for idx, o in enumerate(q_obj.get("options", []))}
+            if sel_ids:
+                texts = [opt_map.get(oid, oid) for oid in sel_ids]
+                selected_text = f"✅ *Pilihan:* {', '.join(texts)}"
+                is_skip = False
+            else:
+                selected_text = "⏭️ *Dilewati*"
+                is_skip = True
+
+            inter.setdefault("recorded_responses", []).append({
+                "question": q_text,
+                "selected_option_ids": sel_ids,
+                "write_in_response": "",
+                "skipped": is_skip
+            })
+
+        # Action: single select
+        elif action == "s":
+            opt_map = {str(o.get("id", idx + 1)): o.get("text", "") for idx, o in enumerate(q_obj.get("options", []))}
+            chosen_label = opt_map.get(opt_id, opt_id)
+            selected_text = f"✅ *Pilihan:* {chosen_label}"
+            is_skip = False
+
+            inter.setdefault("recorded_responses", []).append({
+                "question": q_text,
+                "selected_option_ids": [opt_id],
+                "write_in_response": "",
+                "skipped": False
+            })
+
+        # Action: skip
+        elif action == "skip":
+            selected_text = "⏭️ *Dilewati*"
+            is_skip = True
+
+            inter.setdefault("recorded_responses", []).append({
+                "question": q_text,
+                "selected_option_ids": [],
+                "write_in_response": "",
+                "skipped": True
+            })
+        else:
+            return
+
+        # Edit current question message to show choice and remove keyboard
+        await _safe_edit_message_text(query, f"{q_text}\n\n{selected_text}", reply_markup=None)
+
+        # Advance to next question or finalize
+        next_idx = q_idx + 1
+        if next_idx < len(questions):
+            inter["current_q_idx"] = next_idx
+            inter["selected_multi_ids"] = set()
+            await _send_question_step(context, chat_id, send_thread_id, inter)
+        else:
+            active_interactions.pop(thread_id, None)
+            conv_id = inter.get("conv_id")
+            payload = {
+                "responses": inter.get("recorded_responses", []),
+                "step_index": inter.get("step_index")
+            }
+            success = await agentapi.respond_user_interaction(conv_id, "ask_question", payload)
+            if not success:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    message_thread_id=send_thread_id,
+                    text="⚠️ Gagal mengirimkan jawaban ke agent. Coba ulangi perintahmu."
+                )
+
+    # 2. Persetujuan Tindakan / Tool (appr:<thread_id>:<decision>)
+    elif prefix == "appr":
+        val = parts[2]
+        approved = (val == "1")
+        conv_id = None
+        step_index = None
+
+        if inter and inter.get("type") == "approval":
+            conv_id = inter.get("conv_id")
+            step_index = inter.get("step_index")
+            res = await agentapi.get_step_resolution(conv_id, step_index)
+            if res and not res.get("is_waiting"):
+                await resolve_interaction_remotely(context.bot, thread_id, inter, res)
+                return
+            active_interactions.pop(thread_id, None)
+        else:
+            # Fallback on service restart
+            topic = await db.get_topic(chat_id, thread_id)
+            if topic:
+                conv_id = topic.get("conversation_id")
+                waiting_info = await agentapi.get_waiting_step_info(conv_id)
+                if not waiting_info:
+                    try:
+                        await query.edit_message_text(
+                            "ℹ️ Sesi persetujuan ini sudah selesai atau telah diselesaikan melalui Remote Control.",
+                            reply_markup=None
+                        )
+                    except Exception:
+                        pass
+                    return
+
+        if not conv_id:
+            try:
+                await query.edit_message_text("⚠️ Sesi persetujuan ini sudah selesai atau telah kedaluwarsa.", reply_markup=None)
+            except Exception:
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+            return
+
+        result_text = "✅ *Tindakan telah disetujui.*" if approved else "❌ *Tindakan ditolak.*"
+        await _safe_edit_message_text(query, result_text, reply_markup=None)
+
+        payload = {"confirm": approved}
+        if step_index is not None:
+            payload["step_index"] = step_index
+
+        success = await agentapi.respond_user_interaction(conv_id, "approval_interaction", payload)
+        if not success:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                message_thread_id=send_thread_id,
+                text="⚠️ Gagal mengirimkan respon persetujuan ke agent."
+            )
+
+    # 3. Persetujuan Rencana (/plan) (plan_appr:<thread_id>:<decision>)
+    elif prefix == "plan_appr":
+        val = parts[2]
+        inter = active_interactions.pop(thread_id, None)
+        approved = (val == "1")
+
+        if approved:
+            await _safe_edit_message_text(query, "✅ *Rencana disetujui!* Memulai eksekusi implementasi...", reply_markup=None)
+
+            topic = await db.get_topic(chat_id, thread_id)
+            if not topic:
+                topic = {"workspace_path": "", "model": config.DEFAULT_MODEL, "conversation_id": None}
+
+            status_msg = await context.bot.send_message(
+                chat_id=chat_id,
+                message_thread_id=send_thread_id,
+                text="🚀 Memulai eksekusi rencana...",
+                parse_mode=ParseMode.MARKDOWN
+            )
+
+            prompt = "Rencana telah disetujui. Tolong lanjutkan dan implementasikan seluruh perubahan sesuai dokumen rencana di atas."
+
+            from ..tasks import QueueItem
+            async def execute():
+                await _process_agent_prompt(context, chat_id, thread_id, topic, prompt, status_msg.message_id)
+
+            item = QueueItem(prompt=prompt, execute_fn=execute)
+            await task_registry.enqueue(thread_id, item)
+
+        else:
+            await _safe_edit_message_text(
+                query,
+                "✏️ *Rencana belum disetujui.*\nSilakan ketik masukan atau revisi Anda di topik ini.",
+                reply_markup=None
+            )

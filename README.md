@@ -14,7 +14,7 @@ Gateway kontrol jarak jauh (*remote-control*) native untuk Google Antigravity AI
    - Menggunakan mode forum di chat pribadi (*1-on-1 private chat with topics*).
    - Setiap *forum topic* mewakili satu sesi kerja mandiri dengan *context history* terisolasi dan *workspace* terpisah.
    - **Sinkronisasi 2 Arah Penuh**:
-     - Memanggil `/new` atau `/bind` otomatis membuat *forum topic* baru.
+     - Memanggil `/create`, `/new`, atau `/bind` otomatis membuat *forum topic* baru.
      - Menghapus *thread* di Telegram (swipe hapus) otomatis membersihkan memori dan *trajectory* agen di sisi server (via *Periodic Auto-Pruner*).
 
 3. **Live Action Streaming & Artifact Auto-Delivery (BARU)** 🚀
@@ -76,7 +76,8 @@ Setelah bot menyala, menu _autocomplete_ Telegram Anda akan otomatis terisi deng
 |---|---|
 | `/start` | Tampilkan overview bot dan ringkasan fitur |
 | `/help` | Panduan lengkap gestur dan penggunaan Telegram gateway |
-| `/new` | Buat folder workspace baru di VPS & buka topic baru di Telegram |
+| `/create` | Buat folder project baru di VPS & buka topic baru di Telegram |
+| `/new` | Buat sesi thread baru (ikut project aktif atau conversations) |
 | `/bind` | Hubungkan topic baru ke folder workspace yang sudah ada |
 | `/delete` | Hapus thread topic Telegram & bersihkan sesi agent |
 | `/model` | Ganti tier model AI (`flash_lite`, `flash`, `pro`) via tombol |

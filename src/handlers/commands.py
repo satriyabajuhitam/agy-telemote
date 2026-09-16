@@ -65,15 +65,16 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     msg = (
         "📖 *Panduan Penggunaan Antigravity Gateway*\n"
         "────────────────────────\n\n"
-        "1️⃣ *Mode Default: No Project (Scratch)*\n"
-        "Anda TIDAK wajib menggunakan `/bind` atau `/new`. Kapan saja Anda mengirim pesan atau membuat thread baru, bot otomatis berjalan di direktori scratch (`default workspace root`).\n\n"
-        "2️⃣ *Bekerja pada Project Tertentu (Opsional)*\n"
-        "• Hubungkan project yang ada: ketik `/bind <nama_folder>` (contoh: `/bind tele-gateway`).\n"
-        "• Buat project baru di VPS: ketik `/new <nama_folder>`.\n\n"
+        "1️⃣ *Mode Default: No Project (Conversations)*\n"
+        "Anda TIDAK wajib membuat project. Kapan saja Anda mengirim pesan di thread percakapan atau membuat thread baru di No Project, bot otomatis berjalan di mode Conversations (luar project).\n\n"
+        "2️⃣ *Manajemen Project & Thread Sesi*\n"
+        "• Buat project baru di VPS: ketik `/create <nama_project>` (contoh: `/create my-service`).\n"
+        "• Buat sesi thread baru: ketik `/new [judul_sesi]` (ikut project aktif, atau di conversations jika di no project).\n"
+        "• Hubungkan project yang sudah ada: ketik `/bind <nama_folder>` (contoh: `/bind tele-gateway`).\n\n"
         "3️⃣ *Voice Note (Speech-to-Text)*\n"
         "Kirim rekaman suara (Voice Note) langsung di dalam topic. Audio ditranskripsikan secara on-device di CPU VPS tanpa kirim data ke pihak ketiga.\n\n"
         "4️⃣ *Gestur Native Telegram*\n"
-        "• **Tombol 'New Topic'**: Buat thread baru kapan saja. Bot langsung siap di mode Scratch dengan opsi tombol project.\n"
+        "• **Tombol 'New Topic'**: Buat thread baru kapan saja. Bot langsung siap di mode Conversations dengan opsi tombol project.\n"
         "• **Hapus Topic**: Gunakan `/delete` di dalam topic atau hapus thread di Telegram.\n\n"
         "5️⃣ *Mengganti Model AI*\n"
         "Ketik `/model` di dalam topic untuk memilih model AI (`flash_lite`, `flash`, `pro`) via tombol interaktif.\n\n"
@@ -82,14 +83,14 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
 
-async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def create_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
         return
 
     args = context.args or []
     if not args:
         await update.message.reply_text(
-            "⚠️ Format salah. Gunakan: `/new <nama_project>`\nContoh: `/new my-service`",
+            "⚠️ Format salah. Gunakan: `/create <nama_project>`\nContoh: `/create my-service`",
             parse_mode=ParseMode.MARKDOWN
         )
         return
@@ -100,8 +101,15 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text("⚠️ Nama workspace tidak valid.", parse_mode=ParseMode.MARKDOWN)
         return
 
-    # Workspace directory
     workspace_path = config.DEFAULT_WORKSPACE_ROOT / slug_name
+    if workspace_path.exists():
+        await update.message.reply_text(
+            f"⚠️ Folder `{slug_name}` sudah ada di `{config.DEFAULT_WORKSPACE_ROOT}`.\n"
+            f"Gunakan `/bind {slug_name}` jika ingin menghubungkan ke project ini, atau gunakan nama lain.",
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
     os.makedirs(workspace_path, exist_ok=True)
 
     chat_id = update.effective_chat.id
@@ -114,7 +122,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         thread_id = topic.message_thread_id
         created_topic = True
     except Exception as e:
-        config.logger.warning("Gagal membuat forum topic: %s", e)
+        config.logger.warning("Gagal membuat forum topic pada /create: %s", e)
         thread_id = origin_thread
 
     model = config.DEFAULT_MODEL
@@ -130,13 +138,12 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if created_topic:
         welcome_topic_msg = (
-            f"🚀 *Workspace '{raw_name}' Berhasil Diinisialisasi!*\n\n"
+            f"🚀 *Project '{raw_name}' Berhasil Dibuat!*\n\n"
             f"• **Path Direktori**: `{workspace_path}`\n"
             f"• **Model Default**: `{model}`\n"
             f"• **Topic ID**: `{thread_id}`\n\n"
             f"Ketik instruksi teks atau kirim Voice Note di topic ini untuk mulai."
         )
-        # Kirim pesan sambutan ke dalam topic baru
         await context.bot.send_message(
             chat_id=chat_id,
             message_thread_id=thread_id,
@@ -144,20 +151,114 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             parse_mode=ParseMode.MARKDOWN
         )
 
-        # Beritahu di thread asal jika berbeda
         if origin_thread != thread_id:
             await update.message.reply_text(
-                f"✅ Topic *{raw_name}* berhasil dibuat di DM!\n"
+                f"✅ Project *{raw_name}* berhasil dibuat di DM!\n"
                 f"Silakan buka tab topic *{raw_name}* untuk berinteraksi.",
                 parse_mode=ParseMode.MARKDOWN
             )
     else:
-        # Fallback jika topic tidak dibuat (misal di General)
         await update.message.reply_text(
-            f"✅ Workspace *{raw_name}* berhasil dibuat dan aktif di chat ini!\n\n"
+            f"✅ Project *{raw_name}* berhasil dibuat dan aktif di chat ini!\n\n"
             f"• **Path**: `{workspace_path}`\n"
             f"• **Model**: `{model}`\n\n"
             f"Silakan langsung ketik instruksi atau kirim Voice Note.",
+            parse_mode=ParseMode.MARKDOWN
+        )
+
+async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not check_auth(update) or not update.message:
+        return
+
+    chat_id = update.effective_chat.id
+    origin_thread = update.message.message_thread_id or 0
+
+    # Get current topic context
+    current_topic = await db.get_topic(chat_id, origin_thread) if origin_thread > 0 else None
+    current_ws = current_topic.get("workspace_path") if current_topic else ""
+
+    # Check if current topic is linked to an existing project workspace
+    has_project = bool(current_ws and os.path.isdir(current_ws))
+    target_workspace = current_ws if has_project else ""
+    model = current_topic.get("model", config.DEFAULT_MODEL) if current_topic else config.DEFAULT_MODEL
+
+    args = context.args or []
+    custom_title = " ".join(args).strip() if args else ""
+
+    if has_project:
+        project_name = Path(current_ws).name
+        topic_name = custom_title if custom_title else f"{project_name} (Sesi Baru)"
+    else:
+        topic_name = custom_title if custom_title else "Conversation"
+
+    created_topic = False
+    thread_id = 0
+
+    try:
+        topic = await context.bot.create_forum_topic(chat_id=chat_id, name=topic_name)
+        thread_id = topic.message_thread_id
+        created_topic = True
+    except Exception as e:
+        config.logger.warning("Gagal membuat forum topic pada /new: %s", e)
+        thread_id = origin_thread
+
+    # Save new session topic (lazy conversation initialization)
+    await db.save_topic(
+        thread_id=thread_id,
+        chat_id=chat_id,
+        topic_name=topic_name,
+        workspace_path=target_workspace,
+        conversation_id=None,
+        model=model
+    )
+
+    if created_topic:
+        if has_project:
+            welcome_msg = (
+                f"🧵 *Sesi Thread Baru: '{topic_name}'*\n"
+                f"────────────────────────\n"
+                f"• **Project**: `{Path(target_workspace).name}`\n"
+                f"• **Path**: `{target_workspace}`\n"
+                f"• **Model**: `{model}`\n"
+                f"• **Topic ID**: `{thread_id}`\n\n"
+                f"Sesi thread baru untuk project ini telah siap. Silakan ketik instruksi atau kirim Voice Note!"
+            )
+            confirm_msg = (
+                f"✅ Sesi thread baru *{topic_name}* berhasil dibuat untuk project *{Path(target_workspace).name}*!\n"
+                f"Silakan buka tab topic tersebut."
+            )
+        else:
+            welcome_msg = (
+                f"💬 *Sesi Percakapan Baru (Conversations)*\n"
+                f"────────────────────────\n"
+                f"• **Mode**: No Project (Conversations)\n"
+                f"• **Model**: `{model}`\n"
+                f"• **Topic ID**: `{thread_id}`\n\n"
+                f"Sesi percakapan bebas tanpa project telah siap. Silakan ketik instruksi atau kirim Voice Note!"
+            )
+            confirm_msg = (
+                f"✅ Sesi thread percakapan baru *{topic_name}* berhasil dibuat di Conversations!\n"
+                f"Silakan buka tab topic tersebut."
+            )
+
+        await context.bot.send_message(
+            chat_id=chat_id,
+            message_thread_id=thread_id,
+            text=welcome_msg,
+            parse_mode=ParseMode.MARKDOWN
+        )
+
+        if origin_thread != thread_id:
+            await update.message.reply_text(
+                confirm_msg,
+                parse_mode=ParseMode.MARKDOWN
+            )
+    else:
+        mode_desc = f"project *{Path(target_workspace).name}*" if has_project else "*Conversations*"
+        await update.message.reply_text(
+            f"✅ Sesi baru untuk {mode_desc} aktif di thread ini!\n"
+            f"• **Model**: `{model}`\n\n"
+            f"Ketik instruksi teks atau kirim Voice Note untuk mulai.",
             parse_mode=ParseMode.MARKDOWN
         )
 
@@ -400,9 +501,17 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     topic = await db.get_topic(chat_id, thread_id)
     topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"
+    conv_id = topic.get("conversation_id") if topic else None
 
     # Stop active agent task if any
     task_registry.cancel(thread_id)
+
+    # Delete conversation trajectory from Language Server & disk if present
+    if conv_id:
+        try:
+            await agentapi.delete_conversation(conv_id)
+        except Exception as e:
+            config.logger.warning("Failed to delete conversation %s: %s", conv_id, e)
 
     # Delete topic from database
     await db.delete_topic(thread_id)
@@ -417,8 +526,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         await context.bot.send_message(
             chat_id=chat_id,
-            text=f"🗑️ Thread *{topic_name}* (ID: `{thread_id}`) berhasil dihapus dari Telegram.\n"
-                 f"_(File project di VPS tetap tersimpan aman)._",
+            text=f"🗑️ Thread *{topic_name}* (ID: `{thread_id}`) dan sesi remote-nya berhasil dihapus permanen.",
             parse_mode=ParseMode.MARKDOWN
         )
     except Exception:
@@ -434,7 +542,7 @@ async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not topics:
         await update.message.reply_text(
             "Belum ada topic atau workspace yang terdaftar.\n"
-            "Buat project baru dengan `/new <nama_project>`.",
+            "Buat project baru dengan `/create <nama_project>`.",
             parse_mode=ParseMode.MARKDOWN
         )
         return

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from typing import Optional
 from pathlib import Path
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
@@ -31,6 +32,12 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     raw_name = update.message.forum_topic_created.name.strip()
 
     logger.info("Native forum topic created in chat %d, thread %d: '%s'", chat_id, thread_id, raw_name)
+
+    # Skip if topic was already registered (e.g. by /create, /new, or /bind)
+    existing = await db.get_topic(chat_id, thread_id)
+    if existing:
+        logger.info("Topic %d already registered in DB, skipping native topic_created_handler", thread_id)
+        return
 
     # 1. Check if an existing workspace matches this name
     target_path = commands.resolve_workspace_path(raw_name)
@@ -206,4 +213,202 @@ async def topic_bind_callback_handler(update: Update, context: ContextTypes.DEFA
         f"Silakan ketik instruksi atau kirim Voice Note untuk mulai coding di project ini.",
         parse_mode=ParseMode.MARKDOWN
     )
+
+
+async def get_sync_chat_id() -> Optional[int]:
+    """Determines the active supergroup or user chat_id for syncing forum topics."""
+    async with db.get_db_connection() as conn:
+        # 1. Prefer supergroup forum chats (negative chat_id)
+        async with conn.execute("SELECT chat_id FROM topics WHERE chat_id < 0 ORDER BY updated_at DESC LIMIT 1") as cursor:
+            row = await cursor.fetchone()
+            if row and row["chat_id"]:
+                return int(row["chat_id"])
+        # 2. Prefer any chat with existing forum topics (thread_id > 0)
+        async with conn.execute("SELECT chat_id FROM topics WHERE thread_id > 0 ORDER BY updated_at DESC LIMIT 1") as cursor:
+            row = await cursor.fetchone()
+            if row and row["chat_id"]:
+                return int(row["chat_id"])
+        # 3. Any recorded chat in topics
+        async with conn.execute("SELECT chat_id FROM topics ORDER BY updated_at DESC LIMIT 1") as cursor:
+            row = await cursor.fetchone()
+            if row and row["chat_id"]:
+                return int(row["chat_id"])
+
+    # Fallback to configured allowed users
+    if config.TELEGRAM_ALLOWED_USERS:
+        for uid in config.TELEGRAM_ALLOWED_USERS:
+            if uid < 0:
+                return uid
+        return next(iter(config.TELEGRAM_ALLOWED_USERS))
+    return None
+
+
+async def sync_remote_trajectories(bot) -> None:
+    """
+    Polls Language Server GetAllCascadeTrajectories and creates Telegram forum topics
+    for new sessions initiated in Remote Control Antigravity.
+    Also syncs pending waiting steps (approvals/questions) into threads.
+    """
+    try:
+        trajectories = await agentapi.get_all_cascade_trajectories()
+        if not trajectories:
+            return
+
+        registered_conv_ids = await db.get_registered_conversation_ids()
+        target_chat_id = await get_sync_chat_id()
+        if not target_chat_id:
+            logger.debug("No valid chat_id found for remote trajectory sync.")
+            return
+
+        from . import messages as msg_module
+
+        # 1. Detect and create topics for new top-level trajectories
+        for cid, summary in trajectories.items():
+            if cid in registered_conv_ids:
+                continue
+
+            meta = summary.get("trajectoryMetadata", {})
+            # Skip subagents / internal workers (nestingDepth > 0 or parentConversationId set)
+            if meta.get("parentConversationId") or (meta.get("nestingDepth") and meta.get("nestingDepth") > 0):
+                continue
+
+            title = summary.get("summary", "").strip()
+            workspaces = summary.get("workspaces", [])
+            ws_uri = workspaces[0].get("workspaceFolderAbsoluteUri", "") if workspaces else ""
+            ws_path = ws_uri.replace("file://", "") if ws_uri.startswith("file://") else ""
+
+            if not title or title.startswith("<original_task"):
+                ws_name = Path(ws_path).name if ws_path else ""
+                title = f"{ws_name} ({cid[:6]})" if ws_name else f"Remote-{cid[:8]}"
+            else:
+                title = title.split("\n")[0].replace("*", "").replace("`", "").strip()
+                if len(title) > 60:
+                    title = title[:57] + "..."
+
+            if not title:
+                title = f"Remote-{cid[:8]}"
+
+            try:
+                topic = await bot.create_forum_topic(chat_id=target_chat_id, name=title)
+                thread_id = topic.message_thread_id
+                logger.info("Created synced forum topic '%s' (thread_id=%d) for cascade %s", title, thread_id, cid)
+            except Exception as e:
+                logger.warning("Failed to create forum topic for cascade %s: %s", cid, e)
+                continue
+
+            await db.save_topic(
+                thread_id=thread_id,
+                chat_id=target_chat_id,
+                topic_name=title,
+                workspace_path=ws_path,
+                conversation_id=cid,
+                model=config.DEFAULT_MODEL
+            )
+            registered_conv_ids.add(cid)
+
+            welcome_msg = (
+                f"🖥️ *Sesi Remote Control Terdeteksi*\n"
+                f"────────────────────────\n"
+                f"• **Topik**: `{title}`\n"
+                f"• **Conversation ID**: `{cid}`\n"
+                f"• **Path**: `{ws_path or 'No Project'}`\n"
+                f"• **Status**: 🟢 Tersinkronisasi\n\n"
+                f"Sesi dari Remote Control Antigravity terhubung dengan thread Telegram ini. "
+                f"Pesan dan persetujuan tindakan akan otomatis disinkronkan ke sini."
+            )
+            try:
+                await bot.send_message(
+                    chat_id=target_chat_id,
+                    message_thread_id=thread_id,
+                    text=welcome_msg,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            except Exception as e:
+                logger.error("Failed to send sync welcome message to thread %d: %s", thread_id, e)
+
+            # Retrieve and forward the user's initial prompt from Remote Control as a separate message bubble
+            try:
+                initial_prompt = await agentapi.get_initial_user_prompt(cid)
+                if not initial_prompt:
+                    await asyncio.sleep(0.8)
+                    initial_prompt = await agentapi.get_initial_user_prompt(cid)
+
+                if initial_prompt:
+                    prompt_msg = f"💬 **Pesan Pengguna (Remote Control):**\n\n{initial_prompt}"
+                    await msg_module.send_long_message(
+                        bot,
+                        target_chat_id,
+                        thread_id,
+                        prompt_msg
+                    )
+                    logger.info("Sent initial remote prompt to thread %d for cascade %s", thread_id, cid)
+            except Exception as e:
+                logger.error("Failed to send initial remote prompt to thread %d: %s", thread_id, e)
+
+            # Check if this new conversation already needs interaction
+            waiting_info = await agentapi.get_waiting_step_info(cid)
+            if waiting_info:
+                await msg_module.dispatch_waiting_interaction(bot, target_chat_id, thread_id, cid, waiting_info)
+
+        # 2. Check existing synced topics:
+        # a) If deleted in Remote Control -> delete Telegram forum topic and purge local DB
+        # b) Check for newly appeared waiting steps (questions/approvals)
+        async with db.get_db_connection() as conn:
+            async with conn.execute(
+                "SELECT thread_id, chat_id, conversation_id FROM topics WHERE conversation_id IS NOT NULL AND conversation_id != '' AND thread_id > 0"
+            ) as cursor:
+                active_topics = await cursor.fetchall()
+
+        for top in active_topics:
+            t_id = top["thread_id"]
+            c_id = top["conversation_id"]
+            c_chat_id = top["chat_id"]
+
+            # Check if this cascade was deleted in Remote Control
+            brain_dir = config.BRAIN_DIR / c_id
+            if c_id not in trajectories and not brain_dir.exists():
+                logger.info("Cascade %s was deleted from Remote Control. Deleting Telegram forum topic %d...", c_id, t_id)
+                task_registry.cancel(t_id)
+                await db.delete_topic(t_id)
+                try:
+                    await bot.delete_forum_topic(chat_id=c_chat_id, message_thread_id=t_id)
+                except Exception as e:
+                    logger.warning("Failed to delete_forum_topic %d for deleted cascade %s: %s", t_id, c_id, e)
+                continue
+
+            if t_id not in msg_module.active_interactions:
+                waiting_info = await agentapi.get_waiting_step_info(c_id)
+                if waiting_info:
+                    await msg_module.dispatch_waiting_interaction(bot, c_chat_id, t_id, c_id, waiting_info)
+            else:
+                inter = msg_module.active_interactions.get(t_id)
+                if inter:
+                    res = await agentapi.get_step_resolution(c_id, inter.get("step_index"))
+                    if res and not res.get("is_waiting"):
+                        logger.info("Interaction for topic %d resolved remotely (approved=%s). Syncing to Telegram...", t_id, res.get("approved"))
+                        await msg_module.resolve_interaction_remotely(bot, t_id, inter, res)
+
+                        # Immediately check if there is a subsequent waiting step
+                        next_waiting = await agentapi.get_waiting_step_info(c_id)
+                        if next_waiting:
+                            await msg_module.dispatch_waiting_interaction(bot, c_chat_id, t_id, c_id, next_waiting)
+
+
+    except Exception as e:
+        logger.error("Error during sync_remote_trajectories: %s", e, exc_info=True)
+
+
+async def start_remote_sync_poller(bot, interval_seconds: float = 7.0) -> None:
+    """Background loop that periodically syncs Remote Control trajectories with Telegram."""
+    logger.info("Starting remote control trajectory background sync poller (interval=%.1fs)", interval_seconds)
+    while True:
+        try:
+            await sync_remote_trajectories(bot)
+        except asyncio.CancelledError:
+            logger.info("Remote sync poller cancelled.")
+            break
+        except Exception as e:
+            logger.error("Unexpected error in remote sync poller: %s", e, exc_info=True)
+        await asyncio.sleep(interval_seconds)
+
 
