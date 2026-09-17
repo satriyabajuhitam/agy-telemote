@@ -3,22 +3,44 @@ set -e
 
 echo "🚀 Memulai Instalasi Antigravity Telegram Gateway..."
 
-# Pastikan berada di dalam direktori project
+# 0. Verifikasi direktori & dependensi dasar
 if [ ! -f "requirements.txt" ]; then
     echo "❌ Error: Harap jalankan script ini dari dalam direktori root project tele-gateway."
     exit 1
 fi
 
+# Cek versi python
+if ! command -v python3 &>/dev/null; then
+    echo "❌ Error: python3 tidak ditemukan. Harap install Python 3.10 atau lebih baru."
+    exit 1
+fi
+
+PY_VER=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+PY_OK=$(python3 -c 'import sys; print(int(sys.version_info >= (3, 10)))')
+if [ "$PY_OK" -ne 1 ]; then
+    echo "❌ Error: Python versi 3.10+ diperlukan (terdeteksi versi $PY_VER)."
+    exit 1
+fi
+echo "✅ Terdeteksi Python $PY_VER (memenuhi syarat >= 3.10)."
+
+# Cek ffmpeg opsional (untuk voice notes)
+if ! command -v ffmpeg &>/dev/null; then
+    echo "⚠️  Peringatan: ffmpeg tidak ditemukan. Transkripsi voice-note membutuhkan ffmpeg."
+    echo "   (Anda bisa menginstallnya nanti: sudo apt install -y ffmpeg)"
+else
+    echo "✅ ffmpeg terdeteksi."
+fi
+
 # 1. Setup Virtual Environment
 if [ ! -d ".venv" ]; then
-    echo "📦 Membuat virtual environment (venv)..."
+    echo "📦 Membuat virtual environment (.venv)..."
     python3 -m venv .venv
 else
-    echo "📦 Virtual environment sudah ada."
+    echo "📦 Virtual environment (.venv) sudah ada."
 fi
 
 # 2. Install Dependensi
-echo "📥 Mengunduh dependensi (ini mungkin memakan waktu untuk mendownload faster-whisper)..."
+echo "📥 Mengunduh dependensi (termasuk faster-whisper)..."
 ./.venv/bin/pip install --upgrade pip
 ./.venv/bin/pip install -r requirements.txt
 
@@ -34,7 +56,7 @@ fi
 chmod 600 .env
 
 # 4. Generate Systemd Service File Dinamis
-echo "⚙️  Membuat file systemd service..."
+echo "⚙️  Membuat template systemd service..."
 mkdir -p systemd
 cat > systemd/agy-telegram.service <<EOF
 [Unit]
@@ -53,20 +75,41 @@ EnvironmentFile=$(pwd)/.env
 WantedBy=default.target
 EOF
 
-# 5. Pasang Systemd User Service
-echo "🔗 Mendaftarkan systemd user service..."
-mkdir -p ~/.config/systemd/user/
-cp systemd/agy-telegram.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable agy-telegram.service
-loginctl enable-linger "$USER"
+# 5. Pasang Systemd User Service (jika didukung)
+SYSTEMD_AVAILABLE=false
+if command -v systemctl &>/dev/null && systemctl --user status &>/dev/null; then
+    SYSTEMD_AVAILABLE=true
+fi
+
+if [ "$SYSTEMD_AVAILABLE" = true ]; then
+    echo "🔗 Mendaftarkan systemd user service..."
+    mkdir -p ~/.config/systemd/user/
+    cp systemd/agy-telegram.service ~/.config/systemd/user/
+    systemctl --user daemon-reload
+    systemctl --user enable agy-telegram.service
+    if command -v loginctl &>/dev/null; then
+        loginctl enable-linger "$USER" 2>/dev/null || true
+    fi
+    echo "✅ Service systemd berhasil dipasang."
+else
+    echo "ℹ️  Lingkungan systemd user tidak aktif (e.g. Docker, container, atau non-systemd host)."
+    echo "   File service disimpan di systemd/agy-telegram.service."
+fi
 
 echo "=========================================================="
 echo "🎉 Instalasi Selesai!"
 echo ""
 echo "👉 Langkah Berikutnya:"
-echo "1. Edit konfigurasi bot Anda: nano .env"
+echo "1. Edit konfigurasi bot: nano .env"
 echo "   (Pastikan TELEGRAM_BOT_TOKEN dan TELEGRAM_ALLOWED_USERS terisi)"
-echo "2. Mulai bot: systemctl --user start agy-telegram"
-echo "3. Cek log: journalctl --user -u agy-telegram -f"
+if [ "$SYSTEMD_AVAILABLE" = true ]; then
+    echo "2. Mulai bot (Systemd):"
+    echo "   systemctl --user start agy-telegram"
+    echo "3. Cek log:"
+    echo "   journalctl --user -u agy-telegram -f"
+else
+    echo "2. Mulai bot secara langsung:"
+    echo "   source .venv/bin/activate && python -m src.bot"
+    echo "   (Atau gunakan Docker: docker compose up -d)"
+fi
 echo "=========================================================="

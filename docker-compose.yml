@@ -1,0 +1,23 @@
+version: "3.8"
+
+services:
+  tele-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tele-gateway
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # Persistent database storage
+      - ./gateway.db:/app/gateway.db
+      # Uploads buffer
+      - ./uploads:/app/uploads
+      # Antigravity CLI binary and brain mounts (adjust to host environment if running agy on host)
+      - ${HOME}/.local/bin/agy:/home/agyuser/.local/bin/agy:ro
+      - ${HOME}/.gemini:/home/agyuser/.gemini
+      - ${DEFAULT_WORKSPACE_ROOT:-/srv/agy-workspaces}:/srv/agy-workspaces
+    environment:
+      - HOME=/home/agyuser
+      - PYTHONUNBUFFERED=1

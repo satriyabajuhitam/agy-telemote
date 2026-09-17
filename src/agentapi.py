@@ -5,8 +5,7 @@ import shutil
 import signal
 import asyncio
 from pathlib import Path
-from typing import Optional, Any, AsyncGenerator
-import httpx
+from typing import Optional, AsyncGenerator
 
 from . import config
 from .projects import get_or_create_project_id
@@ -71,7 +70,7 @@ def get_antigravity_env(workspace_path: str | Path | None = None) -> dict:
     """
     env = {
         "HOME": str(config.USER_HOME_DIR),
-        "USER": os.environ.get("USER", "agyuser"),
+        "USER": os.environ.get("USER", config.USER_HOME_DIR.name),
         "PATH": f"{config.USER_HOME_DIR}/.local/bin:{config.USER_HOME_DIR}/.gemini/antigravity-cli/bin:{os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin')}",
     }
 
@@ -81,176 +80,6 @@ def get_antigravity_env(workspace_path: str | Path | None = None) -> dict:
         env["ANTIGRAVITY_PROJECT_ID"] = config.NO_PROJECT_ID
 
     return env
-
-async def new_conversation(
-    prompt: str,
-    model: str = "flash",
-    cwd: Optional[str] = None
-) -> str:
-    """
-    Creates a new conversation turn using standalone agy CLI execution.
-    Returns the newly created conversation_id.
-    """
-    has_valid_dir = bool(cwd and os.path.isdir(cwd))
-    working_dir = str(cwd) if has_valid_dir else str(config.USER_HOME_DIR)
-    mapped_model = map_model(model)
-
-    cmd = [
-        str(config.AGY_BIN),
-        "-p", prompt,
-        "--model", mapped_model,
-        "--print-timeout", "10m",
-        "--output-format", "json",
-        "--dangerously-skip-permissions",
-    ]
-    if has_valid_dir:
-        cmd.extend(["--add-dir", working_dir])
-        project_id = get_or_create_project_id(working_dir)
-        cmd.extend(["--project", project_id])
-
-    env = get_antigravity_env(workspace_path=working_dir if has_valid_dir else None)
-    config.logger.info("Executing isolated agy new_conversation in %s with model: %s", working_dir, mapped_model)
-
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        cwd=working_dir,
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        preexec_fn=_preexec_setup
-    )
-    try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120.0)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
-        try:
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=3.0)
-                except (asyncio.TimeoutError, ProcessLookupError):
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-        except ProcessLookupError:
-            pass
-        raise
-    finally:
-        transport = getattr(proc, "_transport", None)
-        if transport and not transport.is_closing():
-            try:
-                transport.close()
-            except Exception:
-                pass
-
-    if proc.returncode != 0:
-        err_msg = stderr.decode("utf-8", errors="replace").strip()
-        out_msg = stdout.decode("utf-8", errors="replace").strip()
-        full_err = err_msg or out_msg or f"Exited with code {proc.returncode}"
-        config.logger.error("agy new_conversation failed (code %d): %s", proc.returncode, full_err)
-        raise RuntimeError(f"agy new_conversation failed: {full_err}")
-
-    out_str = stdout.decode("utf-8", errors="replace").strip()
-    try:
-        data = json.loads(out_str)
-        if data.get("status") == "ERROR":
-            err_desc = data.get("error") or "Unknown error"
-            raise RuntimeError(f"agy error: {err_desc}")
-        conv_id = data.get("conversation_id")
-        if not conv_id:
-            raise ValueError("No conversation_id field in result")
-        config.logger.info("Created isolated conversation successfully: %s", conv_id)
-        return conv_id
-    except Exception as e:
-        config.logger.error("Failed to parse agy output JSON: %s (Raw: %s)", e, out_str)
-        raise RuntimeError(f"Invalid response from agy: {out_str}")
-
-async def send_message(
-    conversation_id: str,
-    content: str,
-    cwd: Optional[str] = None,
-    model: Optional[str] = None
-) -> bool:
-    """
-    Sends a message turn to an existing conversation using standalone agy CLI execution.
-    """
-    has_valid_dir = bool(cwd and os.path.isdir(cwd))
-    working_dir = str(cwd) if has_valid_dir else str(config.USER_HOME_DIR)
-
-    cmd = [
-        str(config.AGY_BIN),
-        "-p", content,
-        "--conversation", conversation_id,
-        "--print-timeout", "10m",
-        "--output-format", "json",
-        "--dangerously-skip-permissions",
-    ]
-    if model:
-        cmd.extend(["--model", map_model(model)])
-    if has_valid_dir:
-        cmd.extend(["--add-dir", working_dir])
-        project_id = get_or_create_project_id(working_dir)
-        cmd.extend(["--project", project_id])
-
-    env = get_antigravity_env(workspace_path=working_dir if has_valid_dir else None)
-    config.logger.info("Executing isolated agy send_message for conversation %s (cwd=%s)", conversation_id, working_dir)
-
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        cwd=working_dir,
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        preexec_fn=_preexec_setup
-    )
-    try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=180.0)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
-        try:
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=3.0)
-                except (asyncio.TimeoutError, ProcessLookupError):
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-        except ProcessLookupError:
-            pass
-        raise
-    finally:
-        transport = getattr(proc, "_transport", None)
-        if transport and not transport.is_closing():
-            try:
-                transport.close()
-            except Exception:
-                pass
-
-    if proc.returncode != 0:
-        err_msg = stderr.decode("utf-8", errors="replace").strip()
-        out_msg = stdout.decode("utf-8", errors="replace").strip()
-        full_err = err_msg or out_msg or f"Exited with code {proc.returncode}"
-        config.logger.error("agy send_message failed (code %d): %s", proc.returncode, full_err)
-        raise RuntimeError(f"agy send_message failed: {full_err}")
-
-    out_str = stdout.decode("utf-8", errors="replace").strip()
-    if out_str:
-        try:
-            data = json.loads(out_str)
-            if data.get("status") == "ERROR":
-                err_desc = data.get("error") or "Unknown error"
-                raise RuntimeError(f"agy send_message failed: {err_desc}")
-        except json.JSONDecodeError:
-            pass
-
-    return True
 
 async def execute_and_stream_response(
     prompt: str,
@@ -520,95 +349,6 @@ async def execute_and_stream_response(
     finally:
         await _cleanup_proc()
 
-async def stream_agent_response(
-    conversation_id: str,
-    start_line_idx: int = 0,
-    start_step_idx: int = 0,
-    timeout: float = 600.0
-) -> AsyncGenerator[dict, None]:
-    """
-    Fallback streaming helper reading from transcript.jsonl on disk.
-    Maintained for backward compatibility.
-    """
-    path = get_transcript_path(conversation_id)
-    start_time = asyncio.get_event_loop().time()
-    current_line_idx = start_line_idx
-    last_known_content = ""
-    collected_artifacts = set()
-    feedback_artifacts = set()
-
-    while True:
-        now = asyncio.get_event_loop().time()
-        if now - start_time > timeout:
-            yield {
-                "type": "final",
-                "content": last_known_content + "\n\n_[⚠️ Output terpotong karena batas waktu tunggu 10 menit]_",
-                "artifacts": list(collected_artifacts),
-                "needs_feedback": bool(feedback_artifacts),
-                "feedback_artifacts": list(feedback_artifacts)
-            }
-            return
-
-        if path.exists():
-            try:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    all_lines = f.readlines()
-
-                if len(all_lines) > current_line_idx:
-                    for idx in range(current_line_idx, len(all_lines)):
-                        line = all_lines[idx].strip()
-                        if not line:
-                            continue
-                        try:
-                            item = json.loads(line)
-                        except Exception:
-                            continue
-
-                        if item.get("type") == "PLANNER_RESPONSE" and item.get("status") == "DONE":
-                            tool_calls = item.get("tool_calls", [])
-                            content = item.get("content", "")
-                            if content:
-                                last_known_content = content
-
-                            if tool_calls:
-                                for tool in tool_calls:
-                                    tool_name = tool.get("name", "")
-                                    args = tool.get("args", {})
-                                    if isinstance(args, str):
-                                        try:
-                                            args = json.loads(args)
-                                        except Exception:
-                                            args = {}
-
-                                    summary = args.get("toolSummary", tool_name or "Bekerja")
-                                    if isinstance(summary, str):
-                                        summary = summary.strip('"')
-                                    yield {
-                                        "type": "action",
-                                        "action_name": summary
-                                    }
-
-                                    if tool_name == "write_to_file":
-                                        target = args.get("TargetFile")
-                                        if target:
-                                            collected_artifacts.add(target)
-
-                            if not tool_calls and content:
-                                yield {
-                                    "type": "final",
-                                    "content": content,
-                                    "artifacts": list(collected_artifacts),
-                                    "needs_feedback": bool(feedback_artifacts),
-                                    "feedback_artifacts": list(feedback_artifacts)
-                                }
-                                return
-
-                    current_line_idx = len(all_lines)
-            except Exception as e:
-                config.logger.debug("Error reading transcript: %s", e)
-
-        await asyncio.sleep(0.5)
-
 def get_transcript_path(conversation_id: str) -> Path:
     if not conversation_id or ".." in conversation_id:
         return Path("/dev/null")
@@ -617,16 +357,6 @@ def get_transcript_path(conversation_id: str) -> Path:
         return Path("/dev/null")
     return target
 
-def get_transcript_line_count(conversation_id: str) -> int:
-    path = get_transcript_path(conversation_id)
-    if not path.is_file():
-        return 0
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return sum(1 for _ in f)
-    except Exception as e:
-        config.logger.debug("Failed to read transcript line count: %s", e)
-        return 0
 
 def clean_user_prompt(text: str) -> str:
     """Strips wrapper XML tags to retrieve the clean user prompt."""
@@ -778,17 +508,6 @@ def extract_step_content(step: dict) -> dict:
         "error": err_msg
     }
 
-async def get_initial_user_prompt(conversation_id: str) -> Optional[str]:
-    """Retrieves initial user prompt from transcript.jsonl."""
-    if not conversation_id:
-        return None
-    steps = await get_cascade_trajectory_steps(conversation_id)
-    for s in steps:
-        info = extract_step_content(s)
-        if info["type"] == "USER_INPUT" and info["content"]:
-            return info["content"]
-    return None
-
 async def delete_conversation(conversation_id: str) -> bool:
     """Deletes conversation directory from disk safely."""
     if not conversation_id or ".." in conversation_id:
@@ -806,29 +525,6 @@ async def delete_conversation(conversation_id: str) -> bool:
             config.logger.error("Failed to delete conversation dir %s: %s", conv_dir, e)
             return False
     return True
-
-async def get_all_cascade_trajectories() -> dict:
-    """
-    Fetches all cascade trajectories from Language Server GetAllCascadeTrajectories.
-    Used by test and verification scripts to confirm that standalone gateway
-    conversations are NOT registered in Remote Control.
-    """
-    try:
-        from .discovery import manager as cred_manager
-        ls_addr, csrf_token = cred_manager.get_credentials()
-        url = f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories"
-        headers = {
-            "Content-Type": "application/json",
-            "x-codeium-csrf-token": csrf_token,
-            "Connect-Protocol-Version": "1"
-        }
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(url, headers=headers, json={})
-            if resp.status_code == 200:
-                return resp.json().get("trajectorySummaries", {})
-    except Exception as e:
-        config.logger.debug("get_all_cascade_trajectories: %s", e)
-    return {}
 
 async def get_waiting_step_info(conversation_id: str) -> Optional[dict]:
     """Safe stub for waiting steps in standalone mode."""

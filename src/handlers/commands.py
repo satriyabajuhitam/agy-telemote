@@ -30,16 +30,19 @@ def resolve_workspace_path(raw_path: str) -> Optional[Path]:
     if raw_path.lower() in ["scratch", "no project", "none", "noproject", "default", "general"]:
         return None
 
+    resolved_root = config.DEFAULT_WORKSPACE_ROOT.resolve()
+
     candidate = Path(raw_path)
     if candidate.is_absolute():
-        if candidate.is_dir() and str(candidate).startswith(str(config.DEFAULT_WORKSPACE_ROOT)):
-            return candidate
+        candidate_resolved = candidate.resolve()
+        if candidate_resolved.is_dir() and candidate_resolved.is_relative_to(resolved_root):
+            return candidate_resolved
         return None
 
-    root_candidate = (config.DEFAULT_WORKSPACE_ROOT / raw_path).resolve()
-    if not str(root_candidate).startswith(str(config.DEFAULT_WORKSPACE_ROOT)):
+    root_candidate = (resolved_root / raw_path).resolve()
+    if not root_candidate.is_relative_to(resolved_root):
         return None
-        
+
     if root_candidate.is_dir():
         return root_candidate
 

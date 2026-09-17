@@ -19,12 +19,12 @@ async def apply_migrations(db_path: Optional[Path] = None):
         await conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
         )
-        
+
         # Get current version
         async with conn.execute("SELECT MAX(version) as v FROM schema_migrations") as cursor:
             row = await cursor.fetchone()
             current_version = row["v"] if row and row["v"] is not None else 0
-            
+
         migrations_dir = config.BASE_DIR / "migrations"
         if migrations_dir.exists():
             files = sorted(migrations_dir.glob("*.sql"))

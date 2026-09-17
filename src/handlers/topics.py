@@ -1,8 +1,5 @@
-import asyncio
 import logging
-from typing import Optional
-from pathlib import Path
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
 
@@ -83,7 +80,7 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
         display_title = f"'{raw_name}'" if raw_name.lower() not in ["new topic", ""] else "Baru"
         msg = (
-            "🤖 *Antigravity Telegram*\n"
+            f"🤖 *Antigravity Telegram* ({display_title})\n"
             "• Workspace: No Project\n"
             "• Status: 🟢 Ready\n\n"
             "Gunakan `/help` untuk melihat daftar perintah."

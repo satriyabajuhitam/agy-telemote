@@ -40,12 +40,14 @@ class TaskRegistry:
 
     async def resume_concurrency(self, thread_id: int) -> None:
         """Re-acquire the concurrency semaphore slot before continuing LLM execution."""
-        if thread_id in self._holding_semaphore:
-            return
         async with self._lock:
             if thread_id in self._holding_semaphore:
                 return
-            await self._semaphore.acquire()
+
+        # Acquire semaphore outside the lock to prevent head-of-line lock blocking
+        await self._semaphore.acquire()
+
+        async with self._lock:
             self._holding_semaphore.add(thread_id)
             logger.info("Thread %d: concurrency resumed (semaphore acquired)", thread_id)
 

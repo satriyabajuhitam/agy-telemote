@@ -27,8 +27,9 @@ def is_user_allowed(user_id: int) -> bool:
     return user_id in TELEGRAM_ALLOWED_USERS
 
 # Antigravity Settings
-DEFAULT_WORKSPACE_ROOT = Path(os.getenv("DEFAULT_WORKSPACE_ROOT", "/srv/agy-workspaces"))
-USER_HOME_DIR = Path(os.getenv("HOME", "/home/agyuser"))
+USER_HOME_DIR = Path(os.getenv("HOME", str(Path.home())))
+_default_ws = Path("/srv/agy-workspaces") if Path("/srv/agy-workspaces").is_dir() else (USER_HOME_DIR / "agy-workspaces")
+DEFAULT_WORKSPACE_ROOT = Path(os.getenv("DEFAULT_WORKSPACE_ROOT", str(_default_ws)))
 NO_PROJECT_ID = "outside-of-project"
 
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "flash").strip().lower()

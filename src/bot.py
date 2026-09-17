@@ -1,5 +1,4 @@
 import sys
-import asyncio
 from telegram import BotCommand, Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -34,7 +33,7 @@ async def post_init(application) -> None:
         BotCommand("stop", "Batalkan secara paksa eksekusi agen yang berjalan"),
         BotCommand("list", "Tampilkan daftar workspace/topic aktif"),
         BotCommand("status", "Monitor beban CPU, RAM, & antrean proses"),
-        
+
         BotCommand("goal", "Bekerja mandiri tanpa henti sampai target tercapai"),
         BotCommand("schedule", "Jadwalkan pekerjaan background/buat pengingat"),
         BotCommand("plan", "Riset & buat proposal Markdown sebelum koding"),

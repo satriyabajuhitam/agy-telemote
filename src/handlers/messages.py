@@ -7,10 +7,6 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import ContextTypes
 
-# State tracker for interactive prompts (questions, approvals, plan feedback)
-# thread_id -> {"type": "question"|"approval"|"plan_feedback", "conv_id": str, ...}
-active_interactions: dict[int, dict] = {}
-
 from .. import config
 from .. import db
 from .. import agentapi
@@ -18,6 +14,10 @@ from .. import stt
 from ..auth import check_auth
 from ..formatting import markdown_to_telegram_html
 from ..tasks import registry as task_registry
+
+# State tracker for interactive prompts (questions, approvals, plan feedback)
+# thread_id -> {"type": "question"|"approval"|"plan_feedback", "conv_id": str, ...}
+active_interactions: dict[int, dict] = {}
 
 def _build_question_keyboard(thread_id: int, q_idx: int, q_obj: dict, selected_multi_ids: set) -> InlineKeyboardMarkup:
     options = q_obj.get("options", [])
@@ -282,16 +282,16 @@ async def send_long_message(bot_or_context: Any, chat_id: int, thread_id: Option
 
     bot = bot_or_context if hasattr(bot_or_context, "send_message") else bot_or_context.bot
     send_thread_id = thread_id if thread_id and thread_id > 0 else None
-    
+
     # Splitting text logically before converting to HTML to avoid breaking tags.
     # We use a conservative chunk_size (2800) so that HTML tag and entity expansion (<b>, &lt;, &gt;)
     # never pushes formatted_html beyond Telegram's 4096 character limit.
     chunk_size = 2800
     paragraphs = text.split('\n\n')
-    
+
     chunks = []
     current_chunk = ""
-    
+
     for p in paragraphs:
         if len(current_chunk) + len(p) + 2 > chunk_size:
             if current_chunk:
@@ -322,10 +322,10 @@ async def send_long_message(bot_or_context: Any, chat_id: int, thread_id: Option
                 current_chunk += "\n\n" + p
             else:
                 current_chunk = p
-                
+
     if current_chunk:
         chunks.append(current_chunk)
-        
+
     for chunk in chunks:
         if not chunk.strip():
             continue
@@ -361,7 +361,7 @@ async def send_long_message(bot_or_context: Any, chat_id: int, thread_id: Option
 
 _send_long_message = send_long_message
 
-            
+
 async def _process_agent_prompt(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
@@ -679,12 +679,12 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             file = await context.bot.get_file(doc.file_id)
             safe_name = Path(doc.file_name).name if doc.file_name else f"doc_{doc.file_id}.bin"
             target_path = (uploads_dir / safe_name).resolve()
-            
+
             # Prevent path traversal outside uploads_dir
             if not target_path.is_relative_to(uploads_dir.resolve()):
                 config.logger.warning("Path traversal attempt blocked: %s", target_path)
                 return
-                
+
             await file.download_to_drive(custom_path=target_path)
             prompt = f"User uploaded document to '{target_path}'. Caption: {caption}".strip()
         else:
@@ -823,12 +823,12 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     from ..tasks import QueueItem
 
     send_thread_id = effective_thread_id if effective_thread_id > 0 else None
-    
+
     position = task_registry.queue_size(effective_thread_id)
     status_text = "🤔 ..."
     if position > 0:
         status_text = f"📥 Antrean #{position}. Tunggu giliran ya!"
-        
+
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
         message_thread_id=send_thread_id,
