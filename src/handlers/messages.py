@@ -239,8 +239,8 @@ async def dispatch_waiting_interaction(
 
 async def resolve_interaction_remotely(bot, thread_id: int, inter: dict, res: dict) -> None:
     """
-    Cleans up an active interaction that was resolved externally via Remote Control
-    and updates the Telegram prompt message to remove inline buttons and show status.
+    Cleans up an active interaction and updates the Telegram prompt message
+    to remove inline buttons and show completion status.
     """
     active_interactions.pop(thread_id, None)
     chat_id = inter.get("chat_id")
@@ -257,31 +257,36 @@ async def resolve_interaction_remotely(bot, thread_id: int, inter: dict, res: di
         target = inter.get("target", "")
         summary = inter.get("tool_summary", "Persetujuan Tindakan")
         if is_approved:
-            text = f"🔐 *{summary}*\n\n✅ *Tindakan telah disetujui (via Remote Control).*"
+            text = f"🔐 *{summary}*\n\n✅ *Tindakan telah disetujui.*"
         else:
-            text = f"🔐 *{summary}*\n\n❌ *Tindakan ditolak (via Remote Control).*"
+            text = f"🔐 *{summary}*\n\n❌ *Tindakan ditolak.*"
         if action:
             text += f"\n• **Aksi:** `{action}`"
         if target:
             text += f"\n• **Target:** `{target}`"
     elif itype == "question":
         summary = inter.get("tool_summary", "Pertanyaan dari Agent")
-        text = f"❓ *{summary}*\n\n✅ *Pertanyaan telah dijawab (via Remote Control).*"
+        text = f"❓ *{summary}*\n\n✅ *Pertanyaan telah dijawab.*"
     elif itype == "plan_feedback":
-        text = "📋 *Rencana telah ditindaklanjuti (via Remote Control).*"
+        text = "📋 *Rencana telah ditindaklanjuti.*"
     else:
-        text = "✅ *Interaksi telah diselesaikan (via Remote Control).*"
+        text = "✅ *Interaksi telah diselesaikan.*"
 
     await _safe_bot_edit_message_text(bot, chat_id, msg_id, text, reply_markup=None)
 
 
 async def send_long_message(bot_or_context: Any, chat_id: int, thread_id: Optional[int], text: str) -> None:
     """Splits and sends long messages within Telegram's 4096 character limit using HTML formatting."""
+    if not text:
+        return
+
     bot = bot_or_context if hasattr(bot_or_context, "send_message") else bot_or_context.bot
     send_thread_id = thread_id if thread_id and thread_id > 0 else None
     
-    # Splitting text logically before converting to HTML to avoid breaking tags
-    chunk_size = 3500
+    # Splitting text logically before converting to HTML to avoid breaking tags.
+    # We use a conservative chunk_size (2800) so that HTML tag and entity expansion (<b>, &lt;, &gt;)
+    # never pushes formatted_html beyond Telegram's 4096 character limit.
+    chunk_size = 2800
     paragraphs = text.split('\n\n')
     
     chunks = []
@@ -291,11 +296,25 @@ async def send_long_message(bot_or_context: Any, chat_id: int, thread_id: Option
         if len(current_chunk) + len(p) + 2 > chunk_size:
             if current_chunk:
                 chunks.append(current_chunk)
-            # If a single paragraph is too huge, hard split it
-            if len(p) > chunk_size:
-                for i in range(0, len(p), chunk_size):
-                    chunks.append(p[i:i+chunk_size])
                 current_chunk = ""
+            # If a single paragraph is too huge, split by lines first
+            if len(p) > chunk_size:
+                lines = p.split('\n')
+                sub_chunk = ""
+                for line in lines:
+                    if len(sub_chunk) + len(line) + 1 > chunk_size:
+                        if sub_chunk:
+                            chunks.append(sub_chunk)
+                            sub_chunk = ""
+                        if len(line) > chunk_size:
+                            for i in range(0, len(line), chunk_size):
+                                chunks.append(line[i:i+chunk_size])
+                        else:
+                            sub_chunk = line
+                    else:
+                        sub_chunk = (sub_chunk + "\n" + line) if sub_chunk else line
+                if sub_chunk:
+                    chunks.append(sub_chunk)
             else:
                 current_chunk = p
         else:
@@ -308,21 +327,37 @@ async def send_long_message(bot_or_context: Any, chat_id: int, thread_id: Option
         chunks.append(current_chunk)
         
     for chunk in chunks:
+        if not chunk.strip():
+            continue
         formatted_html = markdown_to_telegram_html(chunk)
-        try:
-            await bot.send_message(
-                chat_id=chat_id,
-                message_thread_id=send_thread_id,
-                text=formatted_html,
-                parse_mode=ParseMode.HTML
-            )
-        except Exception as e:
-            config.logger.warning("HTML send failed (%s), falling back to plain text", e)
-            await bot.send_message(
-                chat_id=chat_id,
-                message_thread_id=send_thread_id,
-                text=chunk
-            )
+
+        # If HTML entity expansion still pushed chunk over safe Telegram limit, split in half
+        sub_chunks = [chunk]
+        if len(formatted_html) > 4000:
+            half = len(chunk) // 2
+            sub_chunks = [chunk[:half], chunk[half:]]
+
+        for sc in sub_chunks:
+            sc_html = markdown_to_telegram_html(sc)
+            if len(sc_html) <= 4096:
+                try:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        message_thread_id=send_thread_id,
+                        text=sc_html,
+                        parse_mode=ParseMode.HTML
+                    )
+                    continue
+                except Exception as e:
+                    config.logger.warning("HTML send failed (%s), falling back to plain text", e)
+
+            # Plain text fallback (guaranteed <= 4000 characters)
+            for i in range(0, len(sc), 4000):
+                await bot.send_message(
+                    chat_id=chat_id,
+                    message_thread_id=send_thread_id,
+                    text=sc[i:i+4000]
+                )
 
 _send_long_message = send_long_message
 
@@ -367,26 +402,25 @@ async def _process_agent_prompt(
     current_status_msg_id: Optional[int] = status_msg_id
 
     try:
-        if not conv_id:
-            config.logger.info("Initializing new conversation for thread %d in %s", thread_id, workspace or "outside-of-project")
-            conv_id = await agentapi.new_conversation(prompt=prompt, model=model, cwd=workspace)
-            await db.update_conversation_id(thread_id, conv_id)
-            start_line = 0
-        else:
-            start_line = agentapi.get_transcript_line_count(conv_id)
-            config.logger.info("Sending message to existing conversation %s from line %d, cwd=%s", conv_id, start_line, workspace or "outside-of-project")
-            await agentapi.send_message(conv_id, prompt, cwd=workspace)
-
         last_action_text = ""
         last_edit_time = 0.0
 
-        async for chunk in agentapi.stream_agent_response(
+        async for chunk in agentapi.execute_and_stream_response(
+            prompt=prompt,
             conversation_id=conv_id,
-            start_line_idx=start_line,
+            model=model,
+            cwd=workspace,
             timeout=600.0
         ):
             await heartbeat_typing()
             chunk_type = chunk.get("type")
+
+            if chunk_type == "init":
+                new_cid = chunk.get("conversation_id")
+                if new_cid and new_cid != conv_id:
+                    conv_id = new_cid
+                    await db.update_conversation_id(thread_id, conv_id)
+                continue
 
             if chunk_type == "action":
                 if is_waiting_interaction:
@@ -456,6 +490,11 @@ async def _process_agent_prompt(
                 )
 
             elif chunk_type == "final":
+                new_cid = chunk.get("conversation_id")
+                if new_cid and not conv_id:
+                    conv_id = new_cid
+                    await db.update_conversation_id(thread_id, conv_id)
+
                 if is_waiting_interaction:
                     is_waiting_interaction = False
                     await task_registry.resume_concurrency(thread_id)
@@ -475,10 +514,11 @@ async def _process_agent_prompt(
                 response_text = chunk.get("content", "")
                 artifacts = chunk.get("artifacts", [])
                 needs_feedback = chunk.get("needs_feedback", False)
+                is_error = chunk.get("is_error", False)
 
                 if response_text:
                     await _send_long_message(context, chat_id, thread_id, response_text)
-                else:
+                elif not is_error:
                     await context.bot.send_message(
                         chat_id=chat_id,
                         message_thread_id=send_thread_id,
@@ -520,7 +560,7 @@ async def _process_agent_prompt(
                         "chat_id": chat_id
                     }
 
-        # Update last_synced_step_index so poller does not repeat messages
+        # Update last_synced_step_index for topic trajectory tracking
         if conv_id:
             try:
                 steps = await agentapi.get_cascade_trajectory_steps(conv_id)
@@ -668,7 +708,7 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         inter = active_interactions[effective_thread_id]
         conv_id = inter.get("conv_id")
 
-        # Check if the interaction was already resolved remotely (e.g. approved on Remote Control)
+        # Check if the interaction was already resolved
         res = await agentapi.get_step_resolution(conv_id, inter.get("step_index"))
         if res and not res.get("is_waiting"):
             await resolve_interaction_remotely(context.bot, effective_thread_id, inter, res)

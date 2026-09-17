@@ -13,7 +13,7 @@ def is_socket_alive(addr_str: str) -> bool:
         return False
     try:
         host, port_str = addr_str.strip().split(":", 1)
-        with socket.create_connection((host, int(port_str)), timeout=0.2):
+        with socket.create_connection((host, int(port_str)), timeout=1.0):
             return True
     except Exception:
         return False
@@ -22,10 +22,10 @@ def is_credentials_valid(addr: str, token: str) -> bool:
     if not addr or not token or not is_socket_alive(addr):
         return False
     try:
-        url = f"http://{addr}/exa.language_server_pb.LanguageServerService/GetConversationMetadata"
+        url = f"http://{addr}/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories"
         req = urllib.request.Request(
             url,
-            data=b'{"conversation_id":"probe-check"}',
+            data=b"{}",
             headers={
                 "Content-Type": "application/json",
                 "x-codeium-csrf-token": token,
@@ -33,7 +33,7 @@ def is_credentials_valid(addr: str, token: str) -> bool:
             },
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=0.8) as resp:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
             return resp.status == 200
     except urllib.error.HTTPError as e:
         if e.code == 401:
@@ -41,6 +41,7 @@ def is_credentials_valid(addr: str, token: str) -> bool:
         return True
     except Exception:
         return False
+
 
 class CredentialManager:
     def __init__(self):

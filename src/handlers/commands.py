@@ -452,15 +452,18 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     from .messages import active_interactions
     active_interactions.pop(thread_id, None)
     task_registry.pause_concurrency(thread_id)
+    was_active = task_registry.is_active(thread_id)
     drained = task_registry.drain(thread_id)
-    cancelled = drained >= 0
 
-    if drained > 0:
+    if was_active and drained > 0:
         await update.message.reply_text(
-            f"🛑 Tugas & {drained} antrean dibatalkan."
+            f"🛑 Tugas aktif & {drained} antrean dibatalkan."
         )
-    elif task_registry.is_active(thread_id):
-        task_registry.cancel(thread_id)
+    elif drained > 0:
+        await update.message.reply_text(
+            f"🛑 {drained} antrean dibatalkan."
+        )
+    elif was_active:
         await update.message.reply_text("🛑 Tugas berhasil disetop.")
     else:
         await update.message.reply_text("ℹ️ Tidak ada tugas aktif.")
@@ -490,20 +493,11 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             config.logger.warning("Failed to delete old conversation %s: %s", old_conv_id, e)
 
     await db.update_last_synced_step(thread_id, 0)
-
-    workspace = topic["workspace_path"]
-    model = topic.get("model", config.DEFAULT_MODEL)
-
-    init_prompt = f"Conversation reset for workspace {workspace}. Fresh session started."
-    try:
-        new_conv_id = await agentapi.new_conversation(prompt=init_prompt, model=model, cwd=workspace)
-        await db.update_conversation_id(thread_id, new_conv_id)
-        await update.message.reply_text(
-            f"✨ Obrolan dibersihkan! Siap untuk topik baru.\n`{new_conv_id}`",
-            parse_mode=ParseMode.MARKDOWN
-        )
-    except Exception as e:
-        await update.message.reply_text(f"❌ Gagal reset: `{e}`")
+    await db.update_conversation_id(thread_id, None)
+    await update.message.reply_text(
+        "✨ Obrolan dibersihkan! Sesi percakapan baru akan dimulai pada pesan berikutnya.",
+        parse_mode=ParseMode.MARKDOWN
+    )
 
 async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
@@ -523,7 +517,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     # Stop active agent task if any
     task_registry.cancel(thread_id)
 
-    # Delete conversation trajectory from Language Server & disk if present
+    # Delete conversation from disk if present
     if conv_id:
         try:
             await agentapi.delete_conversation(conv_id)
@@ -543,7 +537,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         await context.bot.send_message(
             chat_id=chat_id,
-            text=f"🗑️ Thread *{topic_name}* (ID: `{thread_id}`) dan sesi remote-nya berhasil dihapus permanen.",
+            text=f"🗑️ Thread *{topic_name}* (ID: `{thread_id}`) dan sesinya berhasil dihapus permanen.",
             parse_mode=ParseMode.MARKDOWN
         )
     except Exception:
@@ -564,28 +558,70 @@ async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    lines = ["📁 *Daftar Workspace & Topic:*"]
+    async def verify_topic(t: dict) -> tuple[dict, bool]:
+        tid = t["thread_id"]
+        if tid == 0:
+            return t, True
+        try:
+            await context.bot.edit_forum_topic(
+                chat_id=chat_id,
+                message_thread_id=tid,
+                name=t["topic_name"][:128]
+            )
+            return t, True
+        except BadRequest as e:
+            msg = (e.message or "").lower()
+            if "topic_id_invalid" in msg or "thread not found" in msg or "not found" in msg:
+                config.logger.info("Topic %d no longer exists in Telegram (%s). Pruning from DB.", tid, e.message)
+                await db.delete_topic(tid)
+                return t, False
+            return t, True
+        except Exception as e:
+            config.logger.warning("Error verifying topic %d: %s", tid, e)
+            return t, True
+
+    # Validate existing topics against Telegram in parallel
+    results = await asyncio.gather(*(verify_topic(t) for t in topics))
+    active_topics = [t for t, is_alive in results if is_alive]
+
+    if not active_topics:
+        await update.message.reply_text(
+            "Belum ada thread yang aktif di Telegram.\n"
+            "Buat project baru dengan `/create <nama_project>`.",
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    lines = ["📁 *Daftar Thread Telegram:*"]
     current_thread = update.message.message_thread_id or 0
 
-    for t in topics:
+    for t in active_topics:
         tid = t["thread_id"]
         tname = t["topic_name"]
-        wpath = t["workspace_path"]
+        wpath = t.get("workspace_path") or ""
         model = t.get("model", config.DEFAULT_MODEL)
         cid = t.get("conversation_id") or "Pending"
         conv_short = f"`{cid[:8]}...`" if len(cid) > 8 else f"`{cid}`"
 
         is_current = " (👉 Aktif di sini)" if tid == current_thread else ""
         thread_label = f"Topic ID: `{tid}`" if tid > 0 else "General Thread"
+        ws_label = f"`{wpath}`" if wpath else "_No Project (Conversations)_"
+
+        safe_tname = tname.replace("*", "\\*").replace("_", "\\_")
 
         lines.append(
-            f"\n• *{tname}*{is_current}\n"
+            f"\n• *{safe_tname}*{is_current}\n"
             f"  {thread_label} | Model: `{model}`\n"
-            f"  Path: `{wpath}`\n"
+            f"  Workspace: {ws_label}\n"
             f"  Conv: {conv_short}"
         )
 
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+    full_text = "\n".join(lines)
+    try:
+        await update.message.reply_text(full_text, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest:
+        await update.message.reply_text(full_text)
+
 
 async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:

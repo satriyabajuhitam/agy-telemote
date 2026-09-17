@@ -9,3 +9,4 @@ gateway.db*
 uploads/
 scratch/
 systemd/
+.agents/

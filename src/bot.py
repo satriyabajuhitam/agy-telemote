@@ -21,10 +21,6 @@ async def post_init(application) -> None:
     await db.init_db()
     config.logger.info("Database initialized successfully.")
 
-    # Start background remote trajectory synchronization poller
-    sync_task = asyncio.create_task(topics.start_remote_sync_poller(application.bot))
-    application.bot_data["sync_task"] = sync_task
-
     config.logger.info("Registering bot commands menu to Telegram...")
     commands_list = [
         BotCommand("start", "Tampilkan overview bot dan ringkasan fitur"),
@@ -67,13 +63,6 @@ def main() -> None:
     async def on_shutdown(app) -> None:
         config.logger.info('Shutting down... cancelling active agent tasks.')
         task_registry.cancel_all()
-        sync_task = app.bot_data.get("sync_task")
-        if sync_task:
-            sync_task.cancel()
-            try:
-                await sync_task
-            except asyncio.CancelledError:
-                pass
 
     async def error_handler(update: object, context) -> None:
         config.logger.error("Exception while handling an update:", exc_info=context.error)

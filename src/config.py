@@ -36,7 +36,8 @@ ALLOWED_MODELS = {"flash_lite", "flash", "pro"}
 if DEFAULT_MODEL not in ALLOWED_MODELS:
     DEFAULT_MODEL = "flash"
 
-AGENTAPI_BIN = Path(os.getenv("AGENTAPI_BIN", str(USER_HOME_DIR / ".gemini/antigravity-cli/bin/agentapi")))
+AGY_BIN = Path(os.getenv("AGY_BIN", str(USER_HOME_DIR / ".local/bin/agy")))
+AGENTAPI_BIN = AGY_BIN
 BRAIN_DIR = Path(os.getenv("BRAIN_DIR", str(USER_HOME_DIR / ".gemini/antigravity-cli/brain")))
 
 # Antigravity Auth / Daemon Environment
