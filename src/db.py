@@ -1,6 +1,6 @@
 import aiosqlite
 from pathlib import Path
-from typing import Optional, Dict, List, Any
+from typing import Optional, Dict, List, Any, Union
 from contextlib import asynccontextmanager
 from . import config
 
@@ -59,12 +59,21 @@ async def save_topic(
     thread_id: int,
     chat_id: int,
     topic_name: str,
-    workspace_path: str,
+    workspace_path: Optional[Union[str, Path]] = None,
     conversation_id: Optional[str] = None,
     model: str = "flash",
     last_synced_step_index: Optional[int] = None,
     db_path: Optional[Path] = None
 ) -> None:
+    if workspace_path is not None:
+        ws_str = str(workspace_path).strip()
+        final_workspace = ws_str if (ws_str and ws_str != ".") else str(config.PROJECT_DIR)
+    else:
+        final_workspace = str(config.PROJECT_DIR)
+
+    if final_workspace.endswith("/") and final_workspace != "/":
+        final_workspace = final_workspace.rstrip("/")
+
     async with get_db_connection(db_path) as conn:
         await conn.execute("""
             INSERT INTO topics (thread_id, chat_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index, updated_at)
@@ -80,7 +89,7 @@ async def save_topic(
                     ELSE topics.last_synced_step_index
                 END,
                 updated_at = CURRENT_TIMESTAMP
-        """, (thread_id, chat_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index, last_synced_step_index, last_synced_step_index))
+        """, (thread_id, chat_id, topic_name, final_workspace, conversation_id, model, last_synced_step_index, last_synced_step_index, last_synced_step_index))
         await conn.commit()
 
 async def update_last_synced_step(
@@ -146,6 +155,36 @@ async def update_workspace_path(
             SET workspace_path = ?, updated_at = CURRENT_TIMESTAMP
             WHERE thread_id = ?
         """, (workspace_path, thread_id))
+        await conn.commit()
+
+async def sync_all_topics_workspace(
+    new_workspace_path: Optional[Union[str, Path]] = None,
+    db_path: Optional[Path] = None
+) -> None:
+    if new_workspace_path is not None:
+        raw_str = str(new_workspace_path).strip()
+        target_path = raw_str if (raw_str and raw_str != ".") else str(config.PROJECT_DIR)
+    else:
+        target_path = str(config.PROJECT_DIR)
+
+    if target_path.endswith("/") and target_path != "/":
+        target_path = target_path.rstrip("/")
+
+    async with get_db_connection(db_path) as conn:
+        await conn.execute("""
+            UPDATE topics
+            SET conversation_id = CASE
+                    WHEN workspace_path IS NULL OR rtrim(workspace_path, '/') != rtrim(?, '/') THEN NULL
+                    ELSE conversation_id
+                END,
+                last_synced_step_index = CASE
+                    WHEN workspace_path IS NULL OR rtrim(workspace_path, '/') != rtrim(?, '/') THEN 0
+                    ELSE last_synced_step_index
+                END,
+                workspace_path = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE workspace_path IS NULL OR workspace_path != ?
+        """, (target_path, target_path, target_path, target_path))
         await conn.commit()
 
 async def list_topics(chat_id: int, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:

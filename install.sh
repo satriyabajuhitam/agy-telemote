@@ -1,11 +1,11 @@
 #!/bin/bash
 set -e
 
-echo "🚀 Memulai Instalasi Antigravity Telegram Gateway..."
+echo "🚀 Memulai Instalasi Antigravity Telemote..."
 
 # 0. Verifikasi direktori & dependensi dasar
 if [ ! -f "requirements.txt" ]; then
-    echo "❌ Error: Harap jalankan script ini dari dalam direktori root project tele-gateway."
+    echo "❌ Error: Harap jalankan script ini dari dalam direktori root project agy-telemote."
     exit 1
 fi
 
@@ -48,9 +48,12 @@ echo "📥 Mengunduh dependensi (termasuk faster-whisper)..."
 if [ ! -f ".env" ]; then
     echo "📝 Menyalin template .env.example ke .env..."
     cp .env.example .env
-    echo "⚠️ PENTING: Silakan buka file .env dan isi TELEGRAM_BOT_TOKEN dan TELEGRAM_ALLOWED_USERS Anda sebelum menjalankan bot."
+    echo "⚠️ PENTING: Silakan buka file .env dan konfigurasi TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, serta PROJECT_DIR Anda sebelum menjalankan bot."
 else
     echo "✅ File .env sudah ada."
+    if ! grep -q "^PROJECT_DIR=" .env; then
+        echo "⚠️  Peringatan: Variabel PROJECT_DIR belum ditemukan di .env. Pastikan untuk menambahkannya (contoh: PROJECT_DIR=/srv/agy-workspaces/tele-space)."
+    fi
 fi
 
 chmod 600 .env
@@ -58,9 +61,9 @@ chmod 600 .env
 # 4. Generate Systemd Service File Dinamis
 echo "⚙️  Membuat template systemd service..."
 mkdir -p systemd
-cat > systemd/agy-telegram.service <<EOF
+cat > systemd/agy-telemote.service <<EOF
 [Unit]
-Description=Antigravity Telegram Gateway (tele-gateway)
+Description=Antigravity Telemote (agy-telemote)
 After=network.target
 
 [Service]
@@ -84,16 +87,16 @@ fi
 if [ "$SYSTEMD_AVAILABLE" = true ]; then
     echo "🔗 Mendaftarkan systemd user service..."
     mkdir -p ~/.config/systemd/user/
-    cp systemd/agy-telegram.service ~/.config/systemd/user/
+    cp systemd/agy-telemote.service ~/.config/systemd/user/
     systemctl --user daemon-reload
-    systemctl --user enable agy-telegram.service
+    systemctl --user enable agy-telemote.service
     if command -v loginctl &>/dev/null; then
         loginctl enable-linger "$USER" 2>/dev/null || true
     fi
     echo "✅ Service systemd berhasil dipasang."
 else
     echo "ℹ️  Lingkungan systemd user tidak aktif (e.g. Docker, container, atau non-systemd host)."
-    echo "   File service disimpan di systemd/agy-telegram.service."
+    echo "   File service disimpan di systemd/agy-telemote.service."
 fi
 
 echo "=========================================================="
@@ -101,12 +104,12 @@ echo "🎉 Instalasi Selesai!"
 echo ""
 echo "👉 Langkah Berikutnya:"
 echo "1. Edit konfigurasi bot: nano .env"
-echo "   (Pastikan TELEGRAM_BOT_TOKEN dan TELEGRAM_ALLOWED_USERS terisi)"
+echo "   (Pastikan TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, dan PROJECT_DIR sudah sesuai)"
 if [ "$SYSTEMD_AVAILABLE" = true ]; then
     echo "2. Mulai bot (Systemd):"
-    echo "   systemctl --user start agy-telegram"
+    echo "   systemctl --user start agy-telemote"
     echo "3. Cek log:"
-    echo "   journalctl --user -u agy-telegram -f"
+    echo "   journalctl --user -u agy-telemote -f"
 else
     echo "2. Mulai bot secara langsung:"
     echo "   source .venv/bin/activate && python -m src.bot"

@@ -5,16 +5,16 @@ from telegram.constants import ParseMode
 
 from .. import config
 from .. import db
-from . import commands
 from ..auth import check_auth
 from ..tasks import registry as task_registry
 
-logger = logging.getLogger("tele-gateway.topics")
+logger = logging.getLogger("agy-telemote.topics")
+
 
 async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Handles native Telegram forum topic creation (user taps New Topic in Telegram).
-    Only binds or registers thread metadata - DOES NOT create project directories.
+    Always binds thread metadata to config.PROJECT_DIR.
     """
     if not update.message or not update.message.forum_topic_created:
         return
@@ -29,68 +29,54 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     logger.info("Native forum topic created in chat %d, thread %d: '%s'", chat_id, thread_id, raw_name)
 
-    # Skip if topic was already registered (e.g. by /create, /new, or /bind)
+    # Skip if topic was already registered (e.g. by /new)
     existing = await db.get_topic(chat_id, thread_id)
     if existing:
         logger.info("Topic %d already registered in DB, skipping native topic_created_handler", thread_id)
         return
 
-    # 1. Check if an existing workspace matches this name
-    target_path = commands.resolve_workspace_path(raw_name)
+    model = config.DEFAULT_MODEL
+    topic_name = raw_name if raw_name.lower() not in ["/start", "start", "new topic", ""] else f"{config.PROJECT_DIR.name} (Sesi Baru)"
 
-    if target_path:
-        model = config.DEFAULT_MODEL
-        await db.save_topic(
-            thread_id=thread_id,
-            chat_id=chat_id,
-            topic_name=raw_name,
-            workspace_path=str(target_path),
-            conversation_id=None,
-            model=model
-        )
-        msg = (
-            "🤖 *Antigravity Telegram*\n"
-            f"• Workspace: `{raw_name}`\n"
-            "• Status: 🟢 Ready\n\n"
-            "Gunakan `/help` untuk melihat daftar perintah."
-        )
+    await db.save_topic(
+        thread_id=thread_id,
+        chat_id=chat_id,
+        topic_name=topic_name,
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id=None,
+        model=model,
+        last_synced_step_index=0
+    )
+
+    # If user created topic with /start, let start_handler handle the single greeting
+    if raw_name.lower() in ["/start", "start"]:
+        return
+
+    safe_title = topic_name.replace("`", "")
+    safe_ws = config.PROJECT_DIR.name.replace("`", "")
+    safe_path = str(config.PROJECT_DIR).replace("`", "")
+    msg = (
+        f"🤖 *Antigravity Telemote* (`{safe_title}`)\n"
+        f"• Workspace: `{safe_ws}`\n"
+        f"• Path: `{safe_path}`\n"
+        f"• Model: `{model}`\n"
+        "• Status: 🟢 Ready\n\n"
+        "Ada yang mau kita kerjakan bareng? Langsung ketik instruksi atau kirim Voice Note ya! Ketik `/help` untuk panduan."
+    )
+    try:
         await context.bot.send_message(
             chat_id=chat_id,
             message_thread_id=thread_id,
             text=msg,
             parse_mode=ParseMode.MARKDOWN
         )
-    else:
-        # Default to No Project (unattached)
-        model = config.DEFAULT_MODEL
-        default_topic_name = raw_name if raw_name.lower() not in ["/start", "start", "new topic", ""] else "General"
-
-        await db.save_topic(
-            thread_id=thread_id,
-            chat_id=chat_id,
-            topic_name=default_topic_name,
-            workspace_path="",
-            conversation_id=None,
-            model=model
-        )
-
-        # If user created topic with /start, let start_handler handle the single greeting
-        if raw_name.lower() in ["/start", "start"]:
-            return
-
-        display_title = f"'{raw_name}'" if raw_name.lower() not in ["new topic", ""] else "Baru"
-        msg = (
-            f"🤖 *Antigravity Telegram* ({display_title})\n"
-            "• Workspace: No Project\n"
-            "• Status: 🟢 Ready\n\n"
-            "Gunakan `/help` untuk melihat daftar perintah."
-        )
+    except Exception:
         await context.bot.send_message(
             chat_id=chat_id,
             message_thread_id=thread_id,
-            text=msg,
-            parse_mode=ParseMode.MARKDOWN
+            text=msg.replace("*", "").replace("`", "")
         )
+
 
 async def topic_edited_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
@@ -119,6 +105,18 @@ async def topic_edited_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         old_name = topic.get("topic_name")
         await db.update_topic_name(thread_id, new_name)
         logger.info("Database sync: thread %d topic_name updated from '%s' to '%s'", thread_id, old_name, new_name)
+    else:
+        await db.save_topic(
+            thread_id=thread_id,
+            chat_id=chat_id,
+            topic_name=new_name,
+            workspace_path=str(config.PROJECT_DIR),
+            conversation_id=None,
+            model=config.DEFAULT_MODEL,
+            last_synced_step_index=0
+        )
+        logger.info("Database sync: new thread %d registered on rename event -> '%s'", thread_id, new_name)
+
 
 async def topic_closed_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
@@ -133,82 +131,3 @@ async def topic_closed_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         cancelled = task_registry.cancel(thread_id)
         if cancelled:
             logger.info("Topic %d closed by user. Active agent task cancelled.", thread_id)
-
-async def topic_bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Handles inline keyboard selection when binding an existing workspace to a thread.
-    """
-    query = update.callback_query
-    if not query or not query.data:
-        return
-
-    await query.answer()
-    user = update.effective_user
-    if not user or not check_auth(update):
-        return
-
-    ws_name = query.data.split(":", 1)[1]
-    target_path = commands.resolve_workspace_path(ws_name)
-    if not target_path:
-        await query.edit_message_text(f"❌ Workspace `{ws_name}` tidak ditemukan di `{config.DEFAULT_WORKSPACE_ROOT}`.")
-        return
-
-    chat_id = update.effective_chat.id
-    thread_id = query.message.message_thread_id or 0
-    topic = await db.get_topic(chat_id, thread_id)
-    topic_name = topic["topic_name"] if topic else ws_name
-    model = topic.get("model", config.DEFAULT_MODEL) if topic else config.DEFAULT_MODEL
-
-    if ws_name.lower() == "scratch":
-        topic_name = "Scratch"
-        if thread_id > 0 and topic_name.lower() in ["/start", "start", "new topic", ""]:
-            try:
-                await context.bot.edit_forum_topic(chat_id=chat_id, message_thread_id=thread_id, name="Scratch")
-            except Exception:
-                pass
-
-        await db.save_topic(
-            thread_id=thread_id,
-            chat_id=chat_id,
-            topic_name=topic_name,
-            workspace_path=str(target_path),
-            conversation_id=None,
-            model=model
-        )
-
-        await query.edit_message_text(
-            f"📝 *Mode No Project (Scratch) Aktif!*\n\n"
-            f"• **Workspace**: `{target_path}`\n"
-            f"• **Model**: `{model}`\n\n"
-            f"Thread ini berjalan bebas di scratch. Silakan langsung ketik instruksi atau kirim Voice Note.",
-            parse_mode=ParseMode.MARKDOWN
-        )
-        return
-
-    # If the thread was given a temporary/placeholder name (like /start), rename it to workspace name in Telegram
-    if topic_name.lower() in ["/start", "start", "new topic", ""] or not topic:
-        topic_name = ws_name
-        try:
-            await context.bot.edit_forum_topic(chat_id=chat_id, message_thread_id=thread_id, name=ws_name)
-        except Exception as e:
-            logger.debug("Could not rename placeholder forum topic: %s", e)
-
-    await db.save_topic(
-        thread_id=thread_id,
-        chat_id=chat_id,
-        topic_name=topic_name,
-        workspace_path=str(target_path),
-        conversation_id=None,
-        model=model
-    )
-
-    await query.edit_message_text(
-        f"🔗 *Thread Terhubung ke Project!*\n\n"
-        f"• **Workspace**: `{target_path}`\n"
-        f"• **Model**: `{model}`\n\n"
-        f"Silakan ketik instruksi atau kirim Voice Note untuk mulai coding di project ini.",
-        parse_mode=ParseMode.MARKDOWN
-    )
-
-
-

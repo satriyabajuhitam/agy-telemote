@@ -28,9 +28,9 @@ def is_user_allowed(user_id: int) -> bool:
 
 # Antigravity Settings
 USER_HOME_DIR = Path(os.getenv("HOME", str(Path.home())))
-_default_ws = Path("/srv/agy-workspaces") if Path("/srv/agy-workspaces").is_dir() else (USER_HOME_DIR / "agy-workspaces")
-DEFAULT_WORKSPACE_ROOT = Path(os.getenv("DEFAULT_WORKSPACE_ROOT", str(_default_ws)))
-NO_PROJECT_ID = "outside-of-project"
+_default_ws_root = Path("/srv/agy-workspaces") if Path("/srv/agy-workspaces").is_dir() else (USER_HOME_DIR / "agy-workspaces")
+_raw_project_dir = os.getenv("PROJECT_DIR", "").strip()
+PROJECT_DIR = Path(_raw_project_dir if _raw_project_dir else str(_default_ws_root / "default")).resolve()
 
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "flash").strip().lower()
 ALLOWED_MODELS = {"flash_lite", "flash", "pro"}
@@ -60,4 +60,44 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=getattr(logging, LOG_LEVEL, logging.INFO),
 )
-logger = logging.getLogger("tele-gateway")
+logger = logging.getLogger("agy-telemote")
+ 
+ 
+import sys
+import types
+import warnings
+
+class _ConfigModule(types.ModuleType):
+    @property
+    def DEFAULT_WORKSPACE_ROOT(self):
+        warnings.warn("DEFAULT_WORKSPACE_ROOT is deprecated and will be removed in Phase 3", DeprecationWarning, stacklevel=2)
+        val = self.__dict__.get("_custom_DEFAULT_WORKSPACE_ROOT")
+        if val is not None:
+            return val
+        return PROJECT_DIR.parent if PROJECT_DIR.parent.name else _default_ws_root
+
+    @DEFAULT_WORKSPACE_ROOT.setter
+    def DEFAULT_WORKSPACE_ROOT(self, value):
+        self._custom_DEFAULT_WORKSPACE_ROOT = value
+
+    @DEFAULT_WORKSPACE_ROOT.deleter
+    def DEFAULT_WORKSPACE_ROOT(self):
+        self.__dict__.pop("_custom_DEFAULT_WORKSPACE_ROOT", None)
+
+    @property
+    def NO_PROJECT_ID(self):
+        warnings.warn("NO_PROJECT_ID is deprecated and will be removed in Phase 2", DeprecationWarning, stacklevel=2)
+        val = self.__dict__.get("_custom_NO_PROJECT_ID")
+        if val is not None:
+            return val
+        return "outside-of-project"
+
+    @NO_PROJECT_ID.setter
+    def NO_PROJECT_ID(self, value):
+        self._custom_NO_PROJECT_ID = value
+
+    @NO_PROJECT_ID.deleter
+    def NO_PROJECT_ID(self):
+        self.__dict__.pop("_custom_NO_PROJECT_ID", None)
+
+sys.modules[__name__].__class__ = _ConfigModule

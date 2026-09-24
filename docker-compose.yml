@@ -1,11 +1,11 @@
 version: "3.8"
 
 services:
-  tele-gateway:
+  agy-telemote:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: tele-gateway
+    container_name: agy-telemote
     restart: unless-stopped
     env_file:
       - .env
@@ -17,7 +17,7 @@ services:
       # Antigravity CLI binary and brain mounts (adjust to host environment if running agy on host)
       - ${HOME}/.local/bin/agy:/home/agyuser/.local/bin/agy:ro
       - ${HOME}/.gemini:/home/agyuser/.gemini
-      - ${DEFAULT_WORKSPACE_ROOT:-/srv/agy-workspaces}:/srv/agy-workspaces
+      - ${PROJECT_DIR:-/srv/agy-workspaces/default}:${PROJECT_DIR:-/srv/agy-workspaces/default}
     environment:
       - HOME=/home/agyuser
       - PYTHONUNBUFFERED=1

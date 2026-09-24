@@ -1,0 +1,417 @@
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+import pytest
+import psutil
+from telegram import Update, Message
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler
+)
+
+from src import bot, config, db
+from src.handlers import commands, messages, topics
+
+
+@pytest.mark.asyncio
+async def test_post_init_successful(tmp_path, monkeypatch):
+    """Verifies that post_init initializes DB, creates PROJECT_DIR, syncs workspace, warms psutil, and sets pruned commands."""
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock()
+
+    target_dir = tmp_path / "my_project_workspace"
+    assert not target_dir.exists()
+
+    monkeypatch.setattr(config, "PROJECT_DIR", target_dir)
+    mock_init_db = AsyncMock()
+    mock_sync = AsyncMock()
+    mock_psutil_cpu = MagicMock(return_value=25.0)
+
+    monkeypatch.setattr(db, "init_db", mock_init_db)
+    monkeypatch.setattr(db, "sync_all_topics_workspace", mock_sync)
+    monkeypatch.setattr(psutil, "cpu_percent", mock_psutil_cpu)
+
+    await bot.post_init(mock_app)
+
+    # 1. DB initialized
+    mock_init_db.assert_awaited_once()
+
+    # 2. Target project directory created
+    assert target_dir.is_dir()
+
+    # 3. sync_all_topics_workspace called with str(config.PROJECT_DIR)
+    mock_sync.assert_awaited_once_with(str(target_dir))
+
+    # 4. psutil.cpu_percent called with interval=None
+    mock_psutil_cpu.assert_called_once_with(interval=None)
+
+    # 5. set_my_commands called with pruned list
+    mock_app.bot.set_my_commands.assert_awaited_once()
+    registered_cmds = mock_app.bot.set_my_commands.call_args[0][0]
+    registered_names = [cmd.command for cmd in registered_cmds]
+
+    # Verify obsolete workspace commands are pruned
+    assert "create" not in registered_names
+    assert "bind" not in registered_names
+    assert "list" not in registered_names
+
+    # Verify retained commands
+    expected_retained = [
+        "start", "help", "new", "model", "clear", "stop", "status",
+        "goal", "schedule", "plan", "browser", "boost", "grill_me", "teamwork", "learn"
+    ]
+    assert registered_names == expected_retained
+
+
+@pytest.mark.asyncio
+async def test_post_init_mkdir_oserror(monkeypatch):
+    """Verifies that post_init safely handles OSError when creating PROJECT_DIR without crashing."""
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock()
+
+    mock_project_dir = MagicMock(spec=Path)
+    mock_project_dir.mkdir.side_effect = OSError("Permission denied")
+    mock_project_dir.__str__.return_value = "/fake/protected/dir"
+
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_project_dir)
+    monkeypatch.setattr(db, "init_db", AsyncMock())
+    monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
+    monkeypatch.setattr(psutil, "cpu_percent", MagicMock())
+
+    # Should not raise exception
+    await bot.post_init(mock_app)
+
+    mock_project_dir.mkdir.assert_called_once_with(parents=True, exist_ok=True)
+    db.sync_all_topics_workspace.assert_awaited_once_with("/fake/protected/dir")
+    mock_app.bot.set_my_commands.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_post_init_psutil_error(tmp_path, monkeypatch):
+    """Verifies that post_init safely handles psutil failures without crashing."""
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock()
+
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(db, "init_db", AsyncMock())
+    monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
+    monkeypatch.setattr(psutil, "cpu_percent", MagicMock(side_effect=RuntimeError("psutil hardware error")))
+
+    # Should not raise
+    await bot.post_init(mock_app)
+    mock_app.bot.set_my_commands.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_post_init_set_my_commands_failure(tmp_path, monkeypatch):
+    """Verifies that post_init catches Telegram API errors during set_my_commands."""
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock(side_effect=Exception("Telegram connection timed out"))
+
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(db, "init_db", AsyncMock())
+    monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
+    monkeypatch.setattr(psutil, "cpu_percent", MagicMock())
+
+    # Should catch error and not raise
+    await bot.post_init(mock_app)
+
+
+def test_build_application_registered_handlers():
+    """Verifies that build_application registers all required command handlers including create, bind, list stubs, and has no bind_thread_ws handler."""
+    app = bot.build_application("123456:dummy_test_token")
+    registered_handlers = app.handlers[0]
+
+    command_to_callback = {}
+    callback_query_patterns = []
+
+    for handler in registered_handlers:
+        if isinstance(handler, CommandHandler):
+            for cmd in handler.commands:
+                command_to_callback[cmd] = handler.callback
+        elif isinstance(handler, CallbackQueryHandler):
+            if handler.pattern:
+                callback_query_patterns.append(handler.pattern.pattern)
+
+    # 1. Obsolete commands must be explicitly registered to friendly stub handlers
+    assert "create" in command_to_callback
+    assert command_to_callback["create"] == commands.create_handler
+
+    assert "bind" in command_to_callback
+    assert command_to_callback["bind"] == commands.bind_handler
+
+    assert "list" in command_to_callback
+    assert command_to_callback["list"] == commands.list_handler
+
+    # 2. Active commands must be registered
+    assert "start" in command_to_callback
+    assert command_to_callback["start"] == commands.start_handler
+
+    assert "help" in command_to_callback
+    assert command_to_callback["help"] == commands.help_handler
+
+    assert "new" in command_to_callback
+    assert command_to_callback["new"] == commands.new_handler
+
+    assert "model" in command_to_callback
+    assert command_to_callback["model"] == commands.model_handler
+
+    assert "stop" in command_to_callback
+    assert command_to_callback["stop"] == commands.stop_handler
+
+    assert "clear" in command_to_callback
+    assert command_to_callback["clear"] == commands.clear_handler
+
+    assert "delete" in command_to_callback
+    assert command_to_callback["delete"] == commands.delete_handler
+
+    assert "status" in command_to_callback
+    assert command_to_callback["status"] == commands.status_handler
+
+    # 3. bind_thread_ws callback query handler MUST be completely absent
+    for pat in callback_query_patterns:
+        assert "bind_thread_ws" not in pat
+
+    # 4. Error handler registered
+    assert len(app.error_handlers) > 0
+
+
+@pytest.mark.asyncio
+async def test_on_shutdown():
+    """Verifies that on_shutdown cancels active tasks in registry and awaits cancelled media groups."""
+    dummy_task = asyncio.create_task(asyncio.sleep(10))
+    with patch("src.tasks.registry.cancel_all") as mock_cancel, \
+         patch("src.handlers.messages.cancel_media_groups", return_value=[dummy_task]) as mock_cancel_mg:
+        await bot.on_shutdown(MagicMock())
+        mock_cancel.assert_called_once()
+        mock_cancel_mg.assert_called_once()
+        assert dummy_task.cancelled() or dummy_task.done()
+
+
+@pytest.mark.asyncio
+async def test_error_handler_with_message():
+    """Verifies that error_handler replies to the user with a friendly error message."""
+    mock_update = MagicMock(spec=Update)
+    mock_msg = MagicMock(spec=Message)
+    mock_msg.reply_text = AsyncMock()
+    mock_update.effective_message = mock_msg
+
+    mock_context = MagicMock()
+    mock_context.error = ValueError("Something went wrong")
+
+    await bot.error_handler(mock_update, mock_context)
+    mock_msg.reply_text.assert_called_once_with(
+        "⚠️ Maaf, terjadi kesalahan internal pada sistem (Uncaught Exception)."
+    )
+
+
+@pytest.mark.asyncio
+async def test_error_handler_without_message():
+    """Verifies that error_handler does not fail when effective_message is None."""
+    mock_update = MagicMock(spec=Update)
+    mock_update.effective_message = None
+
+    mock_context = MagicMock()
+    mock_context.error = RuntimeError("Background update error")
+
+    # Should not raise
+    await bot.error_handler(mock_update, mock_context)
+
+
+@pytest.mark.asyncio
+async def test_error_handler_reply_exception():
+    """Verifies that error_handler handles reply_text exception gracefully."""
+    mock_update = MagicMock(spec=Update)
+    mock_msg = MagicMock(spec=Message)
+    mock_msg.reply_text = AsyncMock(side_effect=Exception("Network failure"))
+    mock_update.effective_message = mock_msg
+
+    mock_context = MagicMock()
+    mock_context.error = ValueError("Internal error")
+
+    # Should not raise even if reply_text fails
+    await bot.error_handler(mock_update, mock_context)
+
+
+def test_main_missing_token(monkeypatch):
+    """Verifies that main exits with code 1 if TELEGRAM_BOT_TOKEN is empty."""
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "")
+    with pytest.raises(SystemExit) as excinfo:
+        bot.main()
+    assert excinfo.value.code == 1
+
+
+def test_main_starts_polling(monkeypatch):
+    """Verifies that main builds the app and starts polling."""
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "123456:valid_token")
+    mock_app = MagicMock()
+    mock_app.run_polling = MagicMock()
+
+    with patch("src.bot.build_application", return_value=mock_app) as mock_builder:
+        bot.main()
+        mock_builder.assert_called_once_with("123456:valid_token")
+        mock_app.run_polling.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_post_init_real_database_migration(tmp_path, monkeypatch):
+    """Integration test verifying post_init against an actual SQLite database on disk."""
+    real_db = tmp_path / "integration_gateway.db"
+    new_project = tmp_path / "integration_project"
+    assert not new_project.exists()
+
+    monkeypatch.setattr(config, "DB_PATH", real_db)
+    monkeypatch.setattr(config, "PROJECT_DIR", new_project)
+
+    # Initialize DB schema and insert pre-existing topics
+    await db.init_db(real_db)
+    # Topic 1: points to old workspace with active conversation
+    await db.save_topic(
+        thread_id=101,
+        chat_id=888,
+        topic_name="Topic-Old",
+        workspace_path="/old/legacy/ws",
+        conversation_id="conv-old-101",
+        model="pro",
+        last_synced_step_index=5,
+        db_path=real_db
+    )
+    # Topic 2: already points to new_project
+    await db.save_topic(
+        thread_id=102,
+        chat_id=888,
+        topic_name="Topic-Current",
+        workspace_path=str(new_project),
+        conversation_id="conv-current-102",
+        model="flash",
+        last_synced_step_index=3,
+        db_path=real_db
+    )
+
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock()
+
+    # Call post_init with real DB operations
+    await bot.post_init(mock_app)
+
+    # Verify directory created
+    assert new_project.is_dir()
+
+    # Verify Topic 1 was migrated and conversation reset
+    t1 = await db.get_topic(chat_id=888, thread_id=101, db_path=real_db)
+    assert t1["workspace_path"] == str(new_project)
+    assert t1["conversation_id"] is None
+    assert t1["last_synced_step_index"] == 0
+
+    # Verify Topic 2 was untouched
+    t2 = await db.get_topic(chat_id=888, thread_id=102, db_path=real_db)
+    assert t2["workspace_path"] == str(new_project)
+    assert t2["conversation_id"] == "conv-current-102"
+    assert t2["last_synced_step_index"] == 3
+
+    # Verify commands menu registered
+    mock_app.bot.set_my_commands.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_post_init_existing_file_conflict(tmp_path, monkeypatch):
+    """Verifies that post_init handles FileExistsError when PROJECT_DIR points to an existing file."""
+    conflict_file = tmp_path / "already_a_file.txt"
+    conflict_file.write_text("sample content")
+
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock()
+
+    monkeypatch.setattr(config, "PROJECT_DIR", conflict_file)
+    monkeypatch.setattr(db, "init_db", AsyncMock())
+    monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
+    monkeypatch.setattr(psutil, "cpu_percent", MagicMock())
+
+    # Should not raise exception
+    await bot.post_init(mock_app)
+    db.sync_all_topics_workspace.assert_awaited_once_with(str(conflict_file))
+    mock_app.bot.set_my_commands.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_post_init_broken_symlink(tmp_path, monkeypatch):
+    """Verifies that post_init handles broken symlink at PROJECT_DIR without crashing."""
+    broken_link = tmp_path / "broken_link"
+    broken_link.symlink_to(tmp_path / "non_existent_target")
+
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock()
+
+    monkeypatch.setattr(config, "PROJECT_DIR", broken_link)
+    monkeypatch.setattr(db, "init_db", AsyncMock())
+    monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
+    monkeypatch.setattr(psutil, "cpu_percent", MagicMock())
+
+    # Should not raise exception
+    await bot.post_init(mock_app)
+    db.sync_all_topics_workspace.assert_awaited_once_with(str(broken_link))
+    mock_app.bot.set_my_commands.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_post_init_project_dir_as_string(tmp_path, monkeypatch):
+    """Verifies that post_init correctly handles config.PROJECT_DIR if it is a string."""
+    str_dir = str(tmp_path / "string_path_proj")
+
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock()
+
+    monkeypatch.setattr(config, "PROJECT_DIR", str_dir)
+    monkeypatch.setattr(db, "init_db", AsyncMock())
+    monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
+    monkeypatch.setattr(psutil, "cpu_percent", MagicMock())
+
+    await bot.post_init(mock_app)
+    assert Path(str_dir).is_dir()
+    db.sync_all_topics_workspace.assert_awaited_once_with(str_dir)
+
+
+def test_build_application_token_fallback(monkeypatch):
+    """Verifies build_application token selection logic."""
+    # 1. When config.TELEGRAM_BOT_TOKEN is set and token is None
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "123:env_token")
+    app1 = bot.build_application()
+    assert app1.bot.token == "123:env_token"
+
+    # 2. When config.TELEGRAM_BOT_TOKEN is empty and token is None
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "")
+    app2 = bot.build_application()
+    assert app2.bot.token == "123456:dummytoken"
+
+    # 3. Explicit token overrides env
+    app3 = bot.build_application("789:explicit_token")
+    assert app3.bot.token == "789:explicit_token"
+
+
+def test_build_application_handler_ordering():
+    """Verifies that CommandHandlers precede MessageHandler in the registration queue."""
+    app = bot.build_application("123456:dummy_test_token")
+    handlers = app.handlers[0]
+
+    command_indices = [
+        i for i, h in enumerate(handlers) if isinstance(h, CommandHandler)
+    ]
+    message_router_indices = [
+        i for i, h in enumerate(handlers)
+        if isinstance(h, MessageHandler) and getattr(h, "callback", None) == messages.message_router
+    ]
+
+    assert len(command_indices) >= 11
+    assert len(message_router_indices) == 1
+    # All CommandHandlers must appear before the message_router
+    assert max(command_indices) < message_router_indices[0]

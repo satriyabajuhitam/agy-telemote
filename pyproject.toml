@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tele-gateway"
+name = "agy-telemote"
 version = "1.0.0"
-description = "Antigravity Telegram Gateway: Native Telegram Forum Topics bridge for Google Antigravity Agent"
+description = "Antigravity Telemote: Native Telegram Forum Topics bridge and remote control for Google Antigravity Agent"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

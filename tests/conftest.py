@@ -14,3 +14,16 @@ def isolated_brain(tmp_path, monkeypatch):
     from src import config
     monkeypatch.setattr(config, "BRAIN_DIR", brain_dir)
     return brain_dir
+
+
+@pytest.fixture(autouse=True)
+def isolate_projects_environment(tmp_path, monkeypatch, request):
+    """Isolates the project config directory and cache for every test, preventing real filesystem pollution."""
+    from src import config, projects
+    projects.clear_project_cache()
+    if "test_config" not in request.node.nodeid:
+        mock_home = tmp_path / "mock_user_home"
+        (mock_home / ".gemini/config/projects").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(config, "USER_HOME_DIR", mock_home)
+    yield
+    projects.clear_project_cache()

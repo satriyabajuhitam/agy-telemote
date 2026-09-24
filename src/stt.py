@@ -11,6 +11,11 @@ _last_used: float = 0.0
 _unload_task: Optional[asyncio.Task] = None
 
 
+def is_model_loaded() -> bool:
+    """Returns True if the STT Whisper model is currently loaded in memory."""
+    return _model_instance is not None
+
+
 def _load_model():
     global _model_instance
     if _model_instance is None:

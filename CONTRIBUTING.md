@@ -1,6 +1,6 @@
-# Contributing to `tele-gateway`
+# Contributing to `agy-telemote`
 
-Welcome! This guide helps developers set up, run, test, and contribute to the Antigravity Telegram Gateway.
+Welcome! This guide helps developers set up, run, test, and contribute to Antigravity Telemote.
 
 ---
 
@@ -14,8 +14,8 @@ Welcome! This guide helps developers set up, run, test, and contribute to the An
 
 ### 2. Clone & Virtual Environment
 ```bash
-git clone https://github.com/satriyabajuhitam/agy-tele-gateway.git tele-gateway
-cd tele-gateway
+git clone https://github.com/satriyabajuhitam/agy-telemote.git agy-telemote
+cd agy-telemote
 
 python3 -m venv .venv
 source .venv/bin/activate
@@ -33,6 +33,7 @@ chmod 600 .env
 Edit `.env` and configure:
 - `TELEGRAM_BOT_TOKEN`: Token obtained from [@BotFather](https://t.me/BotFather).
 - `TELEGRAM_ALLOWED_USERS`: Your Telegram numeric User ID.
+- `PROJECT_DIR`: Path to the targeted project workspace directory.
 
 ---
 
@@ -60,7 +61,7 @@ ruff check --fix src tests
 
 - **`src/bot.py`**: Telegram Bot daemon entrypoint. Configures `ApplicationBuilder`, adds command/message handlers, and runs polling.
 - **`src/handlers/messages.py`**: Handles incoming text, audio, images, documents, and interactive feedback.
-- **`src/handlers/commands.py`**: Handles `/start`, `/create`, `/bind`, `/model`, `/list`, `/status`, etc.
+- **`src/handlers/commands.py`**: Handles `/start`, `/help`, `/new`, `/model`, `/clear`, `/stop`, `/status`, and legacy command stubs.
 - **`src/agentapi.py`**: Spawns isolated `agy` CLI subprocesses, streams outputs (`stream-json`), captures tool events, and manages conversation storage.
 - **`src/tasks.py`**: FIFO task queue per forum topic and global concurrency limiter (semaphore).
 - **`src/stt.py`**: Local voice transcription using `faster-whisper` with automatic memory unloading.

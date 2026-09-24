@@ -1,9 +1,15 @@
 import sys
+import asyncio
+from pathlib import Path
+from typing import Optional
+import psutil
 from telegram import BotCommand, Update
 from telegram.ext import (
+    Application,
     ApplicationBuilder,
     CommandHandler,
     CallbackQueryHandler,
+    ContextTypes,
     MessageHandler,
     filters
 )
@@ -15,33 +21,46 @@ from .handlers import messages
 from .handlers import topics
 from .tasks import registry as task_registry
 
-async def post_init(application) -> None:
+async def post_init(application: Application) -> None:
     config.logger.info("Initializing SQLite database at %s", config.DB_PATH)
     await db.init_db()
     config.logger.info("Database initialized successfully.")
 
+    try:
+        proj_dir = Path(config.PROJECT_DIR) if isinstance(config.PROJECT_DIR, str) else config.PROJECT_DIR
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        config.logger.info("Project directory verified/created: %s", config.PROJECT_DIR)
+    except OSError as e:
+        config.logger.error("Failed to create project directory %s: %s", config.PROJECT_DIR, e)
+
+    config.logger.info("Synchronizing topics workspace to %s...", config.PROJECT_DIR)
+    await db.sync_all_topics_workspace(str(config.PROJECT_DIR))
+    config.logger.info("Topics workspace synchronized successfully.")
+
+    try:
+        psutil.cpu_percent(interval=None)
+        config.logger.info("Calibrated psutil CPU percent initial reading.")
+    except Exception as e:
+        config.logger.warning("Failed to calibrate psutil CPU percent: %s", e)
+
     config.logger.info("Registering bot commands menu to Telegram...")
     commands_list = [
-        BotCommand("start", "Tampilkan overview bot dan ringkasan fitur"),
-        BotCommand("help", "Panduan gestur dan penggunaan bot"),
-        BotCommand("create", "Buat folder project baru di VPS & buka topic"),
-        BotCommand("new", "Buat sesi thread baru (ikut project aktif / conversations)"),
-        BotCommand("bind", "Hubungkan topic dengan folder workspace yang ada"),
-        BotCommand("delete", "Hapus thread topic & hancurkan memori sesi"),
-        BotCommand("model", "Ganti tier model AI (flash_lite, flash, pro)"),
-        BotCommand("clear", "Reset riwayat percakapan di topic ini"),
-        BotCommand("stop", "Batalkan secara paksa eksekusi agen yang berjalan"),
-        BotCommand("list", "Tampilkan daftar workspace/topic aktif"),
-        BotCommand("status", "Monitor beban CPU, RAM, & antrean proses"),
+        BotCommand("start", "Kenalan & ringkasan kemampuan asisten"),
+        BotCommand("help", "Panduan praktis cara pakai bot"),
+        BotCommand("new", "Buka sesi topik baru untuk workspace ini"),
+        BotCommand("model", "Pilih model AI (Flash Lite / Flash / Pro)"),
+        BotCommand("clear", "Bersihkan memori obrolan di topik ini"),
+        BotCommand("stop", "Hentikan tugas yang lagi berjalan"),
+        BotCommand("status", "Cek kondisi server, RAM, & antrean"),
 
-        BotCommand("goal", "Bekerja mandiri tanpa henti sampai target tercapai"),
-        BotCommand("schedule", "Jadwalkan pekerjaan background/buat pengingat"),
-        BotCommand("plan", "Riset & buat proposal Markdown sebelum koding"),
-        BotCommand("browser", "Gunakan agen untuk riset & baca web"),
-        BotCommand("boost", "Penalaran ketat & simulasi untuk bug sulit"),
-        BotCommand("grill_me", "Wawancara saya satu per satu mematangkan ide"),
-        BotCommand("teamwork", "Panggil banyak subagent paralel"),
-        BotCommand("learn", "Pelajari dan ingat pola koding proyek ini"),
+        BotCommand("goal", "Mode fokus mandiri sampai target beres"),
+        BotCommand("schedule", "Pasang reminder atau cron job otomatis"),
+        BotCommand("plan", "Bikin rencana pengerjaan dulu sebelum koding"),
+        BotCommand("browser", "Riset & baca halaman web via asisten"),
+        BotCommand("boost", "Deep thinking & analisa mendalam untuk bug sulit"),
+        BotCommand("grill_me", "Wawancara interaktif untuk mematangkan ide"),
+        BotCommand("teamwork", "Keroyok tugas bareng tim subagent"),
+        BotCommand("learn", "Pelajari & simpan kebiasaan koding di workspace ini"),
     ]
     try:
         await application.bot.set_my_commands(commands_list)
@@ -49,33 +68,29 @@ async def post_init(application) -> None:
     except Exception as e:
         config.logger.error("Gagal mendaftarkan bot commands: %s", e)
 
-def main() -> None:
-    if not config.TELEGRAM_BOT_TOKEN:
-        config.logger.error("TELEGRAM_BOT_TOKEN belum diset di .env!")
-        print("ERROR: Harap isi TELEGRAM_BOT_TOKEN dan TELEGRAM_ALLOWED_USERS di file .env di root direktori project")
-        sys.exit(1)
+async def on_shutdown(app: Application) -> None:
+    config.logger.info("Shutting down... cancelling active agent tasks.")
+    task_registry.cancel_all()
+    cancelled = messages.cancel_media_groups()
+    if isinstance(cancelled, list) and cancelled:
+        await asyncio.gather(*cancelled, return_exceptions=True)
 
-    config.logger.info("Starting Antigravity Telegram Gateway...")
-    config.logger.info("Allowed users: %s", config.TELEGRAM_ALLOWED_USERS)
-    config.logger.info("Default model: %s", config.DEFAULT_MODEL)
 
-    async def on_shutdown(app) -> None:
-        config.logger.info('Shutting down... cancelling active agent tasks.')
-        task_registry.cancel_all()
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config.logger.error("Exception while handling an update:", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text(
+                "⚠️ Maaf, terjadi kesalahan internal pada sistem (Uncaught Exception)."
+            )
+        except Exception:
+            pass
 
-    async def error_handler(update: object, context) -> None:
-        config.logger.error("Exception while handling an update:", exc_info=context.error)
-        if isinstance(update, Update) and update.effective_message:
-            try:
-                await update.effective_message.reply_text(
-                    "⚠️ Maaf, terjadi kesalahan internal pada sistem (Uncaught Exception)."
-                )
-            except Exception:
-                pass
-
+def build_application(token: Optional[str] = None) -> Application:
+    bot_token = token or config.TELEGRAM_BOT_TOKEN or "123456:dummytoken"
     app = (
         ApplicationBuilder()
-        .token(config.TELEGRAM_BOT_TOKEN)
+        .token(bot_token)
         .post_init(post_init)
         .post_shutdown(on_shutdown)
         .build()
@@ -103,7 +118,6 @@ def main() -> None:
 
     # Callback Query Handlers
     app.add_handler(CallbackQueryHandler(commands.model_callback_handler, pattern=r"^model_select:"))
-    app.add_handler(CallbackQueryHandler(topics.topic_bind_callback_handler, pattern=r"^bind_thread_ws:"))
     app.add_handler(CallbackQueryHandler(messages.interaction_callback_handler, pattern=r"^(q:|appr:|plan_appr:)"))
 
     # Message Router (Text, Voice, Photos, Documents) - Excludes commands and status updates
@@ -115,6 +129,19 @@ def main() -> None:
         )
     )
 
+    return app
+
+def main() -> None:
+    if not config.TELEGRAM_BOT_TOKEN:
+        config.logger.error("TELEGRAM_BOT_TOKEN belum diset di .env!")
+        print("ERROR: Harap isi TELEGRAM_BOT_TOKEN dan TELEGRAM_ALLOWED_USERS di file .env di root direktori project")
+        sys.exit(1)
+
+    config.logger.info("Starting Antigravity Telemote...")
+    config.logger.info("Allowed users: %s", config.TELEGRAM_ALLOWED_USERS)
+    config.logger.info("Default model: %s", config.DEFAULT_MODEL)
+
+    app = build_application(config.TELEGRAM_BOT_TOKEN)
     app.run_polling()
 
 if __name__ == "__main__":

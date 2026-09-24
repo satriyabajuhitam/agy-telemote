@@ -1,1 +1,1 @@
-# tele-gateway test package
+# agy-telemote test package

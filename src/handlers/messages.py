@@ -1,10 +1,13 @@
 import os
 import time
 import asyncio
+import inspect
+from datetime import timedelta
 from pathlib import Path
 from typing import Optional, Any
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji
 from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest, RetryAfter
 from telegram.ext import ContextTypes
 
 from .. import config
@@ -13,11 +16,73 @@ from .. import agentapi
 from .. import stt
 from ..auth import check_auth
 from ..formatting import markdown_to_telegram_html
-from ..tasks import registry as task_registry
+from ..tasks import registry as task_registry, QueueItem
 
 # State tracker for interactive prompts (questions, approvals, plan feedback)
 # thread_id -> {"type": "question"|"approval"|"plan_feedback", "conv_id": str, ...}
 active_interactions: dict[int, dict] = {}
+
+# State tracker for Telegram media groups (albums)
+# Key: f"{chat_id}:{media_group_id}" -> dict with primitive values & buffer list
+_media_group_buffers: dict[str, dict[str, Any]] = {}
+_media_group_tasks: dict[str, asyncio.Task] = {}
+
+
+def cancel_media_groups() -> list[asyncio.Task]:
+    """Cancels all active media group debounce tasks and clears buffers. Returns cancelled tasks."""
+    cancelled = []
+    for task in list(_media_group_tasks.values()):
+        if not task.done():
+            task.cancel()
+            cancelled.append(task)
+    _media_group_tasks.clear()
+    _media_group_buffers.clear()
+    return cancelled
+
+
+def get_retry_delay(exc: RetryAfter) -> float:
+    """Extracts retry delay in seconds from a Telegram RetryAfter exception, normalized to float."""
+    ra = getattr(exc, "retry_after", 1.0)
+    if isinstance(ra, timedelta):
+        return ra.total_seconds()
+    try:
+        return float(ra)
+    except (TypeError, ValueError):
+        return 1.0
+
+
+async def _set_reaction(
+    bot: Any,
+    chat_id: int,
+    message_id: Optional[int],
+    emoji: Optional[str] = "⚡"
+) -> None:
+    """Safely sets or clears an emoji reaction on a Telegram message (best effort)."""
+    if not bot or not message_id or not chat_id:
+        return
+
+    reaction = [ReactionTypeEmoji(emoji=emoji)] if emoji else []
+    try:
+        fn = getattr(bot, "set_message_reaction", None)
+        if callable(fn):
+            res = fn(
+                chat_id=chat_id,
+                message_id=message_id,
+                reaction=reaction,
+            )
+            if inspect.isawaitable(res):
+                await res
+        elif hasattr(bot, "bot") and callable(getattr(bot.bot, "set_message_reaction", None)):
+            res = bot.bot.set_message_reaction(
+                chat_id=chat_id,
+                message_id=message_id,
+                reaction=reaction,
+            )
+            if inspect.isawaitable(res):
+                await res
+    except Exception as e:
+        config.logger.debug("Gagal menyetel reaksi Telegram: %s", e)
+
 
 def _build_question_keyboard(thread_id: int, q_idx: int, q_obj: dict, selected_multi_ids: set) -> InlineKeyboardMarkup:
     options = q_obj.get("options", [])
@@ -65,6 +130,35 @@ def _format_question_text(tool_summary: str, q_idx: int, total_q: int, q_obj: di
 async def _safe_edit_message_text(query, text: str, reply_markup=None):
     try:
         await query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    except RetryAfter as e:
+        delay = get_retry_delay(e)
+        config.logger.warning("Telegram Flood Control: sleep %.1fs", delay)
+        await asyncio.sleep(delay)
+    except BadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return
+        try:
+            await query.edit_message_text(
+                text=text.replace("*", "").replace("_", "").replace("`", ""),
+                reply_markup=reply_markup,
+                parse_mode=None
+            )
+        except RetryAfter as e2:
+            delay = get_retry_delay(e2)
+            config.logger.warning("Telegram Flood Control: sleep %.1fs", delay)
+            await asyncio.sleep(delay)
+        except BadRequest as e2:
+            if "message is not modified" in str(e2).lower():
+                return
+            try:
+                await query.edit_message_reply_markup(reply_markup=reply_markup)
+            except Exception:
+                pass
+        except Exception:
+            try:
+                await query.edit_message_reply_markup(reply_markup=reply_markup)
+            except Exception:
+                pass
     except Exception:
         try:
             await query.edit_message_text(
@@ -87,6 +181,37 @@ async def _safe_bot_edit_message_text(bot, chat_id: int, message_id: int, text: 
             reply_markup=reply_markup,
             parse_mode=ParseMode.MARKDOWN
         )
+    except RetryAfter as e:
+        delay = get_retry_delay(e)
+        config.logger.warning("Telegram Flood Control: sleep %.1fs", delay)
+        await asyncio.sleep(delay)
+    except BadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text.replace("*", "").replace("_", "").replace("`", ""),
+                reply_markup=reply_markup,
+                parse_mode=None
+            )
+        except RetryAfter as e2:
+            delay = get_retry_delay(e2)
+            config.logger.warning("Telegram Flood Control: sleep %.1fs", delay)
+            await asyncio.sleep(delay)
+        except BadRequest as e2:
+            if "message is not modified" in str(e2).lower():
+                return
+            try:
+                await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=reply_markup)
+            except Exception:
+                pass
+        except Exception:
+            try:
+                await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=reply_markup)
+            except Exception:
+                pass
     except Exception:
         try:
             await bot.edit_message_text(
@@ -187,19 +312,19 @@ async def dispatch_waiting_interaction(
 
         appr_text = (
             f"🔐 *{tool_summary}*\n\n"
-            f"Agent meminta persetujuan untuk menjalankan aksi berikut:\n"
-            f"• **Aksi:** `{action}`\n"
+            "Agent meminta persetujuan untuk menjalankan aksi berikut:\n"
+            f"• Aksi: `{action}`\n"
         )
         if target:
-            appr_text += f"• **Target:** `{target}`\n"
+            appr_text += f"• Target: `{target}`\n"
         if reason:
-            appr_text += f"• **Alasan:** {reason}\n"
+            appr_text += f"• Alasan: {reason}\n"
         appr_text += "\n_Apakah Anda mengizinkan tindakan ini?_"
 
         keyboard = InlineKeyboardMarkup([
             [
-                InlineKeyboardButton("✅ Setujui (Approve)", callback_data=f"appr:{thread_id}:1"),
-                InlineKeyboardButton("❌ Tolak (Reject)", callback_data=f"appr:{thread_id}:0")
+                InlineKeyboardButton("✅ Approve", callback_data=f"appr:{thread_id}:1"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"appr:{thread_id}:0")
             ]
         ])
 
@@ -363,17 +488,20 @@ _send_long_message = send_long_message
 
 
 async def _process_agent_prompt(
-    context: ContextTypes.DEFAULT_TYPE,
+    context: Any,
     chat_id: int,
     thread_id: int,
-    topic: dict,
+    topic: Optional[dict],
     prompt: str,
-    status_msg_id: int
+    status_msg_id: Optional[int] = None,
+    user_message_id: Optional[int] = None
 ) -> None:
-    raw_ws = topic.get("workspace_path", "")
-    workspace = raw_ws if (raw_ws and os.path.isdir(raw_ws)) else None
-    model = topic.get("model", config.DEFAULT_MODEL)
-    conv_id = topic.get("conversation_id")
+    bot = getattr(context, "bot", context)
+    raw_ws = topic.get("workspace_path", "") if topic else ""
+    workspace = raw_ws if (raw_ws and os.path.isdir(raw_ws)) else str(config.PROJECT_DIR)
+
+    model = topic.get("model", config.DEFAULT_MODEL) if topic else config.DEFAULT_MODEL
+    conv_id = topic.get("conversation_id") if topic else None
     send_thread_id = thread_id if thread_id > 0 else None
 
     last_typing_time = 0.0
@@ -388,7 +516,7 @@ async def _process_agent_prompt(
             return
         try:
             last_typing_time = now
-            await context.bot.send_chat_action(
+            await bot.send_chat_action(
                 chat_id=chat_id,
                 message_thread_id=send_thread_id,
                 action=ChatAction.TYPING
@@ -428,14 +556,14 @@ async def _process_agent_prompt(
                     await task_registry.resume_concurrency(thread_id)
                     inter = active_interactions.pop(thread_id, None)
                     if inter:
-                        await resolve_interaction_remotely(context.bot, thread_id, inter, {"approved": True})
+                        await resolve_interaction_remotely(bot, thread_id, inter, {"approved": True})
 
                 action_name = chunk.get("action_name", "Bekerja")
-                new_text = f"⚙️ Menjalankan: `{action_name}`..."
+                new_text = f"⚙️ Sedang menjalankan: `{action_name}`..."
 
                 if current_status_msg_id is None:
                     try:
-                        new_status = await context.bot.send_message(
+                        new_status = await bot.send_message(
                             chat_id=chat_id,
                             message_thread_id=send_thread_id,
                             text=new_text,
@@ -451,7 +579,7 @@ async def _process_agent_prompt(
                         now = time.time()
                         if now - last_edit_time >= 1.5:
                             try:
-                                await context.bot.edit_message_text(
+                                await bot.edit_message_text(
                                     chat_id=chat_id,
                                     message_id=current_status_msg_id,
                                     text=new_text,
@@ -459,16 +587,40 @@ async def _process_agent_prompt(
                                 )
                                 last_action_text = new_text
                                 last_edit_time = now
+                            except RetryAfter as e:
+                                delay = get_retry_delay(e)
+                                config.logger.warning("Telegram Flood Control: sleep %.1fs", delay)
+                                await asyncio.sleep(delay)
+                            except BadRequest as e:
+                                if "message is not modified" in str(e).lower():
+                                    pass
+                                else:
+                                    try:
+                                        await bot.edit_message_text(
+                                            chat_id=chat_id,
+                                            message_id=current_status_msg_id,
+                                            text=new_text.replace("`", "").replace("_", "")
+                                        )
+                                        last_action_text = new_text
+                                        last_edit_time = now
+                                    except RetryAfter as e2:
+                                        delay = get_retry_delay(e2)
+                                        config.logger.warning("Telegram Flood Control: sleep %.1fs", delay)
+                                        await asyncio.sleep(delay)
+                                    except BadRequest as e2:
+                                        if "message is not modified" in str(e2).lower():
+                                            pass
+                                    except Exception:
+                                        pass
                             except Exception:
                                 try:
-                                    await context.bot.edit_message_text(
+                                    await bot.edit_message_text(
                                         chat_id=chat_id,
                                         message_id=current_status_msg_id,
                                         text=new_text.replace("`", "").replace("_", "")
                                     )
                                     last_action_text = new_text
                                     last_edit_time = now
-                                    pass
                                 except Exception:
                                     pass
 
@@ -476,13 +628,13 @@ async def _process_agent_prompt(
                 is_waiting_interaction = True
                 if current_status_msg_id:
                     try:
-                        await context.bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
+                        await bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
                     except Exception:
                         pass
                     current_status_msg_id = None
 
                 await dispatch_waiting_interaction(
-                    bot=context.bot,
+                    bot=bot,
                     chat_id=chat_id,
                     thread_id=thread_id,
                     conv_id=conv_id,
@@ -500,13 +652,13 @@ async def _process_agent_prompt(
                     await task_registry.resume_concurrency(thread_id)
                     inter = active_interactions.pop(thread_id, None)
                     if inter:
-                        await resolve_interaction_remotely(context.bot, thread_id, inter, {"approved": True})
+                        await resolve_interaction_remotely(bot, thread_id, inter, {"approved": True})
                 else:
                     active_interactions.pop(thread_id, None)
 
                 if current_status_msg_id:
                     try:
-                        await context.bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
+                        await bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
                     except Exception:
                         pass
                     current_status_msg_id = None
@@ -516,24 +668,29 @@ async def _process_agent_prompt(
                 needs_feedback = chunk.get("needs_feedback", False)
                 is_error = chunk.get("is_error", False)
 
+                if is_error:
+                    await _set_reaction(bot, chat_id, user_message_id, None)
+                else:
+                    await _set_reaction(bot, chat_id, user_message_id, "✅")
+
                 if response_text:
-                    await _send_long_message(context, chat_id, thread_id, response_text)
+                    await _send_long_message(bot, chat_id, thread_id, response_text)
                 elif not is_error:
-                    await context.bot.send_message(
+                    await bot.send_message(
                         chat_id=chat_id,
                         message_thread_id=send_thread_id,
-                        text="✅ Selesai!"
+                        text="✅ Beres! Semua instruksi sudah selesai dikerjakan."
                     )
 
                 for artifact_path in artifacts:
                     if os.path.isfile(artifact_path):
                         try:
                             with open(artifact_path, "rb") as f:
-                                await context.bot.send_document(
+                                await bot.send_document(
                                     chat_id=chat_id,
                                     message_thread_id=send_thread_id,
                                     document=f,
-                                    caption=f"📄 **Artefak:** `{os.path.basename(artifact_path)}`",
+                                    caption=f"📄 Artefak: `{os.path.basename(artifact_path)}`",
                                     parse_mode=ParseMode.MARKDOWN
                                 )
                         except Exception as e:
@@ -542,14 +699,14 @@ async def _process_agent_prompt(
                 if needs_feedback:
                     plan_kb = InlineKeyboardMarkup([
                         [
-                            InlineKeyboardButton("🚀 Setujui Rencana & Lanjutkan", callback_data=f"plan_appr:{thread_id}:1"),
+                            InlineKeyboardButton("🚀 Gas Eksekusi Sekarang!", callback_data=f"plan_appr:{thread_id}:1"),
                             InlineKeyboardButton("✏️ Beri Masukan / Revisi", callback_data=f"plan_appr:{thread_id}:0")
                         ]
                     ])
-                    feedback_msg = await context.bot.send_message(
+                    feedback_msg = await bot.send_message(
                         chat_id=chat_id,
                         message_thread_id=send_thread_id,
-                        text="📋 *Rencana implementasi telah dibuat.*\n\nApakah rencana di atas disetujui untuk dieksekusi sekarang?",
+                        text="📋 *Rencana pengerjaan sudah saya buatkan!*\n\nMau langsung saya eksekusi sekarang?",
                         reply_markup=plan_kb,
                         parse_mode=ParseMode.MARKDOWN
                     )
@@ -572,9 +729,11 @@ async def _process_agent_prompt(
 
     except asyncio.CancelledError:
         config.logger.info("Task for thread %d was cancelled.", thread_id)
+        await _set_reaction(bot, chat_id, user_message_id, None)
     except asyncio.TimeoutError:
         config.logger.warning("Timeout waiting for agent in thread %d", thread_id)
-        await context.bot.send_message(
+        await _set_reaction(bot, chat_id, user_message_id, None)
+        await bot.send_message(
             chat_id=chat_id,
             message_thread_id=send_thread_id,
             text="⏱️  Waktu habis >10 mnt. Coba persingkat perintahmu ya.",
@@ -582,7 +741,8 @@ async def _process_agent_prompt(
         )
     except Exception as e:
         config.logger.error("Error processing agent execution: %s", e, exc_info=True)
-        await context.bot.send_message(
+        await _set_reaction(bot, chat_id, user_message_id, None)
+        await bot.send_message(
             chat_id=chat_id,
             message_thread_id=send_thread_id,
             text=f"💥 Gagal:\n`{e}`\n\n_Kirim ulang atau /clear_",
@@ -591,9 +751,91 @@ async def _process_agent_prompt(
     finally:
         if current_status_msg_id:
             try:
-                await context.bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
+                await bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
             except Exception:
                 pass
+
+
+async def _flush_media_group(key: str, bot: Any = None) -> None:
+    """Waits 0.6s debounce timer, then flushes buffered media group into task_registry."""
+    current_task = asyncio.current_task()
+    try:
+        # Wait for debounce window and any in-flight downloads to complete (bounded by max iterations)
+        for _ in range(10):
+            await asyncio.sleep(0.6)
+            buf = _media_group_buffers.get(key)
+            if not buf:
+                return
+            if buf.get("pending", 0) > 0:
+                continue
+            break
+
+        buf = _media_group_buffers.pop(key, None)
+        if _media_group_tasks.get(key) is current_task:
+            _media_group_tasks.pop(key, None)
+
+        if not buf:
+            return
+
+        target_bot = bot or buf.get("bot")
+        if not target_bot:
+            config.logger.warning("No bot available for media group flush on key %s", key)
+            return
+
+        files: list[Path] = list(dict.fromkeys(buf.get("files", [])))
+        captions: list[str] = list(dict.fromkeys(c.strip() for c in buf.get("captions", []) if c and c.strip()))
+        combined_caption = " ".join(captions).strip()
+        chat_id = buf["chat_id"]
+        thread_id = buf["thread_id"]
+        user_message_id = buf.get("user_message_id")
+        send_thread_id = thread_id if thread_id > 0 else None
+
+        if not files and not combined_caption:
+            return
+
+        # Prefer fresh topic metadata from DB if available
+        topic = await db.get_topic(chat_id, thread_id) or buf.get("topic")
+
+        if files:
+            file_list_str = "\n".join(f"- `{Path(f).name}`" for f in files)
+            prompt = f"Pengguna mengunggah {len(files)} file ke workspace:\n{file_list_str}"
+            if combined_caption:
+                prompt += f"\n\nPesan/Instruksi Pengguna: {combined_caption}"
+        else:
+            prompt = combined_caption
+
+        status_msg_id = None
+        try:
+            status_msg = await target_bot.send_message(
+                chat_id=chat_id,
+                message_thread_id=send_thread_id,
+                text="⚙️ Menghubungkan ke agen..."
+            )
+            status_msg_id = status_msg.message_id
+        except Exception as e:
+            config.logger.warning("Could not send initial queue status for media group %s: %s", key, e)
+
+        async def execute():
+            await _process_agent_prompt(
+                context=target_bot,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                topic=topic,
+                prompt=prompt,
+                status_msg_id=status_msg_id,
+                user_message_id=user_message_id,
+            )
+
+        queue_item = QueueItem(prompt=prompt, execute_fn=execute)
+        await task_registry.enqueue(thread_id, queue_item)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        config.logger.error("Error flushing media group %s: %s", key, e, exc_info=True)
+    finally:
+        if _media_group_tasks.get(key) is current_task:
+            _media_group_tasks.pop(key, None)
+
 
 async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
@@ -611,12 +853,10 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     raw_thread_id = update.message.message_thread_id
     effective_thread_id = raw_thread_id if raw_thread_id is not None else 0
 
-    topic = await db.get_topic(chat_id, effective_thread_id)
+    # ⚡ Instant reaction for any incoming user message
+    await _set_reaction(context.bot, chat_id, update.message.message_id, "⚡")
 
-    # Race condition grace check: If newly created thread, give callback query a moment
-    if not topic and effective_thread_id > 0:
-        await asyncio.sleep(0.6)
-        topic = await db.get_topic(chat_id, effective_thread_id)
+    topic = await db.get_topic(chat_id, effective_thread_id)
 
     if not topic:
         default_name = "General" if effective_thread_id == 0 else f"Thread-{effective_thread_id}"
@@ -624,33 +864,121 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             thread_id=effective_thread_id,
             chat_id=chat_id,
             topic_name=default_name,
-            workspace_path="",
+            workspace_path=str(config.PROJECT_DIR),
             conversation_id=None,
-            model=config.DEFAULT_MODEL
+            model=config.DEFAULT_MODEL,
+            last_synced_step_index=0
         )
         topic = await db.get_topic(chat_id, effective_thread_id)
-        config.logger.info("Auto-registered thread %d with default No-Project", effective_thread_id)
+        config.logger.info("Auto-registered thread %d for project %s", effective_thread_id, config.PROJECT_DIR.name)
 
     prompt = ""
+
+    # Ensure uploads directory and .gitignore exist for any file or audio storage
+    uploads_dir = config.PROJECT_DIR / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    gitignore_path = uploads_dir / ".gitignore"
+    if not gitignore_path.exists():
+        try:
+            gitignore_path.write_text("*\n!.gitignore\n", encoding="utf-8")
+        except Exception as e:
+            config.logger.warning("Could not create .gitignore in uploads: %s", e)
+
+    # 0. Media Group (Album) Debouncing & Aggregator
+    media_group_id = getattr(update.message, "media_group_id", None)
+    if isinstance(media_group_id, (str, int)) and (update.message.document or update.message.photo):
+        key = f"{chat_id}:{media_group_id}"
+        caption = update.message.caption or ""
+
+        # Pre-validate document name and prevent path traversal before buffering
+        doc_safe_name = None
+        if update.message.document:
+            doc = update.message.document
+            raw_name = Path(doc.file_name).name if doc.file_name else f"doc_{doc.file_id}.bin"
+            test_path = (uploads_dir / raw_name).resolve()
+            if not test_path.is_relative_to(uploads_dir.resolve()):
+                config.logger.warning("Path traversal attempt blocked: %s", test_path)
+                await update.message.reply_text("⚠️ Nama file tidak valid.")
+                return
+
+            existing_files = _media_group_buffers.get(key, {}).get("files", [])
+            if test_path.exists() or test_path in existing_files:
+                p = Path(raw_name)
+                doc_safe_name = f"{p.stem}_{doc.file_id[:8]}{p.suffix}"
+            else:
+                doc_safe_name = raw_name
+
+        # Register in buffer and track in-flight download count
+        if key not in _media_group_buffers:
+            _media_group_buffers[key] = {
+                "bot": context.bot,
+                "chat_id": chat_id,
+                "thread_id": effective_thread_id,
+                "topic": topic,
+                "files": [],
+                "captions": [caption.strip()] if caption and caption.strip() else [],
+                "user_message_id": update.message.message_id,
+                "pending": 1,
+            }
+        else:
+            buf = _media_group_buffers[key]
+            buf["pending"] = buf.get("pending", 0) + 1
+            if caption and caption.strip():
+                buf["captions"].append(caption.strip())
+            if buf.get("user_message_id") is None:
+                buf["user_message_id"] = update.message.message_id
+
+        if key not in _media_group_tasks or _media_group_tasks[key].done():
+            _media_group_tasks[key] = asyncio.create_task(_flush_media_group(key, context.bot))
+
+        target_path = None
+        try:
+            if update.message.document:
+                doc = update.message.document
+                file = await context.bot.get_file(doc.file_id)
+                target_path = (uploads_dir / doc_safe_name).resolve()
+                await file.download_to_drive(custom_path=target_path)
+            elif update.message.photo:
+                photo = update.message.photo[-1]
+                file = await context.bot.get_file(photo.file_id)
+                target_path = (uploads_dir / f"photo_{photo.file_id}.jpg").resolve()
+                await file.download_to_drive(custom_path=target_path)
+
+            if target_path:
+                buf = _media_group_buffers.get(key)
+                if buf is not None:
+                    buf["files"].append(target_path)
+        except Exception as e:
+            config.logger.error("Failed to download media group file: %s", e)
+            await update.message.reply_text(f"❌ Gagal mengunduh file media: `{e}`")
+        finally:
+            buf = _media_group_buffers.get(key)
+            if buf is not None:
+                buf["pending"] = max(0, buf.get("pending", 1) - 1)
+
+        return
 
     # 1. Voice Note STT
     if update.message.voice:
         voice_path = None
         try:
             status_msg = await update.message.reply_text(
-                "🎧 _Mendengarkan VN..._",
+                "🎧 _Mendengarkan rekaman suaramu sebentar..._",
                 parse_mode=ParseMode.MARKDOWN
             )
             file = await context.bot.get_file(update.message.voice.file_id)
-
-            scratch_dir = config.BASE_DIR / "scratch"
-            os.makedirs(scratch_dir, exist_ok=True)
-            voice_path = scratch_dir / f"voice_{update.message.voice.file_id}.oga"
+            voice_path = uploads_dir / f"voice_{update.message.voice.file_id}.oga"
 
             await file.download_to_drive(custom_path=voice_path)
             prompt = await stt.transcribe_audio(voice_path)
 
-            await status_msg.edit_text(f"🗣️ \"_{prompt}_\"", parse_mode=ParseMode.MARKDOWN)
+            try:
+                await status_msg.edit_text(f"🗣️ \"_{prompt}_\"", parse_mode=ParseMode.MARKDOWN)
+            except Exception:
+                try:
+                    await status_msg.edit_text(f"🗣️ \"{prompt}\"")
+                except Exception:
+                    pass
         except Exception as e:
             config.logger.error("Failed to transcribe voice: %s", e)
             await update.message.reply_text(f"❌ Gagal mentranskripsikan audio: `{e}`")
@@ -668,11 +996,6 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # 3. Document or Photo
     elif update.message.document or update.message.photo:
-        base_ws = topic.get("workspace_path", "")
-        base_dir = Path(base_ws) if (base_ws and os.path.isdir(base_ws)) else config.USER_HOME_DIR
-        uploads_dir = base_dir / "uploads"
-        os.makedirs(uploads_dir, exist_ok=True)
-
         caption = update.message.caption or ""
         if update.message.document:
             doc = update.message.document
@@ -683,7 +1006,13 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             # Prevent path traversal outside uploads_dir
             if not target_path.is_relative_to(uploads_dir.resolve()):
                 config.logger.warning("Path traversal attempt blocked: %s", target_path)
+                await update.message.reply_text("⚠️ Nama file tidak valid.")
                 return
+
+            if target_path.exists() and doc.file_name:
+                p = Path(safe_name)
+                safe_name = f"{p.stem}_{doc.file_id[:8]}{p.suffix}"
+                target_path = (uploads_dir / safe_name).resolve()
 
             await file.download_to_drive(custom_path=target_path)
             prompt = f"User uploaded document to '{target_path}'. Caption: {caption}".strip()
@@ -825,9 +1154,9 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     send_thread_id = effective_thread_id if effective_thread_id > 0 else None
 
     position = task_registry.queue_size(effective_thread_id)
-    status_text = "🤔 ..."
+    status_text = "🤔 Sebentar ..."
     if position > 0:
-        status_text = f"📥 Antrean #{position}. Tunggu giliran ya!"
+        status_text = f"📥 Masuk antrean #{position}. Tunggu sebentar ya, saya selesaikan tugas sebelumnya!"
 
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
@@ -837,7 +1166,15 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
     async def execute():
-        await _process_agent_prompt(context, chat_id, effective_thread_id, topic, prompt, status_msg.message_id)
+        await _process_agent_prompt(
+            context,
+            chat_id,
+            effective_thread_id,
+            topic,
+            prompt,
+            status_msg.message_id,
+            user_message_id=update.message.message_id,
+        )
 
     item = QueueItem(prompt=prompt, execute_fn=execute)
     await task_registry.enqueue(effective_thread_id, item)
@@ -1061,24 +1398,27 @@ async def interaction_callback_handler(update: Update, context: ContextTypes.DEF
         approved = (val == "1")
 
         if approved:
-            await _safe_edit_message_text(query, "✅ *Rencana disetujui!* Memulai eksekusi implementasi...", reply_markup=None)
+            await _safe_edit_message_text(query, "🚀 *Rencana disetujui!* Langsung saya kerjakan sekarang ya...", reply_markup=None)
 
             topic = await db.get_topic(chat_id, thread_id)
             if not topic:
-                topic = {"workspace_path": "", "model": config.DEFAULT_MODEL, "conversation_id": None}
+                topic = {"workspace_path": str(config.PROJECT_DIR), "model": config.DEFAULT_MODEL, "conversation_id": None}
 
             status_msg = await context.bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=send_thread_id,
-                text="🚀 Memulai eksekusi rencana...",
+                text="🚀 Siap, sedang mengeksekusi rencana pengerjaan...",
                 parse_mode=ParseMode.MARKDOWN
             )
 
             prompt = "Rencana telah disetujui. Tolong lanjutkan dan implementasikan seluruh perubahan sesuai dokumen rencana di atas."
 
             from ..tasks import QueueItem
+            user_msg_id = query.message.message_id if query.message else None
             async def execute():
-                await _process_agent_prompt(context, chat_id, thread_id, topic, prompt, status_msg.message_id)
+                await _process_agent_prompt(
+                    context, chat_id, thread_id, topic, prompt, status_msg.message_id, user_message_id=user_msg_id
+                )
 
             item = QueueItem(prompt=prompt, execute_fn=execute)
             await task_registry.enqueue(thread_id, item)
@@ -1086,6 +1426,6 @@ async def interaction_callback_handler(update: Update, context: ContextTypes.DEF
         else:
             await _safe_edit_message_text(
                 query,
-                "✏️ *Rencana belum disetujui.*\nSilakan ketik masukan atau revisi Anda di topik ini.",
+                "✏️ *Siap, silakan beri catatan revisi atau masukanmu di sini ya!*",
                 reply_markup=None
             )

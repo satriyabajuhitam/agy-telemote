@@ -2,7 +2,7 @@ import asyncio
 import logging
 from typing import Optional, Callable, Any
 
-logger = logging.getLogger("tele-gateway.tasks")
+logger = logging.getLogger("agy-telemote.tasks")
 
 # Maximum concurrent agent executions across all topics
 MAX_CONCURRENT_AGENTS = 2
@@ -144,8 +144,13 @@ class TaskRegistry:
     def count(self) -> int:
         return sum(1 for t in self._active_task.values() if not t.done())
 
+    def queued_count(self) -> int:
+        """Returns the total number of items currently waiting in all queues."""
+        return sum(q.qsize() for q in self._queues.values())
+
     def cancel_all(self) -> None:
-        for thread_id in list(self._active_task):
+        all_threads = set(self._queues.keys()) | set(self._active_task.keys())
+        for thread_id in all_threads:
             self.drain(thread_id)
         # Also cancel worker tasks
         for w in list(self._workers.values()):

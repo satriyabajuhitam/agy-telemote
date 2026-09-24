@@ -1,39 +1,525 @@
-from src.handlers.commands import resolve_workspace_path
-from src import config
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+import pytest
+from telegram import Update, User, Chat, Message
+from telegram.error import BadRequest
 
-def test_resolve_workspace_path_within_root(tmp_path, monkeypatch):
-    ws_root = tmp_path / "workspaces"
-    ws_root.mkdir()
-    project_dir = ws_root / "my-project"
-    project_dir.mkdir()
+from src import config, db, projects
+from src.handlers import commands
 
-    monkeypatch.setattr(config, "DEFAULT_WORKSPACE_ROOT", ws_root)
 
-    # Relative path inside root
-    resolved = resolve_workspace_path("my-project")
-    assert resolved == project_dir
+def make_mock_update(user_id=123, chat_id=456, thread_id=0, text="/cmd", args=None):
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=user_id)
+    update.effective_chat = MagicMock(spec=Chat, id=chat_id)
+    message = MagicMock(spec=Message)
+    message.message_thread_id = thread_id
+    message.text = text
+    message.reply_text = AsyncMock()
+    message.forum_topic_created = None
+    message.forum_topic_edited = None
+    message.forum_topic_closed = None
+    update.message = message
 
-    # Absolute path inside root
-    resolved_abs = resolve_workspace_path(str(project_dir))
-    assert resolved_abs == project_dir
+    context = MagicMock()
+    context.args = args or []
+    context.bot = MagicMock()
+    context.bot.send_message = AsyncMock()
+    context.bot.create_forum_topic = AsyncMock()
+    context.bot.edit_forum_topic = AsyncMock()
+    context.bot.delete_forum_topic = AsyncMock()
 
-def test_resolve_workspace_path_traversal_blocked(tmp_path, monkeypatch):
-    ws_root = tmp_path / "workspaces"
-    ws_root.mkdir()
-    sibling_secret = tmp_path / "workspaces-secrets"
-    sibling_secret.mkdir()
+    return update, context
 
-    monkeypatch.setattr(config, "DEFAULT_WORKSPACE_ROOT", ws_root)
 
-    # Sibling directory starting with same prefix must be blocked
-    assert resolve_workspace_path(str(sibling_secret)) is None
-    assert resolve_workspace_path("../workspaces-secrets") is None
+@pytest.mark.asyncio
+async def test_stub_create_handler(monkeypatch):
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(user_id=123, text="/create my-proj", args=["my-proj"])
+    await commands.create_handler(update, context)
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert config.PROJECT_DIR.name in reply_text
+    assert "Single-Project" in reply_text
+    assert "/create" in reply_text
 
-    # Parent traversal must be blocked
-    assert resolve_workspace_path("../../etc") is None
 
-def test_resolve_workspace_path_reserved_names():
-    assert resolve_workspace_path("scratch") is None
-    assert resolve_workspace_path("no project") is None
-    assert resolve_workspace_path("none") is None
-    assert resolve_workspace_path("") is None
+@pytest.mark.asyncio
+async def test_stub_bind_handler(monkeypatch):
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(user_id=123, text="/bind my-folder", args=["my-folder"])
+    await commands.bind_handler(update, context)
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert config.PROJECT_DIR.name in reply_text
+    assert "Single-Project" in reply_text
+    assert "/bind" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_stub_list_handler(monkeypatch):
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(user_id=123, text="/list")
+    await commands.list_handler(update, context)
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert config.PROJECT_DIR.name in reply_text
+    assert "/status" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_new_handler_custom_title(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new Auth Feature", args=["Auth", "Feature"])
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 88
+    context.bot.create_forum_topic.return_value = mock_topic
+
+    await commands.new_handler(update, context)
+
+    context.bot.create_forum_topic.assert_called_once_with(chat_id=777, name="Auth Feature")
+    saved = await db.get_topic(777, 88, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["topic_name"] == "Auth Feature"
+    assert saved["workspace_path"] == str(config.PROJECT_DIR)
+
+
+@pytest.mark.asyncio
+async def test_new_handler_default_title(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new", args=[])
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 99
+    context.bot.create_forum_topic.return_value = mock_topic
+
+    await commands.new_handler(update, context)
+
+    expected_title = f"{config.PROJECT_DIR.name} (Sesi Baru)"
+    context.bot.create_forum_topic.assert_called_once_with(chat_id=777, name=expected_title)
+    saved = await db.get_topic(777, 99, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["topic_name"] == expected_title
+    assert saved["workspace_path"] == str(config.PROJECT_DIR)
+
+
+@pytest.mark.asyncio
+async def test_new_handler_fallback_on_create_failure(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=5, text="/new", args=[])
+    context.bot.create_forum_topic.side_effect = Exception("Telegram API error")
+
+    await commands.new_handler(update, context)
+
+    saved = await db.get_topic(777, 5, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["workspace_path"] == str(config.PROJECT_DIR)
+    update.message.reply_text.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_status_handler(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=42,
+        chat_id=777,
+        topic_name="Test-Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-abc-123",
+        model="pro",
+        db_path=tmp_db_path
+    )
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=42, text="/status")
+    await commands.status_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert config.PROJECT_DIR.name in reply_text
+    assert str(config.PROJECT_DIR) in reply_text
+    assert "Topic ID: `42`" in reply_text
+    assert "conv-abc-123" in reply_text
+    assert "CPU Usage:" in reply_text
+    assert "Memory:" in reply_text
+    assert "Disk Free:" in reply_text
+    assert "Active Agent Tasks:" in reply_text
+    assert "Queued Tasks:" in reply_text
+    assert "Whisper STT:" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_status_handler_markdown_bad_request_fallback(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/status")
+    update.message.reply_text.side_effect = [
+        BadRequest("Can't parse entities"),
+        AsyncMock()
+    ]
+
+    await commands.status_handler(update, context)
+    assert update.message.reply_text.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_clear_handler_auto_registers_project_dir(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=300, text="/clear")
+    await commands.clear_handler(update, context)
+
+    saved = await db.get_topic(777, 300, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["workspace_path"] == str(config.PROJECT_DIR)
+    assert saved["conversation_id"] is None
+    update.message.reply_text.assert_called_once()
+    assert "dibersihkan" in update.message.reply_text.call_args[0][0]
+
+
+@pytest.mark.asyncio
+async def test_start_and_help_handlers(monkeypatch):
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(user_id=123, text="/start")
+    await commands.start_handler(update, context)
+    start_reply = update.message.reply_text.call_args[0][0]
+    assert config.PROJECT_DIR.name in start_reply
+    assert "scratch" not in start_reply.lower()
+
+    update2, context2 = make_mock_update(user_id=123, text="/help")
+    await commands.help_handler(update2, context2)
+    help_reply = update2.message.reply_text.call_args[0][0]
+    assert config.PROJECT_DIR.name in help_reply
+    assert "Single-Project" in help_reply
+    assert "/create" not in help_reply
+    assert "/bind" not in help_reply
+    assert "/list" not in help_reply
+
+
+@pytest.mark.asyncio
+async def test_native_topic_created_handler(tmp_db_path, monkeypatch):
+    from src.handlers import topics
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    message = MagicMock(spec=Message)
+    message.message_thread_id = 500
+    forum_topic = MagicMock()
+    forum_topic.name = "My Topic"
+    message.forum_topic_created = forum_topic
+    message.forum_topic_edited = None
+    message.forum_topic_closed = None
+    update.message = message
+
+    context = MagicMock()
+    context.bot.send_message = AsyncMock()
+
+    await topics.topic_created_handler(update, context)
+
+    saved = await db.get_topic(777, 500, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["topic_name"] == "My Topic"
+    assert saved["workspace_path"] == str(config.PROJECT_DIR)
+    context.bot.send_message.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_message_router_fallback_topic_creation(tmp_db_path, monkeypatch):
+    from src.handlers import messages
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    message = MagicMock(spec=Message)
+    message.message_thread_id = 600
+    message.forum_topic_created = None
+    message.forum_topic_edited = None
+    message.forum_topic_closed = None
+    message.voice = None
+    message.text = "Hello world"
+    message.document = None
+    message.photo = None
+    update.message = message
+
+    context = MagicMock()
+    context.bot.send_message = AsyncMock()
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()):
+        await messages.message_router(update, context)
+
+    saved = await db.get_topic(777, 600, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["workspace_path"] == str(config.PROJECT_DIR)
+
+
+@pytest.mark.asyncio
+async def test_message_router_uploads_gitignore(tmp_db_path, tmp_path, monkeypatch):
+    from src.handlers import messages
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "test_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    message = MagicMock(spec=Message)
+    message.message_thread_id = 700
+    message.forum_topic_created = None
+    message.forum_topic_edited = None
+    message.forum_topic_closed = None
+    message.voice = None
+    message.text = None
+    doc = MagicMock()
+    doc.file_id = "doc123"
+    doc.file_name = "test.txt"
+    message.document = doc
+    message.photo = None
+    message.caption = "my caption"
+    update.message = message
+
+    mock_tg_file = MagicMock()
+    mock_tg_file.download_to_drive = AsyncMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+    context.bot.send_message = AsyncMock()
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()):
+        await messages.message_router(update, context)
+
+    uploads_dir = config.PROJECT_DIR / "uploads"
+    assert uploads_dir.exists()
+    gitignore_file = uploads_dir / ".gitignore"
+    assert gitignore_file.exists()
+    assert "*\n!.gitignore" in gitignore_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_new_handler_underscores_markdown_safety(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new feat_auth_oauth2", args=["feat_auth_oauth2"])
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 101
+    context.bot.create_forum_topic.return_value = mock_topic
+
+    await commands.new_handler(update, context)
+
+    context.bot.send_message.assert_called_once()
+    sent_text = context.bot.send_message.call_args[1]["text"]
+    assert "`feat_auth_oauth2`" in sent_text
+    assert f"`{config.PROJECT_DIR.name}`" in sent_text
+
+
+@pytest.mark.asyncio
+async def test_status_handler_resilience_to_errors(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    monkeypatch.setattr(projects, "get_or_create_project_id", MagicMock(side_effect=RuntimeError("Disk failure")))
+    monkeypatch.setattr("psutil.disk_usage", MagicMock(side_effect=OSError("Drive unmounted")))
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/status")
+    await commands.status_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "unknown" in reply_text
+    assert "0GB" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_model_handler_unregistered_topic(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=202, text="/model pro", args=["pro"])
+    await commands.model_handler(update, context)
+
+    saved = await db.get_topic(777, 202, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["model"] == "pro"
+    assert saved["workspace_path"] == str(config.PROJECT_DIR)
+
+
+@pytest.mark.asyncio
+async def test_model_callback_handler_unregistered_topic(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "model_select:flash_lite"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 303
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    await commands.model_callback_handler(update, context)
+
+    saved = await db.get_topic(777, 303, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["model"] == "flash_lite"
+    assert saved["workspace_path"] == str(config.PROJECT_DIR)
+
+
+@pytest.mark.asyncio
+async def test_delete_handler_with_underscores(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=404,
+        chat_id=777,
+        topic_name="feat_payment_gateway",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id=None,
+        db_path=tmp_db_path
+    )
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=404, text="/delete")
+    await commands.delete_handler(update, context)
+
+    saved = await db.get_topic(777, 404, db_path=tmp_db_path)
+    assert saved is None
+    context.bot.send_message.assert_called_once()
+    msg_text = context.bot.send_message.call_args[1]["text"]
+    assert "`feat_payment_gateway`" in msg_text
+
+
+@pytest.mark.asyncio
+async def test_message_router_voice_note_with_underscores(tmp_db_path, tmp_path, monkeypatch):
+    from src.handlers import messages
+    from src import stt
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "voice_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    message = MagicMock(spec=Message)
+    message.message_thread_id = 505
+    message.forum_topic_created = None
+    message.forum_topic_edited = None
+    message.forum_topic_closed = None
+    message.text = None
+    message.document = None
+    message.photo = None
+
+    voice = MagicMock()
+    voice.file_id = "vn123"
+    message.voice = voice
+
+    status_msg = MagicMock()
+    status_msg.edit_text = AsyncMock(side_effect=[BadRequest("Can't parse entities"), AsyncMock()])
+    message.reply_text = AsyncMock(return_value=status_msg)
+    update.message = message
+
+    mock_tg_file = MagicMock()
+    mock_tg_file.download_to_drive = AsyncMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+    context.bot.send_message = AsyncMock()
+
+    monkeypatch.setattr(stt, "transcribe_audio", AsyncMock(return_value="check_file_syntax and test_run"))
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        await messages.message_router(update, context)
+        mock_enqueue.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_message_router_upload_path_traversal_blocked(tmp_db_path, tmp_path, monkeypatch):
+    from src.handlers import messages
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "traversal_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    message = MagicMock(spec=Message)
+    message.message_thread_id = 606
+    message.forum_topic_created = None
+    message.forum_topic_edited = None
+    message.forum_topic_closed = None
+    message.text = None
+    message.voice = None
+    message.photo = None
+    message.reply_text = AsyncMock()
+
+    doc = MagicMock()
+    doc.file_id = "doc_evil"
+    doc.file_name = "../../../evil.sh"
+    message.document = doc
+    update.message = message
+
+    # Note: Path("../../../evil.sh").name is "evil.sh", so to test target_path traversal:
+    # We patch Path.resolve or uploads_dir to verify traversal check:
+    mock_tg_file = MagicMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+
+    with patch.object(Path, "is_relative_to", return_value=False):
+        with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+            await messages.message_router(update, context)
+            mock_enqueue.assert_not_called()
+            message.reply_text.assert_called_once_with("⚠️ Nama file tidak valid.")
+
+
+def test_bot_setup_and_handlers():
+    import src.bot
+    app = src.bot.build_application("123456:dummytoken")
+    assert len(app.handlers[0]) >= 8
+
+    # Ensure create, bind, list are explicitly registered with correct handlers
+    command_callbacks = {
+        cmd: handler.callback
+        for handler in app.handlers[0]
+        if isinstance(handler, src.bot.CommandHandler)
+        for cmd in handler.commands
+    }
+    assert {"create", "bind", "list"}.issubset(command_callbacks.keys())
+    assert command_callbacks["create"] == commands.create_handler
+    assert command_callbacks["bind"] == commands.bind_handler
+    assert command_callbacks["list"] == commands.list_handler

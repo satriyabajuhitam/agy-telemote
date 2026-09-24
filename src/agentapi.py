@@ -72,12 +72,8 @@ def get_antigravity_env(workspace_path: str | Path | None = None) -> dict:
         "HOME": str(config.USER_HOME_DIR),
         "USER": os.environ.get("USER", config.USER_HOME_DIR.name),
         "PATH": f"{config.USER_HOME_DIR}/.local/bin:{config.USER_HOME_DIR}/.gemini/antigravity-cli/bin:{os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin')}",
+        "ANTIGRAVITY_PROJECT_ID": get_or_create_project_id(workspace_path or config.PROJECT_DIR),
     }
-
-    if workspace_path and str(workspace_path).strip() not in ("", "outside-of-project", "None"):
-        env["ANTIGRAVITY_PROJECT_ID"] = get_or_create_project_id(workspace_path)
-    else:
-        env["ANTIGRAVITY_PROJECT_ID"] = config.NO_PROJECT_ID
 
     return env
 
@@ -92,9 +88,21 @@ async def execute_and_stream_response(
     Executes a standalone agy CLI process with stream-json output,
     yielding live actions, artifact updates, and final output in real time.
     """
-    has_valid_dir = bool(cwd and os.path.isdir(cwd))
-    working_dir = str(cwd) if has_valid_dir else str(config.USER_HOME_DIR)
+    cwd_str = str(cwd).strip() if cwd is not None else ""
+    if cwd_str.startswith("file://"):
+        cwd_str = cwd_str[7:]
+
+    is_valid_dir = bool(
+        cwd_str
+        and cwd_str.lower() not in ("outside-of-project", "none", "null")
+        and os.path.isdir(cwd_str)
+    )
+    target_dir = Path(cwd_str).resolve() if is_valid_dir else Path(config.PROJECT_DIR).resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    working_dir = str(target_dir)
+
     mapped_model = map_model(model)
+    project_id = get_or_create_project_id(working_dir)
 
     cmd = [
         str(config.AGY_BIN),
@@ -103,15 +111,13 @@ async def execute_and_stream_response(
         "--print-timeout", "10m",
         "--output-format", "stream-json",
         "--dangerously-skip-permissions",
+        "--add-dir", working_dir,
+        "--project", project_id,
     ]
     if conversation_id:
         cmd.extend(["--conversation", conversation_id])
-    if has_valid_dir:
-        cmd.extend(["--add-dir", working_dir])
-        project_id = get_or_create_project_id(working_dir)
-        cmd.extend(["--project", project_id])
 
-    env = get_antigravity_env(workspace_path=working_dir if has_valid_dir else None)
+    env = get_antigravity_env(workspace_path=working_dir)
     config.logger.info("Executing agy standalone streaming in %s: %s", working_dir, " ".join(cmd[:6]))
 
     proc = await asyncio.create_subprocess_exec(

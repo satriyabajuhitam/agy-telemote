@@ -1,0 +1,1014 @@
+import asyncio
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+import pytest
+from telegram import Update, User, Chat, Message, PhotoSize, Document, ReactionTypeEmoji
+from telegram.error import BadRequest, RetryAfter
+
+from src import config, db, bot
+from src.handlers import messages
+from src.tasks import TaskRegistry, QueueItem
+
+
+@pytest.fixture(autouse=True)
+def clean_media_groups():
+    messages.cancel_media_groups()
+    yield
+    messages.cancel_media_groups()
+
+
+def _create_mock_update(
+    chat_id: int = 777,
+    thread_id: int = 10,
+    user_id: int = 123,
+    media_group_id: str | None = None,
+    caption: str | None = None,
+    photo_file_ids: list[str] | None = None,
+    doc_file_name: str | None = None,
+    doc_file_id: str | None = None,
+    message_id: int = 1001,
+):
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=user_id)
+    update.effective_chat = MagicMock(spec=Chat, id=chat_id)
+    message = MagicMock(spec=Message)
+    message.message_id = message_id
+    message.message_thread_id = thread_id
+    message.forum_topic_created = None
+    message.forum_topic_edited = None
+    message.forum_topic_closed = None
+    message.text = None
+    message.voice = None
+    message.caption = caption
+    message.media_group_id = media_group_id
+    message.reply_text = AsyncMock()
+
+    if photo_file_ids:
+        photos = []
+        for pid in photo_file_ids:
+            p = MagicMock(spec=PhotoSize)
+            p.file_id = pid
+            photos.append(p)
+        message.photo = photos
+        message.document = None
+    elif doc_file_id:
+        doc = MagicMock(spec=Document)
+        doc.file_id = doc_file_id
+        doc.file_name = doc_file_name or "file.bin"
+        message.document = doc
+        message.photo = None
+    else:
+        message.photo = None
+        message.document = None
+
+    update.message = message
+    return update
+
+
+@pytest.mark.asyncio
+async def test_media_group_debouncing_and_aggregation(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that multiple photo updates with identical media_group_id are debounced into one QueueItem."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "media_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    # Mock Telegram Bot and get_file -> download_to_drive
+    mock_tg_file = MagicMock()
+    mock_tg_file.download_to_drive = AsyncMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+    status_msg = MagicMock()
+    status_msg.message_id = 999
+    context.bot.send_message = AsyncMock(return_value=status_msg)
+
+    # 3 updates for the same media group (album)
+    u1 = _create_mock_update(media_group_id="mg_100", caption="Here are bug screenshots", photo_file_ids=["p1"], message_id=101)
+    u2 = _create_mock_update(media_group_id="mg_100", caption=None, photo_file_ids=["p2"], message_id=102)
+    u3 = _create_mock_update(media_group_id="mg_100", caption="and server log", photo_file_ids=["p3"], message_id=103)
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        # Route the 3 updates
+        await messages.message_router(u1, context)
+        await messages.message_router(u2, context)
+        await messages.message_router(u3, context)
+
+        key = "777:mg_100"
+        # Verify buffer has 3 files and 2 captions
+        assert key in messages._media_group_buffers
+        assert len(messages._media_group_buffers[key]["files"]) == 3
+        assert messages._media_group_buffers[key]["captions"] == ["Here are bug screenshots", "and server log"]
+        assert messages._media_group_buffers[key]["user_message_id"] == 101
+
+        # Verify only ONE task was created
+        assert key in messages._media_group_tasks
+        task = messages._media_group_tasks[key]
+        assert not task.done()
+
+        # Enqueue should not have been called yet (debouncing)
+        mock_enqueue.assert_not_called()
+
+        # Await the debounce task to complete
+        await task
+
+        # Now enqueue must be called exactly once
+        mock_enqueue.assert_called_once()
+        thread_id_arg, queue_item_arg = mock_enqueue.call_args[0]
+        assert thread_id_arg == 10
+        assert isinstance(queue_item_arg, QueueItem)
+
+        # Check prompt content
+        prompt = queue_item_arg.prompt
+        assert "Pengguna mengunggah 3 file ke workspace:" in prompt
+        assert "- `photo_p1.jpg`" in prompt
+        assert "- `photo_p2.jpg`" in prompt
+        assert "- `photo_p3.jpg`" in prompt
+        assert "Pesan/Instruksi Pengguna: Here are bug screenshots and server log" in prompt
+
+        # Verify status message sent
+        context.bot.send_message.assert_awaited_once_with(
+            chat_id=777,
+            message_thread_id=10,
+            text="⚙️ Menghubungkan ke agen..."
+        )
+
+        # Verify clean up in dictionaries
+        assert key not in messages._media_group_buffers
+        assert key not in messages._media_group_tasks
+
+
+@pytest.mark.asyncio
+async def test_media_group_file_and_caption_deduplication(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that duplicated files and captions in an album are properly deduplicated."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "dedup_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    mock_tg_file = MagicMock()
+    mock_tg_file.download_to_drive = AsyncMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=888))
+
+    # Send 2 updates with the same photo_id and identical caption
+    u1 = _create_mock_update(media_group_id="mg_dup", caption="Same caption", photo_file_ids=["same_p"], message_id=201)
+    u2 = _create_mock_update(media_group_id="mg_dup", caption="Same caption", photo_file_ids=["same_p"], message_id=202)
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        await messages.message_router(u1, context)
+        await messages.message_router(u2, context)
+
+        key = "777:mg_dup"
+        task = messages._media_group_tasks[key]
+        await task
+
+        mock_enqueue.assert_called_once()
+        _, queue_item = mock_enqueue.call_args[0]
+        prompt = queue_item.prompt
+
+        # Deduplication must result in 1 file
+        assert "Pengguna mengunggah 1 file ke workspace:" in prompt
+        assert prompt.count("photo_same_p.jpg") == 1
+        # Caption should not be repeated
+        assert prompt.count("Same caption") == 1
+
+
+@pytest.mark.asyncio
+async def test_media_group_document_and_photo_mixed(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies aggregation of mixed document and photo in the same media group."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "mixed_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    mock_tg_file = MagicMock()
+    mock_tg_file.download_to_drive = AsyncMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=777))
+
+    u_doc = _create_mock_update(
+        media_group_id="mg_mixed",
+        doc_file_id="d1",
+        doc_file_name="architecture.pdf",
+        caption="Dokumen rancangan",
+        message_id=301
+    )
+    u_photo = _create_mock_update(
+        media_group_id="mg_mixed",
+        photo_file_ids=["p_arch"],
+        caption=None,
+        message_id=302
+    )
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        await messages.message_router(u_doc, context)
+        await messages.message_router(u_photo, context)
+
+        key = "777:mg_mixed"
+        task = messages._media_group_tasks[key]
+        await task
+
+        mock_enqueue.assert_called_once()
+        _, queue_item = mock_enqueue.call_args[0]
+        prompt = queue_item.prompt
+
+        assert "Pengguna mengunggah 2 file ke workspace:" in prompt
+        assert "- `architecture.pdf`" in prompt
+        assert "- `photo_p_arch.jpg`" in prompt
+        assert "Pesan/Instruksi Pengguna: Dokumen rancangan" in prompt
+
+
+@pytest.mark.asyncio
+async def test_media_group_path_traversal_blocked(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that malicious path traversal inside media group documents is rejected."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "traversal_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    mock_tg_file = MagicMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+
+    u_evil = _create_mock_update(
+        media_group_id="mg_evil",
+        doc_file_id="evil_id",
+        doc_file_name="../../../root_exploit.sh",
+        message_id=401
+    )
+
+    with patch.object(Path, "is_relative_to", return_value=False):
+        with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+            await messages.message_router(u_evil, context)
+            mock_enqueue.assert_not_called()
+            u_evil.message.reply_text.assert_called_once_with("⚠️ Nama file tidak valid.")
+            assert "777:mg_evil" not in messages._media_group_buffers
+            assert "777:mg_evil" not in messages._media_group_tasks
+
+
+@pytest.mark.asyncio
+async def test_cancel_media_groups_and_shutdown(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that cancel_media_groups cancels pending debouncing tasks and clears all state."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "cancel_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    mock_tg_file = MagicMock()
+    mock_tg_file.download_to_drive = AsyncMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+
+    # Spawn 2 media group debouncers
+    u1 = _create_mock_update(chat_id=111, media_group_id="mg_c1", photo_file_ids=["p1"], message_id=501)
+    u2 = _create_mock_update(chat_id=222, media_group_id="mg_c2", photo_file_ids=["p2"], message_id=502)
+
+    await messages.message_router(u1, context)
+    await messages.message_router(u2, context)
+
+    t1 = messages._media_group_tasks["111:mg_c1"]
+    t2 = messages._media_group_tasks["222:mg_c2"]
+    assert not t1.done()
+    assert not t2.done()
+
+    # Cancel via cancel_media_groups
+    messages.cancel_media_groups()
+
+    assert len(messages._media_group_buffers) == 0
+    assert len(messages._media_group_tasks) == 0
+    assert t1.cancelling() > 0
+    assert t2.cancelling() > 0
+
+    # Yield control so cancelled tasks terminate cleanly
+    await asyncio.sleep(0)
+    assert t1.cancelled()
+    assert t2.cancelled()
+
+    # Calling cancel_media_groups again when empty is safe
+    messages.cancel_media_groups()
+
+
+@pytest.mark.asyncio
+async def test_bot_on_shutdown_cleans_media_groups():
+    """Verifies that bot.on_shutdown invokes messages.cancel_media_groups."""
+    with patch("src.tasks.registry.cancel_all") as mock_cancel_all, \
+         patch("src.handlers.messages.cancel_media_groups") as mock_cancel_media:
+        mock_app = MagicMock()
+        await bot.on_shutdown(mock_app)
+        mock_cancel_all.assert_called_once()
+        mock_cancel_media.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_media_group_queue_execution_preserves_task_registry_semaphore(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that QueueItem created by _flush_media_group executes correctly inside TaskRegistry."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "exec_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    custom_registry = TaskRegistry(max_concurrent=1)
+    monkeypatch.setattr(messages, "task_registry", custom_registry)
+
+    mock_bot = MagicMock()
+    status_msg = MagicMock(message_id=1234)
+    mock_bot.send_message = AsyncMock(return_value=status_msg)
+
+    # Populate buffer manually and flush
+    key = "888:mg_exec"
+    messages._media_group_buffers[key] = {
+        "bot": mock_bot,
+        "chat_id": 888,
+        "thread_id": 42,
+        "topic": {"model": "flash", "conversation_id": "conv-test"},
+        "files": [Path("/tmp/a.jpg"), Path("/tmp/b.jpg")],
+        "captions": ["test execution"],
+        "user_message_id": 999
+    }
+
+    executed_params = {}
+
+    async def mock_process(context, chat_id, thread_id, topic, prompt, status_msg_id, user_message_id=None):
+        executed_params["context"] = context
+        executed_params["chat_id"] = chat_id
+        executed_params["thread_id"] = thread_id
+        executed_params["topic"] = topic
+        executed_params["prompt"] = prompt
+        executed_params["status_msg_id"] = status_msg_id
+        executed_params["user_message_id"] = user_message_id
+
+    monkeypatch.setattr(messages, "_process_agent_prompt", mock_process)
+
+    # Patch sleep to zero for instant flush
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await messages._flush_media_group(key, mock_bot)
+
+    # Let the registry worker process the enqueued item
+    await asyncio.sleep(0.05)
+
+    assert executed_params["chat_id"] == 888
+    assert executed_params["thread_id"] == 42
+    assert executed_params["status_msg_id"] == 1234
+    assert executed_params["user_message_id"] == 999
+    assert "test execution" in executed_params["prompt"]
+    assert executed_params["context"] == mock_bot
+
+
+@pytest.mark.asyncio
+async def test_media_group_download_error_handling(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that an exception during media group file download is handled gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "err_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    mock_tg_file = MagicMock()
+    mock_tg_file.download_to_drive = AsyncMock(side_effect=IOError("Disk write failed"))
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+
+    u = _create_mock_update(media_group_id="mg_err", photo_file_ids=["p_err"])
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        await messages.message_router(u, context)
+        mock_enqueue.assert_not_called()
+        u.message.reply_text.assert_called_once()
+        assert "❌ Gagal mengunduh file media" in u.message.reply_text.call_args[0][0]
+
+
+@pytest.mark.asyncio
+async def test_flush_media_group_missing_key_or_bot(monkeypatch):
+    """Verifies that flushing a nonexistent key or missing bot exits cleanly."""
+    # 1. Nonexistent key
+    await messages._flush_media_group("invalid:key", MagicMock())
+
+    # 2. Buffer without bot and no bot passed
+    messages._media_group_buffers["test:nobot"] = {
+        "chat_id": 1,
+        "thread_id": 1,
+        "files": [],
+        "captions": []
+    }
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await messages._flush_media_group("test:nobot", None)
+
+
+@pytest.mark.asyncio
+async def test_media_group_thread_zero_general(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that media group sent in thread 0 (General) sends status_msg with message_thread_id=None."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "general_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    mock_tg_file = MagicMock()
+    mock_tg_file.download_to_drive = AsyncMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=999))
+
+    u = _create_mock_update(chat_id=555, thread_id=0, media_group_id="mg_gen", photo_file_ids=["p_gen"])
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        await messages.message_router(u, context)
+        key = "555:mg_gen"
+        task = messages._media_group_tasks[key]
+        await task
+
+        mock_enqueue.assert_called_once()
+        thread_id_arg, _ = mock_enqueue.call_args[0]
+        assert thread_id_arg == 0
+
+        # message_thread_id must be None for thread 0
+        context.bot.send_message.assert_awaited_once_with(
+            chat_id=555,
+            message_thread_id=None,
+            text="⚙️ Menghubungkan ke agen..."
+        )
+
+
+@pytest.mark.asyncio
+async def test_media_group_whitespace_captions_handling(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that empty strings or whitespace-only captions are ignored when building prompt."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "ws_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    mock_tg_file = MagicMock()
+    mock_tg_file.download_to_drive = AsyncMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=999))
+
+    u1 = _create_mock_update(media_group_id="mg_ws", caption="   ", photo_file_ids=["p1"])
+    u2 = _create_mock_update(media_group_id="mg_ws", caption="", photo_file_ids=["p2"])
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        await messages.message_router(u1, context)
+        await messages.message_router(u2, context)
+
+        key = "777:mg_ws"
+        task = messages._media_group_tasks[key]
+        await task
+
+        mock_enqueue.assert_called_once()
+        _, queue_item = mock_enqueue.call_args[0]
+        # Should not include "Pesan/Instruksi Pengguna:" when all captions were whitespace
+        assert "Pesan/Instruksi Pengguna:" not in queue_item.prompt
+
+
+@pytest.mark.asyncio
+async def test_media_group_late_message_during_flush_not_orphaned(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that an update arriving while _flush_media_group is in its async send_message/enqueue phase
+    is NOT orphaned and correctly spawns a subsequent debounce/flush task."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "late_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    mock_tg_file = MagicMock()
+    mock_tg_file.download_to_drive = AsyncMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+
+    u1 = _create_mock_update(media_group_id="mg_late", photo_file_ids=["p1"], message_id=601)
+    u2 = _create_mock_update(media_group_id="mg_late", photo_file_ids=["p2"], message_id=602)
+
+    # When send_message is called for u1, simulate update u2 arriving concurrently
+    called = False
+    orig_send_message = AsyncMock(return_value=MagicMock(message_id=999))
+    async def delayed_send_message(*args, **kwargs):
+        nonlocal called
+        if not called:
+            called = True
+            # Dispatch u2 while u1's flush is awaiting send_message
+            await messages.message_router(u2, context)
+        return await orig_send_message(*args, **kwargs)
+
+    context.bot.send_message = AsyncMock(side_effect=delayed_send_message)
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        await messages.message_router(u1, context)
+        key = "777:mg_late"
+        task1 = messages._media_group_tasks[key]
+        await task1
+
+        # Because u2 arrived while task1 was flushing, u2 must have spawned task2
+        assert key in messages._media_group_tasks
+        task2 = messages._media_group_tasks[key]
+        assert task2 is not task1
+        await task2
+
+        # Both turns must have been successfully enqueued
+        assert mock_enqueue.call_count == 2
+        # Cleaned up
+        assert key not in messages._media_group_buffers
+        assert key not in messages._media_group_tasks
+
+
+@pytest.mark.asyncio
+async def test_media_group_duplicate_filename_disambiguation(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that multiple documents in an album sharing identical filenames do not overwrite each other."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "dup_file_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    downloaded_paths = []
+    async def fake_download(custom_path=None):
+        Path(custom_path).touch()
+        downloaded_paths.append(Path(custom_path))
+
+    mock_tg_file1 = MagicMock()
+    mock_tg_file1.download_to_drive = AsyncMock(side_effect=fake_download)
+    mock_tg_file2 = MagicMock()
+    mock_tg_file2.download_to_drive = AsyncMock(side_effect=fake_download)
+
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(side_effect=[mock_tg_file1, mock_tg_file2])
+    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=999))
+
+    u1 = _create_mock_update(media_group_id="mg_dupnames", doc_file_id="id_alpha", doc_file_name="report.pdf")
+    u2 = _create_mock_update(media_group_id="mg_dupnames", doc_file_id="id_beta", doc_file_name="report.pdf")
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        await messages.message_router(u1, context)
+        await messages.message_router(u2, context)
+
+        key = "777:mg_dupnames"
+        task = messages._media_group_tasks[key]
+        await task
+
+        mock_enqueue.assert_called_once()
+        _, queue_item = mock_enqueue.call_args[0]
+        prompt = queue_item.prompt
+
+        # Must report 2 files
+        assert "Pengguna mengunggah 2 file ke workspace:" in prompt
+        assert "report.pdf" in prompt
+        assert "report_id_beta.pdf" in prompt
+        # Both files physically created and distinct
+        assert len(downloaded_paths) == 2
+        assert downloaded_paths[0] != downloaded_paths[1]
+        assert downloaded_paths[0].exists()
+        assert downloaded_paths[1].exists()
+
+
+@pytest.mark.asyncio
+async def test_media_group_slow_download_aggregated_cleanly(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that an in-flight download taking > 0.6s extends debounce and aggregates cleanly."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "slow_dl_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    dl_event = asyncio.Event()
+
+    async def slow_download(custom_path=None):
+        await dl_event.wait()
+
+    mock_fast_file = MagicMock()
+    mock_fast_file.download_to_drive = AsyncMock()
+
+    mock_slow_file = MagicMock()
+    mock_slow_file.download_to_drive = AsyncMock(side_effect=slow_download)
+
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(side_effect=[mock_fast_file, mock_slow_file])
+    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=999))
+
+    u1 = _create_mock_update(media_group_id="mg_slow", photo_file_ids=["fast_p"])
+    u2 = _create_mock_update(media_group_id="mg_slow", photo_file_ids=["slow_p"])
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        # u1 arrives and finishes download instantly
+        await messages.message_router(u1, context)
+        key = "777:mg_slow"
+        task = messages._media_group_tasks[key]
+
+        # Launch u2 whose download is suspended on dl_event
+        u2_task = asyncio.create_task(messages.message_router(u2, context))
+        await asyncio.sleep(0.01)
+
+        # Allow some time: flush task wakes up after 0.6s, but sees pending > 0
+        await asyncio.sleep(0.7)
+        # Should still be waiting because pending download is active
+        mock_enqueue.assert_not_called()
+        assert not task.done()
+
+        # Release slow download
+        dl_event.set()
+        await u2_task
+        await task
+
+        mock_enqueue.assert_called_once()
+        _, queue_item = mock_enqueue.call_args[0]
+        # Both photos are aggregated into one turn!
+        assert "Pengguna mengunggah 2 file ke workspace:" in queue_item.prompt
+        assert "photo_fast_p.jpg" in queue_item.prompt
+        assert "photo_slow_p.jpg" in queue_item.prompt
+
+
+@pytest.mark.asyncio
+async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkeypatch):
+    """Verifies that _process_agent_prompt respects custom workspace_path if valid directory,
+    and falls back to config.PROJECT_DIR when missing or invalid."""
+    default_dir = tmp_path / "default_proj"
+    default_dir.mkdir(parents=True, exist_ok=True)
+    custom_dir = tmp_path / "custom_proj"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", default_dir)
+
+    recorded_cwds = []
+    async def fake_stream(**kwargs):
+        recorded_cwds.append(kwargs.get("cwd"))
+        yield {"type": "final", "content": "Done"}
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+
+    mock_bot = MagicMock()
+    mock_bot.bot = mock_bot
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+    mock_bot.send_chat_action = AsyncMock()
+    mock_bot.delete_message = AsyncMock()
+
+    # 1. Custom directory exists -> uses custom
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=1,
+        thread_id=1,
+        topic={"workspace_path": str(custom_dir)},
+        prompt="hello"
+    )
+    assert recorded_cwds[-1] == str(custom_dir)
+
+    # 2. Invalid directory -> fallback to PROJECT_DIR
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=1,
+        thread_id=1,
+        topic={"workspace_path": "/nonexistent/invalid/dir"},
+        prompt="hello"
+    )
+    assert recorded_cwds[-1] == str(default_dir)
+
+    # 3. None topic -> fallback to PROJECT_DIR
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=1,
+        thread_id=1,
+        topic=None,
+        prompt="hello"
+    )
+    assert recorded_cwds[-1] == str(default_dir)
+
+
+@pytest.mark.asyncio
+async def test_flush_media_group_empty_files_and_captions_noop():
+    """Verifies that flushing a buffer with zero files and zero captions returns early without enqueuing."""
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock()
+
+    key = "999:mg_empty"
+    messages._media_group_buffers[key] = {
+        "bot": mock_bot,
+        "chat_id": 999,
+        "thread_id": 1,
+        "files": [],
+        "captions": [],
+        "user_message_id": 10
+    }
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        with patch("asyncio.sleep", new=AsyncMock()):
+            await messages._flush_media_group(key, mock_bot)
+
+        mock_bot.send_message.assert_not_called()
+        mock_enqueue.assert_not_called()
+        assert key not in messages._media_group_buffers
+        assert key not in messages._media_group_tasks
+
+
+@pytest.mark.asyncio
+async def test_single_document_filename_collision_disambiguation(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that a single document upload with existing filename on disk is disambiguated."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "single_doc_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    # Pre-create "readme.txt" in uploads
+    uploads = mock_proj / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+    existing_file = uploads / "readme.txt"
+    existing_file.write_text("Original content", encoding="utf-8")
+
+    mock_tg_file = MagicMock()
+    mock_tg_file.download_to_drive = AsyncMock()
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=mock_tg_file)
+    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=999))
+
+    u = _create_mock_update(media_group_id=None, doc_file_id="id_12345678", doc_file_name="readme.txt")
+
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        await messages.message_router(u, context)
+        mock_enqueue.assert_called_once()
+        _, queue_item = mock_enqueue.call_args[0]
+        # Must disambiguate to readme_id_12345.txt
+        assert "readme_id_12345.txt" in queue_item.prompt
+
+
+@pytest.mark.asyncio
+async def test_set_reaction_variants_and_error_suppression():
+    """Verifies _set_reaction sets emoji ⚡, clears with None/empty, and suppresses API exceptions."""
+    mock_bot = AsyncMock()
+
+    # 1. Set emoji ⚡
+    await messages._set_reaction(mock_bot, chat_id=123, message_id=456, emoji="⚡")
+    mock_bot.set_message_reaction.assert_called_once()
+    call_args = mock_bot.set_message_reaction.call_args[1]
+    assert call_args["chat_id"] == 123
+    assert call_args["message_id"] == 456
+    assert len(call_args["reaction"]) == 1
+    assert isinstance(call_args["reaction"][0], ReactionTypeEmoji)
+    assert call_args["reaction"][0].emoji == "⚡"
+
+    # 2. Clear reaction with None
+    mock_bot.reset_mock()
+    await messages._set_reaction(mock_bot, chat_id=123, message_id=456, emoji=None)
+    mock_bot.set_message_reaction.assert_called_once_with(
+        chat_id=123, message_id=456, reaction=[]
+    )
+
+    # 3. Clear reaction with empty string
+    mock_bot.reset_mock()
+    await messages._set_reaction(mock_bot, chat_id=123, message_id=456, emoji="")
+    mock_bot.set_message_reaction.assert_called_once_with(
+        chat_id=123, message_id=456, reaction=[]
+    )
+
+    # 4. Exception suppression (e.g. reactions disabled in forum topics)
+    mock_bot.reset_mock()
+    mock_bot.set_message_reaction.side_effect = BadRequest("REACTION_INVALID")
+    # Must not raise
+    await messages._set_reaction(mock_bot, chat_id=123, message_id=456, emoji="⚡")
+
+    # 5. Missing bot or message_id does nothing
+    mock_bot.reset_mock()
+    await messages._set_reaction(None, chat_id=123, message_id=456, emoji="⚡")
+    await messages._set_reaction(mock_bot, chat_id=123, message_id=None, emoji="⚡")
+    mock_bot.set_message_reaction.assert_not_called()
+
+
+def test_get_retry_delay_handling():
+    """Verifies get_retry_delay extracts seconds as float from int, float, and timedelta."""
+    # 1. Native PTB RetryAfter with int
+    err_int = RetryAfter(5)
+    delay_int = messages.get_retry_delay(err_int)
+    assert delay_int == 5.0
+    assert isinstance(delay_int, float)
+
+    # 2. Mock RetryAfter with float
+    err_float = MagicMock(spec=RetryAfter)
+    err_float.retry_after = 3.75
+    delay_float = messages.get_retry_delay(err_float)
+    assert delay_float == 3.75
+    assert isinstance(delay_float, float)
+
+    # 3. Mock RetryAfter with timedelta
+    err_td = MagicMock(spec=RetryAfter)
+    err_td.retry_after = timedelta(seconds=12, microseconds=500000)
+    delay_td = messages.get_retry_delay(err_td)
+    assert delay_td == 12.5
+    assert isinstance(delay_td, float)
+
+    # 4. Fallback on invalid/missing attribute
+    err_invalid = MagicMock(spec=RetryAfter)
+    err_invalid.retry_after = "invalid"
+    assert messages.get_retry_delay(err_invalid) == 1.0
+
+
+@pytest.mark.asyncio
+async def test_streaming_status_edit_message_not_modified(monkeypatch):
+    """Verifies streaming status edit suppresses 'message is not modified' cleanly."""
+    async def fake_stream(**kwargs):
+        yield {"type": "action", "action_name": "Checking"}
+        yield {"type": "final", "content": "Done"}
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+
+    mock_bot = MagicMock()
+    mock_bot.bot = mock_bot
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=99))
+    mock_bot.send_chat_action = AsyncMock()
+    mock_bot.delete_message = AsyncMock()
+    mock_bot.set_message_reaction = AsyncMock()
+    # bot.edit_message_text raises "message is not modified"
+    mock_bot.edit_message_text = AsyncMock(side_effect=BadRequest("Bad Request: message is not modified"))
+
+    # Must complete cleanly without raising
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=100,
+        thread_id=1,
+        topic=None,
+        prompt="test prompt",
+        status_msg_id=99,
+        user_message_id=50
+    )
+
+    # Verify edit_message_text was called
+    mock_bot.edit_message_text.assert_called_once()
+
+    # Also test _safe_bot_edit_message_text directly
+    mock_bot.reset_mock()
+    mock_bot.edit_message_text.side_effect = BadRequest("message is not modified")
+    await messages._safe_bot_edit_message_text(mock_bot, 100, 99, "status text")
+    # Clean return, no second attempt
+    mock_bot.edit_message_text.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_streaming_status_edit_retry_after_and_sleep(monkeypatch):
+    """Verifies streaming status edit extracts RetryAfter delay and sleeps."""
+    async def fake_stream(**kwargs):
+        yield {"type": "action", "action_name": "Working"}
+        yield {"type": "final", "content": "Done"}
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+
+    mock_bot = MagicMock()
+    mock_bot.bot = mock_bot
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=99))
+    mock_bot.send_chat_action = AsyncMock()
+    mock_bot.delete_message = AsyncMock()
+    mock_bot.set_message_reaction = AsyncMock()
+
+    # Raising RetryAfter with timedelta
+    class CustomRetryAfter(RetryAfter):
+        @property
+        def retry_after(self):
+            return timedelta(seconds=2, microseconds=500000)
+
+    retry_exc = CustomRetryAfter(2)
+    mock_bot.edit_message_text = AsyncMock(side_effect=retry_exc)
+
+    with patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
+        await messages._process_agent_prompt(
+            context=mock_bot,
+            chat_id=100,
+            thread_id=1,
+            topic=None,
+            prompt="test prompt",
+            status_msg_id=99,
+            user_message_id=50
+        )
+
+        mock_sleep.assert_called_with(2.5)
+
+    # Also test _safe_bot_edit_message_text with RetryAfter
+    mock_bot.reset_mock()
+    retry_exc_int = RetryAfter(3)
+    mock_bot.edit_message_text.side_effect = retry_exc_int
+    with patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
+        await messages._safe_bot_edit_message_text(mock_bot, 100, 99, "new text")
+        mock_sleep.assert_called_with(3.0)
+
+
+@pytest.mark.asyncio
+async def test_complete_flow_reactions_initial_and_completion(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies full flow: incoming message immediately triggers ⚡, agent completion triggers ✅."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "flow_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    await db.init_db(tmp_db_path)
+
+    async def fake_stream(**kwargs):
+        yield {"type": "final", "content": "Done successfully!"}
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+
+    mock_bot = AsyncMock()
+    context = MagicMock()
+    context.bot = mock_bot
+    status_msg = MagicMock(message_id=888)
+    mock_bot.send_message = AsyncMock(return_value=status_msg)
+    mock_bot.send_chat_action = AsyncMock()
+    mock_bot.delete_message = AsyncMock()
+    mock_bot.set_message_reaction = AsyncMock()
+
+    u = _create_mock_update(message_id=555)
+    u.message.text = "Hello agent"
+
+    # Enqueue should capture QueueItem
+    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        await messages.message_router(u, context)
+
+        # 1. Immediate ⚡ reaction triggered on router entry
+        mock_bot.set_message_reaction.assert_called_once()
+        first_call = mock_bot.set_message_reaction.call_args[1]
+        assert first_call["chat_id"] == 777
+        assert first_call["message_id"] == 555
+        assert first_call["reaction"][0].emoji == "⚡"
+
+        # 2. Execute the enqueued task
+        mock_enqueue.assert_called_once()
+        _, queue_item = mock_enqueue.call_args[0]
+
+        mock_bot.reset_mock()
+        await queue_item.execute_fn()
+
+        # 3. Final completion triggers ✅ reaction
+        mock_bot.set_message_reaction.assert_called_once()
+        second_call = mock_bot.set_message_reaction.call_args[1]
+        assert second_call["chat_id"] == 777
+        assert second_call["message_id"] == 555
+        assert second_call["reaction"][0].emoji == "✅"
+
+
+@pytest.mark.asyncio
+async def test_agent_prompt_cancellation_and_error_clears_reaction(monkeypatch):
+    """Verifies that cancellation or exception during prompt execution clears reaction."""
+    # 1. Cancellation clears reaction
+    async def cancel_stream(**kwargs):
+        raise asyncio.CancelledError()
+        yield  # make it a generator
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", cancel_stream)
+
+    mock_bot = AsyncMock()
+    mock_bot.bot = mock_bot
+    mock_bot.send_message = AsyncMock()
+    mock_bot.send_chat_action = AsyncMock()
+    mock_bot.delete_message = AsyncMock()
+    mock_bot.set_message_reaction = AsyncMock()
+
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=100,
+        thread_id=1,
+        topic=None,
+        prompt="test",
+        user_message_id=777
+    )
+
+    mock_bot.set_message_reaction.assert_called_once_with(
+        chat_id=100, message_id=777, reaction=[]
+    )
+
+    # 2. General exception clears reaction
+    async def error_stream(**kwargs):
+        raise RuntimeError("Agent crashed")
+        yield
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", error_stream)
+    mock_bot.reset_mock()
+
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=100,
+        thread_id=1,
+        topic=None,
+        prompt="test",
+        user_message_id=777
+    )
+
+    mock_bot.set_message_reaction.assert_called_once_with(
+        chat_id=100, message_id=777, reaction=[]
+    )
+
+
+

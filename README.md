@@ -1,6 +1,6 @@
-# Antigravity Telegram Gateway (`tele-gateway`)
+# Antigravity Telemote (`agy-telemote`)
 
-[![CI](https://github.com/satriyabajuhitam/agy-tele-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/satriyabajuhitam/agy-tele-gateway/actions/workflows/ci.yml)
+[![CI](https://github.com/satriyabajuhitam/agy-telemote/actions/workflows/ci.yml/badge.svg)](https://github.com/satriyabajuhitam/agy-telemote/actions/workflows/ci.yml)
 [![Python Version](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -12,17 +12,18 @@ Native Telegram Remote Gateway bridging Google Antigravity AI Agent to Telegram 
 
 1. **Zero External AI Keys (Native Subprocess Streaming)**
    - Operates directly through the system-native `agy` CLI using `stream-json` execution.
-   - Dynamic workspace project management: automatically maps workspace paths to Antigravity Project IDs in `~/.gemini/config/projects/`.
+   - 100% Single-Project Mode: Dedicated to a target project directory (`PROJECT_DIR`) with automatic Antigravity Project ID caching.
    - Complete process isolation with Linux `PR_SET_PDEATHSIG` process group tracking.
 
-2. **Telegram DM Forum Topics (Multi-Thread Sessions)**
+2. **Telegram DM Forum Topics (Threaded Project Sessions)**
    - Uses Telegram private forum mode (*1-on-1 private chat with forum topics enabled*).
-   - Each forum topic represents an independent workspace session with isolated conversation context.
-   - Built-in session lifecycle: `/create` or `/bind` creates linked topics; topic deletion cleans server-side trajectory logs.
+   - Each forum topic represents an independent conversation thread / task for the project with isolated conversation context and trajectory history.
+   - Built-in session lifecycle: create new project threads on the fly via `/new [title]` or Telegram's native "New Topic" button; deleting a topic cleans server-side trajectory logs.
 
 3. **Live Action Streaming & Artifact Auto-Delivery**
    - Real-time tool execution status updates in Telegram (`⏳ Agent is working... 🛠️ Executing: File edit`).
    - Automatically detects generated artifacts (Markdown plans, Python scripts, diffs) and sends them directly as Telegram document attachments.
+   - User uploads (photos & documents) are saved directly into the project's `uploads/` directory with automated `.gitignore` safeguards.
 
 4. **Production-Grade Concurrency & STT Memory Management**
    - Per-topic FIFO queue prevents overlapping agent prompts.
@@ -48,37 +49,40 @@ Native Telegram Remote Gateway bridging Google Antigravity AI Agent to Telegram 
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com/satriyabajuhitam/agy-tele-gateway.git tele-gateway
-   cd tele-gateway
+   git clone https://github.com/satriyabajuhitam/agy-telemote.git agy-telemote
+   cd agy-telemote
    ```
 
 2. **Run Installer:**
    ```bash
    ./install.sh
    ```
-   *Creates `.venv`, installs dependencies, and configures `systemd/agy-telegram.service`.*
+   *Creates `.venv`, installs dependencies, and configures `systemd/agy-telemote.service`.*
 
 3. **Configure `.env`:**
    ```bash
    nano .env
    # Set TELEGRAM_BOT_TOKEN="your_token"
    # Set TELEGRAM_ALLOWED_USERS="your_telegram_user_id"
+   # Set PROJECT_DIR="/srv/agy-workspaces/my-project"
    ```
 
 4. **Start Service:**
    ```bash
-   systemctl --user start agy-telegram
-   systemctl --user status agy-telegram
+   systemctl --user start agy-telemote
+   systemctl --user status agy-telemote
    ```
 
 ---
 
 ### Option B: Docker Compose
 
-1. **Copy configuration:**
+1. **Copy configuration & initialize database file:**
    ```bash
    cp .env.example .env
    nano .env
+   # Ensure TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, and PROJECT_DIR are set
+   touch gateway.db
    ```
 
 2. **Launch container:**
@@ -100,7 +104,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-# Edit .env credentials
+# Edit .env credentials and PROJECT_DIR
 python -m src.bot
 ```
 
@@ -112,7 +116,7 @@ python -m src.bot
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | *Required* | Telegram Bot API token from `@BotFather`. |
 | `TELEGRAM_ALLOWED_USERS` | *Required* | Comma-separated allowed Telegram user IDs (fail-closed security). |
-| `DEFAULT_WORKSPACE_ROOT` | `~/agy-workspaces` | Default root folder for `/create` and workspace binding. |
+| `PROJECT_DIR` | `~/agy-workspaces/default` | Target project workspace root directory locked for all agent tasks and sessions. |
 | `DEFAULT_MODEL` | `flash` | Default model tier (`flash_lite`, `flash`, `pro`). |
 | `WHISPER_MODEL` | `base` | STT model size (`tiny`, `base`, `small`, `medium`). |
 | `STT_IDLE_TTL` | `1200` | STT idle timeout in seconds before unloading from RAM. |
@@ -123,26 +127,40 @@ python -m src.bot
 ## 📜 Available Telegram Commands
 
 ### ⚙️ Gateway & Session Management
-- `/start`: Display bot welcome status and quick links.
+- `/start`: Display bot welcome status, active project details, and quick links.
 - `/help`: Detailed operational guide and usage instructions.
-- `/create`: Create a new project workspace directory and linked topic.
-- `/new`: Start a new conversation thread inside current workspace.
-- `/bind`: Bind a new Telegram topic to an existing workspace folder.
-- `/delete`: Delete topic and prune server-side session memory.
+- `/new [title]`: Start a new conversation thread/topic dedicated to the project (defaults to `<project_name> (Sesi Baru)`).
 - `/model`: Select model tier (`flash_lite`, `flash`, `pro`) via interactive buttons.
 - `/clear`: Clear conversation context history for the active topic.
 - `/stop`: Cancel currently active agent task or flush topic queue.
-- `/list`: List all active workspace topics and bound directories.
-- `/status`: Monitor VPS resources (CPU %, RAM %, active tasks).
+- `/status`: Comprehensive live dashboard monitoring:
+  - **Project & Workspace**: Project folder name, absolute `PROJECT_DIR` path, and resolved Antigravity Project ID.
+  - **Session & AI Model**: Thread ID/label, active topic model & CLI-mapped model, Conversation ID, and last synced step index.
+  - **Server Resources & STT**: CPU usage (%), RAM usage (MB / %), free disk space (GB), active & queued background tasks, and Whisper STT memory state (`Loaded (active in RAM)` / `Idle (unloaded)`).
+- `/delete`: Delete the current topic and permanently purge server-side session memory.
+
+> **💡 Note on Legacy Commands:**
+> In 100% Single-Project Mode, multi-workspace routing commands (`/create`, `/bind`, `/list`) are deprecated and removed from the command menu. If typed, they provide friendly guidance redirecting to `PROJECT_DIR` configuration and `/status`.
 
 ### 🧠 Antigravity Slash Commands
 - `/goal`: Autonomous long-running execution mode.
+- `/schedule`: Schedule background jobs or create reminders.
 - `/plan`: Deep analysis, research, and Markdown plan generation before coding.
 - `/boost`: Strict reasoning and multi-perspective verification.
 - `/grill_me`: Interactive user interview to refine requirements.
 - `/browser`: Internet search and web documentation retrieval.
 - `/teamwork`: Multi-subagent parallel orchestration.
 - `/learn`: Record and persist project-specific conventions.
+
+---
+
+## 🧵 How Forum Topics Function in Single-Project Mode
+
+Under 100% Single-Project Mode, the gateway anchors entirely to `PROJECT_DIR`. Telegram forum topics provide thread-level separation for tasks and discussions within that single codebase:
+- **Zero Configuration per Topic:** Every topic created (via `/new [title]` or Telegram's native "New Topic" button) is immediately bound to `PROJECT_DIR`.
+- **Isolated Conversation History:** Each topic maintains its own Antigravity conversation trajectory, context, and model settings.
+- **Unified Workspace Files:** All topics operate on the exact same project directory, ensuring changes made in one session are directly visible to other threads.
+- **Centralized Uploads:** Documents and photos sent in any topic are placed in `PROJECT_DIR/uploads/`, safely shielded by an auto-generated `.gitignore`.
 
 ---
 
