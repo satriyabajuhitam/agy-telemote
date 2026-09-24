@@ -12,7 +12,7 @@ from telegram.ext import (
 )
 
 from src import bot, config, db
-from src.handlers import commands, messages, topics
+from src.handlers import commands, messages
 
 
 @pytest.mark.asyncio

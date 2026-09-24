@@ -1,7 +1,3 @@
-import os
-import asyncio
-from pathlib import Path
-from typing import Optional
 import psutil
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest

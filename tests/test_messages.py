@@ -1011,4 +1011,294 @@ async def test_agent_prompt_cancellation_and_error_clears_reaction(monkeypatch):
     )
 
 
+@pytest.mark.asyncio
+async def test_process_agent_prompt_delivers_milestones_and_deduplicates(monkeypatch):
+    """Verifies incremental milestone delivery, status msg deletion, and CRLF deduplication in final."""
+    async def fake_stream(**kwargs):
+        assert kwargs.get("timeout") == 600.0
+        assert kwargs.get("max_total_timeout") == 1800.0
+        yield {"type": "action", "action_name": "Reviewing code"}
+        yield {"type": "milestone", "content": "Analysis completed cleanly."}
+        yield {"type": "milestone", "content": "Unit tests added."}
+        yield {
+            "type": "final",
+            "content": "Analysis completed cleanly.\r\nUnit tests added.\r\nAll changes verified."
+        }
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+
+    mock_bot = AsyncMock()
+    mock_bot.bot = mock_bot
+    status_msg = MagicMock(message_id=999)
+    mock_bot.send_message = AsyncMock(return_value=status_msg)
+    mock_bot.delete_message = AsyncMock()
+    mock_bot.set_message_reaction = AsyncMock()
+
+    sent_long_messages = []
+    async def fake_send_long(bot, chat_id, thread_id, text):
+        sent_long_messages.append(text)
+
+    monkeypatch.setattr(messages, "_send_long_message", fake_send_long)
+
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=100,
+        thread_id=1,
+        topic=None,
+        prompt="run analysis",
+        status_msg_id=None,
+        user_message_id=777
+    )
+
+    # 1. Action created status message, and milestone deleted it
+    mock_bot.delete_message.assert_awaited()
+    # 2. Milestones and deduplicated final message were sent in order
+    assert len(sent_long_messages) == 3
+    assert sent_long_messages[0] == "Analysis completed cleanly."
+    assert sent_long_messages[1] == "Unit tests added."
+    assert sent_long_messages[2] == "All changes verified."
+    # 3. Successful completion reaction set
+    mock_bot.set_message_reaction.assert_called_once_with(
+        chat_id=100, message_id=777, reaction=[ReactionTypeEmoji("✅")]
+    )
+
+
+@pytest.mark.asyncio
+async def test_process_agent_prompt_milestones_fully_delivered_no_duplicate_finish_msg(monkeypatch):
+    """Verifies that if all content was delivered via milestones, no duplicate 'Beres' message is sent."""
+    async def fake_stream(**kwargs):
+        yield {"type": "milestone", "content": "Everything is complete."}
+        yield {"type": "final", "content": "Everything is complete."}
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+
+    mock_bot = AsyncMock()
+    mock_bot.bot = mock_bot
+    mock_bot.send_message = AsyncMock()
+    mock_bot.delete_message = AsyncMock()
+    mock_bot.set_message_reaction = AsyncMock()
+
+    sent_long_messages = []
+    async def fake_send_long(bot, chat_id, thread_id, text):
+        sent_long_messages.append(text)
+
+    monkeypatch.setattr(messages, "_send_long_message", fake_send_long)
+
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=100,
+        thread_id=1,
+        topic=None,
+        prompt="task",
+        user_message_id=777
+    )
+
+    assert len(sent_long_messages) == 1
+    assert sent_long_messages[0] == "Everything is complete."
+    # No duplicate message sent
+    mock_bot.send_message.assert_not_called()
+    mock_bot.set_message_reaction.assert_called_once_with(
+        chat_id=100, message_id=777, reaction=[ReactionTypeEmoji("✅")]
+    )
+
+
+@pytest.mark.asyncio
+async def test_process_agent_prompt_milestone_network_error_resilience(monkeypatch):
+    """Verifies that network error when delivering milestone does not cancel stream and final preserves text."""
+    async def fake_stream(**kwargs):
+        yield {"type": "milestone", "content": "Flaky milestone"}
+        yield {"type": "final", "content": "Flaky milestone\n\nFinal wrap up"}
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+
+    mock_bot = AsyncMock()
+    mock_bot.bot = mock_bot
+    mock_bot.delete_message = AsyncMock()
+    mock_bot.set_message_reaction = AsyncMock()
+
+    call_count = 0
+    delivered_texts = []
+    async def flaky_send_long(bot, chat_id, thread_id, text):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise Exception("Telegram Connection Reset")
+        delivered_texts.append(text)
+
+    monkeypatch.setattr(messages, "_send_long_message", flaky_send_long)
+
+    # Should not raise exception
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=100,
+        thread_id=1,
+        topic=None,
+        prompt="task",
+        user_message_id=777
+    )
+
+    # Since first milestone failed, it wasn't recorded as delivered,
+    # so the final response was NOT stripped and delivered full content!
+    assert len(delivered_texts) == 1
+    assert delivered_texts[0] == "Flaky milestone\n\nFinal wrap up"
+    mock_bot.set_message_reaction.assert_called_once_with(
+        chat_id=100, message_id=777, reaction=[ReactionTypeEmoji("✅")]
+    )
+
+
+@pytest.mark.asyncio
+async def test_process_agent_prompt_closes_generator_on_finish(monkeypatch):
+    """Verifies that execute_and_stream_response generator is closed with aclose() via aclosing."""
+    closed = False
+
+    async def fake_stream(**kwargs):
+        nonlocal closed
+        try:
+            yield {"type": "final", "content": "Done"}
+        finally:
+            closed = True
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+
+    mock_bot = AsyncMock()
+    mock_bot.bot = mock_bot
+    mock_bot.delete_message = AsyncMock()
+    mock_bot.set_message_reaction = AsyncMock()
+
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=100,
+        thread_id=1,
+        topic=None,
+        prompt="task"
+    )
+
+    assert closed is True
+
+
+@pytest.mark.asyncio
+async def test_process_agent_prompt_deduplication_substring_match(monkeypatch):
+    """Verifies that non-prefix milestone matches (substrings) are also deduplicated cleanly."""
+    async def fake_stream(**kwargs):
+        yield {"type": "milestone", "content": "Part B"}
+        yield {"type": "final", "content": "Part A\nPart B\nPart C"}
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+
+    mock_bot = AsyncMock()
+    mock_bot.bot = mock_bot
+    mock_bot.delete_message = AsyncMock()
+    mock_bot.set_message_reaction = AsyncMock()
+
+    sent_long_messages = []
+    async def fake_send_long(bot, chat_id, thread_id, text):
+        sent_long_messages.append(text)
+
+    monkeypatch.setattr(messages, "_send_long_message", fake_send_long)
+
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=100,
+        thread_id=1,
+        topic=None,
+        prompt="task"
+    )
+
+    assert len(sent_long_messages) == 2
+    assert sent_long_messages[0] == "Part B"
+    assert "Part B" not in sent_long_messages[1]
+    assert "Part A" in sent_long_messages[1]
+    assert "Part C" in sent_long_messages[1]
+
+
+@pytest.mark.asyncio
+async def test_process_agent_prompt_milestone_resolves_waiting_interaction(monkeypatch):
+    """Verifies that an incoming milestone resolves active interaction and resumes concurrency."""
+    async def fake_stream(**kwargs):
+        yield {
+            "type": "approval",
+            "action": "run_command",
+            "target": "rm -rf /tmp/test",
+            "reason": "cleanup",
+            "tool_summary": "Persetujuan"
+        }
+        # Next event is a milestone directly (e.g. user approved via remote terminal)
+        yield {"type": "milestone", "content": "Cleaned up /tmp/test successfully."}
+        yield {"type": "final", "content": "Cleaned up /tmp/test successfully."}
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+
+    mock_bot = AsyncMock()
+    mock_bot.bot = mock_bot
+    appr_msg = MagicMock(message_id=555)
+    mock_bot.send_message = AsyncMock(return_value=appr_msg)
+    mock_bot.delete_message = AsyncMock()
+    mock_bot.set_message_reaction = AsyncMock()
+
+    resumed_threads = []
+    resolved_interactions = []
+
+    monkeypatch.setattr(messages.task_registry, "resume_concurrency", AsyncMock(side_effect=lambda tid: resumed_threads.append(tid)))
+    monkeypatch.setattr(messages, "resolve_interaction_remotely", AsyncMock(side_effect=lambda bot, tid, inter, res: resolved_interactions.append((tid, res))))
+
+    sent_long_messages = []
+    async def fake_send_long(bot, chat_id, thread_id, text):
+        sent_long_messages.append(text)
+
+    monkeypatch.setattr(messages, "_send_long_message", fake_send_long)
+
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=100,
+        thread_id=42,
+        topic=None,
+        prompt="run cleanup"
+    )
+
+    assert 42 in resumed_threads
+    assert len(resolved_interactions) == 1
+    assert resolved_interactions[0][0] == 42
+    assert resolved_interactions[0][1] == {"approved": True}
+    assert 42 not in messages.active_interactions
+    assert sent_long_messages == ["Cleaned up /tmp/test successfully."]
+
+
+@pytest.mark.asyncio
+async def test_process_agent_prompt_deduplication_normalizes_excess_newlines(monkeypatch):
+    """Verifies that removing a milestone from the middle collapses 3+ newlines into a clean paragraph separator."""
+    async def fake_stream(**kwargs):
+        yield {"type": "milestone", "content": "Middle Section"}
+        yield {"type": "final", "content": "Top Section\n\n\nMiddle Section\n\n\nBottom Section"}
+
+    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+
+    mock_bot = AsyncMock()
+    mock_bot.bot = mock_bot
+    mock_bot.delete_message = AsyncMock()
+    mock_bot.set_message_reaction = AsyncMock()
+
+    sent_long_messages = []
+    async def fake_send_long(bot, chat_id, thread_id, text):
+        sent_long_messages.append(text)
+
+    monkeypatch.setattr(messages, "_send_long_message", fake_send_long)
+
+    await messages._process_agent_prompt(
+        context=mock_bot,
+        chat_id=100,
+        thread_id=1,
+        topic=None,
+        prompt="task"
+    )
+
+    assert len(sent_long_messages) == 2
+    assert sent_long_messages[0] == "Middle Section"
+    # Triple newlines must be normalized to double newlines (\n\n)
+    assert sent_long_messages[1] == "Top Section\n\nBottom Section"
+
+
+
+
+
+
 

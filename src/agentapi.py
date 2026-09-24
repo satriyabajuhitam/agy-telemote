@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import shutil
 import signal
 import asyncio
@@ -82,7 +83,8 @@ async def execute_and_stream_response(
     conversation_id: Optional[str] = None,
     model: str = "flash",
     cwd: Optional[str] = None,
-    timeout: float = 600.0
+    timeout: float = 600.0,
+    max_total_timeout: float = 1800.0
 ) -> AsyncGenerator[dict, None]:
     """
     Executes a standalone agy CLI process with stream-json output,
@@ -108,7 +110,7 @@ async def execute_and_stream_response(
         str(config.AGY_BIN),
         "-p", prompt,
         "--model", mapped_model,
-        "--print-timeout", "10m",
+        "--print-timeout", "0",
         "--output-format", "stream-json",
         "--dangerously-skip-permissions",
         "--add-dir", working_dir,
@@ -126,6 +128,7 @@ async def execute_and_stream_response(
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        limit=10 * 1024 * 1024,
         preexec_fn=_preexec_setup
     )
 
@@ -148,7 +151,9 @@ async def execute_and_stream_response(
     last_action_name = ""
     current_conv_id = conversation_id
     final_response = ""
-    start_time = asyncio.get_event_loop().time()
+    current_step_text = ""
+    start_time = time.monotonic()
+    last_activity_time = start_time
 
     async def _cleanup_proc(is_timeout: bool = False):
         try:
@@ -198,12 +203,17 @@ async def execute_and_stream_response(
 
     try:
         while True:
-            time_left = timeout - (asyncio.get_event_loop().time() - start_time)
-            if time_left <= 0:
+            now = time.monotonic()
+            time_since_activity = now - last_activity_time
+            total_elapsed = now - start_time
+
+            if time_since_activity >= timeout:
                 await _cleanup_proc(is_timeout=True)
+                idle_mins = int(timeout // 60)
+                notice = f"_[⚠️ Output terhenti karena tidak ada aktivitas selama {idle_mins} menit]_"
                 yield {
                     "type": "final",
-                    "content": final_response + "\n\n_[⚠️ Output terpotong karena batas waktu tunggu 10 menit]_",
+                    "content": f"{final_response}\n\n{notice}" if final_response else notice,
                     "artifacts": list(collected_artifacts),
                     "needs_feedback": bool(feedback_artifacts),
                     "feedback_artifacts": list(feedback_artifacts),
@@ -212,13 +222,13 @@ async def execute_and_stream_response(
                 }
                 return
 
-            try:
-                line = await asyncio.wait_for(proc.stdout.readline(), timeout=max(0.1, time_left))
-            except asyncio.TimeoutError:
+            if total_elapsed >= max_total_timeout:
                 await _cleanup_proc(is_timeout=True)
+                total_mins = int(max_total_timeout // 60)
+                notice = f"_[⚠️ Output terpotong karena batas waktu total {total_mins} menit terlampaui]_"
                 yield {
                     "type": "final",
-                    "content": final_response + "\n\n_[⚠️ Output terpotong karena batas waktu tunggu 10 menit]_",
+                    "content": f"{final_response}\n\n{notice}" if final_response else notice,
                     "artifacts": list(collected_artifacts),
                     "needs_feedback": bool(feedback_artifacts),
                     "feedback_artifacts": list(feedback_artifacts),
@@ -226,9 +236,18 @@ async def execute_and_stream_response(
                     "is_error": True
                 }
                 return
+
+            wait_timeout = min(timeout - time_since_activity, max_total_timeout - total_elapsed)
+            try:
+                line = await asyncio.wait_for(proc.stdout.readline(), timeout=max(0.1, wait_timeout))
+            except asyncio.TimeoutError:
+                continue
 
             if not line:
                 break
+
+            # Line received -> reset activity timer
+            last_activity_time = time.monotonic()
 
             line_str = line.decode("utf-8", errors="replace").strip()
             if not line_str:
@@ -279,10 +298,21 @@ async def execute_and_stream_response(
                             "action_name": display_name
                         }
 
-                elif step_type == "agent_response" and state == "ACTIVE":
+                elif step_type == "agent_response":
                     delta = su.get("text_delta", "")
                     if delta:
+                        current_step_text += delta
                         final_response += delta
+
+                    if state == "DONE":
+                        if current_step_text.strip():
+                            yield {
+                                "type": "milestone",
+                                "step_index": su.get("step_index"),
+                                "content": current_step_text.strip(),
+                                "conversation_id": current_conv_id
+                            }
+                        current_step_text = ""
 
             elif event_type == "result":
                 res = data.get("result") if isinstance(data.get("result"), dict) else {}
@@ -340,7 +370,7 @@ async def execute_and_stream_response(
                 "is_error": True
             }
             return
-        elif final_response or collected_artifacts:
+        else:
             yield {
                 "type": "final",
                 "content": final_response,

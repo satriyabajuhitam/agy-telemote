@@ -33,8 +33,6 @@ def test_project_dir_env_override(monkeypatch):
 
 def test_project_dir_fallback_when_unset_or_empty(monkeypatch):
     import importlib
-    import os
-    import pytest
 
     # Determine expected fallback
     expected_root = Path("/srv/agy-workspaces") if Path("/srv/agy-workspaces").is_dir() else (config.USER_HOME_DIR / "agy-workspaces")

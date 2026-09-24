@@ -2,7 +2,6 @@ from pathlib import Path
 import subprocess
 import shutil
 import yaml
-import pytest
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 

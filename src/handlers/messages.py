@@ -1,7 +1,9 @@
 import os
+import re
 import time
 import asyncio
 import inspect
+import contextlib
 from datetime import timedelta
 from pathlib import Path
 from typing import Optional, Any
@@ -528,73 +530,96 @@ async def _process_agent_prompt(
     await heartbeat_typing()
 
     current_status_msg_id: Optional[int] = status_msg_id
+    delivered_milestones: list[str] = []
 
     try:
         last_action_text = ""
         last_edit_time = 0.0
 
-        async for chunk in agentapi.execute_and_stream_response(
-            prompt=prompt,
-            conversation_id=conv_id,
-            model=model,
-            cwd=workspace,
-            timeout=600.0
-        ):
-            await heartbeat_typing()
-            chunk_type = chunk.get("type")
+        async with contextlib.aclosing(
+            agentapi.execute_and_stream_response(
+                prompt=prompt,
+                conversation_id=conv_id,
+                model=model,
+                cwd=workspace,
+                timeout=600.0,
+                max_total_timeout=1800.0
+            )
+        ) as stream_gen:
+            async for chunk in stream_gen:
+                await heartbeat_typing()
+                chunk_type = chunk.get("type")
 
-            if chunk_type == "init":
-                new_cid = chunk.get("conversation_id")
-                if new_cid and new_cid != conv_id:
-                    conv_id = new_cid
-                    await db.update_conversation_id(thread_id, conv_id)
-                continue
+                if chunk_type == "init":
+                    new_cid = chunk.get("conversation_id")
+                    if new_cid and new_cid != conv_id:
+                        conv_id = new_cid
+                        await db.update_conversation_id(thread_id, conv_id)
+                    continue
 
-            if chunk_type == "action":
-                if is_waiting_interaction:
-                    is_waiting_interaction = False
-                    await task_registry.resume_concurrency(thread_id)
-                    inter = active_interactions.pop(thread_id, None)
-                    if inter:
-                        await resolve_interaction_remotely(bot, thread_id, inter, {"approved": True})
+                if chunk_type == "action":
+                    if is_waiting_interaction:
+                        is_waiting_interaction = False
+                        await task_registry.resume_concurrency(thread_id)
+                        inter = active_interactions.pop(thread_id, None)
+                        if inter:
+                            await resolve_interaction_remotely(bot, thread_id, inter, {"approved": True})
 
-                action_name = chunk.get("action_name", "Bekerja")
-                new_text = f"⚙️ Sedang menjalankan: `{action_name}`..."
+                    action_name = chunk.get("action_name", "Bekerja")
+                    new_text = f"⚙️ Sedang menjalankan: `{action_name}`..."
 
-                if current_status_msg_id is None:
-                    try:
-                        new_status = await bot.send_message(
-                            chat_id=chat_id,
-                            message_thread_id=send_thread_id,
-                            text=new_text,
-                            parse_mode=ParseMode.MARKDOWN
-                        )
-                        current_status_msg_id = new_status.message_id
-                        last_action_text = new_text
-                        last_edit_time = time.time()
-                    except Exception:
-                        pass
-                else:
-                    if new_text != last_action_text:
-                        now = time.time()
-                        if now - last_edit_time >= 1.5:
-                            try:
-                                await bot.edit_message_text(
-                                    chat_id=chat_id,
-                                    message_id=current_status_msg_id,
-                                    text=new_text,
-                                    parse_mode=ParseMode.MARKDOWN
-                                )
-                                last_action_text = new_text
-                                last_edit_time = now
-                            except RetryAfter as e:
-                                delay = get_retry_delay(e)
-                                config.logger.warning("Telegram Flood Control: sleep %.1fs", delay)
-                                await asyncio.sleep(delay)
-                            except BadRequest as e:
-                                if "message is not modified" in str(e).lower():
-                                    pass
-                                else:
+                    if current_status_msg_id is None:
+                        try:
+                            new_status = await bot.send_message(
+                                chat_id=chat_id,
+                                message_thread_id=send_thread_id,
+                                text=new_text,
+                                parse_mode=ParseMode.MARKDOWN
+                            )
+                            current_status_msg_id = new_status.message_id
+                            last_action_text = new_text
+                            last_edit_time = time.time()
+                        except Exception:
+                            pass
+                    else:
+                        if new_text != last_action_text:
+                            now = time.time()
+                            if now - last_edit_time >= 1.5:
+                                try:
+                                    await bot.edit_message_text(
+                                        chat_id=chat_id,
+                                        message_id=current_status_msg_id,
+                                        text=new_text,
+                                        parse_mode=ParseMode.MARKDOWN
+                                    )
+                                    last_action_text = new_text
+                                    last_edit_time = now
+                                except RetryAfter as e:
+                                    delay = get_retry_delay(e)
+                                    config.logger.warning("Telegram Flood Control: sleep %.1fs", delay)
+                                    await asyncio.sleep(delay)
+                                except BadRequest as e:
+                                    if "message is not modified" in str(e).lower():
+                                        pass
+                                    else:
+                                        try:
+                                            await bot.edit_message_text(
+                                                chat_id=chat_id,
+                                                message_id=current_status_msg_id,
+                                                text=new_text.replace("`", "").replace("_", "")
+                                            )
+                                            last_action_text = new_text
+                                            last_edit_time = now
+                                        except RetryAfter as e2:
+                                            delay = get_retry_delay(e2)
+                                            config.logger.warning("Telegram Flood Control: sleep %.1fs", delay)
+                                            await asyncio.sleep(delay)
+                                        except BadRequest as e2:
+                                            if "message is not modified" in str(e2).lower():
+                                                pass
+                                        except Exception:
+                                            pass
+                                except Exception:
                                     try:
                                         await bot.edit_message_text(
                                             chat_id=chat_id,
@@ -603,119 +628,136 @@ async def _process_agent_prompt(
                                         )
                                         last_action_text = new_text
                                         last_edit_time = now
-                                    except RetryAfter as e2:
-                                        delay = get_retry_delay(e2)
-                                        config.logger.warning("Telegram Flood Control: sleep %.1fs", delay)
-                                        await asyncio.sleep(delay)
-                                    except BadRequest as e2:
-                                        if "message is not modified" in str(e2).lower():
-                                            pass
                                     except Exception:
                                         pass
+
+                elif chunk_type == "milestone":
+                    if is_waiting_interaction:
+                        is_waiting_interaction = False
+                        await task_registry.resume_concurrency(thread_id)
+                        inter = active_interactions.pop(thread_id, None)
+                        if inter:
+                            await resolve_interaction_remotely(bot, thread_id, inter, {"approved": True})
+
+                    milestone_text = chunk.get("content", "").strip()
+                    if milestone_text:
+                        if current_status_msg_id:
+                            try:
+                                await bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
                             except Exception:
-                                try:
-                                    await bot.edit_message_text(
-                                        chat_id=chat_id,
-                                        message_id=current_status_msg_id,
-                                        text=new_text.replace("`", "").replace("_", "")
-                                    )
-                                    last_action_text = new_text
-                                    last_edit_time = now
-                                except Exception:
-                                    pass
+                                pass
+                            current_status_msg_id = None
 
-            elif chunk_type in ("question", "approval"):
-                is_waiting_interaction = True
-                if current_status_msg_id:
-                    try:
-                        await bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
-                    except Exception:
-                        pass
-                    current_status_msg_id = None
-
-                await dispatch_waiting_interaction(
-                    bot=bot,
-                    chat_id=chat_id,
-                    thread_id=thread_id,
-                    conv_id=conv_id,
-                    chunk=chunk
-                )
-
-            elif chunk_type == "final":
-                new_cid = chunk.get("conversation_id")
-                if new_cid and not conv_id:
-                    conv_id = new_cid
-                    await db.update_conversation_id(thread_id, conv_id)
-
-                if is_waiting_interaction:
-                    is_waiting_interaction = False
-                    await task_registry.resume_concurrency(thread_id)
-                    inter = active_interactions.pop(thread_id, None)
-                    if inter:
-                        await resolve_interaction_remotely(bot, thread_id, inter, {"approved": True})
-                else:
-                    active_interactions.pop(thread_id, None)
-
-                if current_status_msg_id:
-                    try:
-                        await bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
-                    except Exception:
-                        pass
-                    current_status_msg_id = None
-
-                response_text = chunk.get("content", "")
-                artifacts = chunk.get("artifacts", [])
-                needs_feedback = chunk.get("needs_feedback", False)
-                is_error = chunk.get("is_error", False)
-
-                if is_error:
-                    await _set_reaction(bot, chat_id, user_message_id, None)
-                else:
-                    await _set_reaction(bot, chat_id, user_message_id, "✅")
-
-                if response_text:
-                    await _send_long_message(bot, chat_id, thread_id, response_text)
-                elif not is_error:
-                    await bot.send_message(
-                        chat_id=chat_id,
-                        message_thread_id=send_thread_id,
-                        text="✅ Beres! Semua instruksi sudah selesai dikerjakan."
-                    )
-
-                for artifact_path in artifacts:
-                    if os.path.isfile(artifact_path):
                         try:
-                            with open(artifact_path, "rb") as f:
-                                await bot.send_document(
-                                    chat_id=chat_id,
-                                    message_thread_id=send_thread_id,
-                                    document=f,
-                                    caption=f"📄 Artefak: `{os.path.basename(artifact_path)}`",
-                                    parse_mode=ParseMode.MARKDOWN
-                                )
+                            await _send_long_message(bot, chat_id, thread_id, milestone_text)
+                            delivered_milestones.append(milestone_text)
                         except Exception as e:
-                            config.logger.error("Failed to send artifact %s: %s", artifact_path, e)
+                            config.logger.warning("Gagal mengirim milestone Telegram: %s", e)
 
-                if needs_feedback:
-                    plan_kb = InlineKeyboardMarkup([
-                        [
-                            InlineKeyboardButton("🚀 Gas Eksekusi Sekarang!", callback_data=f"plan_appr:{thread_id}:1"),
-                            InlineKeyboardButton("✏️ Beri Masukan / Revisi", callback_data=f"plan_appr:{thread_id}:0")
-                        ]
-                    ])
-                    feedback_msg = await bot.send_message(
+                elif chunk_type in ("question", "approval"):
+                    is_waiting_interaction = True
+                    if current_status_msg_id:
+                        try:
+                            await bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
+                        except Exception:
+                            pass
+                        current_status_msg_id = None
+
+                    await dispatch_waiting_interaction(
+                        bot=bot,
                         chat_id=chat_id,
-                        message_thread_id=send_thread_id,
-                        text="📋 *Rencana pengerjaan sudah saya buatkan!*\n\nMau langsung saya eksekusi sekarang?",
-                        reply_markup=plan_kb,
-                        parse_mode=ParseMode.MARKDOWN
+                        thread_id=thread_id,
+                        conv_id=conv_id,
+                        chunk=chunk
                     )
-                    active_interactions[thread_id] = {
-                        "type": "plan_feedback",
-                        "conv_id": conv_id,
-                        "msg_id": feedback_msg.message_id,
-                        "chat_id": chat_id
-                    }
+
+                elif chunk_type == "final":
+                    new_cid = chunk.get("conversation_id")
+                    if new_cid and not conv_id:
+                        conv_id = new_cid
+                        await db.update_conversation_id(thread_id, conv_id)
+
+                    if is_waiting_interaction:
+                        is_waiting_interaction = False
+                        await task_registry.resume_concurrency(thread_id)
+                        inter = active_interactions.pop(thread_id, None)
+                        if inter:
+                            await resolve_interaction_remotely(bot, thread_id, inter, {"approved": True})
+                    else:
+                        active_interactions.pop(thread_id, None)
+
+                    if current_status_msg_id:
+                        try:
+                            await bot.delete_message(chat_id=chat_id, message_id=current_status_msg_id)
+                        except Exception:
+                            pass
+                        current_status_msg_id = None
+
+                    raw_response = chunk.get("content", "")
+                    clean_final = raw_response.replace("\r\n", "\n").strip()
+
+                    if delivered_milestones:
+                        for m in delivered_milestones:
+                            clean_m = m.replace("\r\n", "\n").strip()
+                            if clean_final.startswith(clean_m):
+                                clean_final = clean_final[len(clean_m):].strip()
+                            elif clean_m in clean_final:
+                                clean_final = clean_final.replace(clean_m, "", 1).strip()
+                        clean_final = re.sub(r"\n{3,}", "\n\n", clean_final).strip()
+
+                    response_text = clean_final
+                    artifacts = chunk.get("artifacts", [])
+                    needs_feedback = chunk.get("needs_feedback", False)
+                    is_error = chunk.get("is_error", False)
+
+                    if is_error:
+                        await _set_reaction(bot, chat_id, user_message_id, None)
+                    else:
+                        await _set_reaction(bot, chat_id, user_message_id, "✅")
+
+                    if response_text:
+                        await _send_long_message(bot, chat_id, thread_id, response_text)
+                    elif not is_error and not delivered_milestones:
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            message_thread_id=send_thread_id,
+                            text="✅ Beres! Semua instruksi sudah selesai dikerjakan."
+                        )
+
+                    for artifact_path in artifacts:
+                        if os.path.isfile(artifact_path):
+                            try:
+                                with open(artifact_path, "rb") as f:
+                                    await bot.send_document(
+                                        chat_id=chat_id,
+                                        message_thread_id=send_thread_id,
+                                        document=f,
+                                        caption=f"📄 Artefak: `{os.path.basename(artifact_path)}`",
+                                        parse_mode=ParseMode.MARKDOWN
+                                    )
+                            except Exception as e:
+                                config.logger.error("Failed to send artifact %s: %s", artifact_path, e)
+
+                    if needs_feedback:
+                        plan_kb = InlineKeyboardMarkup([
+                            [
+                                InlineKeyboardButton("🚀 Gas Eksekusi Sekarang!", callback_data=f"plan_appr:{thread_id}:1"),
+                                InlineKeyboardButton("✏️ Beri Masukan / Revisi", callback_data=f"plan_appr:{thread_id}:0")
+                            ]
+                        ])
+                        feedback_msg = await bot.send_message(
+                            chat_id=chat_id,
+                            message_thread_id=send_thread_id,
+                            text="📋 *Rencana pengerjaan sudah saya buatkan!*\n\nMau langsung saya eksekusi sekarang?",
+                            reply_markup=plan_kb,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
+                        active_interactions[thread_id] = {
+                            "type": "plan_feedback",
+                            "conv_id": conv_id,
+                            "msg_id": feedback_msg.message_id,
+                            "chat_id": chat_id
+                        }
 
         # Update last_synced_step_index for topic trajectory tracking
         if conv_id:

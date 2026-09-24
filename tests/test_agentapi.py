@@ -1,4 +1,9 @@
+import asyncio
+import json
 from pathlib import Path
+from unittest.mock import AsyncMock
+import pytest
+
 from src import agentapi, config
 
 def test_map_model():
@@ -63,9 +68,6 @@ def test_get_antigravity_env(tmp_path, monkeypatch):
     assert agentapi.get_antigravity_env(f"file://{other_ws}")["ANTIGRAVITY_PROJECT_ID"] == other_expected_id
 
 
-import pytest
-from unittest.mock import AsyncMock
-
 @pytest.mark.asyncio
 async def test_execute_and_stream_response_command_flags(tmp_path, monkeypatch):
     test_proj = tmp_path / "my_project"
@@ -93,6 +95,7 @@ async def test_execute_and_stream_response_command_flags(tmp_path, monkeypatch):
         captured_args["cmd"] = list(cmd)
         captured_args["cwd"] = kwargs.get("cwd")
         captured_args["env"] = kwargs.get("env")
+        captured_args["limit"] = kwargs.get("limit")
         return DummyProcess()
 
     monkeypatch.setattr(agentapi.asyncio, "create_subprocess_exec", mock_create_subprocess_exec)
@@ -110,6 +113,10 @@ async def test_execute_and_stream_response_command_flags(tmp_path, monkeypatch):
     assert "--project" in cmd
     proj_idx = cmd.index("--project")
     assert cmd[proj_idx + 1] == expected_proj_id
+
+    assert "--print-timeout" in cmd
+    assert cmd[cmd.index("--print-timeout") + 1] == "0"
+    assert captured_args["limit"] == 10 * 1024 * 1024
 
     assert captured_args["cwd"] == str(test_proj.resolve())
     assert captured_args["env"]["ANTIGRAVITY_PROJECT_ID"] == expected_proj_id
@@ -155,3 +162,284 @@ def test_extract_step_content():
     assert extracted["type"] == "PLANNER_RESPONSE"
     assert extracted["content"] == "Done with task"
     assert extracted["step_index"] == 2
+
+
+@pytest.mark.asyncio
+async def test_execute_and_stream_response_resets_idle_timer(monkeypatch):
+    """Verifies that arriving output lines reset last_activity_time and prevent idle timeout."""
+    lines = [
+        b'{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"A"}}\n',
+        b'{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"B"}}\n',
+        b'{"event":"result","result":{"status":"SUCCESS","response":"AB"}}\n'
+    ]
+    idx = 0
+
+    class DelayedProcess:
+        def __init__(self):
+            self.pid = 9999
+            self.returncode = 0
+            self.stdout = AsyncMock()
+            self.stderr = AsyncMock()
+            self.stderr.read = AsyncMock(return_value=b"")
+
+        async def _readline(self):
+            nonlocal idx
+            if idx < len(lines):
+                await asyncio.sleep(0.04)
+                res = lines[idx]
+                idx += 1
+                return res
+            return b""
+
+        async def wait(self):
+            return 0
+
+    dp = DelayedProcess()
+    dp.stdout.readline = dp._readline
+    monkeypatch.setattr(agentapi.asyncio, "create_subprocess_exec", AsyncMock(return_value=dp))
+
+    # timeout=0.10s. 3 lines at 0.04s interval means total time is ~0.12s (> 0.10s).
+    # Since each line arrived within 0.04s < 0.10s, idle timeout must NOT fire.
+    events = [ev async for ev in agentapi.execute_and_stream_response("test", timeout=0.10, max_total_timeout=5.0)]
+    assert len(events) == 1
+    assert events[0]["type"] == "final"
+    assert events[0]["is_error"] is False
+    assert events[0]["content"] == "AB"
+
+
+@pytest.mark.asyncio
+async def test_execute_and_stream_response_triggers_idle_timeout(monkeypatch):
+    """Verifies that silence exceeding timeout triggers idle timeout and cleans up process."""
+    class HangingProcess:
+        def __init__(self):
+            self.pid = 9998
+            self.returncode = None
+            self.stdout = AsyncMock()
+            self.stderr = AsyncMock()
+            self.stderr.read = AsyncMock(return_value=b"")
+
+        async def _readline(self):
+            await asyncio.sleep(5.0)
+            return b""
+
+        async def wait(self):
+            self.returncode = -15
+            return -15
+
+    hp = HangingProcess()
+    hp.stdout.readline = hp._readline
+    monkeypatch.setattr(agentapi.asyncio, "create_subprocess_exec", AsyncMock(return_value=hp))
+    monkeypatch.setattr(agentapi.os, "killpg", lambda pid, sig: None)
+
+    events = [ev async for ev in agentapi.execute_and_stream_response("test", timeout=0.08, max_total_timeout=5.0)]
+    assert len(events) == 1
+    assert events[0]["type"] == "final"
+    assert events[0]["is_error"] is True
+    assert "Output terhenti karena tidak ada aktivitas" in events[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_execute_and_stream_response_triggers_max_total_timeout(monkeypatch):
+    """Verifies that exceeding max_total_timeout terminates stream even with continuous output."""
+    class StreamForeverProcess:
+        def __init__(self):
+            self.pid = 9997
+            self.returncode = None
+            self.stdout = AsyncMock()
+            self.stderr = AsyncMock()
+            self.stderr.read = AsyncMock(return_value=b"")
+
+        async def _readline(self):
+            await asyncio.sleep(0.02)
+            return b'{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"x"}}\n'
+
+        async def wait(self):
+            self.returncode = -15
+            return -15
+
+    sfp = StreamForeverProcess()
+    sfp.stdout.readline = sfp._readline
+    monkeypatch.setattr(agentapi.asyncio, "create_subprocess_exec", AsyncMock(return_value=sfp))
+    monkeypatch.setattr(agentapi.os, "killpg", lambda pid, sig: None)
+
+    events = [ev async for ev in agentapi.execute_and_stream_response("test", timeout=1.0, max_total_timeout=0.07)]
+    assert len(events) == 1
+    assert events[0]["type"] == "final"
+    assert events[0]["is_error"] is True
+    assert "Output terpotong karena batas waktu total" in events[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_execute_and_stream_response_yields_milestones(monkeypatch):
+    """Verifies that agent_response with state DONE yields milestone and cleanly resets buffer."""
+    lines = [
+        # Milestone 1: accumulated delta and DONE
+        b'{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"Step 1"}}\n',
+        b'{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":" complete."}}\n',
+        b'{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","step_index":1}}\n',
+        # Tool step between agent responses
+        b'{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_name":"run_command"}}\n',
+        # Tool transition with DONE agent_response (whitespace delta) - must not emit milestone or leak whitespace
+        b'{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"\\n\\n"}}\n',
+        # Milestone 2
+        b'{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"Step 2 complete."}}\n',
+        b'{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","step_index":2}}\n',
+        # Final result
+        b'{"event":"result","result":{"status":"SUCCESS","response":"Step 1 complete.\\nStep 2 complete."}}\n'
+    ]
+    idx = 0
+
+    class MultiStepProcess:
+        def __init__(self):
+            self.pid = 9996
+            self.returncode = 0
+            self.stdout = AsyncMock()
+            self.stderr = AsyncMock()
+            self.stderr.read = AsyncMock(return_value=b"")
+
+        async def _readline(self):
+            nonlocal idx
+            if idx < len(lines):
+                res = lines[idx]
+                idx += 1
+                return res
+            return b""
+
+        async def wait(self):
+            return 0
+
+    msp = MultiStepProcess()
+    msp.stdout.readline = msp._readline
+    monkeypatch.setattr(agentapi.asyncio, "create_subprocess_exec", AsyncMock(return_value=msp))
+
+    events = [ev async for ev in agentapi.execute_and_stream_response("test milestones")]
+
+    milestone_events = [ev for ev in events if ev["type"] == "milestone"]
+    action_events = [ev for ev in events if ev["type"] == "action"]
+    final_events = [ev for ev in events if ev["type"] == "final"]
+
+    assert len(milestone_events) == 2
+    assert milestone_events[0]["step_index"] == 1
+    assert milestone_events[0]["content"] == "Step 1 complete."
+    assert milestone_events[1]["step_index"] == 2
+    assert milestone_events[1]["content"] == "Step 2 complete."
+
+    assert len(action_events) == 1
+    assert action_events[0]["action_name"] == "Menjalankan perintah terminal"
+
+    assert len(final_events) == 1
+    assert final_events[0]["content"] == "Step 1 complete.\nStep 2 complete."
+
+
+@pytest.mark.asyncio
+async def test_execute_and_stream_response_large_line_buffer(monkeypatch):
+    """Verifies that lines >64KB (e.g. 100KB) are parsed without raising ValueError."""
+    # Create a >64KB payload (70KB)
+    large_text = "A" * 70000
+    large_line = json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "step_type": "agent_response",
+            "state": "DONE",
+            "text_delta": large_text,
+            "step_index": 1
+        }
+    }).encode("utf-8") + b"\n"
+
+    result_line = json.dumps({
+        "event": "result",
+        "result": {
+            "status": "SUCCESS",
+            "response": large_text
+        }
+    }).encode("utf-8") + b"\n"
+
+    lines = [large_line, result_line]
+    idx = 0
+
+    class LargeOutputProcess:
+        def __init__(self):
+            self.pid = 9995
+            self.returncode = 0
+            self.stdout = AsyncMock()
+            self.stderr = AsyncMock()
+            self.stderr.read = AsyncMock(return_value=b"")
+
+        async def _readline(self):
+            nonlocal idx
+            if idx < len(lines):
+                res = lines[idx]
+                idx += 1
+                return res
+            return b""
+
+        async def wait(self):
+            return 0
+
+    lop = LargeOutputProcess()
+    lop.stdout.readline = lop._readline
+    monkeypatch.setattr(agentapi.asyncio, "create_subprocess_exec", AsyncMock(return_value=lop))
+
+    events = [ev async for ev in agentapi.execute_and_stream_response("test large line")]
+    assert len(events) == 2
+    assert events[0]["type"] == "milestone"
+    assert len(events[0]["content"]) == 70000
+    assert events[1]["type"] == "final"
+    assert len(events[1]["content"]) == 70000
+
+
+@pytest.mark.asyncio
+async def test_execute_and_stream_response_clean_timeout_message_formatting(monkeypatch):
+    """Verifies that timeout when final_response is empty produces notice without leading newlines."""
+    class EmptyHangingProcess:
+        def __init__(self):
+            self.pid = 9994
+            self.returncode = None
+            self.stdout = AsyncMock()
+            self.stderr = AsyncMock()
+            self.stderr.read = AsyncMock(return_value=b"")
+
+        async def _readline(self):
+            await asyncio.sleep(5.0)
+            return b""
+
+        async def wait(self):
+            self.returncode = -15
+            return -15
+
+    ehp = EmptyHangingProcess()
+    ehp.stdout.readline = ehp._readline
+    monkeypatch.setattr(agentapi.asyncio, "create_subprocess_exec", AsyncMock(return_value=ehp))
+    monkeypatch.setattr(agentapi.os, "killpg", lambda pid, sig: None)
+
+    events = [ev async for ev in agentapi.execute_and_stream_response("test", timeout=0.05, max_total_timeout=5.0)]
+    assert len(events) == 1
+    content = events[0]["content"]
+    assert not content.startswith("\n")
+    assert content.startswith("_[⚠️ Output terhenti karena tidak ada aktivitas")
+
+
+@pytest.mark.asyncio
+async def test_execute_and_stream_response_zero_exit_without_result_yields_final(monkeypatch):
+    """Verifies that a process exiting with code 0 without a result event still yields a final chunk."""
+    class SilentExitProcess:
+        def __init__(self):
+            self.pid = 9993
+            self.returncode = 0
+            self.stdout = AsyncMock()
+            self.stdout.readline = AsyncMock(return_value=b"")
+            self.stderr = AsyncMock()
+            self.stderr.read = AsyncMock(return_value=b"")
+
+        async def wait(self):
+            return 0
+
+    sep = SilentExitProcess()
+    monkeypatch.setattr(agentapi.asyncio, "create_subprocess_exec", AsyncMock(return_value=sep))
+
+    events = [ev async for ev in agentapi.execute_and_stream_response("test silent exit")]
+    assert len(events) == 1
+    assert events[0]["type"] == "final"
+    assert events[0]["is_error"] is False
+    assert events[0]["content"] == ""
+

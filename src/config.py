@@ -1,5 +1,8 @@
-import os
 import logging
+import os
+import sys
+import types
+import warnings
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -61,11 +64,7 @@ logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
 )
 logger = logging.getLogger("agy-telemote")
- 
- 
-import sys
-import types
-import warnings
+
 
 class _ConfigModule(types.ModuleType):
     @property
