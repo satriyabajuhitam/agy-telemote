@@ -20,17 +20,30 @@ Native Telegram Remote Gateway bridging Google Antigravity AI Agent to Telegram 
    - Each forum topic represents an independent conversation thread / task for the project with isolated conversation context and trajectory history.
    - Built-in session lifecycle: create new project threads on the fly via `/new [title]` or Telegram's native "New Topic" button; deleting a topic cleans server-side trajectory logs.
 
-3. **Live Action Streaming & Artifact Auto-Delivery**
-   - Real-time tool execution status updates in Telegram (`⏳ Agent is working... 🛠️ Executing: File edit`).
-   - Automatically detects generated artifacts (Markdown plans, Python scripts, diffs) and sends them directly as Telegram document attachments.
+3. **Headless Turn Runner Engine & Live Action Streaming**
+   - Decoupled turn execution architecture (`TurnRunner`) managing stream decoding, heartbeats, and session persistence behind a transport-agnostic `ProgressSink` protocol.
+   - Live status bubble updates (`⚙️ Sedang menjalankan: action_name...`) with automated 0.8s interval debouncing to strictly prevent Telegram Flood Control limits.
+   - Decoupled workspace triage hook detecting specialist capabilities (`⚙️ [Cody]`, `🔍 [Drew]`, `✍️ [Alex]`, `🎨 [Tom]`).
+   - Periodic typing heartbeat every 4.0s keeping Telegram active during multi-minute CLI tool calls.
+   - Instant visual feedback: Telegram message reactions set to `⚡` on arrival and `✅` upon turn completion.
+
+4. **Progressive Milestone Streaming & Artifact Auto-Delivery**
+   - Progressive milestone streaming: discrete sub-goal completions are delivered immediately during long-running tasks, with automatic deduplication against final response text.
+   - Deliverable artifacts (Markdown plans, Python scripts, diffs, images) are automatically detected and uploaded as native Telegram document attachments.
    - User uploads (photos & documents) are saved directly into the project's `uploads/` directory with automated `.gitignore` safeguards.
 
-4. **Production-Grade Concurrency & STT Memory Management**
+5. **Consolidated Markdown Delivery & Auto-Repair Tag Balancing**
+   - Block-aware message chunking (`split_markdown_chunks`) splits responses cleanly across paragraph (`\n\n`) and code fence boundaries without exceeding Telegram's 4096-character limit.
+   - Built-in HTML tag auto-repair (`repair_telegram_html`) prevents Telegram parse errors by strictly balancing unclosed formatting tags (`<pre>`, `<code>`, `<b>`, `<i>`).
+   - Automatic plain-text fallback gracefully recovers if Telegram API rejects formatted HTML payloads.
+
+6. **Production Concurrency, Network Resilience & STT Management**
    - Per-topic FIFO queue prevents overlapping agent prompts.
    - Global concurrency semaphore (`MAX_CONCURRENT_AGENTS = 2`) shields VPS CPU/RAM from starvation.
+   - Hardened Telegram HTTP transport via `HTTPXRequest` with automated connection pooling, 20s timeouts, and 3x retries against network jitter.
    - Integrated `faster-whisper` voice-note transcription with automatic memory watchdog that releases model weights after 20 minutes of idle time.
 
-5. **Flexible Deployment**
+7. **Flexible Deployment**
    - Systemd user service (`install.sh`), standard Docker / Docker Compose, or manual virtualenv execution.
 
 ---
@@ -168,8 +181,8 @@ Under 100% Single-Project Mode, the gateway anchors entirely to `PROJECT_DIR`. T
 
 Run the automated test suite and linter:
 ```bash
-pytest -v
-ruff check src tests
+.venv/bin/pytest
+.venv/bin/ruff check src tests
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for full developer onboarding guidelines and [DECISIONS.md](DECISIONS.md) for architectural records.
