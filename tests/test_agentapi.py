@@ -443,3 +443,75 @@ async def test_execute_and_stream_response_zero_exit_without_result_yields_final
     assert events[0]["is_error"] is False
     assert events[0]["content"] == ""
 
+
+@pytest.mark.asyncio
+async def test_execute_and_stream_response_skips_waiting_milestone(monkeypatch):
+    """Verifies that internal <WAITING_FOR_MESSAGES> blocks are not yielded as milestones or leaked."""
+    lines = [
+        # Internal waiting state from reactive wakeup policy
+        b'{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"<WAITING_FOR_MESSAGES>\\nThinking Process:\\n1. Command running.\\n</WAITING_FOR_MESSAGES>"}}\n',
+        # Real milestone
+        b'{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"Here is a real update."}}\n',
+        # Final result with thinking block
+        b'{"event":"result","result":{"status":"SUCCESS","response":"<thinking>Internal</thinking>All finished!"}}\n'
+    ]
+    idx = 0
+
+    class WaitingStreamProc:
+        def __init__(self):
+            self.pid = 9992
+            self.returncode = 0
+            self.stdout = AsyncMock()
+            self.stderr = AsyncMock()
+            self.stderr.read = AsyncMock(return_value=b"")
+
+        async def _readline(self):
+            nonlocal idx
+            if idx < len(lines):
+                res = lines[idx]
+                idx += 1
+                return res
+            return b""
+
+        async def wait(self):
+            return 0
+
+    wsp = WaitingStreamProc()
+    wsp.stdout.readline = wsp._readline
+    monkeypatch.setattr(agentapi.asyncio, "create_subprocess_exec", AsyncMock(return_value=wsp))
+
+    events = [ev async for ev in agentapi.execute_and_stream_response("test waiting filter")]
+    status_events = [ev for ev in events if ev["type"] == "status"]
+    milestones = [ev for ev in events if ev["type"] == "milestone"]
+    finals = [ev for ev in events if ev["type"] == "final"]
+
+    assert any("Menunggu proses" in ev.get("status_text", "") for ev in status_events)
+    assert len(milestones) == 1
+    assert milestones[0]["content"] == "Here is a real update."
+    assert "WAITING_FOR_MESSAGES" not in milestones[0]["content"]
+
+    assert len(finals) == 1
+    assert finals[0]["content"] == "All finished!"
+    assert "thinking" not in finals[0]["content"]
+
+
+def test_extract_step_content_cleans_waiting_tags():
+    step_with_waiting = {
+        "step_index": 65,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "content": "<WAITING_FOR_MESSAGES>\nThinking Process:\n1. Command running.\n</WAITING_FOR_MESSAGES>"
+    }
+    extracted = agentapi.extract_step_content(step_with_waiting)
+    assert extracted["content"] == ""
+
+    step_with_mixed = {
+        "step_index": 66,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "content": "Analysis complete.\n<WAITING_FOR_MESSAGES>\nWait for user.\n</WAITING_FOR_MESSAGES>"
+    }
+    extracted_mixed = agentapi.extract_step_content(step_with_mixed)
+    assert extracted_mixed["content"] == "Analysis complete."
+
+

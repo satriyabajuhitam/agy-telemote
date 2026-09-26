@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import psutil
 from telegram import Update, Message
+from telegram.error import NetworkError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -208,6 +209,23 @@ async def test_error_handler_with_message():
     await bot.error_handler(mock_update, mock_context)
     mock_msg.reply_text.assert_called_once_with(
         "⚠️ Maaf, terjadi kesalahan internal pada sistem (Uncaught Exception)."
+    )
+
+
+@pytest.mark.asyncio
+async def test_error_handler_network_error():
+    """Verifies that error_handler responds with network-specific message on NetworkError/TimedOut."""
+    mock_update = MagicMock(spec=Update)
+    mock_msg = MagicMock(spec=Message)
+    mock_msg.reply_text = AsyncMock()
+    mock_update.effective_message = mock_msg
+
+    mock_context = MagicMock()
+    mock_context.error = NetworkError("httpx.ConnectTimeout:")
+
+    await bot.error_handler(mock_update, mock_context)
+    mock_msg.reply_text.assert_called_once_with(
+        "⚠️ Koneksi ke server Telegram sedang mengalami gangguan jaringan. Silakan coba kirim ulang pesan Anda."
     )
 
 

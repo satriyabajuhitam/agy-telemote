@@ -2,8 +2,11 @@ import sys
 import asyncio
 from pathlib import Path
 from typing import Optional
+import httpx
 import psutil
 from telegram import BotCommand, Update
+from telegram.error import NetworkError, TimedOut
+from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -77,6 +80,17 @@ async def on_shutdown(app: Application) -> None:
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if isinstance(context.error, (NetworkError, TimedOut)):
+        config.logger.warning("Telegram network error while handling update: %s", context.error)
+        if isinstance(update, Update) and update.effective_message:
+            try:
+                await update.effective_message.reply_text(
+                    "⚠️ Koneksi ke server Telegram sedang mengalami gangguan jaringan. Silakan coba kirim ulang pesan Anda."
+                )
+            except Exception:
+                pass
+        return
+
     config.logger.error("Exception while handling an update:", exc_info=context.error)
     if isinstance(update, Update) and update.effective_message:
         try:
@@ -88,9 +102,32 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 def build_application(token: Optional[str] = None) -> Application:
     bot_token = token or config.TELEGRAM_BOT_TOKEN or "123456:dummytoken"
+
+    # Configure robust HTTP transport with retries and resilient timeouts
+    # to absorb network jitter and packet loss to Telegram API servers
+    transport = httpx.AsyncHTTPTransport(retries=3)
+    request = HTTPXRequest(
+        connect_timeout=20.0,
+        read_timeout=20.0,
+        write_timeout=20.0,
+        pool_timeout=5.0,
+        connection_pool_size=256,
+        httpx_kwargs={"transport": transport},
+    )
+    get_updates_request = HTTPXRequest(
+        connect_timeout=20.0,
+        read_timeout=30.0,
+        write_timeout=20.0,
+        pool_timeout=5.0,
+        connection_pool_size=4,
+        httpx_kwargs={"transport": transport},
+    )
+
     app = (
         ApplicationBuilder()
         .token(bot_token)
+        .request(request)
+        .get_updates_request(get_updates_request)
         .post_init(post_init)
         .post_shutdown(on_shutdown)
         .build()
@@ -118,7 +155,6 @@ def build_application(token: Optional[str] = None) -> Application:
 
     # Callback Query Handlers
     app.add_handler(CallbackQueryHandler(commands.model_callback_handler, pattern=r"^model_select:"))
-    app.add_handler(CallbackQueryHandler(messages.interaction_callback_handler, pattern=r"^(q:|appr:|plan_appr:)"))
 
     # Message Router (Text, Voice, Photos, Documents) - Excludes commands and status updates
     app.add_handler(

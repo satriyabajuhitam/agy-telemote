@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional, AsyncGenerator
 
 from . import config
+from .formatting import clean_agent_response, extract_transient_status
 from .projects import get_or_create_project_id
 
 def _preexec_setup():
@@ -149,6 +150,7 @@ async def execute_and_stream_response(
     collected_artifacts = set()
     feedback_artifacts = set()
     last_action_name = ""
+    last_status_text = ""
     current_conv_id = conversation_id
     final_response = ""
     current_step_text = ""
@@ -211,9 +213,10 @@ async def execute_and_stream_response(
                 await _cleanup_proc(is_timeout=True)
                 idle_mins = int(timeout // 60)
                 notice = f"_[⚠️ Output terhenti karena tidak ada aktivitas selama {idle_mins} menit]_"
+                clean_final = clean_agent_response(final_response)
                 yield {
                     "type": "final",
-                    "content": f"{final_response}\n\n{notice}" if final_response else notice,
+                    "content": f"{clean_final}\n\n{notice}" if clean_final else notice,
                     "artifacts": list(collected_artifacts),
                     "needs_feedback": bool(feedback_artifacts),
                     "feedback_artifacts": list(feedback_artifacts),
@@ -226,9 +229,10 @@ async def execute_and_stream_response(
                 await _cleanup_proc(is_timeout=True)
                 total_mins = int(max_total_timeout // 60)
                 notice = f"_[⚠️ Output terpotong karena batas waktu total {total_mins} menit terlampaui]_"
+                clean_final = clean_agent_response(final_response)
                 yield {
                     "type": "final",
-                    "content": f"{final_response}\n\n{notice}" if final_response else notice,
+                    "content": f"{clean_final}\n\n{notice}" if clean_final else notice,
                     "artifacts": list(collected_artifacts),
                     "needs_feedback": bool(feedback_artifacts),
                     "feedback_artifacts": list(feedback_artifacts),
@@ -293,9 +297,20 @@ async def execute_and_stream_response(
                     display_name = TOOL_NAME_MAP.get(tool_name, tool_name or "Bekerja")
                     if display_name != last_action_name:
                         last_action_name = display_name
+                        last_status_text = ""
                         yield {
                             "type": "action",
                             "action_name": display_name
+                        }
+
+                elif step_type in ("thinking", "thought") or su.get("thinking"):
+                    raw_thinking = su.get("thinking") or su.get("text_delta", "")
+                    transient_status = extract_transient_status(f"<thinking>{raw_thinking}</thinking>")
+                    if transient_status and transient_status != last_status_text:
+                        last_status_text = transient_status
+                        yield {
+                            "type": "status",
+                            "status_text": transient_status
                         }
 
                 elif step_type == "agent_response":
@@ -304,12 +319,30 @@ async def execute_and_stream_response(
                         current_step_text += delta
                         final_response += delta
 
+                        transient_status = extract_transient_status(current_step_text)
+                        if transient_status and transient_status != last_status_text:
+                            last_status_text = transient_status
+                            yield {
+                                "type": "status",
+                                "status_text": transient_status
+                            }
+
                     if state == "DONE":
-                        if current_step_text.strip():
+                        transient_status = extract_transient_status(current_step_text)
+                        if transient_status and transient_status != last_status_text:
+                            last_status_text = transient_status
+                            yield {
+                                "type": "status",
+                                "status_text": transient_status
+                            }
+
+                        cleaned_milestone = clean_agent_response(current_step_text)
+                        if cleaned_milestone:
+                            last_status_text = ""
                             yield {
                                 "type": "milestone",
                                 "step_index": su.get("step_index"),
-                                "content": current_step_text.strip(),
+                                "content": cleaned_milestone,
                                 "conversation_id": current_conv_id
                             }
                         current_step_text = ""
@@ -326,11 +359,14 @@ async def execute_and_stream_response(
                 if status == "ERROR" or (not resp_text and err_msg):
                     error_details = err_msg or "Terjadi kesalahan internal pada agent."
                     if final_response:
+                        final_response = clean_agent_response(final_response)
                         final_response += f"\n\n⚠️ **Error Agent:** `{error_details}`"
                     else:
                         final_response = f"⚠️ Eksekusi agent gagal: `{error_details}`"
                 elif resp_text:
-                    final_response = resp_text
+                    final_response = clean_agent_response(resp_text)
+                else:
+                    final_response = clean_agent_response(final_response)
 
                 yield {
                     "type": "final",
@@ -355,8 +391,9 @@ async def execute_and_stream_response(
 
         if proc.returncode != 0:
             err_details = stderr_out or f"Exited with code {proc.returncode}"
-            if final_response:
-                final_response += f"\n\n⚠️ _[Eksekusi terhenti dengan kode {proc.returncode}: {err_details[:400]}]_"
+            clean_resp = clean_agent_response(final_response)
+            if clean_resp:
+                final_response = f"{clean_resp}\n\n⚠️ _[Eksekusi terhenti dengan kode {proc.returncode}: {err_details[:400]}]_"
             else:
                 final_response = f"⚠️ Eksekusi agent terhenti dengan kode {proc.returncode}.\n`{err_details[:500]}`"
 
@@ -373,7 +410,7 @@ async def execute_and_stream_response(
         else:
             yield {
                 "type": "final",
-                "content": final_response,
+                "content": clean_agent_response(final_response),
                 "artifacts": list(collected_artifacts),
                 "needs_feedback": bool(feedback_artifacts),
                 "feedback_artifacts": list(feedback_artifacts),
@@ -524,7 +561,7 @@ def extract_step_content(step: dict) -> dict:
             "type": "PLANNER_RESPONSE",
             "step_index": step_index,
             "status": status,
-            "content": content.strip() if content else "",
+            "content": clean_agent_response(content),
             "has_tool_calls": has_tool_calls,
             "is_waiting": is_waiting,
             "trajectory_id": traj_id,
@@ -560,16 +597,4 @@ async def delete_conversation(conversation_id: str) -> bool:
         except Exception as e:
             config.logger.error("Failed to delete conversation dir %s: %s", conv_dir, e)
             return False
-    return True
-
-async def get_waiting_step_info(conversation_id: str) -> Optional[dict]:
-    """Safe stub for waiting steps in standalone mode."""
-    return None
-
-async def get_step_resolution(conversation_id: str, step_index: Optional[int] = None) -> Optional[dict]:
-    """Safe stub for step resolution in standalone mode."""
-    return None
-
-async def respond_user_interaction(conversation_id: str, interaction_type: str, payload: dict) -> bool:
-    """Safe stub for interaction response in standalone mode."""
     return True

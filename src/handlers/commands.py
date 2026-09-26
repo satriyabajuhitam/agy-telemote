@@ -90,7 +90,9 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     origin_thread = update.message.message_thread_id or 0
 
     current_topic = await db.get_topic(chat_id, origin_thread) if origin_thread > 0 else None
-    model = current_topic.get("model", config.DEFAULT_MODEL) if current_topic else config.DEFAULT_MODEL
+    model = (
+        current_topic.get("model", config.DEFAULT_MODEL) if current_topic else config.DEFAULT_MODEL
+    )
 
     args = context.args or []
     custom_title = " ".join(args).strip() if args else ""
@@ -116,7 +118,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         workspace_path=target_workspace,
         conversation_id=None,
         model=model,
-        last_synced_step_index=0
+        last_synced_step_index=0,
     )
 
     safe_topic_name = topic_name.replace("`", "")
@@ -143,21 +145,18 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 chat_id=chat_id,
                 message_thread_id=thread_id,
                 text=welcome_msg,
-                parse_mode=ParseMode.MARKDOWN
+                parse_mode=ParseMode.MARKDOWN,
             )
         except BadRequest:
             await context.bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=thread_id,
-                text=welcome_msg.replace("*", "").replace("`", "")
+                text=welcome_msg.replace("*", "").replace("`", ""),
             )
 
         if origin_thread != thread_id:
             try:
-                await update.message.reply_text(
-                    confirm_msg,
-                    parse_mode=ParseMode.MARKDOWN
-                )
+                await update.message.reply_text(confirm_msg, parse_mode=ParseMode.MARKDOWN)
             except BadRequest:
                 await update.message.reply_text(confirm_msg.replace("*", "").replace("`", ""))
     else:
@@ -167,10 +166,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "Ketik instruksi teks atau kirim Voice Note untuk mulai coding bareng!"
         )
         try:
-            await update.message.reply_text(
-                status_msg,
-                parse_mode=ParseMode.MARKDOWN
-            )
+            await update.message.reply_text(status_msg, parse_mode=ParseMode.MARKDOWN)
         except BadRequest:
             await update.message.reply_text(status_msg.replace("*", "").replace("`", ""))
 
@@ -211,7 +207,7 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if target_model not in config.ALLOWED_MODELS:
             await update.message.reply_text(
                 f"⚠️ Model `{target_model}` tidak valid. Pilihan: `flash_lite`, `flash`, `pro`.",
-                parse_mode=ParseMode.MARKDOWN
+                parse_mode=ParseMode.MARKDOWN,
             )
             return
 
@@ -224,13 +220,12 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 workspace_path=str(config.PROJECT_DIR),
                 conversation_id=None,
                 model=target_model,
-                last_synced_step_index=0
+                last_synced_step_index=0,
             )
         else:
             await db.update_topic_model(thread_id, target_model)
         await update.message.reply_text(
-            f"✅ Model untuk topic ini diubah ke: `{target_model}`",
-            parse_mode=ParseMode.MARKDOWN
+            f"✅ Model untuk topic ini diubah ke: `{target_model}`", parse_mode=ParseMode.MARKDOWN
         )
         return
 
@@ -249,7 +244,7 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"Saat ini kita pakai model: `{current_model}`\n"
         "Pilih model yang mau digunakan untuk topik ini:",
         reply_markup=reply_markup,
-        parse_mode=ParseMode.MARKDOWN
+        parse_mode=ParseMode.MARKDOWN,
     )
 
 
@@ -278,14 +273,14 @@ async def model_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                 workspace_path=str(config.PROJECT_DIR),
                 conversation_id=None,
                 model=selected_model,
-                last_synced_step_index=0
+                last_synced_step_index=0,
             )
         else:
             await db.update_topic_model(thread_id, selected_model)
 
         await query.edit_message_text(
             f"✅ Mantap! Model untuk topik ini diubah ke: `{selected_model}`",
-            parse_mode=ParseMode.MARKDOWN
+            parse_mode=ParseMode.MARKDOWN,
         )
 
 
@@ -294,8 +289,6 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     thread_id = update.message.message_thread_id or 0
-    from .messages import active_interactions
-    active_interactions.pop(thread_id, None)
     task_registry.pause_concurrency(thread_id)
     was_active = task_registry.is_active(thread_id)
     drained = task_registry.drain(thread_id)
@@ -305,13 +298,13 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             f"🛑 Siap, tugas aktif dan {drained} antreannya sudah saya hentikan!"
         )
     elif drained > 0:
-        await update.message.reply_text(
-            f"🛑 {drained} antrean tugas berhasil dibatalkan."
-        )
+        await update.message.reply_text(f"🛑 {drained} antrean tugas berhasil dibatalkan.")
     elif was_active:
         await update.message.reply_text("🛑 Siap, tugas aktif sudah saya hentikan!")
     else:
-        await update.message.reply_text("ℹ️ Santai, saat ini tidak ada tugas yang lagi berjalan kok.")
+        await update.message.reply_text(
+            "ℹ️ Santai, saat ini tidak ada tugas yang lagi berjalan kok."
+        )
 
 
 async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -321,8 +314,6 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or 0
 
-    from .messages import active_interactions
-    active_interactions.pop(thread_id, None)
     task_registry.drain(thread_id)
     task_registry.pause_concurrency(thread_id)
 
@@ -335,7 +326,7 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             topic_name=default_name,
             workspace_path=str(config.PROJECT_DIR),
             conversation_id=None,
-            model=config.DEFAULT_MODEL
+            model=config.DEFAULT_MODEL,
         )
         topic = await db.get_topic(chat_id, thread_id)
 
@@ -350,7 +341,7 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await db.update_conversation_id(thread_id, None)
     await update.message.reply_text(
         "🧹 Beres! Riwayat obrolan di topik ini sudah dibersihkan. Kita mulai dari sesi fresh ya!",
-        parse_mode=ParseMode.MARKDOWN
+        parse_mode=ParseMode.MARKDOWN,
     )
 
 
@@ -362,7 +353,9 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     thread_id = update.message.message_thread_id or 0
 
     if thread_id == 0:
-        await update.message.reply_text("⚠️ Thread General tidak dapat dihapus. Gunakan `/delete` di dalam topic yang ingin dihapus.")
+        await update.message.reply_text(
+            "⚠️ Thread General tidak dapat dihapus. Gunakan `/delete` di dalam topic yang ingin dihapus."
+        )
         return
 
     topic = await db.get_topic(chat_id, thread_id)
@@ -392,17 +385,10 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     safe_topic_name = topic_name.replace("`", "")
     del_msg = f"🗑️ Topik `{safe_topic_name}` (ID: `{thread_id}`) dan seluruh memorinya sudah dihapus permanen."
     try:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=del_msg,
-            parse_mode=ParseMode.MARKDOWN
-        )
+        await context.bot.send_message(chat_id=chat_id, text=del_msg, parse_mode=ParseMode.MARKDOWN)
     except Exception:
         try:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=del_msg.replace("`", "")
-            )
+            await context.bot.send_message(chat_id=chat_id, text=del_msg.replace("`", ""))
         except Exception:
             pass
 
@@ -441,7 +427,11 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         project_id = "unknown"
 
     topic = await db.get_topic(chat_id, thread_id) if thread_id >= 0 else None
-    raw_topic_name = topic.get("topic_name", "General") if topic else ("General" if thread_id == 0 else f"Topic {thread_id}")
+    raw_topic_name = (
+        topic.get("topic_name", "General")
+        if topic
+        else ("General" if thread_id == 0 else f"Topic {thread_id}")
+    )
     topic_name = raw_topic_name.replace("`", "")
     topic_model = topic.get("model", config.DEFAULT_MODEL) if topic else config.DEFAULT_MODEL
     cli_model = agentapi.map_model(topic_model)
@@ -449,7 +439,11 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     conv_display = f"`{conv_id}`" if conv_id else "`Belum dimulai (Fresh)`"
     last_step = topic.get("last_synced_step_index", 0) if topic else 0
 
-    thread_label = f"Topic ID: `{thread_id}` (`{topic_name}`)" if thread_id > 0 else f"General Thread (`{topic_name}`)"
+    thread_label = (
+        f"Topic ID: `{thread_id}` (`{topic_name}`)"
+        if thread_id > 0
+        else f"General Thread (`{topic_name}`)"
+    )
 
     cpu_pct = psutil.cpu_percent(interval=None)
     mem = psutil.virtual_memory()
