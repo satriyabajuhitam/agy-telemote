@@ -1,8 +1,16 @@
+from unittest.mock import AsyncMock, MagicMock
+import pytest
+from telegram.error import BadRequest
 from src.formatting import (
     _char_display_width,
     _strip_md,
+    clean_agent_response,
+    deliver_markdown_message,
+    extract_transient_status,
     markdown_to_telegram_html,
     render_markdown_table_box,
+    repair_telegram_html,
+    split_markdown_chunks,
 )
 
 
@@ -219,11 +227,7 @@ def test_normal_blockquote_short_not_expandable():
 
 
 def test_expandable_blockquote_with_markdown_formatting():
-    text = (
-        "> [!EXPANDABLE]\n"
-        "> Result is **success**\n"
-        "> See `config.json`"
-    )
+    text = "> [!EXPANDABLE]\n> Result is **success**\n> See `config.json`"
     html_output = markdown_to_telegram_html(text)
     assert "<blockquote expandable>" in html_output
     assert "<b>success</b>" in html_output
@@ -290,7 +294,7 @@ def test_links_with_parentheses_in_url():
     assert _strip_md(f"[Python]({url})") == "Python"
     html_output = markdown_to_telegram_html(text)
     assert f'<a href="{url}">Python</a>' in html_output
-    assert 'Python</a>)' not in html_output
+    assert "Python</a>)" not in html_output
 
 
 def test_expandable_blockquote_with_colon():
@@ -308,3 +312,322 @@ def test_expandable_blockquote_bullet_conversion():
     assert "• item 1" in html_output
     assert "• item 2" in html_output
 
+
+def test_clean_agent_response():
+    # Only waiting marker
+    raw1 = "<WAITING_FOR_MESSAGES>\nThinking Process:\n1. Task is running.\n</WAITING_FOR_MESSAGES>"
+    assert clean_agent_response(raw1) == ""
+
+    # Real text preceding waiting marker
+    raw2 = (
+        "Starting task now.\n\n<WAITING_FOR_MESSAGES>\nWait for subagent.\n</WAITING_FOR_MESSAGES>"
+    )
+    assert clean_agent_response(raw2) == "Starting task now."
+
+    # Thinking tags
+    raw3 = "<thinking>Internal chain of thought</thinking>\nHere is your solution."
+    assert clean_agent_response(raw3) == "Here is your solution."
+
+    raw4 = "<thought>\nPlanning next action\n</thought>All done!"
+    assert clean_agent_response(raw4) == "All done!"
+
+    # Unclosed tag at end of string
+    raw5 = "Wait...\n<WAITING_FOR_MESSAGES>\nBackground job"
+    assert clean_agent_response(raw5) == "Wait..."
+
+
+def test_repair_telegram_html():
+    # 1. Overlapping mismatched tags (e.g. <b><i></b></i>)
+    bad_nesting = "<b>bold <i>italic</b> still italic</i>"
+    repaired = repair_telegram_html(bad_nesting)
+    assert repaired == "<b>bold <i>italic</i></b><i> still italic</i>"
+
+    # 2. Unclosed tags at EOF
+    unclosed = "<b>bold <i>italic</i>"
+    assert repair_telegram_html(unclosed) == "<b>bold <i>italic</i></b>"
+
+    # 3. Stray closing tags with no open tag
+    stray = "plain text</i> and more"
+    assert repair_telegram_html(stray) == "plain text and more"
+
+    # 4. Disallowed HTML tags escaped
+    disallowed = "<script>alert(1)</script> <div>box</div> <b>bold</b>"
+    rep = repair_telegram_html(disallowed)
+    assert "&lt;script&gt;" in rep
+    assert "&lt;div&gt;" in rep
+    assert "<b>bold</b>" in rep
+
+
+def test_markdown_bullet_and_italic_nesting_no_corruption():
+    # Line starting with bullet followed by bold and italic must not have bullet asterisk eaten by italic
+    text = "* 🚨 **Faktor Latensi Geografis**: Pada panggilan pertama (*cold start*), latensi mencapai ~970ms."
+    html_out = markdown_to_telegram_html(text)
+    assert html_out.startswith(
+        "• 🚨 <b>Faktor Latensi Geografis</b>: Pada panggilan pertama (<i>cold start</i>)"
+    )
+    # Must not contain broken nesting like <i>🚨<b>
+    assert "<i>🚨" not in html_out
+    assert "<i> 🚨" not in html_out
+
+
+def test_indented_bullet_conversion():
+    text = "* Top level\n  * Nested level 1\n    - Nested level 2\n  + Nested level 1 plus"
+    html_out = markdown_to_telegram_html(text)
+    assert "• Top level" in html_out
+    assert "  • Nested level 1" in html_out
+    assert "    • Nested level 2" in html_out
+    assert "  • Nested level 1 plus" in html_out
+
+
+def test_step_94_real_world_transcript_formatting():
+    # Real payload from conversation 50de8ffc-5b8b-4c9e-b5fd-bfa1b4a08a03 step 94
+    text = (
+        "Verifikasi langsung ke API **TypeSafe AI (Jev)** menggunakan API key di `.env` berhasil **100%** dieksekusi oleh **Agyte** dan **Cody** dengan respons kilat **~335 milidetik**.\n\n"
+        "**Key Deliverables**:\n"
+        "* **Konektivitas Live Terverifikasi**: Pengujian langsung via `scripts/test_typesafe_jev.py` berhasil terkoneksi ke server TypeSafe AI. Laporan lengkap diperbarui di `drafts/research/typesafe-ai-system-one-jev.md` dan artifak [typesafe-ai-system-one-jev-report.md](file:///home/agyuser/.gemini/antigravity-cli/brain/50de8ffc-5b8b-4c9e-b5fd-bfa1b4a08a03/typesafe-ai-system-one-jev-report.md).\n"
+        "* **Hasil Uji Coba Triage**:\n"
+        '  * Input: *"Tolong buatkan riset mendalam tentang perkembangan autonomous AI agents di 2026..."*\n'
+        "  * Keputusan `primary_agent` (Choice): Terpilih **`drew`** (Confidence: `0.900`, Probabilitas: `0.93` vs Alex `0.07`).\n"
+        "  * Keputusan `needs_research` (Noul): Terdeteksi **`0.950`** (95% kepastian butuh riset).\n"
+        "  * Skor urgensi: `2.00 / 3` (kompleksitas menengah).\n"
+        "* **Efisiensi Terbukti**: Terpakai 549 input tokens dengan token output **gratis**, membuktikan klaim efisiensi biaya mereka valid.\n\n"
+        "**Skeptical Review (Greg)**:\n"
+        "* 🚨 **Faktor Latensi Geografis**: Pada panggilan pertama (*cold start*), latensi mencapai ~970ms akibat *handshake* SSL lintas benua (Jakarta ke US West Coast), namun langsung terpangkas ke **~335ms** pada koneksi *warm* (*HTTP keep-alive*).\n"
+        "* ⚠️ **Kalibrasi Ambang Batas (*Thresholds*)**: Delegasi ke Drew sangat akurat untuk riset murni, namun untuk instruksi hibrida (misal: minta riset sekaligus kode otomatisasi), kita harus mendesain aturan skema cabang ganda agar tidak terjadi bias pemilihan satu subagent saja.\n\n"
+        "**Bang Ben's Next Action**:\n"
+        '* Balas **"Pasang Router"** jika Bang Ben ingin Cody membangun modul *pre-routing engine* permanen agar seluruh pesan masuk Telegram otomatis disortir oleh Jev sebelum dialirkan ke subagent.'
+    )
+    html_out = markdown_to_telegram_html(text)
+
+    # Local file:/// link converted to <code> tag, no file:// leak
+    assert "file:///" not in html_out
+    assert "<code>typesafe-ai-system-one-jev-report.md</code>" in html_out
+
+    # Headers and bolding properly rendered
+    assert "<b>Key Deliverables</b>:" in html_out
+    assert "<b>Skeptical Review (Greg)</b>:" in html_out
+    assert "<b>Bang Ben&#x27;s Next Action</b>:" in html_out
+    assert "<b>TypeSafe AI (Jev)</b>" in html_out
+    assert "<code>.env</code>" in html_out
+
+    # Bullets properly transformed
+    assert "• <b>Konektivitas Live Terverifikasi</b>:" in html_out
+    assert (
+        "• 🚨 <b>Faktor Latensi Geografis</b>: Pada panggilan pertama (<i>cold start</i>)"
+        in html_out
+    )
+    assert "• ⚠️ <b>Kalibrasi Ambang Batas (<i>Thresholds</i>)</b>:" in html_out
+    assert (
+        "• Balas <b>&quot;Pasang Router&quot;</b> jika Bang Ben ingin Cody membangun modul <i>pre-routing engine</i>"
+        in html_out
+    )
+
+    # Strictly balanced tags
+    from html.parser import HTMLParser
+
+    class StrictChecker(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.stack = []
+            self.errors = []
+
+        def handle_starttag(self, tag, attrs):
+            self.stack.append(tag)
+
+        def handle_endtag(self, tag):
+            if not self.stack:
+                self.errors.append(f"Unexpected end tag </{tag}>")
+            elif self.stack[-1] != tag:
+                self.errors.append(f"Mismatched: expected </{self.stack[-1]}>, got </{tag}>")
+            else:
+                self.stack.pop()
+
+    checker = StrictChecker()
+    checker.feed(f"<root>{html_out}</root>")
+    assert not checker.errors, f"HTML parse errors: {checker.errors}"
+    assert not checker.stack, f"Unclosed tags: {checker.stack}"
+
+
+def test_extract_transient_status():
+    # 1. Waiting block extraction
+    wait_text = "<WAITING_FOR_MESSAGES>\nThinking Process:\n1. Command checking repo contents is running.\n2. Under reactive wakeup policy.\n</WAITING_FOR_MESSAGES>"
+    wait_status = extract_transient_status(wait_text)
+    assert wait_status is not None
+    assert wait_status.startswith("⏳ Menunggu proses:")
+    assert "Command checking repo" in wait_status
+
+    # 2. Thinking block extraction
+    think_text = (
+        "<thinking>\nAnalyzing AST tree for syntax errors.\nChecking next function.\n</thinking>"
+    )
+    think_status = extract_transient_status(think_text)
+    assert think_status is not None
+    assert think_status.startswith("💭 Sedang berpikir:")
+    assert "Analyzing AST tree" in think_status
+
+    # 3. Standalone thinking process
+    stand_text = "Thinking Process:\n1. Resolving dependency tree.\n\nFinal answer here."
+    stand_status = extract_transient_status(stand_text)
+    assert stand_status is not None
+    assert stand_status.startswith("💭 Sedang berpikir:")
+    assert "Resolving dependency tree" in stand_status
+
+    # 4. Normal text without thinking
+    normal_text = "Here is the summary of the work."
+    assert extract_transient_status(normal_text) is None
+    assert extract_transient_status("") is None
+
+
+@pytest.mark.asyncio
+async def test_deliver_markdown_message_empty_or_whitespace():
+    bot = AsyncMock()
+    # Empty string
+    msgs = await deliver_markdown_message(bot, chat_id=123, thread_id=456, text="")
+    assert msgs == []
+    bot.send_message.assert_not_called()
+
+    # Whitespace only
+    msgs = await deliver_markdown_message(bot, chat_id=123, thread_id=None, text="   \n\n  ")
+    assert msgs == []
+    bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_deliver_markdown_message_basic_dispatch():
+    bot = AsyncMock()
+    sent_msg = MagicMock(message_id=999)
+    bot.send_message.return_value = sent_msg
+
+    text = "Hello **world**! Here is `code`."
+    msgs = await deliver_markdown_message(bot, chat_id=123, thread_id=456, text=text)
+
+    assert msgs == [sent_msg]
+    bot.send_message.assert_called_once()
+    kwargs = bot.send_message.call_args.kwargs
+    assert kwargs["chat_id"] == 123
+    assert kwargs["message_thread_id"] == 456
+    assert kwargs["parse_mode"] == "HTML"
+    assert "<b>world</b>" in kwargs["text"]
+    assert "<code>code</code>" in kwargs["text"]
+
+
+def test_split_markdown_chunks_preserves_code_blocks_with_blank_lines():
+    code_block = (
+        "```python\ndef first_func():\n    return 1\n\ndef second_func():\n    return 2\n```"
+    )
+    # Even though there is a blank line inside the code block, it shouldn't be split
+    chunks = split_markdown_chunks(code_block, chunk_size=2000)
+    assert len(chunks) == 1
+    assert chunks[0] == code_block
+
+
+def test_split_markdown_chunks_paragraphs_and_newlines():
+    p1 = "Paragraph 1: " + "a" * 1500
+    p2 = "Paragraph 2: " + "b" * 1500
+    text = f"{p1}\n\n{p2}"
+
+    chunks = split_markdown_chunks(text, chunk_size=2000)
+    assert len(chunks) == 2
+    assert chunks[0] == p1
+    assert chunks[1] == p2
+
+    # Single paragraph with lines exceeding chunk size
+    l1 = "Line 1: " + "x" * 1200
+    l2 = "Line 2: " + "y" * 1200
+    single_p = f"{l1}\n{l2}"
+    chunks_line = split_markdown_chunks(single_p, chunk_size=2000)
+    assert len(chunks_line) == 2
+    assert chunks_line[0] == l1
+    assert chunks_line[1] == l2
+
+
+def test_split_markdown_chunks_splits_oversized_code_block():
+    # A single code block exceeding chunk size should split at newlines and repair fences
+    lines = ["```python"] + [f"    x_{i} = {i}" for i in range(100)] + ["```"]
+    big_code = "\n".join(lines)
+
+    chunks = split_markdown_chunks(big_code, chunk_size=500)
+    assert len(chunks) > 1
+
+    for chunk in chunks:
+        # Each chunk must be a properly closed code block or valid markdown
+        assert chunk.startswith("```")
+        assert chunk.strip().endswith("```")
+        html_out = markdown_to_telegram_html(chunk)
+        assert "<pre><code>" in html_out
+        assert "</code></pre>" in html_out
+
+
+@pytest.mark.asyncio
+async def test_deliver_markdown_message_repairs_unclosed_tags_across_chunks():
+    bot = AsyncMock()
+    # Markdown with unclosed formatting
+    unclosed_text = "<b>Unclosed bold text at start\n\nSecond paragraph without close"
+    await deliver_markdown_message(bot, chat_id=123, thread_id=10, text=unclosed_text)
+
+    assert bot.send_message.called
+    for call in bot.send_message.call_args_list:
+        text_arg = call.kwargs["text"]
+        # Must have balanced tags
+        assert text_arg.count("<b>") == text_arg.count("</b>")
+
+
+@pytest.mark.asyncio
+async def test_deliver_markdown_message_fallback_on_bad_request():
+    bot = AsyncMock()
+    fallback_msg = MagicMock(message_id=888)
+    # First attempt with HTML fails with BadRequest, second with plain text succeeds
+    bot.send_message.side_effect = [
+        BadRequest("Can't parse entities: can't find end tag"),
+        fallback_msg,
+    ]
+
+    text = "Some **text** with `broken` structure."
+    msgs = await deliver_markdown_message(bot, chat_id=99, thread_id=1, text=text)
+
+    assert msgs == [fallback_msg]
+    assert bot.send_message.call_count == 2
+
+    # Call 1: HTML attempt
+    call1 = bot.send_message.call_args_list[0]
+    assert call1.kwargs["parse_mode"] == "HTML"
+
+    # Call 2: Fallback attempt (plain text, no parse_mode)
+    call2 = bot.send_message.call_args_list[1]
+    assert "parse_mode" not in call2.kwargs
+    assert "Some text with broken structure." in call2.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_deliver_markdown_message_thread_id_normalization():
+    bot = AsyncMock()
+    msg = MagicMock(message_id=101)
+    bot.send_message.return_value = msg
+
+    # thread_id = 0 -> None
+    await deliver_markdown_message(bot, chat_id=1, thread_id=0, text="Hello")
+    assert bot.send_message.call_args.kwargs["message_thread_id"] is None
+
+    # thread_id = -5 -> None
+    await deliver_markdown_message(bot, chat_id=1, thread_id=-5, text="Hello")
+    assert bot.send_message.call_args.kwargs["message_thread_id"] is None
+
+    # thread_id = 77 -> 77
+    await deliver_markdown_message(bot, chat_id=1, thread_id=77, text="Hello")
+    assert bot.send_message.call_args.kwargs["message_thread_id"] == 77
+
+
+@pytest.mark.asyncio
+async def test_deliver_markdown_message_splits_long_formatted_entities():
+    bot = AsyncMock()
+    msg = MagicMock(message_id=1)
+    bot.send_message.return_value = msg
+
+    # Text that expands greatly in HTML: many '<' entities
+    # 800 occurrences of '<tag>' -> 800 * 10 = 8000 chars of HTML
+    heavy_entities = "Check this: " + ("<tag> " * 700)
+    msgs = await deliver_markdown_message(bot, chat_id=1, thread_id=None, text=heavy_entities)
+
+    assert len(msgs) >= 2
+    for call in bot.send_message.call_args_list:
+        assert len(call.kwargs["text"]) <= 4096

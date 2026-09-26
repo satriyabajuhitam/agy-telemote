@@ -1,9 +1,24 @@
 import html
+import logging
 import re
 import unicodedata
 import uuid
+from typing import Any, Optional
 
-__all__ = ["markdown_to_telegram_html", "render_markdown_table_box"]
+from telegram.constants import ParseMode
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "clean_agent_response",
+    "deliver_markdown_message",
+    "extract_transient_status",
+    "markdown_to_telegram_html",
+    "render_markdown_table_box",
+    "repair_telegram_html",
+    "split_markdown_chunks",
+    "_strip_md",
+]
 
 # Precompiled regexes for performance
 RE_STRIP_BOLD = re.compile(r"\*\*(.+?)\*\*")
@@ -20,9 +35,54 @@ RE_FENCED_CODE = re.compile(r"```(?:[a-zA-Z0-9_\-\+\.]+)?\n?([\s\S]*?)```")
 RE_INLINE_CODE = re.compile(r"`([^`\n]+)`")
 RE_BLOCKQUOTE = re.compile(r"(?:^&gt;[^\n]*(?:\n|$))+", flags=re.MULTILINE)
 RE_HEADER = re.compile(r"^(#{1,6})\s+(.+)$", flags=re.MULTILINE)
-RE_BULLET = re.compile(r"(?:^|(?<=>))[\*\-]\s+", flags=re.MULTILINE)
+RE_BULLET = re.compile(r"(?:^|(?<=>))([ \t]*)[\*\-\+]\s+", flags=re.MULTILINE)
 RE_WEB_LINK = re.compile(r"\[([^\]]+)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)")
 RE_LOCAL_LINK = re.compile(r"\[([^\]]+)\]\(((?:file|conversation)://(?:[^\s()]|\([^\s()]*\))+)\)")
+
+# Internal assistant tokens and thinking tags to strip from user-facing chat
+RE_INTERNAL_TAGS = [
+    re.compile(
+        r"<WAITING_FOR_MESSAGES(?:\s+[^>]*)?>[\s\S]*?(?:</WAITING_FOR_MESSAGES>|$)", re.IGNORECASE
+    ),
+    re.compile(r"<thinking(?:\s+[^>]*)?>[\s\S]*?(?:</thinking>|$)", re.IGNORECASE),
+    re.compile(r"<thought(?:\s+[^>]*)?>[\s\S]*?(?:</thought>|$)", re.IGNORECASE),
+    re.compile(r"<think(?:\s+[^>]*)?>[\s\S]*?(?:</think>|$)", re.IGNORECASE),
+    re.compile(r"</(?:WAITING_FOR_MESSAGES|thinking|thought|think)>", re.IGNORECASE),
+    re.compile(
+        r"^\s*Thinking Process:\s*\n(?:\s*(?:\d+[\.\)]|[-*•])\s+[^\n]+(?:\n|$))+",
+        re.IGNORECASE | re.MULTILINE,
+    ),
+]
+
+RE_WAITING_BLOCK = re.compile(
+    r"<WAITING_FOR_MESSAGES(?:\s+[^>]*)?>([\s\S]*?)(?:</WAITING_FOR_MESSAGES>|$)", re.IGNORECASE
+)
+RE_THINKING_BLOCK = re.compile(
+    r"<(?:thinking|thought|think)(?:\s+[^>]*)?>([\s\S]*?)(?:</(?:thinking|thought|think)>|$)",
+    re.IGNORECASE,
+)
+RE_STANDALONE_THINKING = re.compile(
+    r"(?:^|\n)\s*Thinking Process:\s*\n?([\s\S]*?)(?=\n\n[^\d\s\*\-]|\Z)", re.IGNORECASE
+)
+
+ALLOWED_TELEGRAM_HTML_TAGS = {
+    "b",
+    "strong",
+    "i",
+    "em",
+    "u",
+    "ins",
+    "s",
+    "strike",
+    "del",
+    "tg-spoiler",
+    "a",
+    "code",
+    "pre",
+    "blockquote",
+}
+
+RE_HTML_TAG = re.compile(r"(</?([a-zA-Z0-9_\-]+)(?:\s+[^>]*)?>)")
 
 
 def _strip_md(s: str) -> str:
@@ -100,13 +160,169 @@ def render_markdown_table_box(table_lines: list[str]) -> str:
     col_widths = [max(max(_char_display_width(r[col]) for r in rows), 1) for col in range(num_cols)]
 
     def format_row(cells: list[str]) -> str:
-        return "  ".join(f'{c}{" " * max(0, w - _char_display_width(c))}' for c, w in zip(cells, col_widths))
+        return "  ".join(
+            f"{c}{' ' * max(0, w - _char_display_width(c))}" for c, w in zip(cells, col_widths)
+        )
 
     formatted = [format_row(rows[0])]
     formatted.append("  ".join("─" * w for w in col_widths))
     for row in rows[1:]:
         formatted.append(format_row(row))
     return "\n".join(formatted)
+
+
+def _clean_summary_line(line: str, max_len: int = 65) -> str:
+    """Helper to clean and truncate a single-line summary from thinking/waiting blocks."""
+    line = re.sub(r"^(?:\d+[\.\)]|[-*•])\s+", "", line.strip())
+    line = line.replace("`", "").replace("**", "").replace("*", "").replace("_", "")
+    line = " ".join(line.split()).strip()
+    if not line:
+        return ""
+    if len(line) > max_len:
+        line = line[:max_len].rstrip()
+        if not line.endswith("..."):
+            line += "..."
+    return line
+
+
+def extract_transient_status(text: str) -> Optional[str]:
+    """
+    Extracts a clean, single-line ephemeral status message for Telegram live updates
+    when an agent is in a waiting or thinking process.
+    Returns None if no internal waiting or thinking process is detected.
+    """
+    if not text:
+        return None
+
+    # 1. Reactive waiting block (<WAITING_FOR_MESSAGES>)
+    m_wait = RE_WAITING_BLOCK.search(text)
+    if m_wait:
+        body = m_wait.group(1).strip()
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        summary = ""
+        for line in lines:
+            if re.match(r"^Thinking Process:?", line, re.IGNORECASE):
+                continue
+            cleaned = _clean_summary_line(line)
+            if cleaned:
+                summary = cleaned
+                break
+        if not summary:
+            summary = "menunggu proses latar belakang..."
+        elif not summary.endswith("..."):
+            summary += "..."
+        return f"⏳ Menunggu proses: {summary}"
+
+    # 2. Model reasoning (<thinking>, <thought>, <think>)
+    m_think = RE_THINKING_BLOCK.search(text)
+    if m_think:
+        body = m_think.group(1).strip()
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        summary = ""
+        for line in lines:
+            if re.match(r"^Thinking Process:?", line, re.IGNORECASE):
+                continue
+            cleaned = _clean_summary_line(line)
+            if cleaned:
+                summary = cleaned
+                break
+        if not summary:
+            summary = "menganalisis langkah selanjutnya..."
+        elif not summary.endswith("..."):
+            summary += "..."
+        return f"💭 Sedang berpikir: {summary}"
+
+    # 3. Standalone Thinking Process: block
+    m_stand = RE_STANDALONE_THINKING.search(text)
+    if m_stand:
+        body = m_stand.group(1).strip()
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        summary = ""
+        for line in lines:
+            cleaned = _clean_summary_line(line)
+            if cleaned:
+                summary = cleaned
+                break
+        if summary:
+            if not summary.endswith("..."):
+                summary += "..."
+            return f"💭 Sedang berpikir: {summary}"
+
+    return None
+
+
+def clean_agent_response(text: str) -> str:
+    """
+    Strips internal assistant tags (e.g. <WAITING_FOR_MESSAGES>, <thinking>, <thought>, <think>)
+    and thinking process blocks so internal assistant reasoning or reactive waiting blocks
+    never leak to Telegram chat.
+    """
+    if not text:
+        return ""
+    for pat in RE_INTERNAL_TAGS:
+        text = pat.sub("", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def repair_telegram_html(text: str) -> str:
+    """
+    Ensures HTML tags are strictly balanced, properly nested,
+    and valid for the Telegram Bot API.
+    - Closes any unclosed tags at EOF.
+    - Fixes mismatched/overlapping tags (e.g. <b><i></b></i> -> <b><i></i></b><i></i>).
+    - Drops stray closing tags that have no matching open tag.
+    - Escapes any tags not supported by Telegram.
+    """
+    if not text:
+        return ""
+
+    pos = 0
+    stack: list[tuple[str, str]] = []  # (tag_name, full_start_tag)
+    output: list[str] = []
+
+    for m in RE_HTML_TAG.finditer(text):
+        start_idx, end_idx = m.span()
+        if start_idx > pos:
+            output.append(text[pos:start_idx])
+        pos = end_idx
+
+        raw_tag = m.group(1)
+        tag_name = m.group(2).lower()
+        is_closing = raw_tag.startswith("</")
+
+        if tag_name not in ALLOWED_TELEGRAM_HTML_TAGS:
+            output.append(html.escape(raw_tag))
+            continue
+
+        if not is_closing:
+            stack.append((tag_name, raw_tag))
+            output.append(raw_tag)
+        else:
+            tag_indices = [i for i, (t, _) in enumerate(stack) if t == tag_name]
+            if not tag_indices:
+                # Stray closing tag with no open tag -> drop it
+                continue
+            idx = tag_indices[-1]
+            reopen: list[tuple[str, str]] = []
+            while len(stack) - 1 > idx:
+                inter_tag, inter_start = stack.pop()
+                output.append(f"</{inter_tag}>")
+                reopen.append((inter_tag, inter_start))
+            stack.pop()
+            output.append(f"</{tag_name}>")
+            for inter_tag, inter_start in reversed(reopen):
+                stack.append((inter_tag, inter_start))
+                output.append(inter_start)
+
+    if pos < len(text):
+        output.append(text[pos:])
+
+    while stack:
+        tag_name, _ = stack.pop()
+        output.append(f"</{tag_name}>")
+
+    return "".join(output)
 
 
 def markdown_to_telegram_html(text: str) -> str:
@@ -200,24 +416,26 @@ def markdown_to_telegram_html(text: str) -> str:
 
     text = RE_BLOCKQUOTE.sub(repl_quote, text)
 
-    # 6. Bold: **text** or __text__
+    # 6. Bullet lists (- item or * item) -> • item
+    # Processed before bold/italic so asterisks in bullet markers are not misinterpreted as italic
+    text = RE_BULLET.sub(r"\1• ", text)
+
+    # 7. Headers: # Header -> <b>Header</b>
+    text = RE_HEADER.sub(r"<b>\2</b>", text)
+
+    # 8. Bold: **text** or __text__
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
     text = re.sub(r"__(.+?)__", r"<b>\1</b>", text)
 
-    # 7. Italic: *text*
-    text = re.sub(r"(?<!\*)\*([^\*\n]+)\*(?!\*)", r"<i>\1</i>", text)
-
-    # 8. Headers: # Header -> <b>Header</b>
-    text = RE_HEADER.sub(r"<b>\2</b>", text)
-
-    # 9. Bullet lists (- item or * item) -> • item
-    text = RE_BULLET.sub(r"• ", text)
+    # 9. Italic: *text* and _text_ (strictly non-whitespace bounded)
+    text = re.sub(r"(?<!\*)\*(?!\s)([^\*\n]+?)(?<!\s)\*(?!\*)", r"<i>\1</i>", text)
+    text = re.sub(r"(?<![a-zA-Z0-9_])_(?!\s)([^_\n]+?)(?<!\s)_(?![a-zA-Z0-9_])", r"<i>\1</i>", text)
 
     # 10. Clickable web links: [text](http...) -> <a href="http...">text</a>
     text = RE_WEB_LINK.sub(r'<a href="\2">\1</a>', text)
 
     # 11. Local file/system links that Telegram doesn't support: [text](file://...) -> <code>text</code>
-    text = RE_LOCAL_LINK.sub(r'<code>\1</code>', text)
+    text = RE_LOCAL_LINK.sub(r"<code>\1</code>", text)
 
     # 12. Restore inline code with HTML escaping
     for idx, code in enumerate(inline_codes):
@@ -229,4 +447,214 @@ def markdown_to_telegram_html(text: str) -> str:
         escaped_code = html.escape(code_content)
         text = text.replace(f"\x00CB_{nonce}_{idx}\x00", f"<pre><code>{escaped_code}</code></pre>")
 
-    return text
+    # 14. Repair and strictly balance HTML tags for Telegram Bot API
+    return repair_telegram_html(text)
+
+
+def split_markdown_chunks(text: str, chunk_size: int = 2800) -> list[str]:
+    """
+    Splits markdown text cleanly across paragraph (\\n\\n) and newline (\\n)
+    boundaries without breaking into chunks larger than chunk_size.
+    Preserves code blocks and formatting boundaries without breaking markdown elements.
+    """
+    if not text or not text.strip():
+        return []
+
+    # 1. Parse top-level blocks: separating code blocks from normal text paragraphs
+    raw_lines = text.split("\n")
+    blocks: list[tuple[str, bool]] = []  # (content, is_code_block)
+    in_code = False
+    code_lines: list[str] = []
+    normal_lines: list[str] = []
+
+    def flush_normal():
+        nonlocal normal_lines
+        if normal_lines:
+            content = "\n".join(normal_lines).strip()
+            if content:
+                paras = re.split(r"\n\s*\n", content)
+                for p in paras:
+                    p = p.strip()
+                    if p:
+                        blocks.append((p, False))
+            normal_lines = []
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if not in_code:
+                flush_normal()
+                in_code = True
+                code_lines = [line]
+            else:
+                code_lines.append(line)
+                in_code = False
+                blocks.append(("\n".join(code_lines), True))
+                code_lines = []
+        else:
+            if in_code:
+                code_lines.append(line)
+            else:
+                normal_lines.append(line)
+
+    if in_code and code_lines:
+        code_lines.append("```")
+        blocks.append(("\n".join(code_lines), True))
+    else:
+        flush_normal()
+
+    # 2. Assemble blocks into chunks up to chunk_size
+    chunks: list[str] = []
+    current_chunk = ""
+
+    def append_sub(sub: str):
+        nonlocal current_chunk
+        if not sub.strip():
+            return
+        if len(current_chunk) + len(sub) + 2 > chunk_size:
+            if current_chunk:
+                chunks.append(current_chunk)
+                current_chunk = ""
+            if len(sub) > chunk_size:
+                _split_oversized(sub)
+            else:
+                current_chunk = sub
+        else:
+            if current_chunk:
+                current_chunk += "\n\n" + sub
+            else:
+                current_chunk = sub
+
+    def _split_oversized(sub: str):
+        lines = sub.split("\n")
+        line_chunk = ""
+        for line in lines:
+            if len(line_chunk) + len(line) + 1 > chunk_size:
+                if line_chunk:
+                    chunks.append(line_chunk)
+                    line_chunk = ""
+                if len(line) > chunk_size:
+                    for i in range(0, len(line), chunk_size):
+                        chunks.append(line[i : i + chunk_size])
+                else:
+                    line_chunk = line
+            else:
+                line_chunk = (line_chunk + "\n" + line) if line_chunk else line
+        if line_chunk:
+            chunks.append(line_chunk)
+
+    for block_content, is_code in blocks:
+        if not is_code:
+            append_sub(block_content)
+        else:
+            if len(current_chunk) + len(block_content) + 2 <= chunk_size:
+                if current_chunk:
+                    current_chunk += "\n\n" + block_content
+                else:
+                    current_chunk = block_content
+            else:
+                if current_chunk:
+                    chunks.append(current_chunk)
+                    current_chunk = ""
+                if len(block_content) <= chunk_size:
+                    current_chunk = block_content
+                else:
+                    c_lines = block_content.split("\n")
+                    open_fence = c_lines[0]
+                    m_lang = re.match(r"^```([a-zA-Z0-9_\-\+\.]*)", open_fence)
+                    lang = m_lang.group(1) if m_lang else ""
+                    fence_open = f"```{lang}"
+                    fence_close = "```"
+
+                    inner = (
+                        c_lines[1:-1]
+                        if (len(c_lines) >= 2 and c_lines[-1].strip() == "```")
+                        else c_lines[1:]
+                    )
+                    code_sub_lines: list[str] = []
+                    overhead = len(fence_open) + len(fence_close) + 2
+
+                    for cl in inner:
+                        projected = overhead + sum(len(x) + 1 for x in code_sub_lines) + len(cl)
+                        if projected > chunk_size and code_sub_lines:
+                            chunks.append(
+                                f"{fence_open}\n" + "\n".join(code_sub_lines) + f"\n{fence_close}"
+                            )
+                            code_sub_lines = [cl]
+                        else:
+                            code_sub_lines.append(cl)
+
+                    if code_sub_lines:
+                        chunks.append(
+                            f"{fence_open}\n" + "\n".join(code_sub_lines) + f"\n{fence_close}"
+                        )
+
+    if current_chunk:
+        chunks.append(current_chunk)
+
+    return chunks
+
+
+async def deliver_markdown_message(
+    bot_or_context: Any,
+    chat_id: int,
+    thread_id: Optional[int],
+    text: str,
+    chunk_size: int = 2800,
+) -> list[Any]:
+    """
+    Converts markdown text to Telegram HTML, splits it cleanly into chunks,
+    repairs tags, and delivers them to Telegram. Falls back to plain text
+    if HTML transmission fails.
+    """
+    if not text or not text.strip():
+        return []
+
+    bot = (
+        bot_or_context
+        if hasattr(bot_or_context, "send_message")
+        else getattr(bot_or_context, "bot", bot_or_context)
+    )
+    send_thread_id = thread_id if thread_id and thread_id > 0 else None
+
+    chunks = split_markdown_chunks(text, chunk_size=chunk_size)
+    sent_messages: list[Any] = []
+
+    for chunk in chunks:
+        if not chunk.strip():
+            continue
+        formatted_html = markdown_to_telegram_html(chunk)
+
+        sub_chunks = [chunk]
+        if len(formatted_html) > 4000:
+            half = len(chunk) // 2
+            sub_chunks = [chunk[:half], chunk[half:]]
+
+        for sc in sub_chunks:
+            sc_html = markdown_to_telegram_html(sc)
+            if len(sc_html) <= 4096:
+                try:
+                    msg = await bot.send_message(
+                        chat_id=chat_id,
+                        message_thread_id=send_thread_id,
+                        text=sc_html,
+                        parse_mode=ParseMode.HTML,
+                    )
+                    sent_messages.append(msg)
+                    continue
+                except Exception as e:
+                    logger.warning("HTML send failed (%s), falling back to plain text", e)
+
+            # Plain text fallback (guaranteed <= 4000 characters)
+            clean_fallback = _strip_md(sc)
+            for i in range(0, len(clean_fallback), 4000):
+                part = clean_fallback[i : i + 4000]
+                if part.strip():
+                    msg = await bot.send_message(
+                        chat_id=chat_id,
+                        message_thread_id=send_thread_id,
+                        text=part,
+                    )
+                    sent_messages.append(msg)
+
+    return sent_messages
