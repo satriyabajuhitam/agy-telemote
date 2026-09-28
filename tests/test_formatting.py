@@ -462,14 +462,14 @@ def test_extract_transient_status():
     )
     think_status = extract_transient_status(think_text)
     assert think_status is not None
-    assert think_status.startswith("💭 Sedang berpikir:")
+    assert think_status.startswith("💭 Berpikir:")
     assert "Analyzing AST tree" in think_status
 
     # 3. Standalone thinking process
     stand_text = "Thinking Process:\n1. Resolving dependency tree.\n\nFinal answer here."
     stand_status = extract_transient_status(stand_text)
     assert stand_status is not None
-    assert stand_status.startswith("💭 Sedang berpikir:")
+    assert stand_status.startswith("💭 Berpikir:")
     assert "Resolving dependency tree" in stand_status
 
     # 4. Normal text without thinking

@@ -50,7 +50,7 @@ async def test_turn_runner_basic_execution_and_stream():
 
     assert sink.heartbeats >= 1
     assert "💭 Sedang berpikir..." in sink.statuses
-    assert "⚙️ Sedang menjalankan: `Read File`..." in sink.statuses
+    assert "⚙️ Sedang: `Read File`..." in sink.statuses
     assert sink.completed_text == "Turn completed successfully."
     assert sink.completed_artifacts == []
     assert len(sink.errors) == 0
