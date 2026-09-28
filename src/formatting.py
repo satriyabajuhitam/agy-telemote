@@ -230,7 +230,7 @@ def extract_transient_status(text: str) -> Optional[str]:
             summary = "menganalisis langkah selanjutnya..."
         elif not summary.endswith("..."):
             summary += "..."
-        return f"💭 Sedang berpikir: {summary}"
+        return f"💭 Berpikir: {summary}"
 
     # 3. Standalone Thinking Process: block
     m_stand = RE_STANDALONE_THINKING.search(text)
@@ -246,7 +246,7 @@ def extract_transient_status(text: str) -> Optional[str]:
         if summary:
             if not summary.endswith("..."):
                 summary += "..."
-            return f"💭 Sedang berpikir: {summary}"
+            return f"💭 Berpikir: {summary}"
 
     return None
 

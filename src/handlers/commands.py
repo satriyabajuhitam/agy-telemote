@@ -133,7 +133,6 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"• Path: `{safe_workspace}`\n"
             f"• AI Model: `{model}`\n"
             f"• Topic ID: `{thread_id}`\n\n"
-            "Ada yang mau kita kerjakan bareng di sesi ini? Langsung ketik instruksi atau kirim Voice Note ya!"
         )
         confirm_msg = (
             f"✅ Sesi baru `{safe_topic_name}` sudah dibuat di tab sebelah untuk workspace `{safe_ws_name}`!\n"

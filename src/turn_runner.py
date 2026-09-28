@@ -460,13 +460,13 @@ class TurnRunner:
                                 )
 
                     elif chunk_type == "status":
-                        status_text = chunk.get("status_text") or "💭 Sedang berpikir..."
+                        status_text = chunk.get("status_text") or "💭 Berpikir..."
                         await sink.on_status(status_text)
 
                     elif chunk_type == "action":
                         action_name = chunk.get("action_name", "Bekerja")
                         status_text = (
-                            chunk.get("status_text") or f"⚙️ Sedang menjalankan: `{action_name}`..."
+                            chunk.get("status_text") or f"⚙️ Sedang: `{action_name}`..."
                         )
                         await sink.on_status(status_text)
 

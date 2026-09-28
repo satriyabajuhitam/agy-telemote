@@ -61,7 +61,6 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
         f"• Path: `{safe_path}`\n"
         f"• Model: `{model}`\n"
         "• Status: 🟢 Ready\n\n"
-        "Ada yang mau kita kerjakan bareng? Langsung ketik instruksi atau kirim Voice Note ya! Ketik `/help` untuk panduan."
     )
     try:
         await context.bot.send_message(

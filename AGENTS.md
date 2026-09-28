@@ -18,3 +18,7 @@ Single-context layout (`CONTEXT.md` and `docs/adr/` at repo root). See `docs/age
 
 Run tests and linters via `.venv/bin/pytest` and `.venv/bin/ruff`. For tests taking <60s, prefer synchronous execution or verify background tasks immediately to prevent silent stalls. See `docs/agents/command-execution.md`.
 
+### Matt Pocock engineering skills
+
+25 engineering workflow skills packaged as a plugin at `.agents/plugins/matt-pocock/`. Entry point: `ask-matt` skill — use it to navigate to the right flow.
+

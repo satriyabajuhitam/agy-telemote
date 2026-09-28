@@ -1,6 +1,6 @@
 # Architecture Decision Records (ADR) - `agy-telemote`
 
-This document records the architectural decisions made in `agy-telemote`.
+This document records the architectural decisions made in `agy-telemote`. Canonical individual records live in [docs/adr/](file:///srv/agy-workspaces/agy-telemote/docs/adr).
 
 ---
 
