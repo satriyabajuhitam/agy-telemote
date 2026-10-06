@@ -74,6 +74,8 @@ async def test_media_group_debouncing_and_aggregation(tmp_db_path, tmp_path, mon
     mock_proj = tmp_path / "media_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     # Mock Telegram Bot and get_file -> download_to_drive
@@ -158,6 +160,8 @@ async def test_media_group_file_and_caption_deduplication(tmp_db_path, tmp_path,
     mock_proj = tmp_path / "dedup_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     mock_tg_file = MagicMock()
@@ -201,6 +205,8 @@ async def test_media_group_document_and_photo_mixed(tmp_db_path, tmp_path, monke
     mock_proj = tmp_path / "mixed_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     mock_tg_file = MagicMock()
@@ -246,6 +252,8 @@ async def test_media_group_path_traversal_blocked(tmp_db_path, tmp_path, monkeyp
     mock_proj = tmp_path / "traversal_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     mock_tg_file = MagicMock()
@@ -276,6 +284,8 @@ async def test_cancel_media_groups_and_shutdown(tmp_db_path, tmp_path, monkeypat
     mock_proj = tmp_path / "cancel_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     mock_tg_file = MagicMock()
@@ -339,6 +349,8 @@ async def test_media_group_queue_execution_preserves_task_registry_semaphore(
     mock_proj = tmp_path / "exec_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     custom_registry = TaskRegistry(max_concurrent=1)
@@ -398,6 +410,8 @@ async def test_media_group_download_error_handling(tmp_db_path, tmp_path, monkey
     mock_proj = tmp_path / "err_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     mock_tg_file = MagicMock()
@@ -439,6 +453,8 @@ async def test_media_group_thread_zero_general(tmp_db_path, tmp_path, monkeypatc
     mock_proj = tmp_path / "general_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     mock_tg_file = MagicMock()
@@ -475,6 +491,8 @@ async def test_media_group_whitespace_captions_handling(tmp_db_path, tmp_path, m
     mock_proj = tmp_path / "ws_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     mock_tg_file = MagicMock()
@@ -511,6 +529,8 @@ async def test_media_group_late_message_during_flush_not_orphaned(
     mock_proj = tmp_path / "late_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     mock_tg_file = MagicMock()
@@ -562,6 +582,8 @@ async def test_media_group_duplicate_filename_disambiguation(tmp_db_path, tmp_pa
     mock_proj = tmp_path / "dup_file_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     downloaded_paths = []
@@ -617,6 +639,8 @@ async def test_media_group_slow_download_aggregated_cleanly(tmp_db_path, tmp_pat
     mock_proj = tmp_path / "slow_dl_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     dl_event = asyncio.Event()
@@ -675,6 +699,8 @@ async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkey
     custom_dir = tmp_path / "custom_proj"
     custom_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", default_dir)
+    monkeypatch.setattr(config, "GATEWAY_DIR", default_dir / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", default_dir / ".gateway" / "uploads")
 
     recorded_cwds = []
 
@@ -753,10 +779,12 @@ async def test_single_document_filename_collision_disambiguation(
     mock_proj = tmp_path / "single_doc_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     # Pre-create "readme.txt" in uploads
-    uploads = mock_proj / "uploads"
+    uploads = mock_proj / ".gateway" / "uploads"
     uploads.mkdir(parents=True, exist_ok=True)
     existing_file = uploads / "readme.txt"
     existing_file.write_text("Original content", encoding="utf-8")
@@ -944,6 +972,8 @@ async def test_complete_flow_reactions_initial_and_completion(tmp_db_path, tmp_p
     mock_proj = tmp_path / "flow_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     async def fake_stream(**kwargs):

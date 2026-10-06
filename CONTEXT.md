@@ -47,3 +47,13 @@ _Avoid_: STT model, audio parser, whisperer
 **Topic Queue**:
 The per-topic FIFO queue ensuring serial execution of turns within a single topic.
 _Avoid_: Message queue, job runner
+
+**Agent Profile**:
+The persona metadata and operational directives defined within a Target Project (e.g. via `SOUL.md` or `AGENTS.md`) shaping the agent's identity.
+_Avoid_: Persona, agent character, prompt preset
+
+**State Database**:
+The SQLite database file (`.gateway/state.db`) colocated inside the Target Project storing Topics, Sessions, and sync milestones.
+_Avoid_: Central database, global store
+
+

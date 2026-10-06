@@ -27,6 +27,8 @@ async def test_post_init_successful(tmp_path, monkeypatch):
     assert not target_dir.exists()
 
     monkeypatch.setattr(config, "PROJECT_DIR", target_dir)
+    monkeypatch.setattr(config, "GATEWAY_DIR", target_dir / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", target_dir / ".gateway" / "uploads")
     mock_init_db = AsyncMock()
     mock_sync = AsyncMock()
     mock_psutil_cpu = MagicMock(return_value=25.0)
@@ -79,6 +81,8 @@ async def test_post_init_mkdir_oserror(monkeypatch):
     mock_project_dir.__str__.return_value = "/fake/protected/dir"
 
     monkeypatch.setattr(config, "PROJECT_DIR", mock_project_dir)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_project_dir / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_project_dir / ".gateway" / "uploads")
     monkeypatch.setattr(db, "init_db", AsyncMock())
     monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
     monkeypatch.setattr(psutil, "cpu_percent", MagicMock())
@@ -99,6 +103,8 @@ async def test_post_init_psutil_error(tmp_path, monkeypatch):
     mock_app.bot.set_my_commands = AsyncMock()
 
     monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", tmp_path / ".gateway" / "uploads")
     monkeypatch.setattr(db, "init_db", AsyncMock())
     monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
     monkeypatch.setattr(psutil, "cpu_percent", MagicMock(side_effect=RuntimeError("psutil hardware error")))
@@ -116,6 +122,8 @@ async def test_post_init_set_my_commands_failure(tmp_path, monkeypatch):
     mock_app.bot.set_my_commands = AsyncMock(side_effect=Exception("Telegram connection timed out"))
 
     monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", tmp_path / ".gateway" / "uploads")
     monkeypatch.setattr(db, "init_db", AsyncMock())
     monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
     monkeypatch.setattr(psutil, "cpu_percent", MagicMock())
@@ -286,6 +294,8 @@ async def test_post_init_real_database_migration(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config, "DB_PATH", real_db)
     monkeypatch.setattr(config, "PROJECT_DIR", new_project)
+    monkeypatch.setattr(config, "GATEWAY_DIR", new_project / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", new_project / ".gateway" / "uploads")
 
     # Initialize DB schema and insert pre-existing topics
     await db.init_db(real_db)
@@ -349,6 +359,8 @@ async def test_post_init_existing_file_conflict(tmp_path, monkeypatch):
     mock_app.bot.set_my_commands = AsyncMock()
 
     monkeypatch.setattr(config, "PROJECT_DIR", conflict_file)
+    monkeypatch.setattr(config, "GATEWAY_DIR", conflict_file / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", conflict_file / ".gateway" / "uploads")
     monkeypatch.setattr(db, "init_db", AsyncMock())
     monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
     monkeypatch.setattr(psutil, "cpu_percent", MagicMock())
@@ -370,6 +382,8 @@ async def test_post_init_broken_symlink(tmp_path, monkeypatch):
     mock_app.bot.set_my_commands = AsyncMock()
 
     monkeypatch.setattr(config, "PROJECT_DIR", broken_link)
+    monkeypatch.setattr(config, "GATEWAY_DIR", broken_link / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", broken_link / ".gateway" / "uploads")
     monkeypatch.setattr(db, "init_db", AsyncMock())
     monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
     monkeypatch.setattr(psutil, "cpu_percent", MagicMock())
@@ -390,6 +404,8 @@ async def test_post_init_project_dir_as_string(tmp_path, monkeypatch):
     mock_app.bot.set_my_commands = AsyncMock()
 
     monkeypatch.setattr(config, "PROJECT_DIR", str_dir)
+    monkeypatch.setattr(config, "GATEWAY_DIR", Path(str_dir) / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", Path(str_dir) / ".gateway" / "uploads")
     monkeypatch.setattr(db, "init_db", AsyncMock())
     monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
     monkeypatch.setattr(psutil, "cpu_percent", MagicMock())

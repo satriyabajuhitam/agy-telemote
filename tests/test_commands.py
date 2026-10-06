@@ -281,6 +281,8 @@ async def test_message_router_uploads_gitignore(tmp_db_path, tmp_path, monkeypat
     mock_proj = tmp_path / "test_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     update = MagicMock(spec=Update)
@@ -310,7 +312,7 @@ async def test_message_router_uploads_gitignore(tmp_db_path, tmp_path, monkeypat
     with patch("src.tasks.registry.enqueue", new=AsyncMock()):
         await messages.message_router(update, context)
 
-    uploads_dir = config.PROJECT_DIR / "uploads"
+    uploads_dir = config.UPLOADS_DIR
     assert uploads_dir.exists()
     gitignore_file = uploads_dir / ".gitignore"
     assert gitignore_file.exists()
@@ -429,6 +431,8 @@ async def test_message_router_voice_note_with_underscores(tmp_db_path, tmp_path,
     mock_proj = tmp_path / "voice_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     update = MagicMock(spec=Update)
@@ -473,6 +477,8 @@ async def test_message_router_upload_path_traversal_blocked(tmp_db_path, tmp_pat
     mock_proj = tmp_path / "traversal_proj"
     mock_proj.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
     update = MagicMock(spec=Update)

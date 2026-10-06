@@ -322,7 +322,7 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     prompt = ""
 
     # Ensure uploads directory and .gitignore exist for any file or audio storage
-    uploads_dir = config.PROJECT_DIR / "uploads"
+    uploads_dir = config.UPLOADS_DIR
     uploads_dir.mkdir(parents=True, exist_ok=True)
     gitignore_path = uploads_dir / ".gitignore"
     if not gitignore_path.exists():
@@ -342,8 +342,9 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if update.message.document:
             doc = update.message.document
             raw_name = Path(doc.file_name).name if doc.file_name else f"doc_{doc.file_id}.bin"
-            test_path = (uploads_dir / raw_name).resolve()
-            if not test_path.is_relative_to(uploads_dir.resolve()):
+            resolved_uploads = uploads_dir.resolve(strict=True)
+            test_path = (resolved_uploads / raw_name).resolve()
+            if not test_path.is_relative_to(resolved_uploads):
                 config.logger.warning("Path traversal attempt blocked: %s", test_path)
                 await update.message.reply_text("⚠️ Nama file tidak valid.")
                 return
@@ -447,10 +448,11 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             doc = update.message.document
             file = await context.bot.get_file(doc.file_id)
             safe_name = Path(doc.file_name).name if doc.file_name else f"doc_{doc.file_id}.bin"
-            target_path = (uploads_dir / safe_name).resolve()
+            resolved_uploads = uploads_dir.resolve(strict=True)
+            target_path = (resolved_uploads / safe_name).resolve()
 
             # Prevent path traversal outside uploads_dir
-            if not target_path.is_relative_to(uploads_dir.resolve()):
+            if not target_path.is_relative_to(resolved_uploads):
                 config.logger.warning("Path traversal attempt blocked: %s", target_path)
                 await update.message.reply_text("⚠️ Nama file tidak valid.")
                 return

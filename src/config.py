@@ -54,8 +54,10 @@ WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu").strip()
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8").strip()
 STT_IDLE_TTL = int(os.getenv("STT_IDLE_TTL", "1200"))
 
-# Database
-DB_PATH = Path(os.getenv("DB_PATH", str(BASE_DIR / "gateway.db")))
+# Gateway State
+GATEWAY_DIR = PROJECT_DIR / ".gateway"
+DB_PATH = Path(os.getenv("DB_PATH", str(GATEWAY_DIR / "state.db")))
+UPLOADS_DIR = GATEWAY_DIR / "uploads"
 
 # Logging
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip().upper()

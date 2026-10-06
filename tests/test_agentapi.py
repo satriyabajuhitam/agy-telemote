@@ -40,6 +40,8 @@ def test_get_antigravity_env(tmp_path, monkeypatch):
     test_proj = tmp_path / "test_proj"
     test_proj.mkdir()
     monkeypatch.setattr(config, "PROJECT_DIR", test_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", test_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", test_proj / ".gateway" / "uploads")
 
     from src.projects import get_or_create_project_id
     expected_id = get_or_create_project_id(test_proj)
@@ -73,6 +75,8 @@ async def test_execute_and_stream_response_command_flags(tmp_path, monkeypatch):
     test_proj = tmp_path / "my_project"
     test_proj.mkdir()
     monkeypatch.setattr(config, "PROJECT_DIR", test_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", test_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", test_proj / ".gateway" / "uploads")
 
     from src.projects import get_or_create_project_id
     expected_proj_id = get_or_create_project_id(test_proj)

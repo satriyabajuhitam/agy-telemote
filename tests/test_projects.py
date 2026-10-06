@@ -7,6 +7,8 @@ def test_get_or_create_project_id_defaults(tmp_path, monkeypatch):
     default_dir = tmp_path / "default_proj"
     default_dir.mkdir()
     monkeypatch.setattr(config, "PROJECT_DIR", default_dir)
+    monkeypatch.setattr(config, "GATEWAY_DIR", default_dir / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", default_dir / ".gateway" / "uploads")
 
     projects._PROJECT_ID_CACHE.clear()
 
@@ -110,6 +112,8 @@ def test_get_or_create_project_id_user_home_fallback(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config, "USER_HOME_DIR", mock_home)
     monkeypatch.setattr(config, "PROJECT_DIR", target_project)
+    monkeypatch.setattr(config, "GATEWAY_DIR", target_project / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", target_project / ".gateway" / "uploads")
 
     projects._PROJECT_ID_CACHE.clear()
 
@@ -123,6 +127,8 @@ def test_get_or_create_project_id_trailing_slash_normalization(tmp_path, monkeyp
     target_dir = tmp_path / "trailing_slash_proj"
     target_dir.mkdir()
     monkeypatch.setattr(config, "PROJECT_DIR", target_dir)
+    monkeypatch.setattr(config, "GATEWAY_DIR", target_dir / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", target_dir / ".gateway" / "uploads")
 
     projects._PROJECT_ID_CACHE.clear()
 

@@ -66,3 +66,23 @@ Lock `agy-telemote` strictly into **100% Single-Project Mode** anchored to a sin
 - **Positive:** Faster CLI invocation through cached project ID lookups.
 - **Negative:** Managing multiple distinct codebases simultaneously requires running multiple gateway instances (e.g. via separate Docker Compose services or systemd user units with dedicated `PROJECT_DIR` and bot tokens).
 
+---
+
+## ADR-004: Multi-Agent Isolation Architecture (Dedicated Gateways, Colocated State in `.gateway/`, and Passive Soul-Awareness)
+
+### Context
+To support arbitrary teams of specialized agents with distinct personas and project scopes without multi-tenant crosstalk or rate-limit contention, `agy-telemote` must operate as a generic, parameterized multi-instance gateway platform rather than hardcoding specific bot personas.
+
+### Decision
+1. **Generic Parameterized Instances**: Each agent runs as an isolated Gateway instance (`agy-telemote@<agent>.service`) with a dedicated Telegram Bot token, connecting to an arbitrary Target Project (`PROJECT_DIR`).
+2. **Encapsulated State Directory**: All runtime files are colocated inside `PROJECT_DIR/.gateway/` (`state.db` and `uploads/`), with `.gateway/` automatically added to `PROJECT_DIR/.gitignore`.
+3. **Passive Soul-Awareness**: Gateway reads `.agents/identity/SOUL.md` -> `AGENTS.md` -> Target Project folder name dynamically on-demand for UI presentation (`/start`, `/status`, action banners) with zero prompt mutation and zero code dependency on external memory engines.
+4. **Interactive Provisioning**: Standardized CLI helper (`./manage.py new <agent>`) to scaffold environments and systemd user services in seconds.
+
+### Consequences
+- **Positive:** True multi-agent flexibility — users can create and run any custom agent dynamically.
+- **Positive:** Zero crosstalk, memory leaks, or rate-limit contention between bots.
+- **Positive:** Clean, self-contained Target Projects with encapsulated `.gateway/` storage.
+- **Negative:** Each concurrent agent requires a distinct Telegram Bot token and systemd user process.
+
+

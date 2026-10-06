@@ -41,7 +41,66 @@ async def apply_migrations(db_path: Optional[Path] = None):
                     config.logger.error("Failed to apply migration %s: %s", f.name, e)
                     raise
 
+import os
+import shutil
+import fcntl
+from contextlib import contextmanager
+
+@contextmanager
+def acquire_migration_lock(lock_path: Path):
+    fd = None
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+def ensure_gateway_directory(project_dir: Path):
+    gateway_dir = project_dir / ".gateway"
+    uploads_dir = gateway_dir / "uploads"
+    
+    gateway_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    uploads_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    
+    gitignore_path = project_dir / ".gitignore"
+    ignores = []
+    if gitignore_path.exists():
+        ignores = gitignore_path.read_text(encoding="utf-8").splitlines()
+    
+    changed = False
+    if ".gateway/" not in ignores:
+        ignores.append(".gateway/")
+        changed = True
+    if "uploads/" not in ignores:
+        ignores.append("uploads/")
+        changed = True
+        
+    if changed:
+        gitignore_path.write_text("\n".join(ignores) + "\n", encoding="utf-8")
+        
+    lock_path = gateway_dir / ".migration.lock"
+    with acquire_migration_lock(lock_path):
+        legacy_uploads = project_dir / "uploads"
+        if legacy_uploads.exists() and legacy_uploads.is_dir():
+            for item in legacy_uploads.iterdir():
+                dest = uploads_dir / item.name
+                if not dest.exists():
+                    shutil.move(str(item), str(dest))
+            try:
+                legacy_uploads.rmdir()
+            except OSError:
+                pass
+                
+        legacy_db = config.BASE_DIR / "gateway.db"
+        new_db = gateway_dir / "state.db"
+        if legacy_db.exists() and not new_db.exists():
+            shutil.move(str(legacy_db), str(new_db))
+
 async def init_db(db_path: Optional[Path] = None) -> None:
+    ensure_gateway_directory(config.PROJECT_DIR)
     await apply_migrations(db_path)
 
 async def get_topic(chat_id: int, thread_id: int, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
