@@ -1,7 +1,10 @@
-import aiosqlite
+import fcntl
+import os
 from pathlib import Path
+import shutil
 from typing import Optional, Dict, List, Any, Union
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+import aiosqlite
 from . import config
 
 @asynccontextmanager
@@ -41,10 +44,6 @@ async def apply_migrations(db_path: Optional[Path] = None):
                     config.logger.error("Failed to apply migration %s: %s", f.name, e)
                     raise
 
-import os
-import shutil
-import fcntl
-from contextlib import contextmanager
 
 @contextmanager
 def acquire_migration_lock(lock_path: Path):
@@ -58,18 +57,19 @@ def acquire_migration_lock(lock_path: Path):
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
+
 def ensure_gateway_directory(project_dir: Path):
     gateway_dir = project_dir / ".gateway"
     uploads_dir = gateway_dir / "uploads"
-    
+
     gateway_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     uploads_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-    
+
     gitignore_path = project_dir / ".gitignore"
     ignores = []
     if gitignore_path.exists():
         ignores = gitignore_path.read_text(encoding="utf-8").splitlines()
-    
+
     changed = False
     if ".gateway/" not in ignores:
         ignores.append(".gateway/")
@@ -77,10 +77,10 @@ def ensure_gateway_directory(project_dir: Path):
     if "uploads/" not in ignores:
         ignores.append("uploads/")
         changed = True
-        
+
     if changed:
         gitignore_path.write_text("\n".join(ignores) + "\n", encoding="utf-8")
-        
+
     lock_path = gateway_dir / ".migration.lock"
     with acquire_migration_lock(lock_path):
         legacy_uploads = project_dir / "uploads"
@@ -93,7 +93,7 @@ def ensure_gateway_directory(project_dir: Path):
                 legacy_uploads.rmdir()
             except OSError:
                 pass
-                
+
         legacy_db = config.BASE_DIR / "gateway.db"
         new_db = gateway_dir / "state.db"
         if legacy_db.exists() and not new_db.exists():

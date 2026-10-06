@@ -10,6 +10,7 @@ from .. import agentapi
 from .. import projects
 from .. import stt
 from ..auth import check_auth
+from ..identity import parse_agent_profile
 from ..tasks import registry as task_registry
 
 
@@ -17,11 +18,19 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not check_auth(update) or not update.message:
         return
 
+    profile = parse_agent_profile(config.PROJECT_DIR)
+    safe_agent_name = profile.name.replace("`", "").replace("*", "")
+    safe_archetype = (
+        f" ({profile.archetype.replace('`', '').replace('*', '')})"
+        if profile.archetype
+        else ""
+    )
+
     safe_ws_name = config.PROJECT_DIR.name.replace("`", "")
     safe_ws_path = str(config.PROJECT_DIR).replace("`", "")
 
     msg = (
-        "👋 *Halo! Saya asisten Antigravity kamu.*\n"
+        f"👋 *Halo! Saya {safe_agent_name}{safe_archetype}, asisten Antigravity kamu.*\n"
         "────────────────────────\n"
         f"Saat ini kita terhubung langsung ke workspace:\n"
         f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
@@ -461,9 +470,22 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     stt_loaded = stt.is_model_loaded()
     stt_status = "Siap di RAM 🟢" if stt_loaded else "Idle / Standby 💤"
 
+    profile = parse_agent_profile(config.PROJECT_DIR)
+    safe_profile_name = profile.name.replace("`", "")
+    safe_profile_source = profile.source.replace("`", "")
+    profile_archetype_line = (
+        f"• Archetype: `{profile.archetype.replace('`', '')}`\n"
+        if profile.archetype
+        else ""
+    )
+
     msg = (
         "📊 *Laporan Status Asisten & Server*\n"
         "────────────────────────\n"
+        "🤖 *Agent Profile:*\n"
+        f"• Persona: `{safe_profile_name}`\n"
+        f"{profile_archetype_line}"
+        f"• Identity Source: `{safe_profile_source}`\n\n"
         "📁 *Workspace Aktif:*\n"
         f"• Workspace: `{ws_name}`\n"
         f"• Path: `{ws_path}`\n"

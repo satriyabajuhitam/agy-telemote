@@ -529,3 +529,50 @@ def test_bot_setup_and_handlers():
     assert command_callbacks["create"] == commands.create_handler
     assert command_callbacks["bind"] == commands.bind_handler
     assert command_callbacks["list"] == commands.list_handler
+
+
+@pytest.mark.asyncio
+async def test_start_handler_displays_agent_identity(tmp_path, monkeypatch):
+    """Verifies that start_handler renders agent name and archetype from SOUL.md."""
+    soul_dir = tmp_path / ".agents" / "identity"
+    soul_dir.mkdir(parents=True, exist_ok=True)
+    (soul_dir / "SOUL.md").write_text(
+        "# Identity & Archetype\nArchitecture Lead - Systems Specialist\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+
+    update, context = make_mock_update(user_id=123, text="/start")
+    await commands.start_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "Architecture Lead" in reply
+    assert "Systems Specialist" in reply
+    assert tmp_path.name in reply
+
+
+@pytest.mark.asyncio
+async def test_status_handler_displays_agent_profile_details(tmp_path, tmp_db_path, monkeypatch):
+    """Verifies that status_handler includes Agent Profile and identity source."""
+    soul_dir = tmp_path / ".agents" / "identity"
+    soul_dir.mkdir(parents=True, exist_ok=True)
+    (soul_dir / "SOUL.md").write_text(
+        "# Identity & Archetype\nSecurity Auditor - Pentest Specialist\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/status")
+    await commands.status_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "Agent Profile:" in reply
+    assert "Security Auditor" in reply
+    assert "Pentest Specialist" in reply
+    assert "soul" in reply
