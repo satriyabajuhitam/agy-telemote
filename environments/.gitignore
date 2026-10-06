@@ -1,0 +1,6 @@
+# Ignore all environment configuration files containing sensitive credentials
+*.env
+
+# Retain git tracking for template and placeholder files
+!.gitkeep
+!example.env

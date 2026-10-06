@@ -78,6 +78,27 @@ EnvironmentFile=$(pwd)/.env
 WantedBy=default.target
 EOF
 
+if [ ! -f "systemd/agy-telemote@.service" ]; then
+cat > systemd/agy-telemote@.service <<EOF
+[Unit]
+Description=Antigravity Telemote Gateway - Agent: %I
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agy-telemote
+Environment=AGY_AGENT=%I
+EnvironmentFile=-%h/.config/agy-telemote/%I.env
+EnvironmentFile=-%h/agy-telemote/environments/%I.env
+ExecStart=%h/agy-telemote/.venv/bin/python -m src.bot
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+fi
+
 # 5. Pasang Systemd User Service (jika didukung)
 SYSTEMD_AVAILABLE=false
 if command -v systemctl &>/dev/null && systemctl --user status &>/dev/null; then
@@ -88,6 +109,7 @@ if [ "$SYSTEMD_AVAILABLE" = true ]; then
     echo "🔗 Mendaftarkan systemd user service..."
     mkdir -p ~/.config/systemd/user/
     cp systemd/agy-telemote.service ~/.config/systemd/user/
+    cp systemd/agy-telemote@.service ~/.config/systemd/user/
     systemctl --user daemon-reload
     systemctl --user enable agy-telemote.service
     if command -v loginctl &>/dev/null; then
@@ -96,7 +118,7 @@ if [ "$SYSTEMD_AVAILABLE" = true ]; then
     echo "✅ Service systemd berhasil dipasang."
 else
     echo "ℹ️  Lingkungan systemd user tidak aktif (e.g. Docker, container, atau non-systemd host)."
-    echo "   File service disimpan di systemd/agy-telemote.service."
+    echo "   File service disimpan di systemd/agy-telemote.service dan systemd/agy-telemote@.service."
 fi
 
 echo "=========================================================="
@@ -107,9 +129,11 @@ echo "1. Edit konfigurasi bot: nano .env"
 echo "   (Pastikan TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, dan PROJECT_DIR sudah sesuai)"
 if [ "$SYSTEMD_AVAILABLE" = true ]; then
     echo "2. Mulai bot (Systemd):"
-    echo "   systemctl --user start agy-telemote"
+    echo "   - Standalone:   systemctl --user start agy-telemote"
+    echo "   - Multi-agent:  systemctl --user start agy-telemote@<agent-slug>"
     echo "3. Cek log:"
-    echo "   journalctl --user -u agy-telemote -f"
+    echo "   - Standalone:   journalctl --user -u agy-telemote -f"
+    echo "   - Multi-agent:  journalctl --user -u agy-telemote@<agent-slug> -f"
 else
     echo "2. Mulai bot secara langsung:"
     echo "   source .venv/bin/activate && python -m src.bot"

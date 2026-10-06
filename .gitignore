@@ -8,5 +8,6 @@ gateway.db*
 *.log
 uploads/
 scratch/
-systemd/
+systemd/*.service
+!systemd/agy-telemote@.service
 .agents/

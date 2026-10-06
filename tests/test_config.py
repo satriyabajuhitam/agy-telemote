@@ -67,3 +67,210 @@ def test_deprecated_shims():
 
     with pytest.raises(AttributeError):
         _ = config.NON_EXISTENT_ATTRIBUTE_NAME
+
+
+def test_resolve_env_file_explicit_cli_args(tmp_path):
+    custom_env = tmp_path / "custom.env"
+    custom_env.write_text("FOO=BAR\n")
+
+    # Format 1: --env <path>
+    resolved = config.resolve_env_file(cli_args=["--env", str(custom_env)])
+    assert resolved == custom_env.resolve()
+
+    # Format 2: --env=<path>
+    resolved2 = config.resolve_env_file(cli_args=[f"--env={custom_env}"])
+    assert resolved2 == custom_env.resolve()
+
+
+def test_resolve_env_file_explicit_env_var(tmp_path, monkeypatch):
+    custom_env = tmp_path / "from_env_var.env"
+    custom_env.write_text("VAR=1\n")
+    monkeypatch.setenv("AGY_ENV_FILE", str(custom_env))
+
+    resolved = config.resolve_env_file(cli_args=[])
+    assert resolved == custom_env.resolve()
+
+
+def test_resolve_env_file_user_config_priority(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_base = tmp_path / "repo"
+
+    user_env = fake_home / ".config" / "agy-telemote" / "coder.env"
+    user_env.parent.mkdir(parents=True, exist_ok=True)
+    user_env.write_text("SOURCE=user_config\n")
+
+    repo_env = fake_base / "environments" / "coder.env"
+    repo_env.parent.mkdir(parents=True, exist_ok=True)
+    repo_env.write_text("SOURCE=repo_env\n")
+
+    # Priority 2 (~/.config/agy-telemote/<agent>.env) over Priority 3 (environments/<agent>.env)
+    resolved = config.resolve_env_file(
+        agent="coder",
+        cli_args=[],
+        base_dir=fake_base,
+        home_dir=fake_home,
+    )
+    assert resolved == user_env.resolve()
+
+
+def test_resolve_env_file_environments_dir_fallback(tmp_path):
+    fake_home = tmp_path / "home"
+    fake_base = tmp_path / "repo"
+
+    repo_env = fake_base / "environments" / "designer.env"
+    repo_env.parent.mkdir(parents=True, exist_ok=True)
+    repo_env.write_text("SOURCE=repo_env\n")
+
+    resolved = config.resolve_env_file(
+        agent="designer",
+        cli_args=[],
+        base_dir=fake_base,
+        home_dir=fake_home,
+    )
+    assert resolved == repo_env.resolve()
+
+
+def test_resolve_env_file_standalone_fallback(tmp_path):
+    fake_home = tmp_path / "home"
+    fake_base = tmp_path / "repo"
+
+    root_env = fake_base / ".env"
+    root_env.parent.mkdir(parents=True, exist_ok=True)
+    root_env.write_text("SOURCE=root_dotenv\n")
+
+    # Case 1: No AGY_AGENT set
+    resolved_no_agent = config.resolve_env_file(
+        agent=None,
+        cli_args=[],
+        base_dir=fake_base,
+        home_dir=fake_home,
+    )
+    assert resolved_no_agent == root_env.resolve()
+
+    # Case 2: AGY_AGENT set to nonexistent agent falls back to .env
+    resolved_missing_agent = config.resolve_env_file(
+        agent="nonexistent",
+        cli_args=[],
+        base_dir=fake_base,
+        home_dir=fake_home,
+    )
+    assert resolved_missing_agent == root_env.resolve()
+
+
+def test_agent_env_file_reload_integration(tmp_path, monkeypatch):
+    import importlib
+    # Set up ~/.config/agy-telemote/<agent>.env in isolated tmp_path
+    agent_name = "testbot"
+    user_env_file = tmp_path / ".config" / "agy-telemote" / f"{agent_name}.env"
+    user_env_file.parent.mkdir(parents=True, exist_ok=True)
+    user_env_file.write_text("TELEGRAM_BOT_TOKEN=token_from_testbot_env\nDEFAULT_MODEL=pro\n")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AGY_AGENT", agent_name)
+    # Ensure explicit env var or cli arg does not override
+    monkeypatch.delenv("AGY_ENV_FILE", raising=False)
+    # Delenv token so dotenv can set it
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("DEFAULT_MODEL", raising=False)
+
+    try:
+        importlib.reload(config)
+        assert config.AGY_AGENT == agent_name
+        assert config.ENV_FILE == user_env_file.resolve()
+        assert config.TELEGRAM_BOT_TOKEN == "token_from_testbot_env"
+        assert config.DEFAULT_MODEL == "pro"
+    finally:
+        monkeypatch.delenv("AGY_AGENT", raising=False)
+        monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+        monkeypatch.delenv("DEFAULT_MODEL", raising=False)
+        monkeypatch.delenv("HOME", raising=False)
+        importlib.reload(config)
+
+
+def test_enable_voice_variations(monkeypatch):
+    import importlib
+    for truthy in ("true", "True", "1", "yes", "YES"):
+        monkeypatch.setenv("ENABLE_VOICE", truthy)
+        importlib.reload(config)
+        assert config.ENABLE_VOICE is True
+
+    for falsy in ("false", "0", "no", "disabled", "random"):
+        monkeypatch.setenv("ENABLE_VOICE", falsy)
+        importlib.reload(config)
+        assert config.ENABLE_VOICE is False
+
+
+def test_systemd_template_service_syntax():
+    import shutil
+    import subprocess
+
+    service_file = config.BASE_DIR / "systemd" / "agy-telemote@.service"
+    assert service_file.is_file(), "systemd/agy-telemote@.service must exist"
+
+    content = service_file.read_text()
+    assert "[Unit]" in content
+    assert "Description=Antigravity Telemote Gateway - Agent: %I" in content
+    assert "[Service]" in content
+    assert "Environment=AGY_AGENT=%I" in content
+    assert "EnvironmentFile=-%h/.config/agy-telemote/%I.env" in content
+    assert "EnvironmentFile=-%h/agy-telemote/environments/%I.env" in content
+    assert "ExecStart=%h/agy-telemote/.venv/bin/python -m src.bot" in content
+    assert "[Install]" in content
+
+    if shutil.which("systemd-analyze"):
+        res = subprocess.run(
+            ["systemd-analyze", "verify", str(service_file)],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"systemd-analyze verify failed: {res.stderr}"
+
+
+def test_environments_gitignore_rules():
+    import shutil
+    import subprocess
+    import pytest
+
+    if not shutil.which("git") or not (config.BASE_DIR / ".git").is_dir():
+        pytest.skip("Git or .git folder not available in current environment")
+
+    env_dir = config.BASE_DIR / "environments"
+    gitignore_file = env_dir / ".gitignore"
+    assert gitignore_file.is_file(), "environments/.gitignore must exist"
+
+    # Test git check-ignore for arbitrary .env file
+    res = subprocess.run(
+        ["git", "check-ignore", "environments/agent_alpha.env"],
+        cwd=config.BASE_DIR,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    assert "environments/agent_alpha.env" in res.stdout
+
+    # Test git check-ignore does NOT ignore example.env or .gitkeep
+    res_example = subprocess.run(
+        ["git", "check-ignore", "environments/example.env"],
+        cwd=config.BASE_DIR,
+        capture_output=True,
+        text=True,
+    )
+    assert res_example.returncode != 0
+
+    res_gitkeep = subprocess.run(
+        ["git", "check-ignore", "environments/.gitkeep"],
+        cwd=config.BASE_DIR,
+        capture_output=True,
+        text=True,
+    )
+    assert res_gitkeep.returncode != 0
+
+
+def test_install_script_includes_template_service():
+    install_file = config.BASE_DIR / "install.sh"
+    assert install_file.is_file()
+    content = install_file.read_text()
+    assert "systemd/agy-telemote@.service" in content
+    assert "cp systemd/agy-telemote@.service ~/.config/systemd/user/" in content
+
+

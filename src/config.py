@@ -4,16 +4,83 @@ import sys
 import types
 import warnings
 from pathlib import Path
+from typing import Optional
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+USER_HOME_DIR = Path(os.getenv("HOME", str(Path.home())))
+AGY_AGENT = os.getenv("AGY_AGENT", "").strip()
+
+
+def resolve_env_file(
+    agent: Optional[str] = None,
+    explicit_file: Optional[str | Path] = None,
+    cli_args: Optional[list[str]] = None,
+    base_dir: Optional[Path] = None,
+    home_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """
+    Resolve active environment file based on priority:
+    1. Explicit --env flag or AGY_ENV_FILE environment variable (or explicit_file parameter).
+    2. ~/.config/agy-telemote/<AGY_AGENT>.env (if AGY_AGENT is set).
+    3. BASE_DIR / "environments" / f"{AGY_AGENT}.env" (if AGY_AGENT is set).
+    4. BASE_DIR / ".env" (default / standalone fallback).
+    """
+    b_dir = (base_dir if base_dir is not None else BASE_DIR).resolve()
+    h_dir = (home_dir if home_dir is not None else USER_HOME_DIR).resolve()
+
+    # 1. Explicit CLI argument or explicit_file or AGY_ENV_FILE
+    args = sys.argv[1:] if cli_args is None else cli_args
+    cli_env: Optional[str] = None
+    for i, arg in enumerate(args):
+        if arg.startswith("--env="):
+            cli_env = arg.split("=", 1)[1].strip()
+            if cli_env:
+                break
+        elif arg == "--env" and i + 1 < len(args):
+            cli_env = args[i + 1].strip()
+            if cli_env:
+                break
+
+    if cli_env:
+        return Path(cli_env).expanduser().resolve()
+
+    if explicit_file:
+        return Path(explicit_file).expanduser().resolve()
+
+    env_var_file = os.getenv("AGY_ENV_FILE", "").strip()
+    if env_var_file:
+        return Path(env_var_file).expanduser().resolve()
+
+    # 2 & 3. AGY_AGENT resolution
+    agent_name = agent.strip() if agent is not None else os.getenv("AGY_AGENT", "").strip()
+    if agent_name:
+        user_config_file = h_dir / ".config" / "agy-telemote" / f"{agent_name}.env"
+        if user_config_file.is_file():
+            return user_config_file.resolve()
+
+        agent_env_dir = b_dir / "environments" / f"{agent_name}.env"
+        if agent_env_dir.is_file():
+            return agent_env_dir.resolve()
+
+    # 4. Standalone / legacy fallback
+    default_env = b_dir / ".env"
+    if default_env.is_file():
+        return default_env.resolve()
+
+    return None
+
 
 # Load environment variables
-env_file = BASE_DIR / ".env"
-if env_file.exists():
+ENV_FILE = resolve_env_file()
+env_file = ENV_FILE
+if env_file and env_file.is_file():
     load_dotenv(env_file)
 else:
     load_dotenv()
+
+# Re-read AGY_AGENT in case it was loaded from the env file
+AGY_AGENT = os.getenv("AGY_AGENT", "").strip()
 
 # Telegram Settings
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -30,7 +97,6 @@ def is_user_allowed(user_id: int) -> bool:
     return user_id in TELEGRAM_ALLOWED_USERS
 
 # Antigravity Settings
-USER_HOME_DIR = Path(os.getenv("HOME", str(Path.home())))
 _default_ws_root = Path("/srv/agy-workspaces") if Path("/srv/agy-workspaces").is_dir() else (USER_HOME_DIR / "agy-workspaces")
 _raw_project_dir = os.getenv("PROJECT_DIR", "").strip()
 PROJECT_DIR = Path(_raw_project_dir if _raw_project_dir else str(_default_ws_root / "default")).resolve()
@@ -53,7 +119,7 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base").strip()
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu").strip()
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8").strip()
 STT_IDLE_TTL = int(os.getenv("STT_IDLE_TTL", "300"))
-ENABLE_VOICE = os.getenv("ENABLE_VOICE", "true").strip().lower() == "true"
+ENABLE_VOICE = os.getenv("ENABLE_VOICE", "true").strip().lower() in ("true", "1", "yes")
 
 # Gateway State
 GATEWAY_DIR = PROJECT_DIR / ".gateway"
