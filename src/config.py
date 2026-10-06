@@ -52,7 +52,8 @@ ANTIGRAVITY_CSRF_TOKEN = os.getenv("ANTIGRAVITY_CSRF_TOKEN", "").strip()
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base").strip()
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu").strip()
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8").strip()
-STT_IDLE_TTL = int(os.getenv("STT_IDLE_TTL", "1200"))
+STT_IDLE_TTL = int(os.getenv("STT_IDLE_TTL", "300"))
+ENABLE_VOICE = os.getenv("ENABLE_VOICE", "true").strip().lower() == "true"
 
 # Gateway State
 GATEWAY_DIR = PROJECT_DIR / ".gateway"

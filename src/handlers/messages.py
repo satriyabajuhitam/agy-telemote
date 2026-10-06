@@ -408,6 +408,10 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # 1. Voice Note STT
     if update.message.voice:
+        if not config.ENABLE_VOICE:
+            await update.message.reply_text("⚠️ Fitur Voice Note dinonaktifkan untuk agent ini (ENABLE_VOICE=false). Silakan kirim pesan teks.")
+            return
+
         voice_path = None
         try:
             status_msg = await update.message.reply_text(

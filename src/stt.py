@@ -10,6 +10,9 @@ _model_lock = asyncio.Lock()
 _last_used: float = 0.0
 _unload_task: Optional[asyncio.Task] = None
 
+# Testing seams
+_clock = time.monotonic
+_sleep = asyncio.sleep
 
 def is_model_loaded() -> bool:
     """Returns True if the STT Whisper model is currently loaded in memory."""
@@ -18,6 +21,8 @@ def is_model_loaded() -> bool:
 
 def _load_model():
     global _model_instance
+    if not config.ENABLE_VOICE:
+        raise RuntimeError("Voice Transcriber is disabled (ENABLE_VOICE=false)")
     if _model_instance is None:
         from faster_whisper import WhisperModel
         config.logger.info(
@@ -45,11 +50,11 @@ async def _idle_watchdog() -> None:
     """Background coroutine that unloads the model after STT_IDLE_TTL seconds of inactivity."""
     global _last_used
     while True:
-        await asyncio.sleep(60)  # check every minute
-        if _model_instance is not None and (time.monotonic() - _last_used) > config.STT_IDLE_TTL:
+        await _sleep(60)  # check every minute
+        if _model_instance is not None and (_clock() - _last_used) > config.STT_IDLE_TTL:
             async with _model_lock:
                 # Double-check after acquiring lock
-                if _model_instance is not None and (time.monotonic() - _last_used) > config.STT_IDLE_TTL:
+                if _model_instance is not None and (_clock() - _last_used) > config.STT_IDLE_TTL:
                     _unload_model()
                     return  # Watchdog exits; will be restarted on next transcription
 
