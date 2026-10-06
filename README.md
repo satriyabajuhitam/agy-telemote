@@ -58,33 +58,38 @@ Native Telegram Remote Gateway bridging Google Antigravity AI Agent to Telegram 
 
 ---
 
-### Option A: Automatic Host Setup (Systemd / Linux VPS)
+### Option A: Multi-Agent Fleet Architecture (Recommended)
 
-1. **Clone the repository:**
+Antigravity Telemote supports running a fleet of multiple autonomous agents on a single server, each bound to a specific Target Project.
+
+1. **Clone the repository & setup environment:**
    ```bash
    git clone https://github.com/satriyabajuhitam/agy-telemote.git agy-telemote
    cd agy-telemote
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt
    ```
 
-2. **Run Installer:**
+2. **Provision a new agent using `manage.py`:**
    ```bash
-   ./install.sh
+   ./manage.py new my-agent-slug
    ```
-   *Creates `.venv`, installs dependencies, and configures `systemd/agy-telemote.service`.*
+   Follow the prompts to configure the bot token, target project directory, and allowed users.
+   This provisions the environment and starts the systemd template service (`agy-telemote@my-agent-slug`).
 
-3. **Configure `.env`:**
-   ```bash
-   nano .env
-   # Set TELEGRAM_BOT_TOKEN="your_token"
-   # Set TELEGRAM_ALLOWED_USERS="your_telegram_user_id"
-   # Set PROJECT_DIR="/srv/agy-workspaces/my-project"
-   ```
+3. **Lifecycle Commands (`manage.py`):**
+   - `./manage.py list` - List all provisioned agents and their status
+   - `./manage.py start <slug>` - Start an agent service
+   - `./manage.py stop <slug>` - Stop an agent service
+   - `./manage.py status <slug>` - Check service status
+   - `./manage.py logs <slug>` - View agent logs via journalctl
 
-4. **Start Service:**
-   ```bash
-   systemctl --user start agy-telemote
-   systemctl --user status agy-telemote
-   ```
+**The `.gateway/` Encapsulated Directory:**
+Every provisioned agent creates and owns a `.gateway/` directory inside its target project (`PROJECT_DIR/.gateway`). This folder securely stores:
+- `state.db`: The isolated SQLite database for that specific agent.
+- `uploads/`: Downloaded Telegram photos and documents.
+An automatic `.gitignore` is generated inside `.gateway/` to prevent committing agent state or uploads to the project repository.
 
 ---
 
@@ -131,8 +136,9 @@ python -m src.bot
 | `TELEGRAM_ALLOWED_USERS` | *Required* | Comma-separated allowed Telegram user IDs (fail-closed security). |
 | `PROJECT_DIR` | `~/agy-workspaces/default` | Target project workspace root directory locked for all agent tasks and sessions. |
 | `DEFAULT_MODEL` | `flash` | Default model tier (`flash_lite`, `flash`, `pro`). |
+| `ENABLE_VOICE` | `False` | Toggle Voice Transcriber on (`True`) or off (`False`). |
 | `WHISPER_MODEL` | `base` | STT model size (`tiny`, `base`, `small`, `medium`). |
-| `STT_IDLE_TTL` | `1200` | STT idle timeout in seconds before unloading from RAM. |
+| `STT_IDLE_TTL` | `300` | STT idle timeout (watchdog) in seconds before unloading from RAM (defaults to 300s). |
 | `LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 
 ---

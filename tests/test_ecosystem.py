@@ -104,3 +104,94 @@ def test_env_example_cleanliness():
     content = env_example.read_text(encoding="utf-8")
     assert "PROJECT_DIR=" in content
     assert "DEFAULT_WORKSPACE_ROOT" not in content
+
+
+def test_multi_agent_ecosystem_isolation(tmp_path, monkeypatch):
+    import os
+    import sys
+    import subprocess
+    from pathlib import Path
+
+    root_dir = Path(__file__).resolve().parent.parent
+    venv_python = sys.executable
+
+    proj_a = tmp_path / "project_a"
+    proj_a.mkdir(exist_ok=True)
+    soul_dir = proj_a / ".agents" / "identity"
+    soul_dir.mkdir(parents=True, exist_ok=True)
+    (soul_dir / "SOUL.md").write_text("# Soul\n- **Name**: Agent Alpha\n")
+
+    proj_b = tmp_path / "project_b"
+    proj_b.mkdir(exist_ok=True)
+
+    runner_script = tmp_path / "runner.py"
+    runner_script.write_text(f"""
+import sys
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+sys.path.insert(0, '{root_dir}')
+
+import src.config as config
+import src.bot as bot
+from src.handlers import commands
+
+async def run_test():
+    with patch('telegram.ext.ExtBot.set_my_commands', new_callable=AsyncMock):
+        app = bot.build_application()
+        await bot.post_init(app)
+
+    update = MagicMock()
+    update.effective_user.id = 123
+    update.effective_chat.id = 456
+    update.message = MagicMock()
+    update.message.message_thread_id = 0
+    update.message.reply_text = AsyncMock()
+
+    context = MagicMock()
+
+    await commands.start_handler(update, context)
+    start_text = update.message.reply_text.call_args[0][0]
+
+    await commands.status_handler(update, context)
+    status_text = update.message.reply_text.call_args[0][0]
+
+    print("START:", start_text)
+    print("STATUS:", status_text)
+
+    # write to upload dir to verify distinct
+    upload_dir = config.GATEWAY_DIR / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    (upload_dir / "test.txt").write_text("ok")
+
+if __name__ == '__main__':
+    asyncio.run(run_test())
+""")
+
+    env_a = os.environ.copy()
+    env_a["TELEGRAM_BOT_TOKEN"] = "token_a"
+    env_a["PROJECT_DIR"] = str(proj_a)
+    env_a["TELEGRAM_ALLOWED_USERS"] = "123"
+
+    env_b = os.environ.copy()
+    env_b["TELEGRAM_BOT_TOKEN"] = "token_b"
+    env_b["PROJECT_DIR"] = str(proj_b)
+    env_b["TELEGRAM_ALLOWED_USERS"] = "123"
+
+    proc_a = subprocess.Popen([venv_python, str(runner_script)], env=env_a, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    proc_b = subprocess.Popen([venv_python, str(runner_script)], env=env_b, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+
+    out_a, _ = proc_a.communicate(timeout=10)
+    out_b, _ = proc_b.communicate(timeout=10)
+
+    assert proc_a.returncode == 0, f"A failed: {out_a}"
+    assert proc_b.returncode == 0, f"B failed: {out_b}"
+
+    # Verify each writes solely to its respective .gateway/state.db and .gateway/uploads/
+    assert (proj_a / ".gateway" / "state.db").exists()
+    assert (proj_b / ".gateway" / "state.db").exists()
+    assert (proj_a / ".gateway" / "uploads" / "test.txt").exists()
+    assert (proj_b / ".gateway" / "uploads" / "test.txt").exists()
+
+    # Verify /start and /status render distinct persona metadata without cross-talk
+    assert "Agent Alpha" in out_a
+    assert "project_b" in out_b, f"B output did not contain 'project_b': {out_b}"

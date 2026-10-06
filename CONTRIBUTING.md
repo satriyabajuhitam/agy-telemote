@@ -59,7 +59,9 @@ ruff check --fix src tests
 
 ## 📂 Architecture Overview
 
+- **`manage.py`**: CLI tool for agent provisioning and fleet lifecycle management (`new`, `list`, `start`, `stop`).
 - **`src/bot.py`**: Telegram Bot daemon entrypoint. Configures `ApplicationBuilder`, adds command/message handlers, and runs polling.
+- **`src/identity.py`**: Passive agent identity parser and `.gateway` persona resolver.
 - **`src/handlers/messages.py`**: Handles incoming text, audio, images, documents, and interactive feedback.
 - **`src/handlers/commands.py`**: Handles `/start`, `/help`, `/new`, `/model`, `/clear`, `/stop`, `/status`, and legacy command stubs.
 - **`src/agentapi.py`**: Spawns isolated `agy` CLI subprocesses, streams outputs (`stream-json`), captures tool events, and manages conversation storage.
