@@ -169,3 +169,115 @@ def test_parse_soul_unicode_and_emojis(tmp_path):
     assert profile.name == "🤖 AI 助手"
     assert profile.archetype == "技术专家 🚀"
     assert profile.source == "soul"
+
+
+def test_parsed_identity_dataclass_defaults_and_frozen():
+    from src.identity import _ParsedIdentity
+
+    pi = _ParsedIdentity()
+    assert pi.name is None
+    assert pi.archetype is None
+    assert pi.description is None
+    with pytest.raises(Exception):
+        pi.name = "mutated"  # type: ignore
+
+
+def test_parse_frontmatter_identity_returns_parsed_identity():
+    from src.identity import _ParsedIdentity, _parse_frontmatter_identity
+
+    content = "---\nname: Specialist\narchetype: Engine Lead\ndescription: Core engine\n---\n# Soul"
+    res = _parse_frontmatter_identity(content)
+    assert isinstance(res, _ParsedIdentity)
+    assert res.name == "Specialist"
+    assert res.archetype == "Engine Lead"
+    assert res.description == "Core engine"
+
+    assert _parse_frontmatter_identity("not frontmatter") is None
+    assert _parse_frontmatter_identity("---\nfoo: bar\n---\n") is None
+
+
+def test_parse_delimiter_pattern_patterns_a_b_c_d():
+    from src.identity import _ParsedIdentity, _parse_delimiter_pattern
+
+    # Pattern A: Hyphen, en-dash, em-dash, pipe
+    res_a1 = _parse_delimiter_pattern("Lead - Architect")
+    assert isinstance(res_a1, _ParsedIdentity)
+    assert res_a1.name == "Lead"
+    assert res_a1.archetype == "Architect"
+
+    res_a2 = _parse_delimiter_pattern("Lead | Architect")
+    assert res_a2.name == "Lead"
+    assert res_a2.archetype == "Architect"
+
+    # Pattern B: Parentheses
+    res_b = _parse_delimiter_pattern("Lead (Architect)")
+    assert res_b.name == "Lead"
+    assert res_b.archetype == "Architect"
+
+    # Pattern C: Colon
+    res_c = _parse_delimiter_pattern("Lead: Architect")
+    assert res_c.name == "Lead"
+    assert res_c.archetype == "Architect"
+
+    # Pattern D: Sentence separation
+    res_d1 = _parse_delimiter_pattern("Systems Architect. Dedicated to gateways.")
+    assert res_d1.name == "Systems Architect"
+    assert res_d1.description == "Dedicated to gateways."
+
+    # Pattern D: Plain name
+    res_d2 = _parse_delimiter_pattern("Systems Architect")
+    assert res_d2.name == "Systems Architect"
+    assert res_d2.archetype is None
+
+
+def test_parse_section_identity_and_bullets():
+    from src.identity import _ParsedIdentity, _parse_section_identity
+
+    bullet_doc = "## Identity & Archetype\n- **Name**: Bot\n- **Archetype**: Helper\n- **Description**: Helps"
+    res = _parse_section_identity(bullet_doc)
+    assert isinstance(res, _ParsedIdentity)
+    assert res.name == "Bot"
+    assert res.archetype == "Helper"
+    assert res.description == "Helps"
+
+
+def test_parse_section_identity_multiline_lookahead():
+    from src.identity import _parse_section_identity
+
+    # Pattern A with second line description
+    doc_a = "## Identity & Archetype\nLead - Architect\nDoes architecture."
+    res_a = _parse_section_identity(doc_a)
+    assert res_a is not None
+    assert res_a.name == "Lead"
+    assert res_a.archetype == "Architect"
+    assert res_a.description == "Does architecture."
+
+    # Pattern D with second line archetype
+    doc_d = "## Identity & Archetype\nSystems Architect\nArchetype: Engine Specialist"
+    res_d = _parse_section_identity(doc_d)
+    assert res_d is not None
+    assert res_d.name == "Systems Architect"
+    assert res_d.archetype == "Engine Specialist"
+
+
+def test_parse_agents_md_returns_parsed_identity():
+    from src.identity import _ParsedIdentity, _parse_agents_md
+
+    agents_doc = "# Telemote\nGateway bridge for Telegram\n## Skills"
+    res = _parse_agents_md(agents_doc)
+    assert isinstance(res, _ParsedIdentity)
+    assert res.name == "Telemote"
+    assert res.description == "Gateway bridge for Telegram"
+    assert res.archetype is None
+
+    assert _parse_agents_md("") is None
+
+
+def test_parse_soul_markdown_returns_parsed_identity():
+    from src.identity import _ParsedIdentity, _parse_soul_markdown
+
+    res = _parse_soul_markdown("# Identity & Archetype\nAgent - Worker\n")
+    assert isinstance(res, _ParsedIdentity)
+    assert res.name == "Agent"
+    assert res.archetype == "Worker"
+
