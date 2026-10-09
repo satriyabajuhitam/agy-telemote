@@ -137,7 +137,7 @@ python -m src.bot
 | `PROJECT_DIR` | `~/agy-workspaces/default` | Target project workspace root directory locked for all agent tasks and sessions. |
 | `DEFAULT_MODEL` | `flash` | Default model tier (`flash_lite`, `flash`, `pro`). |
 | `ENABLE_VOICE` | `False` | Toggle Voice Transcriber on (`True`) or off (`False`). |
-| `WHISPER_MODEL` | `base` | STT model size (`tiny`, `base`, `small`, `medium`). |
+| `WHISPER_MODEL` | `base` | Voice Transcriber model size (`tiny`, `base`, `small`, `medium`). |
 | `STT_IDLE_TTL` | `300` | STT idle timeout (watchdog) in seconds before unloading from RAM (defaults to 300s). |
 | `LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 

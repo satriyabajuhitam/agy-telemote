@@ -23,7 +23,14 @@ def test_is_model_loaded_when_loaded():
         assert stt.is_model_loaded() is False
 
 
-def test_unload_model_resets_loaded_flag():
+@pytest.fixture
+def spy_gc_collect(monkeypatch):
+    calls = []
+    monkeypatch.setattr(stt.gc, "collect", lambda: calls.append(True))
+    return calls
+
+
+def test_unload_model_resets_loaded_flag(spy_gc_collect):
     class DummyModel:
         pass
 
@@ -32,12 +39,14 @@ def test_unload_model_resets_loaded_flag():
     stt._unload_model()
     assert stt.is_model_loaded() is False
     assert stt._model_instance is None
+    assert len(spy_gc_collect) == 1
 
 
-def test_unload_model_when_already_none():
+def test_unload_model_when_already_none(spy_gc_collect):
     stt._model_instance = None
     stt._unload_model()
     assert stt.is_model_loaded() is False
+    assert len(spy_gc_collect) == 0
 
 
 def test_load_model_raises_if_disabled():
@@ -49,8 +58,9 @@ def test_load_model_raises_if_disabled():
     finally:
         config.ENABLE_VOICE = True
 
+
 @pytest.mark.asyncio
-async def test_watchdog_unloads_deterministically():
+async def test_watchdog_unloads_deterministically(spy_gc_collect):
     class DummyModel:
         pass
 
@@ -60,6 +70,7 @@ async def test_watchdog_unloads_deterministically():
     class MockClock:
         def __init__(self):
             self.time = 0.0
+
         def __call__(self):
             return self.time
 
@@ -83,6 +94,7 @@ async def test_watchdog_unloads_deterministically():
 
     # Model should still be loaded as time < TTL
     assert stt.is_model_loaded() is True
+    assert len(spy_gc_collect) == 0
 
     # Fast-forward time past TTL
     mock_clock.time = 301.0
@@ -92,6 +104,7 @@ async def test_watchdog_unloads_deterministically():
     await task
 
     assert stt.is_model_loaded() is False
+    assert len(spy_gc_collect) == 1
 
     # Restore seams
     stt._clock = time.monotonic

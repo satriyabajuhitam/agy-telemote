@@ -15,7 +15,7 @@ _clock = time.monotonic
 _sleep = asyncio.sleep
 
 def is_model_loaded() -> bool:
-    """Returns True if the STT Whisper model is currently loaded in memory."""
+    """Returns True if the Voice Transcriber Whisper model is currently loaded in memory."""
     return _model_instance is not None
 
 
@@ -40,7 +40,7 @@ def _load_model():
 def _unload_model() -> None:
     global _model_instance
     if _model_instance is not None:
-        config.logger.info("Unloading Whisper model after idle timeout (%ds)", config.STT_IDLE_TTL)
+        config.logger.info("Unloading Voice Transcriber Whisper model after idle timeout (%ds)", config.STT_IDLE_TTL)
         del _model_instance
         _model_instance = None
         gc.collect()
