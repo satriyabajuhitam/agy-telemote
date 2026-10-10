@@ -167,12 +167,18 @@ if __name__ == '__main__':
     asyncio.run(run_test())
 """)
 
+    mock_home = tmp_path / "mock_home"
+    mock_home.mkdir(parents=True, exist_ok=True)
+    (mock_home / ".gemini" / "config" / "projects").mkdir(parents=True, exist_ok=True)
+
     env_a = os.environ.copy()
+    env_a["HOME"] = str(mock_home)
     env_a["TELEGRAM_BOT_TOKEN"] = "token_a"
     env_a["PROJECT_DIR"] = str(proj_a)
     env_a["TELEGRAM_ALLOWED_USERS"] = "123"
 
     env_b = os.environ.copy()
+    env_b["HOME"] = str(mock_home)
     env_b["TELEGRAM_BOT_TOKEN"] = "token_b"
     env_b["PROJECT_DIR"] = str(proj_b)
     env_b["TELEGRAM_ALLOWED_USERS"] = "123"

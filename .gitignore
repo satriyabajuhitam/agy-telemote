@@ -11,3 +11,5 @@ scratch/
 systemd/*.service
 !systemd/agy-telemote@.service
 .agents/
+*.egg-info/
+uv.lock

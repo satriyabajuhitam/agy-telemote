@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Architecture Review for agy-telemote</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+      import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+      mermaid.initialize({ startOnLoad: true, theme: "neutral", securityLevel: "loose" });
+    </script>
+    <style>
+      .seam { stroke-dasharray: 4 4; }
+      .leak { stroke: #dc2626; }
+      .deep { background: linear-gradient(135deg, #0f172a, #1e293b); }
+    </style>
+  </head>
+  <body class="bg-stone-50 text-slate-900 font-sans antialiased">
+    <main class="max-w-5xl mx-auto px-6 py-12 space-y-12">
+      <!-- Header -->
+      <header class="border-b border-slate-200 pb-8">
+        <div class="flex items-center justify-between">
+          <div>
+            <h1 class="text-3xl font-bold tracking-tight text-slate-900">agy-telemote Architecture Review</h1>
+            <p class="text-sm text-slate-500 mt-1">Deepening opportunities across Gateway execution, intake, and delivery</p>
+          </div>
+          <span class="text-xs font-mono bg-slate-200 text-slate-700 px-2.5 py-1 rounded">2026-10-09</span>
+        </div>
+
+        <!-- Legend -->
+        <div class="mt-6 flex flex-wrap gap-4 text-xs text-slate-600 bg-white p-3 rounded-lg border border-slate-200">
+          <div class="flex items-center gap-1.5">
+            <span class="w-3.5 h-3.5 rounded border border-slate-400 bg-slate-100 inline-block"></span>
+            <span>Module</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class="w-3.5 h-3.5 rounded deep text-white inline-block"></span>
+            <span>Deep Module</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class="w-4 border-t-2 border-dashed border-slate-400 inline-block"></span>
+            <span>Seam</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class="w-4 border-t-2 border-rose-500 inline-block"></span>
+            <span>Leaked Seam / Redundant Pass-Through</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- Candidates -->
+      <section id="candidates" class="space-y-12">
+
+        <!-- Candidate 1 -->
+        <article id="candidate-1" class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-6">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
+            <h2 class="text-xl font-bold text-slate-900">1. Collapse Subprocess Runner & Progress Stream Orchestration</h2>
+            <div class="flex items-center gap-2">
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">Strong</span>
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700">in-process</span>
+            </div>
+          </div>
+
+          <div class="text-xs font-mono text-slate-500 bg-slate-50 p-2.5 rounded border border-slate-100">
+            Files: src/turn_runner.py, src/agentapi.py
+          </div>
+
+          <!-- Side-by-side Visual -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="rounded-lg border border-slate-200 bg-slate-50/50 p-4">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Before: Shallow Split & Leaked Pass-Through</div>
+              <pre class="mermaid">
+flowchart TD
+  TR[TurnRunner Orchestrator] -->|invokes| API[execute_and_stream_response]
+  API -->|spawns| PROC[Subprocess Runner CLI]
+  PROC -->|stream-json events| API
+  API -.->|yields 6 raw dict types| TR
+  TR -->|unpacks & forwards| SINK[Progress Sink Adapter]
+  TR -.->|re-reads after turn| DISK[(transcript.jsonl on Disk)]
+  DISK -.->|re-parses step index| TR
+  classDef leak stroke:#dc2626,stroke-width:2px;
+  class TR,API,DISK leak
+              </pre>
+            </div>
+
+            <div class="rounded-lg border border-slate-200 bg-slate-50/50 p-4">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">After: Deep Turn Execution Engine</div>
+              <pre class="mermaid">
+flowchart TD
+  CALLER[Gateway Message Router] -->|run_turn sess, sink| DEEP[Deep Turn Runner Engine]
+  subgraph DEEP[Deep Turn Execution Engine]
+    direction TB
+    PR[Process Group Lifecycle]
+    ST[Stream JSON Parser]
+    TS[Live Trajectory Step Tracker]
+    PR --> ST --> TS
+  end
+  DEEP -->|direct callbacks| SINK[Progress Sink Adapter]
+  DEEP -->|atomic update| DB[(State Database)]
+  classDef deepBox fill:#0f172a,stroke:#1e293b,color:#ffffff;
+  class DEEP deepBox
+              </pre>
+            </div>
+          </div>
+
+          <div class="space-y-3">
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Problem:</span>
+              <p class="text-sm text-slate-700 mt-0.5">The seam between Subprocess Runner streaming and Turn lifecycle orchestration is shallow: <code class="text-xs bg-slate-100 px-1 py-0.5 rounded">agentapi.py</code> emits six untyped dictionary chunk types that <code class="text-xs bg-slate-100 px-1 py-0.5 rounded">turn_runner.py</code> immediately unpacks and forwards, while step telemetry drops mid-stream forcing a redundant transcript re-parse on disk.</p>
+            </div>
+
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Solution:</span>
+              <p class="text-sm text-slate-700 mt-0.5">Deepen the Subprocess Runner module to manage process containment, direct event streaming into the <code class="text-xs bg-slate-100 px-1 py-0.5 rounded">ProgressSink</code> adapter, track the maximum step index in-flight, and update the State Database without intermediate dictionary unpacking or disk roundtrips.</p>
+            </div>
+
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Wins:</span>
+              <ul class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs text-slate-700 mt-1">
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Locality: process containment and stream parsing concentrate</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Leverage: one interface executes entire Turn</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Interface shrinks: deletes 6 dictionary shapes</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Deletes redundant disk transcript re-reading</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Tests hit one interface: in-memory sink</li>
+              </ul>
+            </div>
+
+            <div class="p-3 bg-amber-50 border border-amber-200 rounded text-xs text-amber-800">
+              <span class="font-semibold">ADR Alignment:</span> Conforms strictly to ADR-0001 (standalone CLI streaming with Linux process group containment) and ADR-0002 (modular test suite).
+            </div>
+          </div>
+        </article>
+
+        <!-- Candidate 2 -->
+        <article id="candidate-2" class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-6">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
+            <h2 class="text-xl font-bold text-slate-900">2. Collapse Multi-Part Media & Voice Ingestion into an Intake Module</h2>
+            <div class="flex items-center gap-2">
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">Strong</span>
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700">in-process</span>
+            </div>
+          </div>
+
+          <div class="text-xs font-mono text-slate-500 bg-slate-50 p-2.5 rounded border border-slate-100">
+            Files: src/handlers/messages.py, src/stt.py, src/config.py
+          </div>
+
+          <!-- Side-by-side Visual -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="rounded-lg border border-slate-200 bg-slate-50/50 p-4">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Before: Complex Ingestion Logic Leaked in Router</div>
+              <pre class="mermaid">
+flowchart TD
+  MSG[message_router Handler] -->|global dict buffer| BUF[_media_group_buffers]
+  MSG -->|async sleep loop| DEB[_flush_media_group task]
+  MSG -->|manual path sanitize| FS[Target Project uploads/]
+  MSG -->|direct call| STT[Voice Transcriber whisper]
+  MSG -->|synthesizes string| TQ[Topic Queue]
+  classDef leak stroke:#dc2626,stroke-width:2px;
+  class MSG,BUF,DEB leak
+              </pre>
+            </div>
+
+            <div class="rounded-lg border border-slate-200 bg-slate-50/50 p-4">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">After: Deep Intake Module</div>
+              <pre class="mermaid">
+flowchart TD
+  MSG[message_router Handler] -->|ingest message| INTAKE[Deep Intake Module]
+  subgraph INTAKE[Deep Intake Module]
+    direction TB
+    ALB[Media Group Debouncer]
+    SAN[Path Traversal & Collision Guard]
+    VT[Voice Transcriber Execution]
+    ALB --> SAN --> VT
+  end
+  INTAKE -->|IngestedPrompt| TQ[Topic Queue]
+  classDef deepBox fill:#0f172a,stroke:#1e293b,color:#ffffff;
+  class INTAKE deepBox
+              </pre>
+            </div>
+          </div>
+
+          <div class="space-y-3">
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Problem:</span>
+              <p class="text-sm text-slate-700 mt-0.5"><code class="text-xs bg-slate-100 px-1 py-0.5 rounded">handlers/messages.py</code> mixes router responsibilities with 250+ lines of media group debouncing, album state buffers, file downloads, path traversal guards, and Voice Transcriber execution.</p>
+            </div>
+
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Solution:</span>
+              <p class="text-sm text-slate-700 mt-0.5">Consolidate media group debouncing, file security sanitization, and Voice Transcriber execution behind a single Intake module with a compact interface.</p>
+            </div>
+
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Wins:</span>
+              <ul class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs text-slate-700 mt-1">
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Locality: album debouncing and safety concentrate</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Leverage: router reduces to single intake call</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Interface shrinks: router delegates ingestion complexity</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Path traversal guards concentrated in one module</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Tests hit intake interface without running bot</li>
+              </ul>
+            </div>
+
+            <div class="p-3 bg-amber-50 border border-amber-200 rounded text-xs text-amber-800">
+              <span class="font-semibold">ADR Alignment:</span> Anchors all file delivery into <code class="text-xs bg-amber-100 px-1 py-0.5 rounded">PROJECT_DIR/.gateway/uploads/</code> per ADR-0003 and ADR-0004.
+            </div>
+          </div>
+        </article>
+
+        <!-- Candidate 3 -->
+        <article id="candidate-3" class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-6">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
+            <h2 class="text-xl font-bold text-slate-900">3. Consolidate Outbound Delivery & Live Status into a Presentation Module</h2>
+            <div class="flex items-center gap-2">
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-800">Worth exploring</span>
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700">ports & adapters</span>
+            </div>
+          </div>
+
+          <div class="text-xs font-mono text-slate-500 bg-slate-50 p-2.5 rounded border border-slate-100">
+            Files: src/formatting.py, src/turn_runner.py, src/handlers/commands.py, src/handlers/messages.py
+          </div>
+
+          <!-- Side-by-side Visual -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="rounded-lg border border-slate-200 bg-slate-50/50 p-4">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Before: Fragmented Outbound Handling Across 4 Files</div>
+              <pre class="mermaid">
+flowchart TD
+  CMD[commands.py] -->|try-except Markdown fallback| TG[Telegram API]
+  MSG[messages.py] -->|_safe_bot_edit_message_text| TG
+  SINK[TelegramProgressSink in turn_runner] -->|_edit_status_text retry| TG
+  FMT[formatting.py] -->|deliver_markdown_message| TG
+  classDef leak stroke:#dc2626,stroke-width:2px;
+  class CMD,MSG,SINK,FMT leak
+              </pre>
+            </div>
+
+            <div class="rounded-lg border border-slate-200 bg-slate-50/50 p-4">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">After: Deep Telegram Presentation Module</div>
+              <pre class="mermaid">
+flowchart TD
+  CORE[Headless Turn Runner] -->|implements ProgressSink| PRES[Telegram Presentation Module]
+  CMD[commands.py] -->|deliver / reply| PRES
+  subgraph PRES[Telegram Presentation Module]
+    direction TB
+    CHUNK[HTML Parser & Chunk Splitter]
+    FLOOD[Flood Control & RetryAfter Handler]
+    BUBBLE[Live Status Bubble Debouncer]
+    CHUNK --> FLOOD --> BUBBLE
+  end
+  PRES -->|safe call| TG[Telegram API]
+  classDef deepBox fill:#0f172a,stroke:#1e293b,color:#ffffff;
+  class PRES deepBox
+              </pre>
+            </div>
+          </div>
+
+          <div class="space-y-3">
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Problem:</span>
+              <p class="text-sm text-slate-700 mt-0.5">Outbound Telegram HTML formatting, character chunking, flood control backoff (<code class="text-xs bg-slate-100 px-1 py-0.5 rounded">RetryAfter</code>), status bubble debouncing, and markdown error fallbacks are duplicated across four modules.</p>
+            </div>
+
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Solution:</span>
+              <p class="text-sm text-slate-700 mt-0.5">Deepen the Telegram adapter into a dedicated Presentation module that encapsulates status bubbles, reactions, and resilient chunk delivery behind one interface.</p>
+            </div>
+
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Wins:</span>
+              <ul class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs text-slate-700 mt-1">
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Locality: Telegram rate limits and fallbacks concentrate</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Leverage: headless Turn Runner has zero Telegram imports</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Interface shrinks: deletes duplicate try-catch blocks</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Locality: reaction and status logic unified</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Tests mock one delivery seam</li>
+              </ul>
+            </div>
+          </div>
+        </article>
+
+        <!-- Candidate 4 -->
+        <article id="candidate-4" class="bg-white rounded-xl border border-slate-200 p-6 shadow-sm space-y-6">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
+            <h2 class="text-xl font-bold text-slate-900">4. Encapsulate Concurrency Control inside the Topic Queue Module</h2>
+            <div class="flex items-center gap-2">
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-800">Worth exploring</span>
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700">in-process</span>
+            </div>
+          </div>
+
+          <div class="text-xs font-mono text-slate-500 bg-slate-50 p-2.5 rounded border border-slate-100">
+            Files: src/tasks.py, src/handlers/messages.py, src/handlers/commands.py
+          </div>
+
+          <!-- Side-by-side Visual -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="rounded-lg border border-slate-200 bg-slate-50/50 p-4">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Before: Leaked Concurrency & Ad-Hoc Callbacks</div>
+              <pre class="mermaid">
+flowchart TD
+  ROUTER[message_router] -->|sends queue status| TG[Telegram]
+  ROUTER -->|builds nested execute closure| ITEM[QueueItem]
+  ROUTER -->|enqueues| TQ[TaskRegistry]
+  CMD[commands.py] -.->|manually calls pause_concurrency| TQ
+  CMD -->|drain| TQ
+  classDef leak stroke:#dc2626,stroke-width:2px;
+  class ROUTER,ITEM,CMD leak
+              </pre>
+            </div>
+
+            <div class="rounded-lg border border-slate-200 bg-slate-50/50 p-4">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">After: Deep Topic Queue Dispatcher</div>
+              <pre class="mermaid">
+flowchart TD
+  ROUTER[message_router] -->|dispatch turn_request| TQ[Deep Topic Queue]
+  CMD[commands.py] -->|cancel / drain| TQ
+  subgraph TQ[Deep Topic Queue Module]
+    direction TB
+    SEM[Internal Concurrency Semaphore]
+    WORK[Per-Topic FIFO Workers]
+    NOTIF[Queue Status Announcer]
+    SEM --> WORK --> NOTIF
+  end
+  TQ -->|executes turn| RUNNER[Turn Runner Engine]
+  classDef deepBox fill:#0f172a,stroke:#1e293b,color:#ffffff;
+  class TQ deepBox
+              </pre>
+            </div>
+          </div>
+
+          <div class="space-y-3">
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Problem:</span>
+              <p class="text-sm text-slate-700 mt-0.5"><code class="text-xs bg-slate-100 px-1 py-0.5 rounded">tasks.py</code> leaks internal concurrency primitives (<code class="text-xs bg-slate-100 px-1 py-0.5 rounded">pause_concurrency</code>) across handlers and requires callers to assemble multi-stage execution closures and send initial status messages manually.</p>
+            </div>
+
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Solution:</span>
+              <p class="text-sm text-slate-700 mt-0.5">Deepen the Topic Queue module to accept typed Turn execution parameters, manage initial queue status notifications internally, and encapsulate concurrency semaphore acquisition and release behind a minimal interface.</p>
+            </div>
+
+            <div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Wins:</span>
+              <ul class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs text-slate-700 mt-1">
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Locality: concurrency semaphore lifecycle concentrates</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Leverage: callers dispatch without assembling closures</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Interface shrinks: removes leaked concurrency methods</li>
+                <li class="flex items-center gap-1.5"><span class="text-emerald-600 font-bold">✓</span> Locality: queue position announcements managed internally</li>
+              </ul>
+            </div>
+          </div>
+        </article>
+
+      </section>
+
+      <!-- Top Recommendation Section -->
+      <section id="top-recommendation" class="bg-gradient-to-br from-slate-900 to-slate-800 text-white rounded-xl p-8 shadow-md space-y-4">
+        <div class="flex items-center gap-3">
+          <span class="text-emerald-400 font-mono text-sm uppercase tracking-wider font-semibold">Top Recommendation</span>
+          <span class="bg-emerald-500/20 text-emerald-300 text-xs px-2.5 py-0.5 rounded-full font-semibold">Highest Leverage</span>
+        </div>
+        <h2 class="text-2xl font-bold tracking-tight">Candidate 1: Collapse Subprocess Runner & Progress Stream Orchestration</h2>
+        <p class="text-slate-300 text-sm leading-relaxed">
+          The heart of <code class="text-xs bg-slate-700 text-slate-200 px-1.5 py-0.5 rounded">agy-telemote</code> is executing agent turns and streaming progress to Telegram. Currently, <code class="text-xs bg-slate-700 text-slate-200 px-1.5 py-0.5 rounded">agentapi.py</code> and <code class="text-xs bg-slate-700 text-slate-200 px-1.5 py-0.5 rounded">turn_runner.py</code> form a shallow, fractured pair: <code class="text-xs bg-slate-700 text-slate-200 px-1.5 py-0.5 rounded">agentapi</code> yields six intermediate dictionary shapes that <code class="text-xs bg-slate-700 text-slate-200 px-1.5 py-0.5 rounded">turn_runner</code> merely unpacks, and dropped step telemetry forces a redundant disk read of <code class="text-xs bg-slate-700 text-slate-200 px-1.5 py-0.5 rounded">transcript.jsonl</code> after every single turn. Deepening this into a single execution module removes these wrappers, cuts 6 dictionary shapes, and makes the headless execution engine directly testable through <code class="text-xs bg-slate-700 text-slate-200 px-1.5 py-0.5 rounded">InMemoryProgressSink</code>.
+        </p>
+        <div>
+          <a href="#candidate-1" class="inline-flex items-center gap-1 text-sm font-semibold text-emerald-400 hover:text-emerald-300 underline underline-offset-4">
+            Jump to Candidate 1 details &rarr;
+          </a>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>
