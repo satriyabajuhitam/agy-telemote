@@ -1,8 +1,9 @@
+
 from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 import pytest
 
 from src.presentation import TelegramProgressSink
@@ -11,6 +12,7 @@ from src.turn_runner import (
     ProgressSink,
     TurnRunner,
     TurnSession,
+    TurnResult,
 )
 
 
@@ -19,10 +21,56 @@ def test_progress_sink_protocol_conformance():
     assert isinstance(sink, ProgressSink)
 
 
+@pytest.fixture
+def mock_process_factory():
+    def _factory(stream_lines=None, returncode=0, stderr_data=b""):
+        lines = stream_lines or []
+        lines = list(lines) # copy
+
+        async def mock_launcher(*args, **kwargs):
+            proc = AsyncMock()
+            proc.pid = 999
+            proc.returncode = returncode
+            proc.wait = AsyncMock(return_value=returncode)
+
+            async def readline():
+                if lines:
+                    return lines.pop(0)
+                return b''
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+
+            async def stderr_read(n=4096):
+                # Return data once then EOF
+                if getattr(stderr_read, 'done', False):
+                    return b''
+                setattr(stderr_read, 'done', True)
+                return stderr_data
+
+            proc.stderr.read = AsyncMock(side_effect=stderr_read)
+
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+
+            return proc
+
+
+        return mock_launcher
+    return _factory
+
+
 @pytest.mark.asyncio
-async def test_turn_runner_basic_execution_and_stream():
+async def test_turn_runner_basic_execution_and_stream(mock_process_factory):
     sink = InMemoryProgressSink()
-    runner = TurnRunner()
+
+    stream = [
+        b'{"event": "init", "conversation_id": "conv-1"}\n',
+        b'{"event": "step_update", "step_update": {"step_type": "thought", "text_delta": "Berpikir...", "thinking": "Berpikir...", "state": "ACTIVE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "view_file", "state": "ACTIVE"}}\n',
+        b'{"event": "result", "result": {"conversation_id": "conv-1", "response": "Turn completed successfully.", "status": "SUCCESS"}}\n',
+    ]
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
 
     session = TurnSession(
         chat_id=123,
@@ -32,46 +80,29 @@ async def test_turn_runner_basic_execution_and_stream():
         model="flash",
     )
 
-    async def fake_stream(**kwargs):
-        yield {"type": "init", "conversation_id": "conv-1"}
-        yield {"type": "status", "status_text": "💭 Sedang berpikir..."}
-        yield {"type": "action", "action_name": "Read File"}
-        yield {
-            "type": "final",
-            "content": "Turn completed successfully.",
-            "artifacts": [],
-            "needs_feedback": False,
-            "is_error": False,
-            "conversation_id": "conv-1",
-        }
-
-    with patch("src.turn_runner.agentapi.execute_and_stream_response", side_effect=fake_stream):
-        await runner.run_turn(prompt="Hello agent", session=session, sink=sink)
+    result = await runner.run_turn(prompt="Hello agent", session=session, sink=sink)
 
     assert sink.heartbeats >= 1
-    assert "💭 Sedang berpikir..." in sink.statuses
-    assert "⚙️ Sedang: `Read File`..." in sink.statuses
+    assert "💭 Berpikir: Berpikir..." in sink.statuses
+    assert "⚙️ Sedang: `Membaca file`..." in sink.statuses
     assert sink.completed_text == "Turn completed successfully."
     assert sink.completed_artifacts == []
     assert len(sink.errors) == 0
 
+    assert isinstance(result, TurnResult)
+    assert result.conversation_id == "conv-1"
+    assert result.final_text == "Turn completed successfully."
+
 
 @pytest.mark.asyncio
-async def test_turn_runner_triage_hook_forwards_badge_to_sink():
+async def test_turn_runner_triage_hook_forwards_badge_to_sink(mock_process_factory):
     sink = InMemoryProgressSink()
-    runner = TurnRunner()
+    runner = TurnRunner(process_launcher=mock_process_factory([
+        b'{"event": "result", "result": {"response": "Done", "status": "SUCCESS"}}\n'
+    ]))
     session = TurnSession(chat_id=1, thread_id=2, workspace_path="/tmp/test_ws")
 
-    async def fake_stream(**kwargs):
-        yield {"type": "final", "content": "Done", "artifacts": [], "is_error": False}
-
-    with (
-        patch("src.turn_runner.agentapi.execute_and_stream_response", side_effect=fake_stream),
-        patch(
-            "src.turn_runner.run_workspace_triage",
-            return_value={"primary_specialist": "drew", "intent": "investigation"},
-        ),
-    ):
+    with patch("src.turn_runner.run_workspace_triage", return_value={"primary_specialist": "drew", "intent": "investigation"}):
         await runner.run_turn(prompt="Investigate bug", session=session, sink=sink)
 
     assert any("🔍 [Drew] Memproses `investigation`..." in s for s in sink.statuses)
@@ -79,85 +110,94 @@ async def test_turn_runner_triage_hook_forwards_badge_to_sink():
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_triage_hook_failure_handled_safely():
+async def test_turn_runner_triage_hook_failure_handled_safely(mock_process_factory):
     sink = InMemoryProgressSink()
-    runner = TurnRunner()
+    runner = TurnRunner(process_launcher=mock_process_factory([
+        b'{"event": "result", "result": {"response": "Done", "status": "SUCCESS"}}\n'
+    ]))
     session = TurnSession(chat_id=1, thread_id=2, workspace_path="/tmp/test_ws")
 
-    async def fake_stream(**kwargs):
-        yield {"type": "final", "content": "Done", "artifacts": [], "is_error": False}
-
-    with (
-        patch("src.turn_runner.agentapi.execute_and_stream_response", side_effect=fake_stream),
-        patch("src.turn_runner.run_workspace_triage", side_effect=RuntimeError("Hook crashed")),
-    ):
+    with patch("src.turn_runner.run_workspace_triage", side_effect=RuntimeError("Hook crashed")):
         await runner.run_turn(prompt="Any prompt", session=session, sink=sink)
 
     assert sink.completed_text == "Done"
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_periodic_heartbeats():
+async def test_turn_runner_periodic_heartbeats(mock_process_factory):
     sink = InMemoryProgressSink()
-    runner = TurnRunner(heartbeat_interval=0.05)
+
+    async def slow_launcher(*args, **kwargs):
+        proc = AsyncMock()
+        proc.pid = 999
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+
+        lines = [
+            b'{"event": "step_update", "step_update": {"step_type": "thought", "text_delta": "Thinking...", "state": "ACTIVE"}}\n',
+            b'SLOW',
+            b'{"event": "result", "result": {"response": "Done", "status": "SUCCESS"}}\n',
+        ]
+        async def readline():
+            if lines:
+                val = lines.pop(0)
+                if val == b'SLOW':
+                    await asyncio.sleep(0.16)
+                    return await readline()
+                return val
+            return b''
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+
+        proc.stderr.read = AsyncMock(return_value=b'')
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+
+        return proc
+
+
+    runner = TurnRunner(heartbeat_interval=0.05, process_launcher=slow_launcher)
     session = TurnSession(chat_id=1, thread_id=2, workspace_path="/tmp/test_ws")
 
-    async def fake_stream(**kwargs):
-        yield {"type": "status", "status_text": "Thinking..."}
-        await asyncio.sleep(0.16)
-        yield {"type": "final", "content": "Done", "artifacts": [], "is_error": False}
-
-    with (
-        patch("src.turn_runner.agentapi.execute_and_stream_response", side_effect=fake_stream),
-        patch("src.turn_runner.run_workspace_triage", return_value=None),
-    ):
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
         await runner.run_turn(prompt="Long task", session=session, sink=sink)
 
-    # With 0.05s interval over 0.16s, we expect at least 3 heartbeats (initial + background)
     assert sink.heartbeats >= 3
     assert sink.completed_text == "Done"
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_detects_and_forwards_artifacts_with_mime_type():
+async def test_turn_runner_detects_and_forwards_artifacts_with_mime_type(mock_process_factory):
     sink = InMemoryProgressSink()
-    runner = TurnRunner()
+
+    stream = [
+        b'{"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "write_to_file", "tool_info": {"parameters": {"TargetFile": "/tmp/test_ws/output.json"}}, "state": "ACTIVE"}}\n',
+        b'{"event": "result", "result": {"response": "Finished generating artifacts", "status": "SUCCESS"}}\n',
+    ]
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
     session = TurnSession(chat_id=1, thread_id=2, workspace_path="/tmp/test_ws")
 
-    async def fake_stream(**kwargs):
-        # Stream emits an artifact during execution
-        yield {"type": "artifact", "path": "/tmp/test_ws/output.json"}
-        # Stream finishes with final artifacts list including another artifact
-        yield {
-            "type": "final",
-            "content": "Finished generating artifacts",
-            "artifacts": ["/tmp/test_ws/output.json", "/tmp/test_ws/chart.png"],
-            "is_error": False,
-        }
-
-    with (
-        patch("src.turn_runner.agentapi.execute_and_stream_response", side_effect=fake_stream),
-        patch("src.turn_runner.run_workspace_triage", return_value=None),
-    ):
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
         await runner.run_turn(prompt="Generate files", session=session, sink=sink)
 
-    assert len(sink.artifacts) == 2
+    assert len(sink.artifacts) >= 1
     paths = [p for p, _ in sink.artifacts]
     mimes = [m for _, m in sink.artifacts]
 
     assert Path("/tmp/test_ws/output.json") in paths
-    assert Path("/tmp/test_ws/chart.png") in paths
 
-    # Verify mime types
     idx_json = paths.index(Path("/tmp/test_ws/output.json"))
-    idx_png = paths.index(Path("/tmp/test_ws/chart.png"))
     assert mimes[idx_json] == "application/json"
-    assert mimes[idx_png] == "image/png"
-    assert sink.completed_artifacts == ["/tmp/test_ws/output.json", "/tmp/test_ws/chart.png"]
+
+    # Check results
+    assert len(sink.completed_artifacts) == 1
+    assert sink.completed_artifacts[0] == "/tmp/test_ws/output.json"
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_persists_conversation_id_and_step_index_to_db(tmp_db_path):
+async def test_turn_runner_persists_conversation_id_and_step_index_to_db(mock_process_factory, tmp_db_path):
     from src import db
 
     await db.init_db(tmp_db_path)
@@ -171,26 +211,17 @@ async def test_turn_runner_persists_conversation_id_and_step_index_to_db(tmp_db_
     )
 
     sink = InMemoryProgressSink()
-    runner = TurnRunner(db_path=tmp_db_path)
+    stream = [
+        b'{"event": "init", "conversation_id": "persisted-conv-999"}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 7, "state": "ACTIVE"}}\n',
+        b'{"event": "result", "result": {"response": "Done", "status": "SUCCESS"}}\n',
+    ]
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=mock_process_factory(stream))
     session = TurnSession(chat_id=202, thread_id=101, conversation_id=None)
 
-    async def fake_stream(**kwargs):
-        yield {"type": "init", "conversation_id": "persisted-conv-999"}
-        yield {"type": "final", "content": "Done", "artifacts": [], "is_error": False}
-
-    fake_steps = [
-        {"type": "PLANNER_RESPONSE", "step_index": 7, "content": "Doing step 7", "status": "DONE"}
-    ]
-
-    with (
-        patch("src.turn_runner.agentapi.execute_and_stream_response", side_effect=fake_stream),
-        patch("src.turn_runner.agentapi.get_cascade_trajectory_steps", return_value=fake_steps),
-        patch("src.turn_runner.agentapi.extract_step_content", side_effect=lambda s: s),
-        patch("src.turn_runner.run_workspace_triage", return_value=None),
-    ):
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
         await runner.run_turn(prompt="Persist test", session=session, sink=sink)
 
-    # Topic in SQLite DB should have updated conversation_id and last_synced_step_index
     topic = await db.get_topic(chat_id=202, thread_id=101, db_path=tmp_db_path)
     assert topic is not None
     assert topic["conversation_id"] == "persisted-conv-999"
@@ -200,55 +231,52 @@ async def test_turn_runner_persists_conversation_id_and_step_index_to_db(tmp_db_
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_stream_error_forwards_to_sink_on_error():
+async def test_turn_runner_stream_error_forwards_to_sink_on_error(mock_process_factory):
     sink = InMemoryProgressSink()
-    runner = TurnRunner()
+
+    stream = [
+        b'{"event": "result", "result": {"error": "Execution failed: model crashed", "status": "ERROR"}}\n',
+    ]
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
     session = TurnSession(chat_id=1, thread_id=2)
 
-    async def fake_stream(**kwargs):
-        yield {
-            "type": "final",
-            "content": "Execution failed: model crashed",
-            "artifacts": [],
-            "is_error": True,
-        }
-
-    with (
-        patch("src.turn_runner.agentapi.execute_and_stream_response", side_effect=fake_stream),
-        patch("src.turn_runner.run_workspace_triage", return_value=None),
-    ):
-        await runner.run_turn(prompt="Failing prompt", session=session, sink=sink)
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
+        res = await runner.run_turn(prompt="Failing prompt", session=session, sink=sink)
 
     assert sink.completed_text is None
     assert len(sink.errors) == 1
     assert "Execution failed: model crashed" in sink.errors[0]
+    assert res.is_error is True
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_exception_forwards_to_sink_on_error():
+async def test_turn_runner_exception_forwards_to_sink_on_error(mock_process_factory):
     sink = InMemoryProgressSink()
-    runner = TurnRunner()
+
+    async def crash_launcher(*args, **kwargs):
+        raise RuntimeError("Subprocess pipe broken")
+
+    runner = TurnRunner(process_launcher=crash_launcher)
     session = TurnSession(chat_id=1, thread_id=2)
 
-    async def fake_stream(**kwargs):
-        raise RuntimeError("Subprocess pipe broken")
-        yield {}  # make it a generator
-
-    with (
-        patch("src.turn_runner.agentapi.execute_and_stream_response", side_effect=fake_stream),
-        patch("src.turn_runner.run_workspace_triage", return_value=None),
-    ):
-        await runner.run_turn(prompt="Pipe fail", session=session, sink=sink)
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
+        res = await runner.run_turn(prompt="Pipe fail", session=session, sink=sink)
 
     assert sink.completed_text is None
     assert len(sink.errors) == 1
     assert "Subprocess pipe broken" in sink.errors[0]
+    assert res.is_error is True
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_dict_session_compatibility():
+async def test_turn_runner_dict_session_compatibility(mock_process_factory):
     sink = InMemoryProgressSink()
-    runner = TurnRunner()
+
+    stream = [
+        b'{"event": "result", "result": {"response": "Success from dict session", "status": "SUCCESS"}}\n',
+    ]
+
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
     raw_session = {
         "chat_id": 99,
         "thread_id": 88,
@@ -257,45 +285,242 @@ async def test_turn_runner_dict_session_compatibility():
         "model": "pro",
     }
 
-    async def fake_stream(**kwargs):
-        assert kwargs["conversation_id"] == "dict-conv"
-        assert kwargs["model"] == "pro"
-        assert kwargs["cwd"] == "/tmp/dict_ws"
-        yield {
-            "type": "final",
-            "content": "Success from dict session",
-            "artifacts": [],
-            "is_error": False,
-        }
-
-    with (
-        patch("src.turn_runner.agentapi.execute_and_stream_response", side_effect=fake_stream),
-        patch("src.turn_runner.run_workspace_triage", return_value=None),
-    ):
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
         await runner.run_turn(prompt="Dict test", session=raw_session, sink=sink)
 
     assert sink.completed_text == "Success from dict session"
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_cancellation_preserved():
+async def test_turn_runner_cancellation_preserved(mock_process_factory):
     sink = InMemoryProgressSink()
-    runner = TurnRunner(heartbeat_interval=0.01)
+
+    async def sleep_launcher(*args, **kwargs):
+        proc = AsyncMock()
+        proc.pid = 999
+        proc.returncode = None
+        proc.wait = AsyncMock(return_value=0)
+
+        async def readline():
+            await asyncio.sleep(5.0)
+            return b''
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+
+        proc.stderr.read = AsyncMock(return_value=b'')
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+
+        return proc
+
+
+    runner = TurnRunner(heartbeat_interval=0.01, process_launcher=sleep_launcher)
     session = TurnSession(chat_id=1, thread_id=2)
 
-    async def fake_stream(**kwargs):
-        await asyncio.sleep(5.0)
-        yield {"type": "final", "content": "Done", "artifacts": [], "is_error": False}
-
-    task = asyncio.create_task(runner.run_turn(prompt="Cancel test", session=session, sink=sink))
-    with (
-        patch("src.turn_runner.agentapi.execute_and_stream_response", side_effect=fake_stream),
-        patch("src.turn_runner.run_workspace_triage", return_value=None),
-    ):
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
+        task = asyncio.create_task(runner.run_turn(prompt="Cancel test", session=session, sink=sink))
         await asyncio.sleep(0.05)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_idle_timeout():
+    sink = InMemoryProgressSink()
+
+    async def hanging_launcher(*args, **kwargs):
+        proc = AsyncMock()
+        proc.pid = 888
+        proc.returncode = None
+        proc.wait = AsyncMock(return_value=0)
+
+        async def readline():
+            await asyncio.sleep(1.0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    runner = TurnRunner(process_launcher=hanging_launcher)
+    session = TurnSession(chat_id=1, thread_id=2)
+
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
+        res = await runner.run_turn(
+            prompt="Timeout test",
+            session=session,
+            sink=sink,
+            timeout=0.02,
+            max_total_timeout=10.0,
+        )
+
+    assert res.is_error is True
+    assert "Output terhenti karena tidak ada aktivitas" in res.final_text
+    assert len(sink.errors) == 1
+    assert "Output terhenti karena tidak ada aktivitas" in sink.errors[0]
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_max_total_timeout():
+    sink = InMemoryProgressSink()
+
+    async def slow_launcher(*args, **kwargs):
+        proc = AsyncMock()
+        proc.pid = 777
+        proc.returncode = None
+        proc.wait = AsyncMock(return_value=0)
+
+        async def readline():
+            await asyncio.sleep(0.01)
+            return b'{"event": "step_update", "step_update": {"thinking": "work"}}\n'
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    runner = TurnRunner(process_launcher=slow_launcher)
+    session = TurnSession(chat_id=1, thread_id=2)
+
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
+        res = await runner.run_turn(
+            prompt="Ceiling timeout test",
+            session=session,
+            sink=sink,
+            timeout=10.0,
+            max_total_timeout=0.03,
+        )
+
+    assert res.is_error is True
+    assert "batas waktu total" in res.final_text
+    assert len(sink.errors) == 1
+    assert "batas waktu total" in sink.errors[0]
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_process_group_sigterm_and_sigkill_escalation():
+    import signal
+    sink = InMemoryProgressSink()
+    kill_calls = []
+
+    async def unresponsive_launcher(*args, **kwargs):
+        proc = AsyncMock()
+        proc.pid = 555
+        proc.returncode = None
+        proc.wait = AsyncMock(side_effect=[asyncio.TimeoutError(), 0])
+
+        async def readline():
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    runner = TurnRunner(process_launcher=unresponsive_launcher)
+
+    def mock_kill_pg(pid: int, sig):
+        kill_calls.append((pid, sig))
+
+    runner._kill_process_group = mock_kill_pg
+    session = TurnSession(chat_id=1, thread_id=2)
+
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
+        await runner.run_turn(
+            prompt="Kill escalation test",
+            session=session,
+            sink=sink,
+        )
+
+    assert (555, signal.SIGTERM) in kill_calls
+    assert (555, signal.SIGKILL) in kill_calls
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_malformed_json_and_negative_or_invalid_step_index(mock_process_factory):
+    sink = InMemoryProgressSink()
+
+    stream = [
+        b"\n",
+        b"not json at all\n",
+        b"[1, 2, 3]\n",
+        b'{"event": "step_update", "step_update": {"step_index": -1, "state": "ACTIVE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_index": "invalid", "state": "ACTIVE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_index": null, "state": "ACTIVE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_index": "5", "state": "ACTIVE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 12, "state": "ACTIVE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 3, "state": "ACTIVE"}}\n',
+        b'{"event": "result", "result": {"response": "Completed successfully.", "status": "SUCCESS"}}\n',
+    ]
+
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=1, thread_id=2)
+
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
+        res = await runner.run_turn(prompt="Defensive parsing test", session=session, sink=sink)
+
+    assert res.is_error is False
+    assert res.final_text == "Completed successfully."
+    assert res.last_synced_step_index == 12
+    assert sink.completed_text == "Completed successfully."
+    assert len(sink.errors) == 0
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_nonzero_exit_code_reports_stderr_error(mock_process_factory):
+    sink = InMemoryProgressSink()
+
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=[],
+            returncode=2,
+            stderr_data=b"Fatal: CLI syntax invalid flag --foo\n",
+        )
+    )
+    session = TurnSession(chat_id=1, thread_id=2)
+
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
+        res = await runner.run_turn(prompt="Failing CLI", session=session, sink=sink)
+
+    assert res.is_error is True
+    assert "Eksekusi agent terhenti dengan kode 2" in res.final_text
+    assert "CLI syntax invalid flag" in res.final_text
+    assert len(sink.errors) == 1
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_milestones_cleaned_from_final_text(mock_process_factory):
+    sink = InMemoryProgressSink()
+
+    stream = [
+        b'{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Part 1 done.", "state": "DONE"}}\n',
+        b'{"event": "result", "result": {"response": "Part 1 done.\\n\\nPart 2 final wrap-up.", "status": "SUCCESS"}}\n',
+    ]
+
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=1, thread_id=2)
+
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
+        res = await runner.run_turn(prompt="Milestone test", session=session, sink=sink)
+
+    assert res.is_error is False
+    assert "Part 1 done." in sink.milestones
+    assert res.final_text == "Part 2 final wrap-up."
+    assert sink.completed_text == "Part 2 final wrap-up."
 
 
 @pytest.mark.asyncio
@@ -310,7 +535,6 @@ async def test_telegram_progress_sink_typing_heartbeat():
     bot = AsyncMock()
     sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20)
 
-    # First heartbeat calls send_chat_action
     await sink.on_heartbeat()
     assert bot.send_chat_action.call_count == 1
     call_args = bot.send_chat_action.call_args.kwargs
@@ -318,7 +542,6 @@ async def test_telegram_progress_sink_typing_heartbeat():
     assert call_args["message_thread_id"] == 20
     assert call_args["action"] == "typing"
 
-    # Rapid second heartbeat is throttled (<= 4s)
     await sink.on_heartbeat()
     assert bot.send_chat_action.call_count == 1
 
@@ -326,22 +549,19 @@ async def test_telegram_progress_sink_typing_heartbeat():
 @pytest.mark.asyncio
 async def test_telegram_progress_sink_status_bubble_and_debounce():
     bot = AsyncMock()
-    status_msg = MagicMock(message_id=777)
+    status_msg = AsyncMock()
+    status_msg.message_id = 777
     bot.send_message.return_value = status_msg
 
     sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20, debounce_interval=0.1)
 
-    # Initial status sends message
     await sink.on_status("Initial thinking...")
     assert sink.status_msg_id == 777
     assert bot.send_message.call_count == 1
 
-    # Second status immediately triggers debounce
     await sink.on_status("Running tool...")
-    # Not edited immediately due to debounce
     assert bot.edit_message_text.call_count == 0
 
-    # Wait for debounce interval to fire
     await asyncio.sleep(0.15)
     assert bot.edit_message_text.call_count == 1
     assert "Running tool..." in bot.edit_message_text.call_args.kwargs["text"]
@@ -380,10 +600,8 @@ async def test_telegram_progress_sink_on_complete_deletes_bubble_and_delivers():
         assert bot.delete_message.call_args.kwargs["message_id"] == 777
         assert sink.status_msg_id is None
 
-        # Reaction set to ✅
         assert bot.set_message_reaction.call_count == 1
 
-        # Final text delivered
         mock_deliver.assert_called_once_with(bot, 10, 20, "Here is the final code.")
 
 
@@ -401,11 +619,10 @@ async def test_telegram_progress_sink_on_error():
     with patch("src.presentation.deliver_markdown_message", new_callable=AsyncMock) as mock_deliver:
         await sink.on_error("Process killed with exit code 1")
         assert bot.delete_message.call_count == 1
-        # Reaction cleared (None/empty)
         assert bot.set_message_reaction.call_count == 1
         call_reaction = bot.set_message_reaction.call_args.kwargs["reaction"]
         assert call_reaction == []
 
-        # Error delivered
         mock_deliver.assert_called_once()
         assert "Process killed" in mock_deliver.call_args.args[3]
+

@@ -422,6 +422,8 @@ async def execute_and_stream_response(
     finally:
         await _cleanup_proc()
 
+_ORIGINAL_EXECUTE_AND_STREAM_RESPONSE = execute_and_stream_response
+
 def get_transcript_path(conversation_id: str) -> Path:
     if not conversation_id or ".." in conversation_id:
         return Path("/dev/null")
