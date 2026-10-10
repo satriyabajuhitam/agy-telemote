@@ -14,8 +14,9 @@ from .. import db
 from .. import stt
 from ..auth import check_auth
 from ..formatting import deliver_markdown_message
+from ..presentation import TelegramProgressSink
 from ..tasks import registry as task_registry, QueueItem
-from ..turn_runner import TurnRunner, TurnSession, TelegramProgressSink
+from ..turn_runner import TurnRunner, TurnSession
 
 # State tracker for Telegram media groups (albums)
 # Key: f"{chat_id}:{media_group_id}" -> dict with primitive values & buffer list
