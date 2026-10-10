@@ -12,6 +12,8 @@ from pathlib import Path
 import time
 from typing import Any, Awaitable, Callable, Optional, Set
 
+from . import config, stt
+
 logger = logging.getLogger(__name__)
 
 
@@ -157,6 +159,7 @@ class MessageIntake:
         debounce_window: float = 0.6,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
+        enable_voice: Optional[bool] = None,
     ) -> None:
         self.uploads_dir = Path(uploads_dir).resolve()
         self.storage = UploadStorage(self.uploads_dir)
@@ -165,6 +168,36 @@ class MessageIntake:
         self.debounce_window = debounce_window
         self.sleep_fn = sleep_fn
         self.clock_fn = clock_fn
+        self.enable_voice = enable_voice
+
+    async def _safe_invoke(self, target: Any, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        """Best-effort invoke of a method on target, handling async/sync and swallowing errors."""
+        if not target:
+            return None
+        fn = getattr(target, method_name, None)
+        if callable(fn):
+            try:
+                res = fn(*args, **kwargs)
+                if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                    return await res
+                return res
+            except Exception:
+                try:
+                    res = fn(*args)
+                    if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                        return await res
+                    return res
+                except Exception:
+                    return None
+        return None
+
+    async def _safe_reply_text(self, message: Any, text: str, **kwargs: Any) -> Any:
+        """Best-effort reply to a message, returning the created status message or None."""
+        return await self._safe_invoke(message, "reply_text", text, **kwargs)
+
+    async def _safe_edit_text(self, status_msg: Any, text: str, **kwargs: Any) -> Any:
+        """Best-effort edit of a status message."""
+        return await self._safe_invoke(status_msg, "edit_text", text, **kwargs)
 
     async def _download_and_dispatch_single(
         self,
@@ -223,15 +256,91 @@ class MessageIntake:
         if getattr(message, "media_group_id", None):
             return
 
-        # 2. Single Document
+        # 2. Voice Note
+        if getattr(message, "voice", None):
+            is_voice_enabled = (
+                self.enable_voice
+                if self.enable_voice is not None
+                else getattr(config, "ENABLE_VOICE", True)
+            )
+            if not is_voice_enabled:
+                await self._safe_reply_text(
+                    message,
+                    "⚠️ Fitur Voice Note dinonaktifkan untuk agent ini (ENABLE_VOICE=false). Silakan kirim pesan teks.",
+                )
+                return
+
+            voice = message.voice
+            voice_file_id = getattr(voice, "file_id", None)
+            if not voice_file_id:
+                logger.error("Voice message missing file_id")
+                return
+
+            voice_path = None
+            try:
+                status_msg = await self._safe_reply_text(
+                    message,
+                    "🎧 _Mendengarkan rekaman suaramu sebentar..._",
+                    parse_mode="Markdown",
+                )
+                voice_path = self.storage.get_voice_path(voice_file_id)
+                if not tg_bot:
+                    logger.error("No bot available to download voice note %s", voice_file_id)
+                    return
+
+                file = await tg_bot.get_file(voice_file_id)
+                await file.download_to_drive(custom_path=voice_path)
+
+                if self.storage.prune_if_empty(voice_path):
+                    logger.warning("Rejected/pruned 0-byte voice note: %s", voice_path)
+                    error_msg = "⚠️ File audio rekaman suara kosong (0-byte)."
+                    if status_msg:
+                        await self._safe_edit_text(status_msg, error_msg)
+                    else:
+                        await self._safe_reply_text(message, error_msg)
+                    return
+
+                transcriber = self.transcriber or stt.transcribe_audio
+                res = transcriber(voice_path)
+                if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                    transcribed_text = await res
+                else:
+                    transcribed_text = res
+                transcribed_text = str(transcribed_text).strip()
+
+                await self._safe_edit_text(status_msg, f'🗣️ "{transcribed_text}"')
+
+                ingested = IngestedPrompt(
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    user_message_id=user_message_id,
+                    prompt=transcribed_text,
+                    files=(),
+                )
+                await self.on_ingested(ingested)
+            except Exception as exc:
+                logger.error("Failed to transcribe voice: %s", exc)
+                error_msg = f"❌ Gagal mentranskripsikan audio: `{exc}`"
+                if status_msg:
+                    await self._safe_edit_text(status_msg, error_msg)
+                else:
+                    await self._safe_reply_text(message, error_msg)
+            finally:
+                if voice_path and voice_path.exists():
+                    try:
+                        voice_path.unlink()
+                    except OSError:
+                        pass
+            return
+
+        # 3. Single Document
         if getattr(message, "document", None):
             doc = message.document
             try:
                 target_path = self.storage.resolve_safe_path(doc.file_name, doc.file_id)
             except PathTraversalError as exc:
                 logger.warning("Path traversal attempt blocked: %s", exc)
-                if hasattr(message, "reply_text") and callable(message.reply_text):
-                    await message.reply_text("⚠️ Nama file tidak valid.")
+                await self._safe_reply_text(message, "⚠️ Nama file tidak valid.")
                 return
 
             await self._download_and_dispatch_single(

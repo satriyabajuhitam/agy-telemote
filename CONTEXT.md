@@ -53,6 +53,14 @@ _Avoid_: STT model, audio parser, whisperer
 The per-topic FIFO queue ensuring serial execution of turns within a single topic.
 _Avoid_: Message queue, job runner
 
+**Intake**:
+The deep message processing module encapsulating multi-part album debouncing, file security sanitization, and Voice Transcriber execution.
+_Avoid_: Ingestion router, message preprocessor, file downloader
+
+**Ingested Prompt**:
+The immutable dataclass yielded by the Intake module containing topic coordinates, user message ID, synthesized prompt string, verified upload file paths, and optional initial status message ID.
+_Avoid_: Turn request, parsed message, payload, prompt object
+
 **Agent Profile**:
 The persona metadata and operational directives defined within a Target Project (e.g. via `SOUL.md` or `AGENTS.md`) shaping the agent's identity.
 _Avoid_: Persona, agent character, prompt preset
@@ -60,5 +68,6 @@ _Avoid_: Persona, agent character, prompt preset
 **State Database**:
 The SQLite database file (`.gateway/state.db`) colocated inside the Target Project storing Topics, Sessions, and sync milestones.
 _Avoid_: Central database, global store
+
 
 

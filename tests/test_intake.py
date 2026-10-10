@@ -333,3 +333,277 @@ async def test_message_intake_0_byte_file_pruned(tmp_path: Path):
     target_path = (uploads_dir / "zero_bytes.txt").resolve()
     assert not target_path.exists()
     on_ingested.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_voice_disabled_notice(tmp_path: Path, monkeypatch):
+    from src import config
+
+    monkeypatch.setattr(config, "ENABLE_VOICE", False)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    mock_transcriber = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        transcriber=mock_transcriber,
+    )
+
+    voice = MagicMock()
+    voice.file_id = "v_disabled"
+
+    msg = MagicMock()
+    msg.chat_id = 400
+    msg.message_thread_id = 12
+    msg.message_id = 901
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = voice
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    # Must reply with warning notice without downloading or transcribing
+    msg.reply_text.assert_awaited_once_with(
+        "⚠️ Fitur Voice Note dinonaktifkan untuk agent ini (ENABLE_VOICE=false). Silakan kirim pesan teks."
+    )
+    bot.get_file.assert_not_called()
+    mock_transcriber.assert_not_called()
+    on_ingested.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_voice_success_lifecycle(tmp_path: Path, monkeypatch):
+    from src import config
+
+    monkeypatch.setattr(config, "ENABLE_VOICE", True)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+
+    expected_voice_file = (uploads_dir / "voice_v_success_123.oga").resolve()
+    file_existed_during_transcribe = False
+
+    async def fake_transcriber(audio_path: Path) -> str:
+        nonlocal file_existed_during_transcribe
+        file_existed_during_transcribe = audio_path.exists()
+        return "Tolong jalankan unit test sekarang"
+
+    mock_transcriber = AsyncMock(side_effect=fake_transcriber)
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        transcriber=mock_transcriber,
+    )
+
+    voice = MagicMock()
+    voice.file_id = "v_success_123"
+
+    status_msg = MagicMock()
+    status_msg.edit_text = AsyncMock()
+
+    msg = MagicMock()
+    msg.chat_id = 500
+    msg.message_thread_id = 24
+    msg.message_id = 902
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = voice
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock(return_value=status_msg)
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"mock_ogg_audio_bytes")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    # 1. Listening status sent
+    msg.reply_text.assert_awaited_once_with(
+        "🎧 _Mendengarkan rekaman suaramu sebentar..._", parse_mode="Markdown"
+    )
+
+    # 2. File downloaded to uploads/voice_<file_id>.oga
+    bot.get_file.assert_awaited_once_with("v_success_123")
+    mock_file.download_to_drive.assert_awaited_once_with(custom_path=expected_voice_file)
+
+    # 3. Transcriber invoked and verified file existence during transcription
+    mock_transcriber.assert_awaited_once_with(expected_voice_file)
+    assert file_existed_during_transcribe is True
+
+    # 4. Status bubble updated to permanent quotation
+    status_msg.edit_text.assert_awaited_once_with('🗣️ "Tolong jalankan unit test sekarang"')
+
+    # 5. Prompt dispatched to on_ingested with transcribed text and empty files tuple
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 500
+    assert prompt.thread_id == 24
+    assert prompt.user_message_id == 902
+    assert prompt.prompt == "Tolong jalankan unit test sekarang"
+    assert prompt.files == ()
+
+    # 6. Temporary .oga audio file unlinked from disk
+    assert not expected_voice_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_voice_cleanup_on_failure(tmp_path: Path, monkeypatch):
+    from src import config
+
+    monkeypatch.setattr(config, "ENABLE_VOICE", True)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+
+    expected_voice_file = (uploads_dir / "voice_v_fail_456.oga").resolve()
+
+    async def failing_transcriber(audio_path: Path) -> str:
+        raise RuntimeError("Whisper model segmentation error")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        transcriber=failing_transcriber,
+    )
+
+    voice = MagicMock()
+    voice.file_id = "v_fail_456"
+
+    status_msg = MagicMock()
+    status_msg.edit_text = AsyncMock()
+
+    msg = MagicMock()
+    msg.chat_id = 500
+    msg.message_thread_id = 24
+    msg.message_id = 903
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = voice
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock(return_value=status_msg)
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"mock_ogg_audio_bytes")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    # File must be cleaned up in finally despite error
+    assert not expected_voice_file.exists()
+    on_ingested.assert_not_called()
+
+    # Error notice updated on status bubble
+    status_msg.edit_text.assert_awaited_once_with(
+        "❌ Gagal mentranskripsikan audio: `Whisper model segmentation error`"
+    )
+
+
+@pytest.mark.asyncio
+async def test_message_intake_voice_0_byte_pruned(tmp_path: Path, monkeypatch):
+    from src import config
+
+    monkeypatch.setattr(config, "ENABLE_VOICE", True)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+
+    mock_transcriber = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        transcriber=mock_transcriber,
+    )
+
+    voice = MagicMock()
+    voice.file_id = "v_empty"
+
+    status_msg = MagicMock()
+    status_msg.edit_text = AsyncMock()
+
+    msg = MagicMock()
+    msg.chat_id = 500
+    msg.message_thread_id = 24
+    msg.message_id = 905
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = voice
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock(return_value=status_msg)
+
+    async def fake_empty_download(custom_path: Path):
+        custom_path.write_bytes(b"")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_empty_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    expected_voice_file = (uploads_dir / "voice_v_empty.oga").resolve()
+    assert not expected_voice_file.exists()
+    mock_transcriber.assert_not_called()
+    on_ingested.assert_not_called()
+    status_msg.edit_text.assert_awaited_once_with("⚠️ File audio rekaman suara kosong (0-byte).")
+
+
+@pytest.mark.asyncio
+async def test_message_intake_voice_safe_presentation_decoupling(tmp_path: Path, monkeypatch):
+    from src import config
+
+    monkeypatch.setattr(config, "ENABLE_VOICE", True)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+
+    mock_transcriber = AsyncMock(return_value="Headless audio text")
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        transcriber=mock_transcriber,
+    )
+
+    voice_obj = MagicMock()
+    voice_obj.file_id = "v_headless"
+
+    # Message object has NO reply_text method at all (headless / minimal mock)
+    msg = MagicMock()
+    msg.chat_id = 600
+    msg.message_thread_id = 1
+    msg.message_id = 904
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = voice_obj
+    msg.media_group_id = None
+    del msg.reply_text
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock()
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    # Should execute without throwing AttributeError or other presentation errors
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.prompt == "Headless audio text"
