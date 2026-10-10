@@ -626,3 +626,47 @@ async def test_telegram_progress_sink_on_error():
         mock_deliver.assert_called_once()
         assert "Process killed" in mock_deliver.call_args.args[3]
 
+
+@pytest.mark.asyncio
+async def test_turn_runner_milestone_deduplication_substring_match(mock_process_factory):
+    sink = InMemoryProgressSink()
+
+    stream = [
+        b'{"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "text_delta": "Part B"}}\n',
+        b'{"event": "result", "result": {"response": "Part A\\nPart B\\nPart C", "status": "SUCCESS"}}\n',
+    ]
+
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=1, thread_id=2)
+
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
+        result = await runner.run_turn(prompt="Deduplicate test", session=session, sink=sink)
+
+    assert sink.milestones == ["Part B"]
+    assert "Part B" not in result.final_text
+    assert "Part A" in result.final_text
+    assert "Part C" in result.final_text
+    assert sink.completed_text == "Part A\n\nPart C"
+    assert result.final_text == "Part A\n\nPart C"
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_milestone_deduplication_collapses_excess_newlines(mock_process_factory):
+    sink = InMemoryProgressSink()
+
+    stream = [
+        b'{"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "text_delta": "Middle Section"}}\n',
+        b'{"event": "result", "result": {"response": "Top Section\\n\\n\\nMiddle Section\\n\\n\\nBottom Section", "status": "SUCCESS"}}\n',
+    ]
+
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=1, thread_id=2)
+
+    with patch("src.turn_runner.run_workspace_triage", return_value=None):
+        result = await runner.run_turn(prompt="Newline collapse test", session=session, sink=sink)
+
+    assert sink.milestones == ["Middle Section"]
+    assert result.final_text == "Top Section\n\nBottom Section"
+    assert sink.completed_text == "Top Section\n\nBottom Section"
+
+

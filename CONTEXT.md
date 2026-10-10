@@ -28,6 +28,11 @@ _Avoid_: Worker, agent instance, daemon, daemon process
 A single prompt-response cycle executed by the Subprocess Runner.
 _Avoid_: Execution, invocation, prompt cycle
 
+**Turn Result**:
+The immutable outcome dataclass returned by a completed Turn containing conversation ID, final content, captured Artifacts, in-flight trajectory step index, and error status.
+_Avoid_: Execution output, turn response, run summary
+
+
 **Progress Stream**:
 The real-time stream of JSON events emitted by the Subprocess Runner to update Telegram status bubbles.
 _Avoid_: Output stream, telemetry, logs

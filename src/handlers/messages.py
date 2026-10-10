@@ -16,7 +16,7 @@ from ..auth import check_auth
 from ..formatting import deliver_markdown_message
 from ..presentation import TelegramProgressSink
 from ..tasks import registry as task_registry, QueueItem
-from ..turn_runner import TurnRunner, TurnSession
+from ..turn_runner import TurnRunner, TurnSession, TurnResult
 
 # State tracker for Telegram media groups (albums)
 # Key: f"{chat_id}:{media_group_id}" -> dict with primitive values & buffer list
@@ -186,15 +186,27 @@ async def _process_agent_prompt(
 
     try:
         runner = TurnRunner()
-        await runner.run_turn(
+        result: TurnResult = await runner.run_turn(
             prompt=prompt,
             session=session,
             sink=sink,
             cwd=workspace,
             model=model,
         )
+        config.logger.info(
+            "Turn completed for thread %d: conversation_id=%s, last_synced_step_index=%d, is_error=%s",
+            thread_id,
+            result.conversation_id,
+            result.last_synced_step_index,
+            result.is_error,
+        )
+        if result.is_error:
+            await _set_reaction(bot, chat_id, user_message_id, None)
     except asyncio.CancelledError:
         config.logger.info("Task for thread %d was cancelled.", thread_id)
+        await _set_reaction(bot, chat_id, user_message_id, None)
+    except Exception as exc:
+        config.logger.exception("Error executing turn for thread %d: %s", thread_id, exc)
         await _set_reaction(bot, chat_id, user_message_id, None)
     finally:
         await sink._safe_delete_status()

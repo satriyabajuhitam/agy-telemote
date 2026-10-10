@@ -9,6 +9,7 @@ from telegram.error import BadRequest, RetryAfter, NetworkError
 from src import config, db, bot
 from src.handlers import messages
 from src.tasks import TaskRegistry, QueueItem
+from src.turn_runner import TurnRunner, TurnResult
 
 
 @pytest.fixture(autouse=True)
@@ -704,11 +705,17 @@ async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkey
 
     recorded_cwds = []
 
-    async def fake_stream(**kwargs):
-        recorded_cwds.append(kwargs.get("cwd"))
-        yield {"type": "final", "content": "Done"}
+    async def fake_run_turn(self, prompt, session, sink, cwd=None, model=None, **kwargs):
+        recorded_cwds.append(cwd)
+        return TurnResult(
+            conversation_id="conv-1",
+            final_text="Done",
+            artifacts=[],
+            last_synced_step_index=0,
+            is_error=False,
+        )
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", fake_run_turn)
 
     mock_bot = MagicMock()
     mock_bot.bot = mock_bot
@@ -877,11 +884,17 @@ def test_get_retry_delay_handling():
 async def test_streaming_status_edit_message_not_modified(monkeypatch):
     """Verifies streaming status edit suppresses 'message is not modified' cleanly."""
 
-    async def fake_stream(**kwargs):
-        yield {"type": "action", "action_name": "Checking"}
-        yield {"type": "final", "content": "Done"}
+    async def fake_run_turn(self, prompt, session, sink, **kwargs):
+        await sink.on_status("Checking")
+        return TurnResult(
+            conversation_id="conv-1",
+            final_text="Done",
+            artifacts=[],
+            last_synced_step_index=0,
+            is_error=False,
+        )
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", fake_run_turn)
 
     mock_bot = MagicMock()
     mock_bot.bot = mock_bot
@@ -920,11 +933,17 @@ async def test_streaming_status_edit_message_not_modified(monkeypatch):
 async def test_streaming_status_edit_retry_after_and_sleep(monkeypatch):
     """Verifies streaming status edit extracts RetryAfter delay and sleeps."""
 
-    async def fake_stream(**kwargs):
-        yield {"type": "action", "action_name": "Working"}
-        yield {"type": "final", "content": "Done"}
+    async def fake_run_turn(self, prompt, session, sink, **kwargs):
+        await sink.on_status("Working")
+        return TurnResult(
+            conversation_id="conv-1",
+            final_text="Done",
+            artifacts=[],
+            last_synced_step_index=0,
+            is_error=False,
+        )
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", fake_run_turn)
 
     mock_bot = MagicMock()
     mock_bot.bot = mock_bot
@@ -976,10 +995,17 @@ async def test_complete_flow_reactions_initial_and_completion(tmp_db_path, tmp_p
     monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
-    async def fake_stream(**kwargs):
-        yield {"type": "final", "content": "Done successfully!"}
+    async def fake_run_turn(self, prompt, session, sink, **kwargs):
+        await sink.on_complete("Done successfully!", artifacts=[])
+        return TurnResult(
+            conversation_id="conv-1",
+            final_text="Done successfully!",
+            artifacts=[],
+            last_synced_step_index=0,
+            is_error=False,
+        )
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", fake_run_turn)
 
     mock_bot = AsyncMock()
     context = MagicMock()
@@ -1024,11 +1050,10 @@ async def test_agent_prompt_cancellation_and_error_clears_reaction(monkeypatch):
     """Verifies that cancellation or exception during prompt execution clears reaction."""
 
     # 1. Cancellation clears reaction
-    async def cancel_stream(**kwargs):
+    async def cancel_turn(self, *args, **kwargs):
         raise asyncio.CancelledError()
-        yield  # make it a generator
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", cancel_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", cancel_turn)
 
     mock_bot = AsyncMock()
     mock_bot.bot = mock_bot
@@ -1044,11 +1069,29 @@ async def test_agent_prompt_cancellation_and_error_clears_reaction(monkeypatch):
     mock_bot.set_message_reaction.assert_called_once_with(chat_id=100, message_id=777, reaction=[])
 
     # 2. General exception clears reaction
-    async def error_stream(**kwargs):
+    async def error_turn(self, *args, **kwargs):
         raise RuntimeError("Agent crashed")
-        yield
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", error_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", error_turn)
+    mock_bot.reset_mock()
+
+    await messages._process_agent_prompt(
+        context=mock_bot, chat_id=100, thread_id=1, topic=None, prompt="test", user_message_id=777
+    )
+
+    mock_bot.set_message_reaction.assert_called_once_with(chat_id=100, message_id=777, reaction=[])
+
+    # 3. TurnResult with is_error=True clears reaction
+    async def error_result_turn(self, *args, **kwargs):
+        return TurnResult(
+            conversation_id=None,
+            final_text="Execution failed",
+            artifacts=[],
+            last_synced_step_index=0,
+            is_error=True,
+        )
+
+    monkeypatch.setattr(TurnRunner, "run_turn", error_result_turn)
     mock_bot.reset_mock()
 
     await messages._process_agent_prompt(
@@ -1062,18 +1105,20 @@ async def test_agent_prompt_cancellation_and_error_clears_reaction(monkeypatch):
 async def test_process_agent_prompt_delivers_milestones_and_deduplicates(monkeypatch):
     """Verifies incremental milestone delivery, status msg deletion, and CRLF deduplication in final."""
 
-    async def fake_stream(**kwargs):
-        assert kwargs.get("timeout") == 600.0
-        assert kwargs.get("max_total_timeout") == 1800.0
-        yield {"type": "action", "action_name": "Reviewing code"}
-        yield {"type": "milestone", "content": "Analysis completed cleanly."}
-        yield {"type": "milestone", "content": "Unit tests added."}
-        yield {
-            "type": "final",
-            "content": "Analysis completed cleanly.\r\nUnit tests added.\r\nAll changes verified.",
-        }
+    async def fake_run_turn(self, prompt, session, sink, **kwargs):
+        await sink.on_status("Reviewing code")
+        await sink.on_milestone("Analysis completed cleanly.")
+        await sink.on_milestone("Unit tests added.")
+        await sink.on_complete("All changes verified.", artifacts=[])
+        return TurnResult(
+            conversation_id="conv-1",
+            final_text="All changes verified.",
+            artifacts=[],
+            last_synced_step_index=2,
+            is_error=False,
+        )
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", fake_run_turn)
 
     mock_bot = AsyncMock()
     mock_bot.bot = mock_bot
@@ -1116,11 +1161,18 @@ async def test_process_agent_prompt_delivers_milestones_and_deduplicates(monkeyp
 async def test_process_agent_prompt_milestones_fully_delivered_no_duplicate_finish_msg(monkeypatch):
     """Verifies that if all content was delivered via milestones, no duplicate 'Beres' message is sent."""
 
-    async def fake_stream(**kwargs):
-        yield {"type": "milestone", "content": "Everything is complete."}
-        yield {"type": "final", "content": "Everything is complete."}
+    async def fake_run_turn(self, prompt, session, sink, **kwargs):
+        await sink.on_milestone("Everything is complete.")
+        await sink.on_complete("", artifacts=[])
+        return TurnResult(
+            conversation_id="conv-1",
+            final_text="",
+            artifacts=[],
+            last_synced_step_index=1,
+            is_error=False,
+        )
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", fake_run_turn)
 
     mock_bot = AsyncMock()
     mock_bot.bot = mock_bot
@@ -1152,11 +1204,18 @@ async def test_process_agent_prompt_milestones_fully_delivered_no_duplicate_fini
 async def test_process_agent_prompt_milestone_network_error_resilience(monkeypatch):
     """Verifies that network error when delivering milestone does not cancel stream and final preserves text."""
 
-    async def fake_stream(**kwargs):
-        yield {"type": "milestone", "content": "Flaky milestone"}
-        yield {"type": "final", "content": "Flaky milestone\n\nFinal wrap up"}
+    async def fake_run_turn(self, prompt, session, sink, **kwargs):
+        await sink.on_milestone("Flaky milestone")
+        await sink.on_complete("Flaky milestone\n\nFinal wrap up", artifacts=[])
+        return TurnResult(
+            conversation_id="conv-1",
+            final_text="Flaky milestone\n\nFinal wrap up",
+            artifacts=[],
+            last_synced_step_index=1,
+            is_error=False,
+        )
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", fake_run_turn)
 
     mock_bot = AsyncMock()
     mock_bot.bot = mock_bot
@@ -1190,40 +1249,68 @@ async def test_process_agent_prompt_milestone_network_error_resilience(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_process_agent_prompt_closes_generator_on_finish(monkeypatch):
-    """Verifies that execute_and_stream_response generator is closed with aclose() via aclosing."""
-    closed = False
+async def test_process_agent_prompt_consumes_turn_result_and_logs(monkeypatch):
+    """Verifies that _process_agent_prompt consumes TurnResult from runner.run_turn and logs completion."""
+    mock_result = TurnResult(
+        conversation_id="conv-xyz-123",
+        final_text="All done cleanly",
+        artifacts=["art1.png"],
+        last_synced_step_index=42,
+        is_error=False,
+    )
 
-    async def fake_stream(**kwargs):
-        nonlocal closed
-        try:
-            yield {"type": "final", "content": "Done"}
-        finally:
-            closed = True
+    async def fake_run_turn(self, prompt, session, sink, cwd=None, model=None, **kwargs):
+        await sink.on_complete(mock_result.final_text, mock_result.artifacts)
+        return mock_result
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", fake_run_turn)
 
     mock_bot = AsyncMock()
     mock_bot.bot = mock_bot
     mock_bot.delete_message = AsyncMock()
     mock_bot.set_message_reaction = AsyncMock()
 
-    await messages._process_agent_prompt(
-        context=mock_bot, chat_id=100, thread_id=1, topic=None, prompt="task"
-    )
+    with patch.object(config.logger, "info") as mock_info:
+        await messages._process_agent_prompt(
+            context=mock_bot,
+            chat_id=100,
+            thread_id=5,
+            topic={"conversation_id": "conv-xyz-123"},
+            prompt="task",
+            user_message_id=999,
+        )
 
-    assert closed is True
+        log_calls = [c.args for c in mock_info.call_args_list]
+        completion_logged = any(
+            (arg[0] % arg[1:] if len(arg) > 1 and "%" in arg[0] else str(arg))
+            and "Turn completed for thread 5" in (arg[0] % arg[1:] if len(arg) > 1 and "%" in arg[0] else str(arg))
+            and "conversation_id=conv-xyz-123" in (arg[0] % arg[1:] if len(arg) > 1 and "%" in arg[0] else str(arg))
+            and "last_synced_step_index=42" in (arg[0] % arg[1:] if len(arg) > 1 and "%" in arg[0] else str(arg))
+            for arg in log_calls
+        )
+        assert completion_logged, f"Expected completion log not found in {log_calls}"
+
+    mock_bot.set_message_reaction.assert_called_once_with(
+        chat_id=100, message_id=999, reaction=[ReactionTypeEmoji("✅")]
+    )
 
 
 @pytest.mark.asyncio
 async def test_process_agent_prompt_deduplication_substring_match(monkeypatch):
     """Verifies that non-prefix milestone matches (substrings) are also deduplicated cleanly."""
 
-    async def fake_stream(**kwargs):
-        yield {"type": "milestone", "content": "Part B"}
-        yield {"type": "final", "content": "Part A\nPart B\nPart C"}
+    async def fake_run_turn(self, prompt, session, sink, **kwargs):
+        await sink.on_milestone("Part B")
+        await sink.on_complete("Part A\nPart C", artifacts=[])
+        return TurnResult(
+            conversation_id="conv-1",
+            final_text="Part A\nPart C",
+            artifacts=[],
+            last_synced_step_index=1,
+            is_error=False,
+        )
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", fake_run_turn)
 
     mock_bot = AsyncMock()
     mock_bot.bot = mock_bot
@@ -1252,11 +1339,18 @@ async def test_process_agent_prompt_deduplication_substring_match(monkeypatch):
 async def test_process_agent_prompt_deduplication_normalizes_excess_newlines(monkeypatch):
     """Verifies that removing a milestone from the middle collapses 3+ newlines into a clean paragraph separator."""
 
-    async def fake_stream(**kwargs):
-        yield {"type": "milestone", "content": "Middle Section"}
-        yield {"type": "final", "content": "Top Section\n\n\nMiddle Section\n\n\nBottom Section"}
+    async def fake_run_turn(self, prompt, session, sink, **kwargs):
+        await sink.on_milestone("Middle Section")
+        await sink.on_complete("Top Section\n\nBottom Section", artifacts=[])
+        return TurnResult(
+            conversation_id="conv-1",
+            final_text="Top Section\n\nBottom Section",
+            artifacts=[],
+            last_synced_step_index=1,
+            is_error=False,
+        )
 
-    monkeypatch.setattr("src.agentapi.execute_and_stream_response", fake_stream)
+    monkeypatch.setattr(TurnRunner, "run_turn", fake_run_turn)
 
     mock_bot = AsyncMock()
     mock_bot.bot = mock_bot
