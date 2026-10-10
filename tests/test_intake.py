@@ -1,12 +1,15 @@
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.intake import (
+    AlbumDebouncer,
     IngestedPrompt,
     MessageIntake,
     PathTraversalError,
     UploadStorage,
+    _MediaGroupBuffer,
     normalize_command,
 )
 
@@ -607,3 +610,728 @@ async def test_message_intake_voice_safe_presentation_decoupling(tmp_path: Path,
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     assert prompt.prompt == "Headless audio text"
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_synchronous_registration(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.05,
+    )
+
+    photo = MagicMock()
+    photo.file_id = "photo_p1"
+
+    msg = MagicMock()
+    msg.chat_id = 700
+    msg.message_thread_id = 15
+    msg.message_id = 1001
+    msg.media_group_id = "album_sync_test"
+    msg.text = None
+    msg.caption = "Photo 1"
+    msg.document = None
+    msg.photo = [photo]
+    msg.voice = None
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock()
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    # Immediately after handle_message, before debounce timer finishes or yields control:
+    await intake.handle_message(msg, bot=bot)
+
+    key = "700:album_sync_test"
+    assert key in intake.album_debouncer.buffers
+    buf = intake.album_debouncer.buffers[key]
+    assert isinstance(buf, _MediaGroupBuffer)
+    assert buf.chat_id == 700
+    assert buf.thread_id == 15
+    assert buf.user_message_id == 1001
+    assert buf.item_count == 1
+
+    # Allow debounce timer to finish
+    await asyncio.sleep(0.08)
+    on_ingested.assert_awaited_once()
+
+
+def test_album_debouncer_direct_initialization(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    storage = UploadStorage(uploads_dir)
+    on_ingested = AsyncMock()
+    debouncer = AlbumDebouncer(
+        storage=storage,
+        on_ingested=on_ingested,
+        debounce_window=0.5,
+        download_timeout=15.0,
+    )
+    assert debouncer.debounce_window == 0.5
+    assert debouncer.download_timeout == 15.0
+    assert debouncer.buffers == {}
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_multiple_items_single_ingested_prompt(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.05,
+    )
+
+    # Item 1: Photo
+    photo1 = MagicMock()
+    photo1.file_id = "p1"
+    msg1 = MagicMock()
+    msg1.chat_id = 700
+    msg1.message_thread_id = 15
+    msg1.message_id = 2001
+    msg1.media_group_id = "album_group_1"
+    msg1.text = None
+    msg1.caption = "Review diagram"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    # Item 2: Document
+    doc2 = MagicMock()
+    doc2.file_id = "d2"
+    doc2.file_name = "spec.md"
+    msg2 = MagicMock()
+    msg2.chat_id = 700
+    msg2.message_thread_id = 15
+    msg2.message_id = 2002
+    msg2.media_group_id = "album_group_1"
+    msg2.text = None
+    msg2.caption = "Review diagram"  # duplicate caption
+    msg2.document = doc2
+    msg2.photo = None
+    msg2.voice = None
+
+    # Item 3: Photo
+    photo3 = MagicMock()
+    photo3.file_id = "p3"
+    msg3 = MagicMock()
+    msg3.chat_id = 700
+    msg3.message_thread_id = 15
+    msg3.message_id = 2003
+    msg3.media_group_id = "album_group_1"
+    msg3.text = None
+    msg3.caption = None
+    msg3.document = None
+    msg3.photo = [photo3]
+    msg3.voice = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_text("data", encoding="utf-8")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+    await intake.handle_message(msg3, bot=bot)
+
+    await asyncio.sleep(0.08)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 700
+    assert prompt.thread_id == 15
+    assert prompt.user_message_id == 2001
+    assert len(prompt.files) == 3
+    p1_path = (uploads_dir / "photo_p1.jpg").resolve()
+    d2_path = (uploads_dir / "spec.md").resolve()
+    p3_path = (uploads_dir / "photo_p3.jpg").resolve()
+    assert prompt.files == (p1_path, d2_path, p3_path)
+    assert "Pengguna mengunggah 3 file ke workspace:" in prompt.prompt
+    assert "- `photo_p1.jpg`" in prompt.prompt
+    assert "- `spec.md`" in prompt.prompt
+    assert "- `photo_p3.jpg`" in prompt.prompt
+    assert "Pesan/Instruksi Pengguna: Review diagram" in prompt.prompt
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_download_synchronization_variable_speed(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "fast_photo"
+    msg1 = MagicMock()
+    msg1.chat_id = 800
+    msg1.message_thread_id = 20
+    msg1.message_id = 3001
+    msg1.media_group_id = "album_speed_test"
+    msg1.text = None
+    msg1.caption = "Fast and slow"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    doc2 = MagicMock()
+    doc2.file_id = "slow_doc"
+    doc2.file_name = "large.bin"
+    msg2 = MagicMock()
+    msg2.chat_id = 800
+    msg2.message_thread_id = 20
+    msg2.message_id = 3002
+    msg2.media_group_id = "album_speed_test"
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = doc2
+    msg2.photo = None
+    msg2.voice = None
+
+    async def fake_get_file(file_id: str):
+        mf = MagicMock()
+        if file_id == "fast_photo":
+            async def fast_dl(custom_path: Path):
+                await asyncio.sleep(0.01)
+                custom_path.write_bytes(b"fast")
+            mf.download_to_drive = AsyncMock(side_effect=fast_dl)
+        else:
+            async def slow_dl(custom_path: Path):
+                await asyncio.sleep(0.12)
+                custom_path.write_bytes(b"slow")
+            mf.download_to_drive = AsyncMock(side_effect=slow_dl)
+        return mf
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=fake_get_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+
+    # Debounce window is 30ms. At 50ms, slow download is still in-flight.
+    await asyncio.sleep(0.05)
+    on_ingested.assert_not_called()
+
+    # Wait until slow download finishes (at ~130ms)
+    await asyncio.sleep(0.12)
+    on_ingested.assert_awaited_once()
+
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert len(prompt.files) == 2
+    assert (uploads_dir / "photo_fast_photo.jpg").resolve() in prompt.files
+    assert (uploads_dir / "large.bin").resolve() in prompt.files
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_partial_album_resilience(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "good_1"
+    msg1 = MagicMock()
+    msg1.chat_id = 850
+    msg1.message_thread_id = 0
+    msg1.message_id = 4001
+    msg1.media_group_id = "album_partial"
+    msg1.text = None
+    msg1.caption = "Partial test"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    photo2 = MagicMock()
+    photo2.file_id = "bad_network"
+    msg2 = MagicMock()
+    msg2.chat_id = 850
+    msg2.message_thread_id = 0
+    msg2.message_id = 4002
+    msg2.media_group_id = "album_partial"
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = None
+    msg2.photo = [photo2]
+    msg2.voice = None
+
+    doc3 = MagicMock()
+    doc3.file_id = "good_3"
+    doc3.file_name = "final.txt"
+    msg3 = MagicMock()
+    msg3.chat_id = 850
+    msg3.message_thread_id = 0
+    msg3.message_id = 4003
+    msg3.media_group_id = "album_partial"
+    msg3.text = None
+    msg3.caption = None
+    msg3.document = doc3
+    msg3.photo = None
+    msg3.voice = None
+
+    async def fake_get_file(file_id: str):
+        mf = MagicMock()
+        if file_id == "bad_network":
+            mf.download_to_drive = AsyncMock(side_effect=RuntimeError("Connection reset by peer"))
+        else:
+            async def ok_dl(custom_path: Path):
+                custom_path.write_text("ok", encoding="utf-8")
+            mf.download_to_drive = AsyncMock(side_effect=ok_dl)
+        return mf
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=fake_get_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+    await intake.handle_message(msg3, bot=bot)
+
+    await asyncio.sleep(0.08)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert len(prompt.files) == 2
+    assert "Pengguna mengunggah 2 file ke workspace:" in prompt.prompt
+    assert "- `photo_good_1.jpg`" in prompt.prompt
+    assert "- `final.txt`" in prompt.prompt
+    assert "[Catatan: Gagal mengunduh 1 lampiran]" in prompt.prompt
+    assert "Pesan/Instruksi Pengguna: Partial test" in prompt.prompt
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_caption_deduplication_and_merging(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "cp1"
+    msg1 = MagicMock()
+    msg1.chat_id = 900
+    msg1.message_thread_id = 1
+    msg1.message_id = 5001
+    msg1.media_group_id = "album_captions"
+    msg1.text = None
+    msg1.caption = "Initial prompt"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    photo2 = MagicMock()
+    photo2.file_id = "cp2"
+    msg2 = MagicMock()
+    msg2.chat_id = 900
+    msg2.message_thread_id = 1
+    msg2.message_id = 5002
+    msg2.media_group_id = "album_captions"
+    msg2.text = None
+    msg2.caption = "Initial prompt"  # exact duplicate
+    msg2.document = None
+    msg2.photo = [photo2]
+    msg2.voice = None
+
+    photo3 = MagicMock()
+    photo3.file_id = "cp3"
+    msg3 = MagicMock()
+    msg3.chat_id = 900
+    msg3.message_thread_id = 1
+    msg3.message_id = 5003
+    msg3.media_group_id = "album_captions"
+    msg3.text = None
+    msg3.caption = "Second prompt"
+    msg3.document = None
+    msg3.photo = [photo3]
+    msg3.voice = None
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(
+        side_effect=lambda custom_path: custom_path.write_bytes(b"content")
+    )
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+    await intake.handle_message(msg3, bot=bot)
+
+    await asyncio.sleep(0.08)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert "Pesan/Instruksi Pengguna: Initial prompt Second prompt" in prompt.prompt
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_enforces_10_item_cap(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(
+        side_effect=lambda custom_path: custom_path.write_bytes(b"img")
+    )
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    # Send 13 items in the same media group
+    for i in range(13):
+        photo = MagicMock()
+        photo.file_id = f"cap_photo_{i}"
+        msg = MagicMock()
+        msg.chat_id = 950
+        msg.message_thread_id = 5
+        msg.message_id = 6000 + i
+        msg.media_group_id = "album_large_cap"
+        msg.text = None
+        msg.caption = f"Cap item {i}"
+        msg.document = None
+        msg.photo = [photo]
+        msg.voice = None
+        await intake.handle_message(msg, bot=bot)
+
+    await asyncio.sleep(0.08)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert len(prompt.files) == 10
+    assert "Pengguna mengunggah 10 file ke workspace:" in prompt.prompt
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_trailing_edge_timer_reset(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    # Debounce window is 0.08s
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.08,
+    )
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(
+        side_effect=lambda custom_path: custom_path.write_bytes(b"edge")
+    )
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    photo1 = MagicMock()
+    photo1.file_id = "edge_1"
+    msg1 = MagicMock()
+    msg1.chat_id = 960
+    msg1.message_thread_id = 7
+    msg1.message_id = 7001
+    msg1.media_group_id = "album_trailing_edge"
+    msg1.text = None
+    msg1.caption = "Edge 1"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    # Item 1 arrives at t=0
+    await intake.handle_message(msg1, bot=bot)
+
+    # At t=0.05 (before 0.08s window expires), Item 2 arrives
+    await asyncio.sleep(0.05)
+    on_ingested.assert_not_called()
+
+    photo2 = MagicMock()
+    photo2.file_id = "edge_2"
+    msg2 = MagicMock()
+    msg2.chat_id = 960
+    msg2.message_thread_id = 7
+    msg2.message_id = 7002
+    msg2.media_group_id = "album_trailing_edge"
+    msg2.text = None
+    msg2.caption = "Edge 2"
+    msg2.document = None
+    msg2.photo = [photo2]
+    msg2.voice = None
+
+    await intake.handle_message(msg2, bot=bot)
+
+    # At t=0.05 + 0.05 = 0.10s (original 0.08s timer would have fired if not reset):
+    await asyncio.sleep(0.05)
+    # Debounce was reset at 0.05, so it should NOT fire yet at 0.10s
+    on_ingested.assert_not_called()
+
+    # Now wait for the reset timer to finish (0.05 + 0.05 + 0.05 = 0.15s > 0.05 + 0.08)
+    await asyncio.sleep(0.05)
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert len(prompt.files) == 2
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_download_timeout_handling(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    # Fast download_timeout = 0.04s
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.02,
+        download_timeout=0.04,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "p_fast"
+    msg1 = MagicMock()
+    msg1.chat_id = 970
+    msg1.message_thread_id = 8
+    msg1.message_id = 8001
+    msg1.media_group_id = "album_timeout"
+    msg1.text = None
+    msg1.caption = "Timeout test"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    photo2 = MagicMock()
+    photo2.file_id = "p_hanging"
+    msg2 = MagicMock()
+    msg2.chat_id = 970
+    msg2.message_thread_id = 8
+    msg2.message_id = 8002
+    msg2.media_group_id = "album_timeout"
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = None
+    msg2.photo = [photo2]
+    msg2.voice = None
+
+    async def fake_get_file(file_id: str):
+        mf = MagicMock()
+        if file_id == "p_fast":
+            async def fast_dl(custom_path: Path):
+                custom_path.write_bytes(b"fast")
+            mf.download_to_drive = AsyncMock(side_effect=fast_dl)
+        else:
+            async def hanging_dl(custom_path: Path):
+                await asyncio.sleep(1.0)  # Exceeds 0.04s timeout
+                custom_path.write_bytes(b"never")
+            mf.download_to_drive = AsyncMock(side_effect=hanging_dl)
+        return mf
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=fake_get_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+
+    # Wait for debounce and download timeout to expire (~0.06s)
+    await asyncio.sleep(0.08)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert len(prompt.files) == 1
+    assert (uploads_dir / "photo_p_fast.jpg").resolve() in prompt.files
+    assert "[Catatan: Gagal mengunduh 1 lampiran]" in prompt.prompt
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_path_traversal_blocked_in_album(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "p_valid"
+    msg1 = MagicMock()
+    msg1.chat_id = 980
+    msg1.message_thread_id = 9
+    msg1.message_id = 9001
+    msg1.media_group_id = "album_traversal"
+    msg1.text = None
+    msg1.caption = "Traversal in album"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    doc2 = MagicMock()
+    doc2.file_id = "d_evil"
+    doc2.file_name = "../../etc/shadow"
+    msg2 = MagicMock()
+    msg2.chat_id = 980
+    msg2.message_thread_id = 9
+    msg2.message_id = 9002
+    msg2.media_group_id = "album_traversal"
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = doc2
+    msg2.photo = None
+    msg2.voice = None
+    msg2.reply_text = AsyncMock()
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(
+        side_effect=lambda custom_path: custom_path.write_bytes(b"content")
+    )
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+
+    await asyncio.sleep(0.06)
+
+    # doc2 must trigger reply notice
+    msg2.reply_text.assert_awaited_once_with("⚠️ Nama file tidak valid.")
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert len(prompt.files) == 1
+    assert (uploads_dir / "photo_p_valid.jpg").resolve() in prompt.files
+    assert "[Catatan: Gagal mengunduh 1 lampiran]" in prompt.prompt
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_0_byte_file_pruned(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    doc1 = MagicMock()
+    doc1.file_id = "doc_good"
+    doc1.file_name = "good.txt"
+    msg1 = MagicMock()
+    msg1.chat_id = 990
+    msg1.message_thread_id = 10
+    msg1.message_id = 9101
+    msg1.media_group_id = "album_empty_prune"
+    msg1.text = None
+    msg1.caption = "Prune 0 byte"
+    msg1.document = doc1
+    msg1.photo = None
+    msg1.voice = None
+
+    doc2 = MagicMock()
+    doc2.file_id = "doc_empty"
+    doc2.file_name = "empty.txt"
+    msg2 = MagicMock()
+    msg2.chat_id = 990
+    msg2.message_thread_id = 10
+    msg2.message_id = 9102
+    msg2.media_group_id = "album_empty_prune"
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = doc2
+    msg2.photo = None
+    msg2.voice = None
+
+    async def fake_get_file(file_id: str):
+        mf = MagicMock()
+        if file_id == "doc_good":
+            async def dl_good(custom_path: Path):
+                custom_path.write_bytes(b"non-empty")
+            mf.download_to_drive = AsyncMock(side_effect=dl_good)
+        else:
+            async def dl_empty(custom_path: Path):
+                custom_path.write_bytes(b"")
+            mf.download_to_drive = AsyncMock(side_effect=dl_empty)
+        return mf
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=fake_get_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+
+    await asyncio.sleep(0.06)
+
+    # empty.txt must be pruned
+    assert not (uploads_dir / "empty.txt").exists()
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert len(prompt.files) == 1
+    assert (uploads_dir / "good.txt").resolve() in prompt.files
+    assert "[Catatan: Gagal mengunduh 1 lampiran]" in prompt.prompt
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_filename_collision_in_batch(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    doc1 = MagicMock()
+    doc1.file_id = "id_alpha123"
+    doc1.file_name = "data.csv"
+    msg1 = MagicMock()
+    msg1.chat_id = 995
+    msg1.message_thread_id = 11
+    msg1.message_id = 9201
+    msg1.media_group_id = "album_collision"
+    msg1.text = None
+    msg1.caption = "Collision test"
+    msg1.document = doc1
+    msg1.photo = None
+    msg1.voice = None
+
+    doc2 = MagicMock()
+    doc2.file_id = "id_beta4567"
+    doc2.file_name = "data.csv"
+    msg2 = MagicMock()
+    msg2.chat_id = 995
+    msg2.message_thread_id = 11
+    msg2.message_id = 9202
+    msg2.media_group_id = "album_collision"
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = doc2
+    msg2.photo = None
+    msg2.voice = None
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(
+        side_effect=lambda custom_path: custom_path.write_bytes(b"csv-data")
+    )
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+
+    await asyncio.sleep(0.06)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert len(prompt.files) == 2
+
+    # Expect first to be data.csv and second to be data_id_beta4.csv
+    file_names = [f.name for f in prompt.files]
+    assert "data.csv" in file_names
+    assert "data_id_beta4.csv" in file_names
+
+

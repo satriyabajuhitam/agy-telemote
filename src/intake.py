@@ -6,7 +6,7 @@ Anchors uploads under PROJECT_DIR/.gateway/uploads/ per ADR-0003, ADR-0004, and 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 import time
@@ -148,6 +148,263 @@ def normalize_command(text: str) -> str:
     return stripped
 
 
+@dataclass
+class _MediaGroupBuffer:
+    """Buffer state for a Telegram media group (album)."""
+
+    chat_id: int
+    thread_id: int
+    user_message_id: Optional[int]
+    bot: Any
+    files: list[Path] = field(default_factory=list)
+    captions: list[str] = field(default_factory=list)
+    download_tasks: list[asyncio.Task] = field(default_factory=list)
+    timer_task: Optional[asyncio.Task] = None
+    created_at: float = field(default_factory=time.monotonic)
+    item_count: int = 0
+    failed_count: int = 0
+    target_paths: set[Path] = field(default_factory=set)
+    ordered_target_paths: list[Path] = field(default_factory=list)
+    successful_paths: set[Path] = field(default_factory=set)
+
+
+class AlbumDebouncer:
+    """Manages Telegram media group (album) aggregation, trailing-edge debounce, and download synchronization."""
+
+    def __init__(
+        self,
+        storage: UploadStorage,
+        on_ingested: Callable[[IngestedPrompt], Awaitable[None]],
+        debounce_window: float = 0.6,
+        download_timeout: float = 30.0,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.storage = storage
+        self.on_ingested = on_ingested
+        self.debounce_window = debounce_window
+        self.download_timeout = download_timeout
+        self.sleep_fn = sleep_fn
+        self.clock_fn = clock_fn
+        self._buffers: dict[str, _MediaGroupBuffer] = {}
+
+    @property
+    def buffers(self) -> dict[str, _MediaGroupBuffer]:
+        return self._buffers
+
+    async def _safe_reply_text(self, message: Any, text: str) -> None:
+        fn = getattr(message, "reply_text", None)
+        if callable(fn):
+            try:
+                res = fn(text)
+                if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                    await res
+            except Exception:
+                pass
+
+    async def _download_item(
+        self,
+        buf: _MediaGroupBuffer,
+        file_id: Optional[str],
+        target_path: Path,
+        item_type: str,
+        bot: Any,
+    ) -> None:
+        if not file_id or not bot:
+            logger.error("Missing file_id or bot for %s download in album", item_type)
+            buf.failed_count += 1
+            return
+
+        try:
+            async def _do_download() -> None:
+                file = await bot.get_file(file_id)
+                await file.download_to_drive(custom_path=target_path)
+
+            await asyncio.wait_for(_do_download(), timeout=self.download_timeout)
+
+            if target_path.exists() and self.storage.prune_if_empty(target_path):
+                logger.warning("Rejected/pruned 0-byte %s: %s", item_type, target_path)
+                buf.failed_count += 1
+                return
+
+            buf.successful_paths.add(target_path)
+            buf.files.append(target_path)
+        except asyncio.CancelledError:
+            if target_path.exists():
+                try:
+                    target_path.unlink()
+                except OSError:
+                    pass
+            raise
+        except Exception as exc:
+            logger.warning("Failed to download %s %s in album: %s", item_type, file_id, exc)
+            buf.failed_count += 1
+            if target_path.exists():
+                try:
+                    target_path.unlink()
+                except OSError:
+                    pass
+
+    async def _debounce_and_flush(self, key: str) -> None:
+        try:
+            await self.sleep_fn(self.debounce_window)
+            await self._flush_buffer(key)
+        except asyncio.CancelledError:
+            return
+
+    async def _flush_buffer(self, key: str) -> None:
+        buf = self._buffers.get(key)
+        if not buf:
+            return
+
+        # Await all registered download tasks
+        if buf.download_tasks:
+            await asyncio.gather(*buf.download_tasks, return_exceptions=True)
+
+        # Ensure buffer is still current in _buffers
+        if self._buffers.get(key) is not buf:
+            return
+        self._buffers.pop(key, None)
+
+        unique_captions = list(
+            dict.fromkeys(
+                normalize_command(c.strip())
+                for c in buf.captions
+                if c and c.strip()
+            )
+        )
+        combined_caption = " ".join(unique_captions).strip()
+
+        successful_files = list(
+            dict.fromkeys(
+                p for p in buf.ordered_target_paths
+                if p in buf.successful_paths
+            )
+        )
+
+        if not successful_files and not combined_caption and buf.failed_count == 0:
+            return
+
+        if successful_files:
+            file_list_str = "\n".join(f"- `{p.name}`" for p in successful_files)
+            prompt = f"Pengguna mengunggah {len(successful_files)} file ke workspace:\n{file_list_str}"
+            if combined_caption:
+                prompt += f"\n\nPesan/Instruksi Pengguna: {combined_caption}"
+        else:
+            prompt = combined_caption
+
+        if buf.failed_count > 0:
+            note = f"[Catatan: Gagal mengunduh {buf.failed_count} lampiran]"
+            if prompt:
+                prompt += f"\n\n{note}"
+            else:
+                prompt = note
+
+        ingested = IngestedPrompt(
+            chat_id=buf.chat_id,
+            thread_id=buf.thread_id,
+            user_message_id=buf.user_message_id,
+            prompt=prompt,
+            files=tuple(successful_files),
+        )
+        await self.on_ingested(ingested)
+
+    async def add_message(self, message: Any, bot: Any) -> None:
+        """Synchronously registers buffer on arrival and coordinates trailing-edge download synchronization."""
+        media_group_id = getattr(message, "media_group_id", None)
+        if media_group_id is None:
+            return
+
+        chat_id = getattr(message, "chat_id", None)
+        if chat_id is None and hasattr(message, "chat") and message.chat:
+            chat_id = getattr(message.chat, "id", 0)
+        elif chat_id is None:
+            chat_id = 0
+
+        thread_id = getattr(message, "message_thread_id", None) or 0
+        user_message_id = getattr(message, "message_id", None)
+        tg_bot = bot or getattr(message, "get_bot", lambda: None)() or getattr(message, "bot", None)
+
+        key = f"{chat_id}:{media_group_id}"
+
+        # 1. Synchronous Buffer Registration (strictly before any await)
+        if key not in self._buffers:
+            self._buffers[key] = _MediaGroupBuffer(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                user_message_id=user_message_id,
+                bot=tg_bot,
+                created_at=self.clock_fn(),
+            )
+        buf = self._buffers[key]
+
+        # 2. Maximum 10-item cap boundary
+        if buf.item_count >= 10:
+            logger.warning("Media group %s exceeded 10-item cap; ignoring item", key)
+            return
+        buf.item_count += 1
+
+        if buf.user_message_id is None:
+            buf.user_message_id = user_message_id
+        if buf.bot is None and tg_bot:
+            buf.bot = tg_bot
+
+        caption = getattr(message, "caption", None)
+        if caption and caption.strip():
+            buf.captions.append(caption.strip())
+
+        doc = getattr(message, "document", None)
+        photo = getattr(message, "photo", None)
+
+        if not doc and not photo:
+            return
+
+        if doc:
+            item_type = "document"
+            try:
+                target_path = self.storage.resolve_safe_path(
+                    raw_filename=getattr(doc, "file_name", None),
+                    file_id=getattr(doc, "file_id", "doc"),
+                    existing_in_batch=buf.target_paths,
+                )
+                buf.target_paths.add(target_path)
+                buf.ordered_target_paths.append(target_path)
+            except PathTraversalError as exc:
+                logger.warning("Path traversal attempt in media group %s blocked: %s", key, exc)
+                buf.failed_count += 1
+                await self._safe_reply_text(message, "⚠️ Nama file tidak valid.")
+                return
+            file_id = getattr(doc, "file_id", None)
+        else:
+            item_type = "photo"
+            if isinstance(photo, list) and photo:
+                best_photo = photo[-1]
+            else:
+                best_photo = photo
+            file_id = getattr(best_photo, "file_id", "photo")
+            target_path = self.storage.get_photo_path(file_id)
+            buf.target_paths.add(target_path)
+            buf.ordered_target_paths.append(target_path)
+
+        # 3. Trailing-edge debounce timer reset
+        if buf.timer_task and not buf.timer_task.done():
+            buf.timer_task.cancel()
+        buf.timer_task = asyncio.create_task(self._debounce_and_flush(key))
+
+        # 4. Kick off concurrent download task
+        active_bot = tg_bot or buf.bot
+        download_task = asyncio.create_task(
+            self._download_item(
+                buf=buf,
+                file_id=file_id,
+                target_path=target_path,
+                item_type=item_type,
+                bot=active_bot,
+            )
+        )
+        buf.download_tasks.append(download_task)
+
+
 class MessageIntake:
     """Deep module consolidating media group debouncing, file safety, voice transcription, and prompt intake."""
 
@@ -160,6 +417,7 @@ class MessageIntake:
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
         enable_voice: Optional[bool] = None,
+        download_timeout: float = 30.0,
     ) -> None:
         self.uploads_dir = Path(uploads_dir).resolve()
         self.storage = UploadStorage(self.uploads_dir)
@@ -169,6 +427,15 @@ class MessageIntake:
         self.sleep_fn = sleep_fn
         self.clock_fn = clock_fn
         self.enable_voice = enable_voice
+        self.download_timeout = download_timeout
+        self.album_debouncer = AlbumDebouncer(
+            storage=self.storage,
+            on_ingested=self.on_ingested,
+            debounce_window=self.debounce_window,
+            download_timeout=self.download_timeout,
+            sleep_fn=self.sleep_fn,
+            clock_fn=self.clock_fn,
+        )
 
     async def _safe_invoke(self, target: Any, method_name: str, *args: Any, **kwargs: Any) -> Any:
         """Best-effort invoke of a method on target, handling async/sync and swallowing errors."""
@@ -252,8 +519,9 @@ class MessageIntake:
         user_message_id = getattr(message, "message_id", None)
         tg_bot = bot or getattr(message, "get_bot", lambda: None)() or getattr(message, "bot", None)
 
-        # 1. Media groups (albums) - handled in ticket 03
-        if getattr(message, "media_group_id", None):
+        # 1. Media groups (albums)
+        if getattr(message, "media_group_id", None) is not None:
+            await self.album_debouncer.add_message(message, tg_bot)
             return
 
         # 2. Voice Note
