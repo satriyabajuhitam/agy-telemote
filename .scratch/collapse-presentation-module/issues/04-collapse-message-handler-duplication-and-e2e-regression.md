@@ -33,11 +33,11 @@ Clean up `src/handlers/messages.py` by removing duplicated logic:
 - 02: Status Bubble & Milestone Lifecycle Coordination in TelegramProgressSink
 - 03: Eliminate Command Handler Boilerplate via safe_reply
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 ## Acceptance Criteria
-- [ ] `src/handlers/messages.py` contains no duplicate retry delay, message editing, or reaction helper definitions.
-- [ ] `_process_agent_prompt` and `_on_ingested` use `presentation.set_reaction` and `TelegramProgressSink`.
-- [ ] `tests/test_messages.py` passes cleanly with zero regressions.
-- [ ] Complete test suite passes with 100% green tests (`.venv/bin/pytest`).
-- [ ] Code formatting and typing checks pass cleanly (`.venv/bin/ruff check .`).
+- [x] `src/handlers/messages.py` contains no duplicate retry delay, message editing, or reaction helper definitions.
+- [x] `_process_agent_prompt` and `_on_ingested` use `presentation.set_reaction` and `TelegramProgressSink`.
+- [x] `tests/test_messages.py` passes cleanly with zero regressions.
+- [x] Complete test suite passes with 100% green tests (`.venv/bin/pytest`).
+- [x] Code formatting and typing checks pass cleanly (`.venv/bin/ruff check .`).

@@ -10,7 +10,8 @@ from telegram.error import BadRequest, RetryAfter, NetworkError
 from src import config, db, bot
 from src.handlers import messages
 from src.intake import IngestedPrompt
-from src.tasks import TaskRegistry, QueueItem
+from src.presentation import get_retry_delay, safe_edit_message_text, set_reaction
+from src.tasks import TaskRegistry, QueueItem, registry as task_registry
 from src.turn_runner import TurnRunner, TurnResult
 
 
@@ -311,6 +312,7 @@ async def test_cancel_media_groups_and_shutdown(tmp_db_path, tmp_path, monkeypat
     await messages.intake.shutdown(timeout=2.0)
 
     assert len(debouncer.buffers) == 0
+    task_registry.cancel_all()
 
 
 @pytest.mark.asyncio
@@ -783,11 +785,11 @@ async def test_single_document_filename_collision_disambiguation(
 
 @pytest.mark.asyncio
 async def test_set_reaction_variants_and_error_suppression():
-    """Verifies _set_reaction sets emoji ⚡, clears with None/empty, and suppresses API exceptions."""
+    """Verifies set_reaction sets emoji ⚡, clears with None/empty, and suppresses API exceptions."""
     mock_bot = AsyncMock()
 
     # 1. Set emoji ⚡
-    await messages._set_reaction(mock_bot, chat_id=123, message_id=456, emoji="⚡")
+    await set_reaction(mock_bot, chat_id=123, message_id=456, emoji="⚡")
     mock_bot.set_message_reaction.assert_called_once()
     call_args = mock_bot.set_message_reaction.call_args[1]
     assert call_args["chat_id"] == 123
@@ -798,24 +800,24 @@ async def test_set_reaction_variants_and_error_suppression():
 
     # 2. Clear reaction with None
     mock_bot.reset_mock()
-    await messages._set_reaction(mock_bot, chat_id=123, message_id=456, emoji=None)
+    await set_reaction(mock_bot, chat_id=123, message_id=456, emoji=None)
     mock_bot.set_message_reaction.assert_called_once_with(chat_id=123, message_id=456, reaction=[])
 
     # 3. Clear reaction with empty string
     mock_bot.reset_mock()
-    await messages._set_reaction(mock_bot, chat_id=123, message_id=456, emoji="")
+    await set_reaction(mock_bot, chat_id=123, message_id=456, emoji="")
     mock_bot.set_message_reaction.assert_called_once_with(chat_id=123, message_id=456, reaction=[])
 
     # 4. Exception suppression (e.g. reactions disabled in forum topics)
     mock_bot.reset_mock()
     mock_bot.set_message_reaction.side_effect = BadRequest("REACTION_INVALID")
     # Must not raise
-    await messages._set_reaction(mock_bot, chat_id=123, message_id=456, emoji="⚡")
+    await set_reaction(mock_bot, chat_id=123, message_id=456, emoji="⚡")
 
     # 5. Missing bot or message_id does nothing
     mock_bot.reset_mock()
-    await messages._set_reaction(None, chat_id=123, message_id=456, emoji="⚡")
-    await messages._set_reaction(mock_bot, chat_id=123, message_id=None, emoji="⚡")
+    await set_reaction(None, chat_id=123, message_id=456, emoji="⚡")
+    await set_reaction(mock_bot, chat_id=123, message_id=None, emoji="⚡")
     mock_bot.set_message_reaction.assert_not_called()
 
 
@@ -823,28 +825,28 @@ def test_get_retry_delay_handling():
     """Verifies get_retry_delay extracts seconds as float from int, float, and timedelta."""
     # 1. Native PTB RetryAfter with int
     err_int = RetryAfter(5)
-    delay_int = messages.get_retry_delay(err_int)
+    delay_int = get_retry_delay(err_int)
     assert delay_int == 5.0
     assert isinstance(delay_int, float)
 
     # 2. Mock RetryAfter with float
     err_float = MagicMock(spec=RetryAfter)
     err_float.retry_after = 3.75
-    delay_float = messages.get_retry_delay(err_float)
+    delay_float = get_retry_delay(err_float)
     assert delay_float == 3.75
     assert isinstance(delay_float, float)
 
     # 3. Mock RetryAfter with timedelta
     err_td = MagicMock(spec=RetryAfter)
     err_td.retry_after = timedelta(seconds=12, microseconds=500000)
-    delay_td = messages.get_retry_delay(err_td)
+    delay_td = get_retry_delay(err_td)
     assert delay_td == 12.5
     assert isinstance(delay_td, float)
 
     # 4. Fallback on invalid/missing attribute
     err_invalid = MagicMock(spec=RetryAfter)
     err_invalid.retry_after = "invalid"
-    assert messages.get_retry_delay(err_invalid) == 1.0
+    assert get_retry_delay(err_invalid) == 1.0
 
 
 @pytest.mark.asyncio
@@ -888,10 +890,10 @@ async def test_streaming_status_edit_message_not_modified(monkeypatch):
     # Verify edit_message_text was called
     mock_bot.edit_message_text.assert_called_once()
 
-    # Also test _safe_bot_edit_message_text directly
+    # Also test safe_edit_message_text directly
     mock_bot.reset_mock()
     mock_bot.edit_message_text.side_effect = BadRequest("message is not modified")
-    await messages._safe_bot_edit_message_text(mock_bot, 100, 99, "status text")
+    await safe_edit_message_text(mock_bot, 100, 99, "status text")
     # Clean return, no second attempt
     mock_bot.edit_message_text.assert_called_once()
 
@@ -941,12 +943,12 @@ async def test_streaming_status_edit_retry_after_and_sleep(monkeypatch):
 
         mock_sleep.assert_called_with(2.5)
 
-    # Also test _safe_bot_edit_message_text with RetryAfter
+    # Also test safe_edit_message_text with RetryAfter
     mock_bot.reset_mock()
     retry_exc_int = RetryAfter(3)
     mock_bot.edit_message_text.side_effect = retry_exc_int
     with patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
-        await messages._safe_bot_edit_message_text(mock_bot, 100, 99, "new text")
+        await safe_edit_message_text(mock_bot, 100, 99, "new text")
         mock_sleep.assert_called_with(3.0)
 
 
