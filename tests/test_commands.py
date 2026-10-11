@@ -659,3 +659,82 @@ def test_no_redundant_badrequest_reply_wrappers_in_commands():
             if node.func.attr == "reply_text":
                 pytest.fail("Direct message.reply_text call found in commands.py; must use safe_reply instead")
 
+
+@pytest.mark.asyncio
+async def test_stop_handler_active_and_drained(monkeypatch):
+    """Verifies stop_handler replies properly when both active task and queued tasks are cancelled."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
+
+    with (
+        patch("src.tasks.registry.is_active", return_value=True),
+        patch("src.tasks.registry.drain", new=AsyncMock(return_value=2)) as mock_drain,
+    ):
+        await commands.stop_handler(update, context)
+        mock_drain.assert_awaited_once_with(10)
+        reply = update.message.reply_text.call_args[0][0]
+        assert "Active task and 2 queued task(s) cancelled!" in reply
+
+
+@pytest.mark.asyncio
+async def test_stop_handler_only_drained(monkeypatch):
+    """Verifies stop_handler replies properly when only queued tasks were drained."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
+
+    with (
+        patch("src.tasks.registry.is_active", return_value=False),
+        patch("src.tasks.registry.drain", new=AsyncMock(return_value=3)) as mock_drain,
+    ):
+        await commands.stop_handler(update, context)
+        mock_drain.assert_awaited_once_with(10)
+        reply = update.message.reply_text.call_args[0][0]
+        assert "3 queued task(s) cancelled." in reply
+
+
+@pytest.mark.asyncio
+async def test_stop_handler_only_active(monkeypatch):
+    """Verifies stop_handler replies properly when an active task was stopped and queue was empty."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
+
+    with (
+        patch("src.tasks.registry.is_active", return_value=True),
+        patch("src.tasks.registry.drain", new=AsyncMock(return_value=0)) as mock_drain,
+    ):
+        await commands.stop_handler(update, context)
+        mock_drain.assert_awaited_once_with(10)
+        reply = update.message.reply_text.call_args[0][0]
+        assert "Active task stopped!" in reply
+
+
+@pytest.mark.asyncio
+async def test_stop_handler_idle(monkeypatch):
+    """Verifies stop_handler replies properly when no active or queued task is found."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
+
+    with (
+        patch("src.tasks.registry.is_active", return_value=False),
+        patch("src.tasks.registry.drain", new=AsyncMock(return_value=0)) as mock_drain,
+    ):
+        await commands.stop_handler(update, context)
+        mock_drain.assert_awaited_once_with(10)
+        reply = update.message.reply_text.call_args[0][0]
+        assert "No active task is currently running." in reply
+
+
+@pytest.mark.asyncio
+async def test_clear_handler_awaits_drain(tmp_db_path, monkeypatch):
+    """Verifies clear_handler awaits task_registry.drain."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=20, text="/clear")
+
+    with patch("src.tasks.registry.drain", new=AsyncMock(return_value=1)) as mock_drain:
+        await commands.clear_handler(update, context)
+        mock_drain.assert_awaited_once_with(20)
+
+

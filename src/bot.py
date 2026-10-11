@@ -74,7 +74,7 @@ async def post_init(application: Application) -> None:
 
 async def on_shutdown(app: Application) -> None:
     config.logger.info("Shutting down... cancelling active agent tasks.")
-    task_registry.cancel_all()
+    await task_registry.cancel_all()
     await intake.shutdown(timeout=2.0)
 
 

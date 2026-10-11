@@ -194,11 +194,11 @@ def test_build_application_registered_handlers():
 async def test_on_shutdown():
     """Verifies that on_shutdown cancels active tasks in registry and shuts down intake."""
     with (
-        patch("src.tasks.registry.cancel_all") as mock_cancel,
+        patch("src.tasks.registry.cancel_all", new=AsyncMock()) as mock_cancel,
         patch("src.bot.intake.shutdown", new=AsyncMock()) as mock_shutdown,
     ):
         await bot.on_shutdown(MagicMock())
-        mock_cancel.assert_called_once()
+        mock_cancel.assert_awaited_once()
         mock_shutdown.assert_awaited_once_with(timeout=2.0)
 
 
