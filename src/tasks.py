@@ -1,11 +1,151 @@
+from __future__ import annotations
+
 import asyncio
+import contextlib
+from dataclasses import dataclass
 import logging
-from typing import Optional, Callable, Any
+from typing import Any, Callable, Optional, Protocol, runtime_checkable
+
+from . import presentation
+from .intake import IngestedPrompt
 
 logger = logging.getLogger("agy-telemote.tasks")
 
 # Maximum concurrent agent executions across all topics
 MAX_CONCURRENT_AGENTS = 2
+
+
+@dataclass(frozen=True)
+class TopicQueueStatus:
+    """Snapshot of topic queue state."""
+
+    thread_id: int
+    is_active: bool
+    queued_count: int
+    active_prompt: Optional[str] = None
+
+
+@dataclass
+class QueuedTurn:
+    """Private internal record of a queued turn."""
+
+    prompt: IngestedPrompt
+    enqueued_at: float
+    status_msg_id: Optional[int] = None
+
+
+@runtime_checkable
+class QueueNotifier(Protocol):
+    """Adapter interface receiving queue position transitions."""
+
+    async def notify_queued(
+        self, thread_id: int, prompt: IngestedPrompt, position: int
+    ) -> Optional[int]:
+        """Announce that a prompt has been placed at position #N in the queue.
+
+        Returns the created status_msg_id if one was created, or existing status_msg_id.
+        """
+        ...
+
+    async def notify_position_changed(
+        self,
+        thread_id: int,
+        prompt: IngestedPrompt,
+        new_position: int,
+        status_msg_id: Optional[int],
+    ) -> None:
+        """Update an existing status bubble when a preceding queued turn completes."""
+        ...
+
+    async def notify_drained(
+        self, thread_id: int, prompt: IngestedPrompt, status_msg_id: Optional[int]
+    ) -> None:
+        """Clean up status bubbles and reactions for a prompt drained before execution."""
+        ...
+
+
+class TelegramQueueNotifier:
+    """Production implementation of QueueNotifier backed by src/presentation.py."""
+
+    async def notify_queued(
+        self, thread_id: int, prompt: IngestedPrompt, position: int
+    ) -> Optional[int]:
+        if prompt.status_msg_id is not None:
+            return prompt.status_msg_id
+
+        bot = getattr(prompt, "bot", None)
+        if not bot or not prompt.chat_id:
+            return None
+
+        txt = (
+            f"📥 Queued at position #{position}. Waiting for previous task to complete..."
+            if position > 0
+            else ("⚙️ Connecting to agent..." if prompt.files else "🤔 Thinking...")
+        )
+        try:
+            msgs = await presentation.deliver_text(
+                bot,
+                prompt.chat_id,
+                thread_id,
+                txt,
+            )
+            if msgs and hasattr(msgs[0], "message_id"):
+                return msgs[0].message_id
+            return None
+        except Exception as e:
+            logger.warning("Could not send initial queue status: %s", e)
+            return None
+
+    async def notify_position_changed(
+        self,
+        thread_id: int,
+        prompt: IngestedPrompt,
+        new_position: int,
+        status_msg_id: Optional[int],
+    ) -> None:
+        if status_msg_id is None:
+            return
+
+        bot = getattr(prompt, "bot", None)
+        if not bot or not prompt.chat_id:
+            return
+
+        txt = (
+            ("⚙️ Connecting to agent..." if prompt.files else "🤔 Thinking...")
+            if new_position == 0
+            else f"📥 Queued at position #{new_position}. Waiting for previous task to complete..."
+        )
+        try:
+            await presentation.safe_edit_message_text(
+                bot,
+                prompt.chat_id,
+                status_msg_id,
+                txt,
+            )
+        except Exception as e:
+            logger.warning("Could not edit queue position status message: %s", e)
+
+    async def notify_drained(
+        self, thread_id: int, prompt: IngestedPrompt, status_msg_id: Optional[int]
+    ) -> None:
+        bot = getattr(prompt, "bot", None)
+        if not bot or not prompt.chat_id:
+            return
+
+        if status_msg_id is not None:
+            with contextlib.suppress(Exception):
+                effective_bot = bot if hasattr(bot, "delete_message") else getattr(bot, "bot", bot)
+                if effective_bot and hasattr(effective_bot, "delete_message"):
+                    await effective_bot.delete_message(
+                        chat_id=prompt.chat_id, message_id=status_msg_id
+                    )
+
+        if prompt.user_message_id is not None:
+            with contextlib.suppress(Exception):
+                await presentation.set_reaction(
+                    bot, prompt.chat_id, prompt.user_message_id, None
+                )
+
 
 class QueueItem:
     """A single queued prompt waiting to be processed."""

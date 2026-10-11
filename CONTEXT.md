@@ -50,8 +50,12 @@ The local `faster-whisper` speech-to-text service with an idle-release watchdog.
 _Avoid_: STT model, audio parser, whisperer
 
 **Topic Queue**:
-The per-topic FIFO queue ensuring serial execution of turns within a single topic.
-_Avoid_: Message queue, job runner
+The per-topic FIFO queue module encapsulating cross-topic concurrency bounds, serial turn execution, and queue lifecycle management.
+_Avoid_: Message queue, job runner, task registry
+
+**Queue Notifier**:
+The adapter interface receiving queue position transitions to publish and update status indicators for queued turns.
+_Avoid_: Status reporter, queue listener, progress sink
 
 **Intake**:
 The deep message processing module encapsulating multi-part album debouncing, file security sanitization, and Voice Transcriber execution.

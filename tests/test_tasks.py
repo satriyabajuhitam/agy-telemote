@@ -1,6 +1,18 @@
 import asyncio
+from pathlib import Path
+from typing import Optional
+from unittest.mock import AsyncMock, MagicMock
 import pytest
-from src.tasks import TaskRegistry, QueueItem
+
+from src.intake import IngestedPrompt
+from src.tasks import (
+    QueueItem,
+    QueueNotifier,
+    TaskRegistry,
+    TelegramQueueNotifier,
+    TopicQueueStatus,
+    QueuedTurn,
+)
 
 @pytest.mark.asyncio
 async def test_task_registry_sequential_execution():
@@ -94,6 +106,7 @@ async def test_task_registry_queued_count():
     assert registry.queued_count() == 0
 
 
+
 @pytest.mark.asyncio
 async def test_task_registry_cancel_all_clears_queued_count():
     registry = TaskRegistry(max_concurrent=1)
@@ -111,5 +124,179 @@ async def test_task_registry_cancel_all_clears_queued_count():
     registry.cancel_all()
     assert registry.queued_count() == 0
     block_event.set()
+
+
+class TestQueueNotifier:
+    """Test fixture implementing QueueNotifier protocol."""
+
+    __test__ = False
+
+    def __init__(self) -> None:
+        self.queued_events: list[tuple[int, IngestedPrompt, int, asyncio.Event]] = []
+        self.changed_events: list[tuple[int, IngestedPrompt, int, Optional[int], asyncio.Event]] = []
+        self.drained_events: list[tuple[int, IngestedPrompt, Optional[int], asyncio.Event]] = []
+
+    async def notify_queued(
+        self, thread_id: int, prompt: IngestedPrompt, position: int
+    ) -> Optional[int]:
+        ev = asyncio.Event()
+        self.queued_events.append((thread_id, prompt, position, ev))
+        ev.set()
+        return 1000 + position
+
+    async def notify_position_changed(
+        self, thread_id: int, prompt: IngestedPrompt, new_position: int, status_msg_id: Optional[int]
+    ) -> None:
+        ev = asyncio.Event()
+        self.changed_events.append((thread_id, prompt, new_position, status_msg_id, ev))
+        ev.set()
+
+    async def notify_drained(
+        self, thread_id: int, prompt: IngestedPrompt, status_msg_id: Optional[int]
+    ) -> None:
+        ev = asyncio.Event()
+        self.drained_events.append((thread_id, prompt, status_msg_id, ev))
+        ev.set()
+
+
+def test_queue_notifier_protocols_and_models():
+    assert isinstance(TestQueueNotifier(), QueueNotifier)
+    notifier = TelegramQueueNotifier()
+    assert isinstance(notifier, QueueNotifier)
+
+    status = TopicQueueStatus(
+        thread_id=42,
+        is_active=True,
+        queued_count=3,
+        active_prompt="test prompt",
+    )
+    assert status.thread_id == 42
+    assert status.is_active is True
+    assert status.queued_count == 3
+    assert status.active_prompt == "test prompt"
+    with pytest.raises(AttributeError):
+        status.is_active = False  # frozen dataclass
+
+    dummy_prompt = IngestedPrompt(
+        chat_id=100,
+        thread_id=42,
+        user_message_id=999,
+        prompt="hello",
+        files=(),
+    )
+    turn = QueuedTurn(prompt=dummy_prompt, enqueued_at=123.45, status_msg_id=777)
+    assert turn.prompt == dummy_prompt
+    assert turn.enqueued_at == 123.45
+    assert turn.status_msg_id == 777
+
+
+@pytest.mark.asyncio
+async def test_telegram_queue_notifier_notify_queued():
+    notifier = TelegramQueueNotifier()
+    mock_bot = AsyncMock()
+    mock_sent_msg = MagicMock()
+    mock_sent_msg.message_id = 1234
+    mock_bot.send_message.return_value = mock_sent_msg
+
+    # Position 0 without files -> "🤔 Thinking..."
+    prompt0 = IngestedPrompt(
+        chat_id=100,
+        thread_id=42,
+        user_message_id=999,
+        prompt="hello",
+        files=(),
+        bot=mock_bot,
+    )
+    msg_id = await notifier.notify_queued(thread_id=42, prompt=prompt0, position=0)
+    assert msg_id == 1234
+    assert "Thinking..." in mock_bot.send_message.call_args.kwargs["text"]
+
+    # Position 0 with files -> "⚙️ Connecting to agent..."
+    prompt0_files = IngestedPrompt(
+        chat_id=100,
+        thread_id=42,
+        user_message_id=999,
+        prompt="hello",
+        files=(Path("/tmp/foo.txt"),),
+        bot=mock_bot,
+    )
+    mock_bot.send_message.reset_mock()
+    msg_id = await notifier.notify_queued(thread_id=42, prompt=prompt0_files, position=0)
+    assert msg_id == 1234
+    assert "Connecting to agent..." in mock_bot.send_message.call_args.kwargs["text"]
+
+    # Position > 0 -> "📥 Queued at position #2..."
+    mock_bot.send_message.reset_mock()
+    msg_id = await notifier.notify_queued(thread_id=42, prompt=prompt0, position=2)
+    assert msg_id == 1234
+    assert "Queued at position #2" in mock_bot.send_message.call_args.kwargs["text"]
+
+    # Pre-existing status_msg_id should not re-send
+    prompt_existing = IngestedPrompt(
+        chat_id=100,
+        thread_id=42,
+        user_message_id=999,
+        prompt="hello",
+        files=(),
+        status_msg_id=555,
+        bot=mock_bot,
+    )
+    mock_bot.send_message.reset_mock()
+    msg_id = await notifier.notify_queued(thread_id=42, prompt=prompt_existing, position=1)
+    assert msg_id == 555
+    mock_bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_telegram_queue_notifier_notify_position_changed():
+    notifier = TelegramQueueNotifier()
+    mock_bot = AsyncMock()
+    mock_bot.edit_message_text = AsyncMock()
+
+    prompt = IngestedPrompt(
+        chat_id=100,
+        thread_id=42,
+        user_message_id=999,
+        prompt="hello",
+        files=(),
+        bot=mock_bot,
+    )
+
+    # Position changed to 0 -> "Thinking..."
+    await notifier.notify_position_changed(
+        thread_id=42, prompt=prompt, new_position=0, status_msg_id=1234
+    )
+    mock_bot.edit_message_text.assert_called_once()
+    assert "Thinking..." in mock_bot.edit_message_text.call_args.kwargs["text"]
+
+    # Position changed to 1 -> "Queued at position #1"
+    mock_bot.edit_message_text.reset_mock()
+    await notifier.notify_position_changed(
+        thread_id=42, prompt=prompt, new_position=1, status_msg_id=1234
+    )
+    mock_bot.edit_message_text.assert_called_once()
+    assert "Queued at position #1" in mock_bot.edit_message_text.call_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_telegram_queue_notifier_notify_drained_and_exception_suppression():
+    notifier = TelegramQueueNotifier()
+    mock_bot = AsyncMock()
+    mock_bot.delete_message = AsyncMock(side_effect=Exception("Network error deleting bubble"))
+    mock_bot.set_message_reaction = AsyncMock(side_effect=Exception("Network error clearing reaction"))
+
+    prompt = IngestedPrompt(
+        chat_id=100,
+        thread_id=42,
+        user_message_id=999,
+        prompt="hello",
+        files=(),
+        bot=mock_bot,
+    )
+
+    # notify_drained should cleanly suppress exceptions
+    await notifier.notify_drained(thread_id=42, prompt=prompt, status_msg_id=1234)
+    mock_bot.delete_message.assert_called_once_with(chat_id=100, message_id=1234)
+
 
 
