@@ -1,5 +1,4 @@
 import sys
-import asyncio
 from pathlib import Path
 from typing import Optional
 import httpx
@@ -22,6 +21,7 @@ from . import db
 from .handlers import commands
 from .handlers import messages
 from .handlers import topics
+from .handlers.messages import intake
 from .tasks import registry as task_registry
 
 async def post_init(application: Application) -> None:
@@ -74,9 +74,7 @@ async def post_init(application: Application) -> None:
 async def on_shutdown(app: Application) -> None:
     config.logger.info("Shutting down... cancelling active agent tasks.")
     task_registry.cancel_all()
-    cancelled = messages.cancel_media_groups()
-    if isinstance(cancelled, list) and cancelled:
-        await asyncio.gather(*cancelled, return_exceptions=True)
+    await intake.shutdown(timeout=2.0)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -1,4 +1,3 @@
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
@@ -193,14 +192,14 @@ def test_build_application_registered_handlers():
 
 @pytest.mark.asyncio
 async def test_on_shutdown():
-    """Verifies that on_shutdown cancels active tasks in registry and awaits cancelled media groups."""
-    dummy_task = asyncio.create_task(asyncio.sleep(10))
-    with patch("src.tasks.registry.cancel_all") as mock_cancel, \
-         patch("src.handlers.messages.cancel_media_groups", return_value=[dummy_task]) as mock_cancel_mg:
+    """Verifies that on_shutdown cancels active tasks in registry and shuts down intake."""
+    with (
+        patch("src.tasks.registry.cancel_all") as mock_cancel,
+        patch("src.bot.intake.shutdown", new=AsyncMock()) as mock_shutdown,
+    ):
         await bot.on_shutdown(MagicMock())
         mock_cancel.assert_called_once()
-        mock_cancel_mg.assert_called_once()
-        assert dummy_task.cancelled() or dummy_task.done()
+        mock_shutdown.assert_awaited_once_with(timeout=2.0)
 
 
 @pytest.mark.asyncio

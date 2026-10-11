@@ -189,15 +189,19 @@ def test_agent_env_file_reload_integration(tmp_path, monkeypatch):
 
 def test_enable_voice_variations(monkeypatch):
     import importlib
-    for truthy in ("true", "True", "1", "yes", "YES"):
-        monkeypatch.setenv("ENABLE_VOICE", truthy)
-        importlib.reload(config)
-        assert config.ENABLE_VOICE is True
+    try:
+        for truthy in ("true", "True", "1", "yes", "YES"):
+            monkeypatch.setenv("ENABLE_VOICE", truthy)
+            importlib.reload(config)
+            assert config.ENABLE_VOICE is True
 
-    for falsy in ("false", "0", "no", "disabled", "random"):
-        monkeypatch.setenv("ENABLE_VOICE", falsy)
+        for falsy in ("false", "0", "no", "disabled", "random"):
+            monkeypatch.setenv("ENABLE_VOICE", falsy)
+            importlib.reload(config)
+            assert config.ENABLE_VOICE is False
+    finally:
+        monkeypatch.delenv("ENABLE_VOICE", raising=False)
         importlib.reload(config)
-        assert config.ENABLE_VOICE is False
 
 
 def test_systemd_template_service_syntax():

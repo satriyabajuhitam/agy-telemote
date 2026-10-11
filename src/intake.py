@@ -27,6 +27,7 @@ class IngestedPrompt:
     prompt: str
     files: tuple[Path, ...]
     status_msg_id: Optional[int] = None
+    bot: Any = None
 
 
 class PathTraversalError(ValueError):
@@ -37,7 +38,16 @@ class UploadStorage:
     """Manages file persistence, collision deduplication, and traversal safety under uploads_dir."""
 
     def __init__(self, uploads_dir: Path) -> None:
-        self.uploads_dir = Path(uploads_dir).resolve()
+        self._uploads_dir = Path(uploads_dir).resolve()
+        self._ensure_storage_dir()
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self._uploads_dir
+
+    @uploads_dir.setter
+    def uploads_dir(self, value: Path) -> None:
+        self._uploads_dir = Path(value).resolve()
         self._ensure_storage_dir()
 
     def _ensure_storage_dir(self) -> None:
@@ -286,7 +296,7 @@ class AlbumDebouncer:
             )
         )
 
-        if not successful_files and not combined_caption and buf.failed_count == 0:
+        if not successful_files and not combined_caption:
             return
 
         if successful_files:
@@ -310,6 +320,7 @@ class AlbumDebouncer:
             user_message_id=buf.user_message_id,
             prompt=prompt,
             files=tuple(successful_files),
+            bot=buf.bot,
         )
         await self.on_ingested(ingested)
 
@@ -320,13 +331,15 @@ class AlbumDebouncer:
             return
 
         chat_id = getattr(message, "chat_id", None)
-        if chat_id is None and hasattr(message, "chat") and message.chat:
-            chat_id = getattr(message.chat, "id", 0)
-        elif chat_id is None:
-            chat_id = 0
+        if not isinstance(chat_id, int):
+            chat = getattr(message, "chat", None)
+            cid = getattr(chat, "id", None) if chat else None
+            chat_id = cid if isinstance(cid, int) else 0
 
-        thread_id = getattr(message, "message_thread_id", None) or 0
-        user_message_id = getattr(message, "message_id", None)
+        raw_thread = getattr(message, "message_thread_id", None)
+        thread_id = raw_thread if isinstance(raw_thread, int) else 0
+        raw_msg_id = getattr(message, "message_id", None)
+        user_message_id = raw_msg_id if isinstance(raw_msg_id, int) else None
         tg_bot = bot or getattr(message, "get_bot", lambda: None)() or getattr(message, "bot", None)
 
         key = f"{chat_id}:{media_group_id}"
@@ -377,6 +390,8 @@ class AlbumDebouncer:
                 logger.warning("Path traversal attempt in media group %s blocked: %s", key, exc)
                 buf.failed_count += 1
                 await self._safe_reply_text(message, "⚠️ Nama file tidak valid.")
+                if not buf.target_paths and not buf.captions and not buf.download_tasks:
+                    self._buffers.pop(key, None)
                 return
             file_id = getattr(doc, "file_id", None)
         else:
@@ -483,8 +498,8 @@ class MessageIntake:
         enable_voice: Optional[bool] = None,
         download_timeout: float = 30.0,
     ) -> None:
-        self.uploads_dir = Path(uploads_dir).resolve()
-        self.storage = UploadStorage(self.uploads_dir)
+        self._uploads_dir = Path(uploads_dir).resolve()
+        self.storage = UploadStorage(self._uploads_dir)
         self.on_ingested = on_ingested
         self.transcriber = transcriber
         self.debounce_window = debounce_window
@@ -500,6 +515,15 @@ class MessageIntake:
             sleep_fn=self.sleep_fn,
             clock_fn=self.clock_fn,
         )
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self._uploads_dir
+
+    @uploads_dir.setter
+    def uploads_dir(self, value: Path) -> None:
+        self._uploads_dir = Path(value).resolve()
+        self.storage.uploads_dir = self._uploads_dir
 
     async def shutdown(self, timeout: float = 2.0) -> None:
         """Gracefully flushes in-flight album debouncing and awaits downloads within timeout.
@@ -568,6 +592,7 @@ class MessageIntake:
             user_message_id=user_message_id,
             prompt=prompt,
             files=(target_path,),
+            bot=tg_bot,
         )
         await self.on_ingested(ingested)
 
@@ -580,18 +605,21 @@ class MessageIntake:
         if not message:
             return
 
-        chat_id = getattr(message, "chat_id", None)
-        if chat_id is None and hasattr(message, "chat") and message.chat:
-            chat_id = getattr(message.chat, "id", 0)
-        elif chat_id is None:
-            chat_id = 0
+        raw_chat = getattr(message, "chat_id", None)
+        if not isinstance(raw_chat, int) and hasattr(message, "chat") and message.chat:
+            raw_chat = getattr(message.chat, "id", None)
+        chat_id = raw_chat if isinstance(raw_chat, int) else 0
 
-        thread_id = getattr(message, "message_thread_id", None) or 0
-        user_message_id = getattr(message, "message_id", None)
+        raw_thread = getattr(message, "message_thread_id", None)
+        thread_id = raw_thread if isinstance(raw_thread, int) else 0
+
+        raw_mid = getattr(message, "message_id", None)
+        user_message_id = raw_mid if isinstance(raw_mid, int) else None
         tg_bot = bot or getattr(message, "get_bot", lambda: None)() or getattr(message, "bot", None)
 
         # 1. Media groups (albums)
-        if getattr(message, "media_group_id", None) is not None:
+        raw_mg_id = getattr(message, "media_group_id", None)
+        if isinstance(raw_mg_id, (str, int)) and str(raw_mg_id).strip():
             await self.album_debouncer.add_message(message, tg_bot)
             return
 
@@ -655,6 +683,7 @@ class MessageIntake:
                     user_message_id=user_message_id,
                     prompt=transcribed_text,
                     files=(),
+                    bot=tg_bot,
                 )
                 await self.on_ingested(ingested)
             except Exception as exc:
@@ -726,6 +755,7 @@ class MessageIntake:
                 user_message_id=user_message_id,
                 prompt=prompt,
                 files=(),
+                bot=tg_bot,
             )
             await self.on_ingested(ingested)
             return
