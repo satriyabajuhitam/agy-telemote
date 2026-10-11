@@ -140,9 +140,9 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     msg.chat_id, msg.chat = chat_id, update.effective_chat
     await _set_reaction(context.bot, chat_id, msg.message_id, "⚡")
     if not await db.get_topic(chat_id, thread_id):
-        name = "General" if thread_id == 0 else f"Thread-{thread_id}"
+        name = "General" if thread_id == 0 else f"Topic-{thread_id}"
         await db.save_topic(thread_id, chat_id, name, str(config.PROJECT_DIR), None, config.DEFAULT_MODEL, 0)
-        config.logger.info("Auto-registered thread %d for project %s", thread_id, config.PROJECT_DIR.name)
+        config.logger.info("Auto-registered topic %d for project %s", thread_id, config.PROJECT_DIR.name)
     global _current_bot
     _current_bot = context.bot
     await get_intake().handle_message(msg, context.bot)

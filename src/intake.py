@@ -577,7 +577,10 @@ class MessageIntake:
             return
 
         file = await tg_bot.get_file(file_id)
-        await file.download_to_drive(custom_path=target_path)
+        await asyncio.wait_for(
+            file.download_to_drive(custom_path=target_path),
+            timeout=self.download_timeout,
+        )
 
         if self.storage.prune_if_empty(target_path):
             logger.warning("Rejected/pruned 0-byte %s: %s", item_type, target_path)
