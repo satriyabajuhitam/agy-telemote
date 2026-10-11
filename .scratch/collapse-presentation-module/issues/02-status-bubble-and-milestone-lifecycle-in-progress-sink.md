@@ -29,16 +29,16 @@ The sink throttles typing heartbeats (`ChatAction.TYPING`) to 4.0-second minimum
 
 **Blocked by:** 01: Core Resilient Delivery Primitives & Zero-I/O Formatting
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 ## Acceptance Criteria
-- [ ] `TelegramProgressSink` delegates text delivery to `deliver_text` by default.
-- [ ] `on_heartbeat` throttles typing indicators to a 4.0-second minimum window, normalizing thread 0 to `None`.
-- [ ] `on_status` sends initial status message via Markdown (falling back to plain text) and debounces subsequent edits to 0.8s intervals.
-- [ ] Consecutive identical status updates are suppressed without sending redundant API edits.
-- [ ] `on_milestone` cancels pending debounce, deletes ephemeral status bubble, delivers milestone text permanently, and flags `_has_delivered_milestone = True`.
-- [ ] `on_complete` suppresses redundant `"✅ Beres!..."` message if `_has_delivered_milestone` is True and no text/artifacts remain.
-- [ ] `on_complete` safely deletes status bubble and sets `✅` reaction on user message ID.
-- [ ] `on_error` safely deletes status bubble, clears reactions, and delivers formatted error alert.
-- [ ] All debounce and backoff tests in `tests/test_presentation.py` run deterministically in < 2 seconds using mocked sleeps.
-- [ ] `ruff check .` and `pytest tests/test_presentation.py` pass cleanly.
+- [x] `TelegramProgressSink` delegates text delivery to `deliver_text` by default.
+- [x] `on_heartbeat` throttles typing indicators to a 4.0-second minimum window, normalizing thread 0 to `None`.
+- [x] `on_status` sends initial status message via Markdown (falling back to plain text) and debounces subsequent edits to 0.8s intervals.
+- [x] Consecutive identical status updates are suppressed without sending redundant API edits.
+- [x] `on_milestone` cancels pending debounce, deletes ephemeral status bubble, delivers milestone text permanently, and flags `_has_delivered_milestone = True`.
+- [x] `on_complete` suppresses redundant `"✅ Beres!..."` message if `_has_delivered_milestone` is True and no text/artifacts remain.
+- [x] `on_complete` safely deletes status bubble and sets `✅` reaction on user message ID.
+- [x] `on_error` safely deletes status bubble, clears reactions, and delivers formatted error alert.
+- [x] All debounce and backoff tests in `tests/test_presentation.py` run deterministically in < 2 seconds using mocked sleeps.
+- [x] `ruff check .` and `pytest tests/test_presentation.py` pass cleanly.

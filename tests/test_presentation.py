@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import ast
-import asyncio
 from datetime import timedelta
 from pathlib import Path
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
@@ -78,6 +78,13 @@ def test_telegram_progress_sink_protocol_conformance():
     assert isinstance(sink, ProgressSink)
 
 
+def test_telegram_progress_sink_default_delivery_fn():
+    """Verify TelegramProgressSink delegates to deliver_text by default."""
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=1)
+    assert sink.delivery_fn is deliver_text
+
+
 @pytest.mark.asyncio
 async def test_telegram_progress_sink_typing_heartbeat():
     """Verify typing heartbeat delivery, throttling within 4 seconds, and re-send after window."""
@@ -148,27 +155,30 @@ async def test_telegram_progress_sink_status_debouncing():
     status_msg = MagicMock(message_id=777)
     bot.send_message.return_value = status_msg
 
-    sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20, debounce_interval=0.1)
+    sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20, debounce_interval=0.8)
 
-    # Initial status sends message
-    await sink.on_status("Initial status")
-    assert sink.status_msg_id == 777
-    assert bot.send_message.call_count == 1
-    assert bot.edit_message_text.call_count == 0
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        # Initial status sends message
+        await sink.on_status("Initial status")
+        assert sink.status_msg_id == 777
+        assert bot.send_message.call_count == 1
+        assert bot.edit_message_text.call_count == 0
 
-    # Rapid updates within debounce window
-    await sink.on_status("Update 1")
-    await sink.on_status("Update 2")
-    assert bot.edit_message_text.call_count == 0
+        # Rapid updates within debounce window
+        await sink.on_status("Update 1")
+        await sink.on_status("Update 2")
+        assert bot.edit_message_text.call_count == 0
+        assert sink._debounce_task is not None
 
-    # Await debounce window to expire
-    await asyncio.sleep(0.15)
-    assert bot.edit_message_text.call_count == 1
-    assert "Update 2" in bot.edit_message_text.call_args.kwargs["text"]
+        # Await debounce task to complete with mocked sleep
+        await sink._debounce_task
+        assert bot.edit_message_text.call_count == 1
+        assert "Update 2" in bot.edit_message_text.call_args.kwargs["text"]
+        mock_sleep.assert_awaited()
 
-    # Identical text is ignored
-    await sink.on_status("Update 2")
-    assert bot.edit_message_text.call_count == 1
+        # Identical text is ignored
+        await sink.on_status("Update 2")
+        assert bot.edit_message_text.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -177,11 +187,13 @@ async def test_telegram_progress_sink_edit_status_error_handling():
     bot = AsyncMock()
     sink = TelegramProgressSink(bot=bot, chat_id=10, status_msg_id=123)
 
-    # 1. RetryAfter
+    # 1. RetryAfter retries and succeeds
     retry_exc = RetryAfter(retry_after=0.01)
     bot.edit_message_text.side_effect = [retry_exc, MagicMock()]
-    await sink._edit_status_text("Retried text")
-    assert bot.edit_message_text.call_count == 1
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        await sink._edit_status_text("Retried text")
+        assert bot.edit_message_text.call_count == 2
+        mock_sleep.assert_awaited_once_with(0.01)
 
     # 2. BadRequest: message is not modified is silently ignored
     bot.edit_message_text.reset_mock()
@@ -196,6 +208,174 @@ async def test_telegram_progress_sink_edit_status_error_handling():
     assert bot.edit_message_text.call_count == 2
     assert bot.edit_message_text.call_args_list[1].kwargs["parse_mode"] is None
     assert bot.edit_message_text.call_args_list[1].kwargs["text"] == "bad code"
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_status_suppresses_consecutive_identical():
+    """Verify consecutive identical status updates are suppressed without redundant API calls."""
+    bot = AsyncMock()
+    status_msg = MagicMock(message_id=101)
+    bot.send_message.return_value = status_msg
+
+    sink = TelegramProgressSink(bot=bot, chat_id=10, debounce_interval=0.8)
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        # Initial status sent
+        await sink.on_status("Working")
+        assert bot.send_message.call_count == 1
+
+        # Immediate consecutive identical status: suppressed
+        await sink.on_status("Working")
+        assert bot.send_message.call_count == 1
+        assert bot.edit_message_text.call_count == 0
+
+        # New status queues debounce
+        await sink.on_status("Compiling")
+        assert sink._pending_status_text == "Compiling"
+
+        # Repeated status while debouncing: suppressed
+        await sink.on_status("Compiling")
+        assert sink._pending_status_text == "Compiling"
+
+        assert sink._debounce_task is not None
+        await sink._debounce_task
+        assert bot.edit_message_text.call_count == 1
+        assert "Compiling" in bot.edit_message_text.call_args.kwargs["text"]
+
+        # Repeated status after debounce completed: suppressed
+        await sink.on_status("Compiling")
+        assert bot.edit_message_text.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_on_milestone_cancels_pending_debounce():
+    """Verify on_milestone cancels pending debounce task, deletes status, and flags milestone."""
+    bot = AsyncMock()
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        status_msg_id=555,
+        delivery_fn=mock_delivery,
+        debounce_interval=0.8,
+    )
+    sink._last_edit_time = time.time()
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        # Trigger a pending debounce edit
+        await sink.on_status("Pending work")
+        assert sink._debounce_task is not None
+        debounce_task = sink._debounce_task
+
+        # on_milestone cancels pending debounce and cleans up
+        res = await sink.on_milestone("### Milestone Delivered")
+        assert res is True
+        assert sink._has_delivered_milestone is True
+        assert debounce_task.cancelled() or debounce_task.done()
+        assert sink._debounce_task is None
+        assert sink.status_msg_id is None
+        bot.delete_message.assert_called_once_with(chat_id=10, message_id=555)
+        mock_delivery.assert_called_once_with(bot, 10, 20, "### Milestone Delivered")
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_on_complete_suppresses_redundant_when_milestone_delivered():
+    """Verify on_complete suppresses default completion message when milestone was delivered."""
+    bot = AsyncMock()
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        user_message_id=999,
+        delivery_fn=mock_delivery,
+    )
+
+    # Simulate milestone delivered
+    sink._has_delivered_milestone = True
+
+    # on_complete with empty text and no artifacts
+    await sink.on_complete("", artifacts=[])
+    bot.send_message.assert_not_called()
+    mock_delivery.assert_not_called()
+    # Still sets checkmark reaction
+    bot.set_message_reaction.assert_called_once()
+    reaction = bot.set_message_reaction.call_args.kwargs["reaction"]
+    assert len(reaction) == 1 and reaction[0].emoji == "✅"
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_on_complete_with_text_after_milestone():
+    """Verify on_complete delivers remaining final text even if milestone was delivered."""
+    bot = AsyncMock()
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        user_message_id=999,
+        delivery_fn=mock_delivery,
+    )
+    sink._has_delivered_milestone = True
+
+    await sink.on_complete("Final conclusion text", artifacts=[])
+    mock_delivery.assert_called_once_with(bot, 10, 20, "Final conclusion text")
+    bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_on_error_cancels_debounce_and_cleans_up():
+    """Verify on_error cancels pending debounce, deletes status, clears reaction, delivers error."""
+    bot = AsyncMock()
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        status_msg_id=777,
+        user_message_id=888,
+        delivery_fn=mock_delivery,
+        debounce_interval=0.8,
+    )
+    sink._last_edit_time = time.time()
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        await sink.on_status("Will crash soon")
+        debounce_task = sink._debounce_task
+        assert debounce_task is not None
+
+        await sink.on_error("Fatal internal error")
+        assert debounce_task.cancelled() or debounce_task.done()
+        assert sink._debounce_task is None
+        assert sink.status_msg_id is None
+        bot.delete_message.assert_called_once_with(chat_id=10, message_id=777)
+        bot.set_message_reaction.assert_called_once_with(chat_id=10, message_id=888, reaction=[])
+        mock_delivery.assert_called_once_with(bot, 10, 20, "⚠️ Fatal internal error")
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_cancel_lifecycle():
+    """Verify cancel() cancels debounce, deletes status, and clears reaction."""
+    bot = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        status_msg_id=111,
+        user_message_id=222,
+        debounce_interval=0.8,
+    )
+    sink._last_edit_time = time.time()
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        await sink.on_status("In progress")
+        assert sink._debounce_task is not None
+
+        await sink.cancel()
+        assert sink._debounce_task is None
+        assert sink.status_msg_id is None
+        bot.delete_message.assert_called_once_with(chat_id=10, message_id=111)
+        bot.set_message_reaction.assert_called_once_with(chat_id=10, message_id=222, reaction=[])
 
 
 @pytest.mark.asyncio

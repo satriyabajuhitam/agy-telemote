@@ -594,7 +594,7 @@ async def test_telegram_progress_sink_on_complete_deletes_bubble_and_delivers():
         user_message_id=123,
     )
 
-    with patch("src.presentation.deliver_markdown_message", new_callable=AsyncMock) as mock_deliver:
+    with patch("src.presentation.deliver_text", new_callable=AsyncMock) as mock_deliver:
         await sink.on_complete("Here is the final code.", artifacts=[])
         assert bot.delete_message.call_count == 1
         assert bot.delete_message.call_args.kwargs["message_id"] == 777
@@ -616,7 +616,7 @@ async def test_telegram_progress_sink_on_error():
         user_message_id=123,
     )
 
-    with patch("src.presentation.deliver_markdown_message", new_callable=AsyncMock) as mock_deliver:
+    with patch("src.presentation.deliver_text", new_callable=AsyncMock) as mock_deliver:
         await sink.on_error("Process killed with exit code 1")
         assert bot.delete_message.call_count == 1
         assert bot.set_message_reaction.call_count == 1

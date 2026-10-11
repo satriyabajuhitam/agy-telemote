@@ -13,7 +13,7 @@ import inspect
 import logging
 from pathlib import Path
 import time
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from telegram import ReactionTypeEmoji
 from telegram.constants import ChatAction, ParseMode
@@ -400,7 +400,7 @@ class TelegramProgressSink(ProgressSink):
         status_msg_id: Optional[int] = None,
         user_message_id: Optional[int] = None,
         debounce_interval: float = 0.8,
-        delivery_fn: Optional[Any] = None,
+        delivery_fn: Optional[Callable[..., Awaitable[list[Any]]]] = None,
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
@@ -420,8 +420,8 @@ class TelegramProgressSink(ProgressSink):
 
     @property
     def delivery_fn(self) -> Any:
-        """Outbound markdown delivery callable (defaults to deliver_markdown_message)."""
-        return self._custom_delivery_fn or deliver_markdown_message
+        """Outbound text delivery callable (defaults to deliver_text)."""
+        return self._custom_delivery_fn or deliver_text
 
     async def on_milestone(self, text: str) -> bool:
         """Deliver intermediate milestone content to Telegram."""
@@ -438,17 +438,32 @@ class TelegramProgressSink(ProgressSink):
 
     async def _safe_set_reaction(self, emoji: Optional[str] = "✅") -> None:
         """Safely set or clear emoji reactions on the user's prompt message."""
-        await set_reaction(self.bot, self.chat_id, self.user_message_id, emoji)
+        if self.user_message_id:
+            await set_reaction(self.bot, self.chat_id, self.user_message_id, emoji)
 
-    async def _safe_delete_status(self) -> None:
-        """Cancel any pending status debounce task and delete ephemeral status message."""
+    async def _safe_cancel_debounce(self) -> None:
+        """Cancel and await any running debounce task, clearing pending status text."""
+        self._pending_status_text = None
         if self._debounce_task and not self._debounce_task.done():
             self._debounce_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._debounce_task
+        self._debounce_task = None
+
+    async def _safe_delete_status(self) -> None:
+        """Cancel any pending status debounce task and delete ephemeral status message."""
+        await self._safe_cancel_debounce()
         if self.status_msg_id:
             try:
-                await self.bot.delete_message(chat_id=self.chat_id, message_id=self.status_msg_id)
+                effective_bot = (
+                    self.bot
+                    if hasattr(self.bot, "delete_message")
+                    else getattr(self.bot, "bot", self.bot)
+                )
+                if hasattr(effective_bot, "delete_message"):
+                    await effective_bot.delete_message(
+                        chat_id=self.chat_id, message_id=self.status_msg_id
+                    )
             except Exception:
                 pass
             self.status_msg_id = None
@@ -460,11 +475,17 @@ class TelegramProgressSink(ProgressSink):
             return
         self._last_typing_time = now
         try:
-            await self.bot.send_chat_action(
-                chat_id=self.chat_id,
-                message_thread_id=self.send_thread_id,
-                action=ChatAction.TYPING,
+            effective_bot = (
+                self.bot
+                if hasattr(self.bot, "send_chat_action")
+                else getattr(self.bot, "bot", self.bot)
             )
+            if hasattr(effective_bot, "send_chat_action"):
+                await effective_bot.send_chat_action(
+                    chat_id=self.chat_id,
+                    message_thread_id=self.send_thread_id,
+                    action=ChatAction.TYPING,
+                )
         except Exception as e:
             logger.debug("Typing action failed: %s", e)
 
@@ -474,8 +495,13 @@ class TelegramProgressSink(ProgressSink):
             return
 
         if self.status_msg_id is None:
+            effective_bot = (
+                self.bot
+                if hasattr(self.bot, "send_message")
+                else getattr(self.bot, "bot", self.bot)
+            )
             try:
-                msg = await self.bot.send_message(
+                msg = await effective_bot.send_message(
                     chat_id=self.chat_id,
                     message_thread_id=self.send_thread_id,
                     text=text,
@@ -486,7 +512,7 @@ class TelegramProgressSink(ProgressSink):
                 self._last_edit_time = time.time()
             except Exception:
                 try:
-                    msg = await self.bot.send_message(
+                    msg = await effective_bot.send_message(
                         chat_id=self.chat_id,
                         message_thread_id=self.send_thread_id,
                         text=text.replace("`", "").replace("_", "").replace("*", ""),
@@ -499,14 +525,15 @@ class TelegramProgressSink(ProgressSink):
                     logger.debug("Failed sending status message: %s", e)
             return
 
-        if text == self._last_status_text:
+        if text == self._pending_status_text or (
+            self._pending_status_text is None and text == self._last_status_text
+        ):
             return
 
         now = time.time()
         elapsed = now - self._last_edit_time
         if elapsed >= self.debounce_interval:
-            if self._debounce_task and not self._debounce_task.done():
-                self._debounce_task.cancel()
+            await self._safe_cancel_debounce()
             self._last_status_text = text
             self._last_edit_time = now
             await self._edit_status_text(text)
@@ -517,64 +544,41 @@ class TelegramProgressSink(ProgressSink):
                 async def _do_debounce(delay: float) -> None:
                     try:
                         await asyncio.sleep(delay)
-                        if (
+                        while (
                             self._pending_status_text
                             and self._pending_status_text != self._last_status_text
                             and self.status_msg_id
                         ):
                             txt = self._pending_status_text
+                            self._pending_status_text = None
                             self._last_status_text = txt
                             self._last_edit_time = time.time()
                             await self._edit_status_text(txt)
+                            if (
+                                self._pending_status_text
+                                and self._pending_status_text != self._last_status_text
+                            ):
+                                await asyncio.sleep(self.debounce_interval)
                     except asyncio.CancelledError:
                         pass
+                    finally:
+                        self._debounce_task = None
 
                 self._debounce_task = asyncio.create_task(
-                    _do_debounce(max(0.05, self.debounce_interval - elapsed))
+                    _do_debounce(max(0.01, self.debounce_interval - elapsed))
                 )
 
     async def _edit_status_text(self, text: str) -> None:
         """Edit text of existing ephemeral status message with error/flood control handling."""
         if not self.status_msg_id:
             return
-        try:
-            await self.bot.edit_message_text(
-                chat_id=self.chat_id,
-                message_id=self.status_msg_id,
-                text=text,
-                parse_mode=ParseMode.MARKDOWN,
-            )
-        except RetryAfter as e:
-            ra = getattr(e, "retry_after", 1.0)
-            if hasattr(ra, "total_seconds"):
-                delay = float(ra.total_seconds())
-            else:
-                try:
-                    delay = float(ra)
-                except (TypeError, ValueError):
-                    delay = 1.0
-            await asyncio.sleep(delay)
-        except BadRequest as b_err:
-            if "message is not modified" not in str(b_err).lower():
-                try:
-                    await self.bot.edit_message_text(
-                        chat_id=self.chat_id,
-                        message_id=self.status_msg_id,
-                        text=text.replace("`", "").replace("_", "").replace("*", ""),
-                        parse_mode=None,
-                    )
-                except Exception:
-                    pass
-        except Exception:
-            try:
-                await self.bot.edit_message_text(
-                    chat_id=self.chat_id,
-                    message_id=self.status_msg_id,
-                    text=text.replace("`", "").replace("_", "").replace("*", ""),
-                    parse_mode=None,
-                )
-            except Exception:
-                pass
+        await safe_edit_message_text(
+            self.bot,
+            self.chat_id,
+            self.status_msg_id,
+            text,
+            parse_mode=ParseMode.MARKDOWN,
+        )
 
     async def on_artifact(self, path: Path, mime_type: str) -> None:
         """Upload an artifact document to the Telegram topic."""
@@ -582,8 +586,13 @@ class TelegramProgressSink(ProgressSink):
         if not p.is_file():
             return
         try:
+            effective_bot = (
+                self.bot
+                if hasattr(self.bot, "send_document")
+                else getattr(self.bot, "bot", self.bot)
+            )
             with open(p, "rb") as f:
-                await self.bot.send_document(
+                await effective_bot.send_document(
                     chat_id=self.chat_id,
                     message_thread_id=self.send_thread_id,
                     document=f,
@@ -598,15 +607,21 @@ class TelegramProgressSink(ProgressSink):
         await self._safe_delete_status()
         await self._safe_set_reaction("✅")
 
-        if text:
+        if text and text.strip():
             await self.delivery_fn(self.bot, self.chat_id, self.thread_id, text)
         elif not artifacts and not self._has_delivered_milestone:
             try:
-                await self.bot.send_message(
-                    chat_id=self.chat_id,
-                    message_thread_id=self.send_thread_id,
-                    text="✅ Beres! Semua instruksi sudah selesai dikerjakan.",
+                effective_bot = (
+                    self.bot
+                    if hasattr(self.bot, "send_message")
+                    else getattr(self.bot, "bot", self.bot)
                 )
+                if hasattr(effective_bot, "send_message"):
+                    await effective_bot.send_message(
+                        chat_id=self.chat_id,
+                        message_thread_id=self.send_thread_id,
+                        text="✅ Beres! Semua instruksi sudah selesai dikerjakan.",
+                    )
             except Exception as e:
                 logger.warning("Failed sending default completion message: %s", e)
 
@@ -620,10 +635,21 @@ class TelegramProgressSink(ProgressSink):
             await self.delivery_fn(self.bot, self.chat_id, self.thread_id, err_text)
         except Exception:
             try:
-                await self.bot.send_message(
-                    chat_id=self.chat_id,
-                    message_thread_id=self.send_thread_id,
-                    text=err_text,
+                effective_bot = (
+                    self.bot
+                    if hasattr(self.bot, "send_message")
+                    else getattr(self.bot, "bot", self.bot)
                 )
+                if hasattr(effective_bot, "send_message"):
+                    await effective_bot.send_message(
+                        chat_id=self.chat_id,
+                        message_thread_id=self.send_thread_id,
+                        text=err_text,
+                    )
             except Exception:
                 pass
+
+    async def cancel(self) -> None:
+        """Clean up status bubble and clear reaction upon turn cancellation."""
+        await self._safe_delete_status()
+        await self._safe_set_reaction(None)
