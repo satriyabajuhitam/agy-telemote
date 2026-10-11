@@ -268,7 +268,8 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     thread_id = update.message.message_thread_id or 0
-    task_registry.pause_concurrency(thread_id)
+    if hasattr(task_registry, "pause_concurrency"):
+        task_registry.pause_concurrency(thread_id)
     was_active = task_registry.is_active(thread_id)
     drained = task_registry.drain(thread_id)
 
@@ -302,7 +303,8 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     thread_id = update.message.message_thread_id or 0
 
     task_registry.drain(thread_id)
-    task_registry.pause_concurrency(thread_id)
+    if hasattr(task_registry, "pause_concurrency"):
+        task_registry.pause_concurrency(thread_id)
 
     topic = await db.get_topic(chat_id, thread_id)
     if not topic:

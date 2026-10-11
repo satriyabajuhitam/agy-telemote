@@ -10,9 +10,11 @@ from src.tasks import (
     QueueNotifier,
     TaskRegistry,
     TelegramQueueNotifier,
+    TopicQueue,
     TopicQueueStatus,
     QueuedTurn,
 )
+from src.turn_runner import InMemoryProgressSink, TurnResult
 
 @pytest.mark.asyncio
 async def test_task_registry_sequential_execution():
@@ -297,6 +299,242 @@ async def test_telegram_queue_notifier_notify_drained_and_exception_suppression(
     # notify_drained should cleanly suppress exceptions
     await notifier.notify_drained(thread_id=42, prompt=prompt, status_msg_id=1234)
     mock_bot.delete_message.assert_called_once_with(chat_id=100, message_id=1234)
+
+
+class DummyTurnRunner:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def run_turn(self, prompt, session, sink, cwd, model):
+        self.calls.append(prompt)
+        return TurnResult(
+            conversation_id="conv-1",
+            final_text=f"Response for {prompt}",
+            artifacts=[],
+            last_synced_step_index=1,
+            is_error=False,
+        )
+
+
+def test_topic_queue_interface_invariants():
+    assert not hasattr(TopicQueue, "pause_concurrency")
+    assert not hasattr(TopicQueue, "resume_concurrency")
+    tq = TopicQueue(max_concurrent=2)
+    assert not hasattr(tq, "pause_concurrency")
+    assert not hasattr(tq, "resume_concurrency")
+    assert hasattr(tq, "dispatch")
+    assert hasattr(tq, "join")
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_fifo_deterministic_execution():
+    notifier = TestQueueNotifier()
+    execution_order: list[str] = []
+
+    turn1_started = asyncio.Event()
+    turn1_release = asyncio.Event()
+    turn2_started = asyncio.Event()
+    turn2_release = asyncio.Event()
+
+    class BarrierRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            execution_order.append(f"start:{prompt}")
+            if prompt == "prompt-1":
+                turn1_started.set()
+                await turn1_release.wait()
+            elif prompt == "prompt-2":
+                turn2_started.set()
+                await turn2_release.wait()
+            execution_order.append(f"finish:{prompt}")
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=2,
+        turn_runner=BarrierRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p1 = IngestedPrompt(chat_id=1, thread_id=10, user_message_id=1, prompt="prompt-1", files=())
+    p2 = IngestedPrompt(chat_id=1, thread_id=10, user_message_id=2, prompt="prompt-2", files=())
+
+    pos1 = await queue.dispatch(p1)
+    assert pos1 == 0
+
+    await turn1_started.wait()
+    assert queue.is_active(10) is True
+
+    # Dispatch second prompt while first is active -> queue position should be 1
+    pos2 = await queue.dispatch(p2)
+    assert pos2 == 1
+    assert any(pos == 1 for _, _, pos, _ in notifier.queued_events)
+
+    # Release turn 1
+    turn1_release.set()
+
+    # Wait for turn 2 to start
+    await turn2_started.wait()
+
+    # Turn 2 position changed to 0 notification should have fired
+    assert any(pos == 0 for _, _, pos, _, _ in notifier.changed_events)
+
+    turn2_release.set()
+    await queue.join(10)
+
+    assert execution_order == [
+        "start:prompt-1",
+        "finish:prompt-1",
+        "start:prompt-2",
+        "finish:prompt-2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_concurrency_saturation_and_permit_release():
+    notifier = TestQueueNotifier()
+
+    turn_a_started = asyncio.Event()
+    turn_a_release = asyncio.Event()
+    turn_b_started = asyncio.Event()
+    turn_b_release = asyncio.Event()
+    turn_c_started = asyncio.Event()
+    turn_c_release = asyncio.Event()
+
+    class MultiTopicRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            if prompt == "topic-a":
+                turn_a_started.set()
+                await turn_a_release.wait()
+            elif prompt == "topic-b":
+                turn_b_started.set()
+                await turn_b_release.wait()
+            elif prompt == "topic-c":
+                turn_c_started.set()
+                await turn_c_release.wait()
+            return TurnResult("c1", "done", [], 1, False)
+
+    # Max concurrent = 2 across all topics
+    queue = TopicQueue(
+        max_concurrent=2,
+        turn_runner=MultiTopicRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p_a = IngestedPrompt(chat_id=1, thread_id=100, user_message_id=1, prompt="topic-a", files=())
+    p_b = IngestedPrompt(chat_id=1, thread_id=200, user_message_id=2, prompt="topic-b", files=())
+    p_c = IngestedPrompt(chat_id=1, thread_id=300, user_message_id=3, prompt="topic-c", files=())
+
+    await queue.dispatch(p_a)
+    await queue.dispatch(p_b)
+
+    await turn_a_started.wait()
+    await turn_b_started.wait()
+
+    assert queue.count() == 2
+
+    # Dispatch topic C while topics A and B saturate max_concurrent=2
+    await queue.dispatch(p_c)
+
+    # Yield control to event loop so consumer dequeues prompt into _active_tasks
+    await asyncio.sleep(0)
+
+    # Prompt C is registered in active tasks (not in limbo) but blocked on semaphore permit
+    assert queue.is_active(300) is True
+    assert turn_c_started.is_set() is False
+
+    # Release topic A
+    turn_a_release.set()
+    await queue.join(100)
+
+    # Now topic C acquires the released permit and starts immediately
+    await turn_c_started.wait()
+    assert turn_c_started.is_set() is True
+
+    turn_b_release.set()
+    turn_c_release.set()
+
+    await queue.join(200)
+    await queue.join(300)
+    assert queue.count() == 0
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_cancellation_releases_concurrency_permit():
+    turn1_started = asyncio.Event()
+    turn2_started = asyncio.Event()
+    turn2_release = asyncio.Event()
+
+    class CancelRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            if prompt == "cancel-me":
+                turn1_started.set()
+                await asyncio.Event().wait()  # Block until cancelled
+            elif prompt == "next-task":
+                turn2_started.set()
+                await turn2_release.wait()
+            return TurnResult("c1", "ok", [], 1, False)
+
+    # Max concurrent = 1
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=CancelRunner(),
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p1 = IngestedPrompt(chat_id=1, thread_id=1, user_message_id=1, prompt="cancel-me", files=())
+    p2 = IngestedPrompt(chat_id=1, thread_id=2, user_message_id=2, prompt="next-task", files=())
+
+    await queue.dispatch(p1)
+    await queue.dispatch(p2)
+
+    await turn1_started.wait()
+    assert turn2_started.is_set() is False
+
+    # Cancel turn 1 -> its RAII semaphore release must allow turn 2 to start immediately
+    cancelled = queue.cancel(thread_id=1)
+    assert cancelled is True
+
+    await turn2_started.wait()
+    assert turn2_started.is_set() is True
+
+    turn2_release.set()
+    await queue.join(2)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_exception_releases_permit_and_continues():
+    turn2_started = asyncio.Event()
+    turn2_release = asyncio.Event()
+
+    class ExceptionRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            if prompt == "throw-error":
+                raise RuntimeError("Subprocess failure simulation")
+            elif prompt == "succeed":
+                turn2_started.set()
+                await turn2_release.wait()
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=ExceptionRunner(),
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p1 = IngestedPrompt(chat_id=1, thread_id=10, user_message_id=1, prompt="throw-error", files=())
+    p2 = IngestedPrompt(chat_id=1, thread_id=10, user_message_id=2, prompt="succeed", files=())
+
+    await queue.dispatch(p1)
+    await queue.dispatch(p2)
+
+    # Prompt 2 should proceed despite prompt 1's exception
+    await turn2_started.wait()
+    assert turn2_started.is_set() is True
+
+    turn2_release.set()
+    await queue.join(10)
+
 
 
 
