@@ -145,13 +145,12 @@ class TelegramQueueNotifier:
 
         if prompt.user_message_id is not None:
             with contextlib.suppress(Exception):
-                await presentation.set_reaction(
-                    bot, prompt.chat_id, prompt.user_message_id, None
-                )
+                await presentation.set_reaction(bot, prompt.chat_id, prompt.user_message_id, None)
 
 
 class QueueItem:
     """A single queued prompt waiting to be processed."""
+
     __slots__ = ("prompt", "execute_fn", "position_callback")
 
     def __init__(
@@ -185,6 +184,7 @@ class TopicQueue:
         self._workers: dict[int, asyncio.Task[None]] = {}
         self._active_tasks: dict[int, asyncio.Task[None]] = {}
         self._active_prompts: dict[int, str] = {}
+        self._dispatching: dict[int, int] = {}
         self._is_shutting_down: bool = False
 
     def _get_or_create_queue(self, thread_id: int) -> asyncio.Queue[QueuedTurn]:
@@ -195,7 +195,7 @@ class TopicQueue:
     async def dispatch(self, prompt: IngestedPrompt) -> int:
         """Enqueue an IngestedPrompt for execution. Returns 0-based queue position.
 
-        If position > 0, announces queue position via notifier.
+        Announces queue position via notifier.
         Starts per-topic consumer task if not already running.
         Raises RuntimeError if TopicQueue is currently shutting down.
         """
@@ -203,26 +203,43 @@ class TopicQueue:
             raise RuntimeError("Cannot dispatch turn: TopicQueue is shutting down.")
 
         thread_id = prompt.thread_id
-        q = self._get_or_create_queue(thread_id)
-        position = (1 + q.qsize()) if self.is_active(thread_id) else q.qsize()
+        self._dispatching[thread_id] = self._dispatching.get(thread_id, 0) + 1
+        try:
+            q = self._get_or_create_queue(thread_id)
+            position = (1 + q.qsize()) if self.is_active(thread_id) else q.qsize()
 
-        status_msg_id = prompt.status_msg_id
-        if position > 0:
+            status_msg_id = prompt.status_msg_id
             notified_id = await self._notifier.notify_queued(thread_id, prompt, position)
             if status_msg_id is None:
                 status_msg_id = notified_id
 
-        turn = QueuedTurn(
-            prompt=prompt,
-            enqueued_at=time.time(),
-            status_msg_id=status_msg_id,
-        )
-        await q.put(turn)
+            if self._is_shutting_down:
+                raise RuntimeError("Cannot dispatch turn: TopicQueue is shutting down.")
 
-        if thread_id not in self._workers or self._workers[thread_id].done():
-            self._workers[thread_id] = asyncio.create_task(self._consumer(thread_id))
+            turn = QueuedTurn(
+                prompt=prompt,
+                enqueued_at=time.time(),
+                status_msg_id=status_msg_id,
+            )
+            q = self._get_or_create_queue(thread_id)
+            await q.put(turn)
 
-        return position
+            if thread_id not in self._workers or self._workers[thread_id].done():
+                self._workers[thread_id] = asyncio.create_task(self._consumer(thread_id))
+
+            return position
+        finally:
+            self._dispatching[thread_id] -= 1
+            if self._dispatching[thread_id] <= 0:
+                self._dispatching.pop(thread_id, None)
+                if (
+                    (thread_id not in self._workers or self._workers[thread_id].done())
+                    and not self.is_active(thread_id)
+                    and thread_id in self._queues
+                    and self._queues[thread_id].empty()
+                ):
+                    self._queues.pop(thread_id, None)
+                    self._workers.pop(thread_id, None)
 
     async def enqueue(self, thread_id: int, item: QueueItem) -> int:
         """Legacy enqueue method for backwards compatibility."""
@@ -248,7 +265,7 @@ class TopicQueue:
     async def _consumer(self, thread_id: int) -> None:
         """Consumes the queue for a given thread sequentially."""
         try:
-            q = self._queues[thread_id]
+            q = self._get_or_create_queue(thread_id)
             while not q.empty():
                 turn = await q.get()
 
@@ -288,6 +305,8 @@ class TopicQueue:
             q = self._queues.get(thread_id)
             if q is not None and not q.empty() and not self._is_shutting_down:
                 self._workers[thread_id] = asyncio.create_task(self._consumer(thread_id))
+            elif self._dispatching.get(thread_id, 0) > 0:
+                self._workers.pop(thread_id, None)
             else:
                 self._queues.pop(thread_id, None)
                 self._workers.pop(thread_id, None)
@@ -298,6 +317,7 @@ class TopicQueue:
 
         # 1. Resolve Target Project, model, conversation_id from DB
         from . import config, db
+
         topic = await db.get_topic(prompt.chat_id, thread_id)
         raw_ws = topic.get("workspace_path", "") if topic else ""
         workspace = raw_ws if (raw_ws and os.path.isdir(raw_ws)) else str(config.PROJECT_DIR)
@@ -351,7 +371,9 @@ class TopicQueue:
                 )
         except (asyncio.CancelledError, Exception) as exc:
             is_cancel = isinstance(exc, asyncio.CancelledError)
-            logger.info("Task for thread %d was cancelled.", thread_id) if is_cancel else logger.exception(
+            logger.info(
+                "Task for thread %d was cancelled.", thread_id
+            ) if is_cancel else logger.exception(
                 "Error executing turn for thread %d: %s", thread_id, exc
             )
             if prompt.user_message_id and prompt.bot:
@@ -459,4 +481,3 @@ class TopicQueue:
 TaskRegistry = TopicQueue
 topic_queue = TopicQueue()
 registry = topic_queue
-

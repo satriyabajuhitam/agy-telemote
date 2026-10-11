@@ -16,6 +16,7 @@ from src.tasks import (
 )
 from src.turn_runner import InMemoryProgressSink, TurnResult
 
+
 @pytest.mark.asyncio
 async def test_task_registry_sequential_execution():
     registry = TaskRegistry(max_concurrent=1)
@@ -37,6 +38,7 @@ async def test_task_registry_sequential_execution():
     # Wait for queue execution to complete
     await asyncio.sleep(0.2)
     assert results == [1, 2]
+
 
 @pytest.mark.asyncio
 async def test_task_registry_drain():
@@ -134,7 +136,9 @@ class TestQueueNotifier:
 
     def __init__(self) -> None:
         self.queued_events: list[tuple[int, IngestedPrompt, int, asyncio.Event]] = []
-        self.changed_events: list[tuple[int, IngestedPrompt, int, Optional[int], asyncio.Event]] = []
+        self.changed_events: list[
+            tuple[int, IngestedPrompt, int, Optional[int], asyncio.Event]
+        ] = []
         self.drained_events: list[tuple[int, IngestedPrompt, Optional[int], asyncio.Event]] = []
 
     async def notify_queued(
@@ -146,7 +150,11 @@ class TestQueueNotifier:
         return prompt.status_msg_id if prompt.status_msg_id is not None else (1000 + position)
 
     async def notify_position_changed(
-        self, thread_id: int, prompt: IngestedPrompt, new_position: int, status_msg_id: Optional[int]
+        self,
+        thread_id: int,
+        prompt: IngestedPrompt,
+        new_position: int,
+        status_msg_id: Optional[int],
     ) -> None:
         ev = asyncio.Event()
         self.changed_events.append((thread_id, prompt, new_position, status_msg_id, ev))
@@ -284,7 +292,9 @@ async def test_telegram_queue_notifier_notify_drained_and_exception_suppression(
     notifier = TelegramQueueNotifier()
     mock_bot = AsyncMock()
     mock_bot.delete_message = AsyncMock(side_effect=Exception("Network error deleting bubble"))
-    mock_bot.set_message_reaction = AsyncMock(side_effect=Exception("Network error clearing reaction"))
+    mock_bot.set_message_reaction = AsyncMock(
+        side_effect=Exception("Network error clearing reaction")
+    )
 
     prompt = IngestedPrompt(
         chat_id=100,
@@ -554,8 +564,12 @@ async def test_topic_queue_async_drain_and_bubble_cleanup():
     )
 
     p_active = IngestedPrompt(chat_id=1, thread_id=50, user_message_id=1, prompt="active", files=())
-    p_q1 = IngestedPrompt(chat_id=1, thread_id=50, user_message_id=2, prompt="q1", files=(), status_msg_id=2001)
-    p_q2 = IngestedPrompt(chat_id=1, thread_id=50, user_message_id=3, prompt="q2", files=(), status_msg_id=2002)
+    p_q1 = IngestedPrompt(
+        chat_id=1, thread_id=50, user_message_id=2, prompt="q1", files=(), status_msg_id=2001
+    )
+    p_q2 = IngestedPrompt(
+        chat_id=1, thread_id=50, user_message_id=3, prompt="q2", files=(), status_msg_id=2002
+    )
 
     await queue.dispatch(p_active)
     await active_started.wait()
@@ -682,6 +696,219 @@ async def test_topic_queue_cancel_all_and_shutdown_rejection():
         await queue.dispatch(p_new)
 
 
+@pytest.mark.asyncio
+async def test_topic_queue_immediate_head_of_queue_notification():
+    notifier = TestQueueNotifier()
+    runner = DummyTurnRunner()
+    received_status_ids = []
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: received_status_ids.append(sm) or InMemoryProgressSink(),
+    )
+
+    prompt = IngestedPrompt(
+        chat_id=1, thread_id=101, user_message_id=1, prompt="immediate", files=()
+    )
+    pos = await queue.dispatch(prompt)
+
+    assert pos == 0
+    # notify_queued must be invoked with position 0
+    assert len(notifier.queued_events) == 1
+    t_id, p, position, _ = notifier.queued_events[0]
+    assert t_id == 101
+    assert p == prompt
+    assert position == 0
+
+    await queue.join(101)
+    # The assigned status_msg_id (1000 + 0 = 1000) should have been passed to the sink
+    assert received_status_ids == [1000]
 
 
+@pytest.mark.asyncio
+async def test_topic_queue_consumer_teardown_race_condition():
+    """Simulate active consumer completing and tearing down while a second dispatch is suspended in notify_queued.
 
+    Verifies:
+    1. _queues[thread_id] is not prematurely discarded/orphaned.
+    2. No KeyError is raised in _consumer.
+    3. The second prompt executes to completion with a re-instantiated consumer.
+    """
+    execution_order: list[str] = []
+    turn1_started = asyncio.Event()
+    turn1_allow_finish = asyncio.Event()
+    turn2_notify_started = asyncio.Event()
+    turn2_notify_allow_resume = asyncio.Event()
+
+    class RacingNotifier(TestQueueNotifier):
+        async def notify_queued(
+            self, thread_id: int, prompt: IngestedPrompt, position: int
+        ) -> Optional[int]:
+            if prompt.prompt == "prompt-2":
+                turn2_notify_started.set()
+                await turn2_notify_allow_resume.wait()
+            return await super().notify_queued(thread_id, prompt, position)
+
+    class RacingRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            execution_order.append(f"start:{prompt}")
+            if prompt == "prompt-1":
+                turn1_started.set()
+                await turn1_allow_finish.wait()
+            execution_order.append(f"finish:{prompt}")
+            return TurnResult("c1", "ok", [], 1, False)
+
+    notifier = RacingNotifier()
+    runner = RacingRunner()
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p1 = IngestedPrompt(chat_id=1, thread_id=202, user_message_id=1, prompt="prompt-1", files=())
+    p2 = IngestedPrompt(chat_id=1, thread_id=202, user_message_id=2, prompt="prompt-2", files=())
+
+    # 1. Dispatch prompt-1
+    await queue.dispatch(p1)
+    await turn1_started.wait()
+
+    # 2. Begin dispatch of prompt-2 in background; it will suspend at notify_queued
+    dispatch_task = asyncio.create_task(queue.dispatch(p2))
+    await turn2_notify_started.wait()
+
+    # 3. Allow prompt-1 to finish and let consumer worker complete and teardown
+    turn1_allow_finish.set()
+    # Wait for turn 1's worker to complete
+    worker1 = queue._workers.get(202)
+    if worker1:
+        await worker1
+
+    # 4. Now allow prompt-2's notify_queued to resume and complete dispatch
+    turn2_notify_allow_resume.set()
+    pos2 = await dispatch_task
+    assert pos2 == 1
+
+    # 5. Join queue and verify both executed cleanly without KeyError or dropped turn
+    await queue.join(202)
+    assert execution_order == [
+        "start:prompt-1",
+        "finish:prompt-1",
+        "start:prompt-2",
+        "finish:prompt-2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_rapid_sequential_dispatches():
+    """Verify rapid sequential dispatches execute in strict FIFO order with correct positions."""
+    execution_order: list[str] = []
+    notifier = TestQueueNotifier()
+
+    class QuickRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            execution_order.append(prompt)
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=QuickRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    prompts = [
+        IngestedPrompt(chat_id=1, thread_id=303, user_message_id=i, prompt=f"rapid-{i}", files=())
+        for i in range(5)
+    ]
+
+    positions = []
+    for p in prompts:
+        pos = await queue.dispatch(p)
+        positions.append(pos)
+
+    # First was position 0; rest were queued
+    assert positions[0] == 0
+
+    await queue.join(303)
+    assert execution_order == [f"rapid-{i}" for i in range(5)]
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_dispatch_shutdown_during_notification():
+    """Verify that if cancel_all() occurs while dispatch is awaiting notify_queued,
+
+    dispatch raises RuntimeError upon resume and cleans up in-flight dispatch tracking.
+    """
+    turn_notify_started = asyncio.Event()
+    turn_notify_allow_resume = asyncio.Event()
+
+    class PausingNotifier(TestQueueNotifier):
+        async def notify_queued(
+            self, thread_id: int, prompt: IngestedPrompt, position: int
+        ) -> Optional[int]:
+            turn_notify_started.set()
+            await turn_notify_allow_resume.wait()
+            return await super().notify_queued(thread_id, prompt, position)
+
+    notifier = PausingNotifier()
+    runner = DummyTurnRunner()
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    prompt = IngestedPrompt(
+        chat_id=1, thread_id=404, user_message_id=1, prompt="interrupted", files=()
+    )
+    dispatch_task = asyncio.create_task(queue.dispatch(prompt))
+    await turn_notify_started.wait()
+
+    # Cancel all / shut down while dispatch is in flight
+    cancel_task = asyncio.create_task(queue.cancel_all(timeout=1.0))
+    await asyncio.sleep(0.01)
+
+    # Allow notify_queued to resume
+    turn_notify_allow_resume.set()
+
+    with pytest.raises(RuntimeError, match="TopicQueue is shutting down"):
+        await dispatch_task
+
+    await cancel_task
+    assert queue.queued_count() == 0
+    assert queue.is_active(404) is False
+    assert queue._dispatching.get(404, 0) == 0
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_preexisting_status_msg_id_preserved():
+    """Verify that pre-existing status_msg_id on IngestedPrompt is preserved."""
+    notifier = TestQueueNotifier()
+    runner = DummyTurnRunner()
+    received_status_ids = []
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: received_status_ids.append(sm) or InMemoryProgressSink(),
+    )
+
+    prompt = IngestedPrompt(
+        chat_id=1,
+        thread_id=505,
+        user_message_id=1,
+        prompt="pre-existing",
+        files=(),
+        status_msg_id=9876,
+    )
+    pos = await queue.dispatch(prompt)
+    assert pos == 0
+
+    await queue.join(505)
+    assert received_status_ids == [9876]
