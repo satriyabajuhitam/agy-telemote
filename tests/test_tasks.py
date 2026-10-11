@@ -1204,3 +1204,139 @@ async def test_topic_queue_contention_position_progression_and_turn_execution():
     await queue.join(300)
     assert queue.count() == 0
 
+
+@pytest.mark.asyncio
+async def test_topic_queue_target_project_boundary_containment(monkeypatch, tmp_path):
+    from src import config, db
+
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+
+    recorded_sessions = []
+    recorded_cwds = []
+
+    class BoundarySpyRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            recorded_sessions.append(session)
+            recorded_cwds.append(cwd)
+            return TurnResult("conv-1", "response", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=BoundarySpyRunner(),
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    # 1. External directory: /tmp or outside tmp_path should fall back to config.PROJECT_DIR
+    external_dir = "/tmp" if tmp_path != Path("/tmp") else "/etc"
+    monkeypatch.setattr(
+        db,
+        "get_topic",
+        AsyncMock(return_value={"workspace_path": external_dir, "model": "flash"}),
+    )
+
+    p1 = IngestedPrompt(chat_id=1, thread_id=101, user_message_id=1, prompt="p1", files=())
+    await queue.dispatch(p1)
+    await queue.join(101)
+
+    assert recorded_cwds[0] == str(tmp_path)
+    assert recorded_sessions[0].workspace_path == str(tmp_path)
+
+    # 2. Non-existent path should fall back to config.PROJECT_DIR
+    non_existent = str(tmp_path / "non_existent_dir_999999")
+    monkeypatch.setattr(
+        db,
+        "get_topic",
+        AsyncMock(return_value={"workspace_path": non_existent, "model": "flash"}),
+    )
+
+    p2 = IngestedPrompt(chat_id=1, thread_id=102, user_message_id=2, prompt="p2", files=())
+    await queue.dispatch(p2)
+    await queue.join(102)
+
+    assert recorded_cwds[1] == str(tmp_path)
+    assert recorded_sessions[1].workspace_path == str(tmp_path)
+
+    # 3. Valid directory inside config.PROJECT_DIR should be preserved
+    valid_subdir = tmp_path / "valid_subdir"
+    valid_subdir.mkdir()
+    monkeypatch.setattr(
+        db,
+        "get_topic",
+        AsyncMock(return_value={"workspace_path": str(valid_subdir), "model": "flash"}),
+    )
+
+    p3 = IngestedPrompt(chat_id=1, thread_id=103, user_message_id=3, prompt="p3", files=())
+    await queue.dispatch(p3)
+    await queue.join(103)
+
+    assert recorded_cwds[2] == str(valid_subdir.resolve())
+    assert recorded_sessions[2].workspace_path == str(valid_subdir.resolve())
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_cancel_all_bounded_teardown_timeout(monkeypatch):
+    queue = TopicQueue(max_concurrent=1)
+
+    # Simulate a drain call that hangs indefinitely
+    hang_event = asyncio.Event()
+
+    async def hanging_drain(thread_id: int) -> int:
+        await hang_event.wait()
+        return 0
+
+    monkeypatch.setattr(queue, "drain", hanging_drain)
+    queue._queues[999] = MagicMock()
+
+    start_time = asyncio.get_event_loop().time()
+    # cancel_all must complete bounded by timeout and suppress TimeoutError
+    await queue.cancel_all(timeout=0.05)
+    elapsed = asyncio.get_event_loop().time() - start_time
+
+    assert elapsed < 0.5
+    assert queue._is_shutting_down is True
+    hang_event.set()
+
+
+def test_queued_turn_legacy_execute_fn_dataclass_field():
+    p = IngestedPrompt(chat_id=1, thread_id=1, user_message_id=1, prompt="hi", files=())
+    turn_default = QueuedTurn(prompt=p, enqueued_at=100.0)
+    assert turn_default.legacy_execute_fn is None
+
+    async def dummy():
+        pass
+
+    turn_custom = QueuedTurn(prompt=p, enqueued_at=100.0, legacy_execute_fn=dummy)
+    assert turn_custom.legacy_execute_fn is dummy
+
+
+def test_telegram_queue_notifier_render_status_text_deduplication():
+    notifier = TelegramQueueNotifier()
+    assert hasattr(notifier, "_render_status_text")
+
+    # Position > 0
+    assert (
+        notifier._render_status_text(1)
+        == "📥 Queued at position #1. Waiting for previous task to complete..."
+    )
+    assert (
+        notifier._render_status_text(5)
+        == "📥 Queued at position #5. Waiting for previous task to complete..."
+    )
+
+    # Position 0 with and without files
+    assert notifier._render_status_text(0, has_files=False) == "🤔 Thinking..."
+    assert notifier._render_status_text(0, has_files=True) == "⚙️ Connecting to agent..."
+
+
+def test_topic_queue_no_private_queue_attribute_access():
+    import inspect
+    import re
+    from src import tasks
+
+    src = inspect.getsource(tasks)
+    assert not re.search(
+        r"\._queue\b", src
+    ), "Private attribute ._queue of asyncio.Queue must not be accessed in src/tasks.py"
+
+
+

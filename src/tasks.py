@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 from dataclasses import dataclass
+import inspect
 import logging
-import os
+from pathlib import Path
 import time
 from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
@@ -38,6 +40,7 @@ class QueuedTurn:
     is_executing: bool = False
     _drained: bool = False
     initial_position: int = 0
+    legacy_execute_fn: Optional[Callable[[], Any]] = None
 
 
 @runtime_checkable
@@ -73,6 +76,14 @@ class QueueNotifier(Protocol):
 class TelegramQueueNotifier:
     """Production implementation of QueueNotifier backed by src/presentation.py."""
 
+    def _render_status_text(self, position: int, has_files: bool = False) -> str:
+        """Render user-facing queue status message."""
+        if position > 0:
+            return (
+                f"📥 Queued at position #{position}. Waiting for previous task to complete..."
+            )
+        return "⚙️ Connecting to agent..." if has_files else "🤔 Thinking..."
+
     async def notify_queued(
         self, thread_id: int, prompt: IngestedPrompt, position: int
     ) -> Optional[int]:
@@ -83,11 +94,7 @@ class TelegramQueueNotifier:
         if not bot or not prompt.chat_id:
             return None
 
-        txt = (
-            f"📥 Queued at position #{position}. Waiting for previous task to complete..."
-            if position > 0
-            else ("⚙️ Connecting to agent..." if prompt.files else "🤔 Thinking...")
-        )
+        txt = self._render_status_text(position, has_files=bool(prompt.files))
         try:
             msgs = await presentation.deliver_text(
                 bot,
@@ -116,11 +123,7 @@ class TelegramQueueNotifier:
         if not bot or not prompt.chat_id:
             return
 
-        txt = (
-            ("⚙️ Connecting to agent..." if prompt.files else "🤔 Thinking...")
-            if new_position == 0
-            else f"📥 Queued at position #{new_position}. Waiting for previous task to complete..."
-        )
+        txt = self._render_status_text(new_position, has_files=bool(prompt.files))
         try:
             await presentation.safe_edit_message_text(
                 bot,
@@ -167,6 +170,46 @@ class QueueItem:
         self.position_callback = position_callback
 
 
+class _TopicQueueBuffer:
+    """Encapsulated FIFO queue maintaining an internal buffer for safe inspection."""
+
+    def __init__(self) -> None:
+        self._q: asyncio.Queue[QueuedTurn] = asyncio.Queue()
+        self._pending: collections.deque[QueuedTurn] = collections.deque()
+
+    async def put(self, turn: QueuedTurn) -> None:
+        self._pending.append(turn)
+        await self._q.put(turn)
+
+    async def get(self) -> QueuedTurn:
+        turn = await self._q.get()
+        if self._pending:
+            self._pending.popleft()
+        return turn
+
+    def get_nowait(self) -> QueuedTurn:
+        turn = self._q.get_nowait()
+        if self._pending:
+            self._pending.popleft()
+        return turn
+
+    def task_done(self) -> None:
+        self._q.task_done()
+
+    def qsize(self) -> int:
+        return self._q.qsize()
+
+    def empty(self) -> bool:
+        return self._q.empty()
+
+    async def join(self) -> None:
+        await self._q.join()
+
+    def get_pending(self) -> list[QueuedTurn]:
+        """Safely inspect remaining pending turns without accessing private queue attributes."""
+        return list(self._pending)
+
+
 class TopicQueue:
     """Per-topic FIFO queue ensuring serial turn execution and bounded global concurrency."""
 
@@ -184,7 +227,7 @@ class TopicQueue:
         self._turn_runner = turn_runner
         self._notifier: QueueNotifier = notifier or TelegramQueueNotifier()
         self._sink_factory = sink_factory
-        self._queues: dict[int, asyncio.Queue[QueuedTurn]] = {}
+        self._queues: dict[int, _TopicQueueBuffer] = {}
         self._workers: dict[int, asyncio.Task[None]] = {}
         self._active_tasks: dict[int, asyncio.Task[None]] = {}
         self._active_turns: dict[int, QueuedTurn] = {}
@@ -192,9 +235,9 @@ class TopicQueue:
         self._dispatching: dict[int, int] = {}
         self._is_shutting_down: bool = False
 
-    def _get_or_create_queue(self, thread_id: int) -> asyncio.Queue[QueuedTurn]:
+    def _get_or_create_queue(self, thread_id: int) -> _TopicQueueBuffer:
         if thread_id not in self._queues:
-            self._queues[thread_id] = asyncio.Queue()
+            self._queues[thread_id] = _TopicQueueBuffer()
         return self._queues[thread_id]
 
     async def dispatch(self, prompt: IngestedPrompt) -> int:
@@ -273,8 +316,12 @@ class TopicQueue:
             prompt=item.prompt,
             files=(),
         )
-        turn = QueuedTurn(prompt=prompt, enqueued_at=time.time(), initial_position=position)
-        turn._legacy_execute_fn = getattr(item, "execute_fn", None)  # type: ignore[attr-defined]
+        turn = QueuedTurn(
+            prompt=prompt,
+            enqueued_at=time.time(),
+            initial_position=position,
+            legacy_execute_fn=getattr(item, "execute_fn", None),
+        )
         await q.put(turn)
 
         if thread_id not in self._workers or self._workers[thread_id].done():
@@ -301,8 +348,10 @@ class TopicQueue:
                                     await self._notifier.notify_position_changed(
                                         thread_id, turn.prompt, 0, turn.status_msg_id
                                     )
-                            if hasattr(turn, "_legacy_execute_fn") and turn._legacy_execute_fn:  # type: ignore[attr-defined]
-                                await turn._legacy_execute_fn()  # type: ignore[attr-defined]
+                            if turn.legacy_execute_fn:
+                                res = turn.legacy_execute_fn()
+                                if inspect.isawaitable(res):
+                                    await res
                             else:
                                 await self._execute_turn(turn)
                     except asyncio.CancelledError:
@@ -337,7 +386,7 @@ class TopicQueue:
                     q.task_done()
 
                 # Recalculate positions and notify waiting items
-                for new_pos, remaining in enumerate(list(q._queue)):
+                for new_pos, remaining in enumerate(q.get_pending()):
                     try:
                         await self._notifier.notify_position_changed(
                             thread_id, remaining.prompt, new_pos, remaining.status_msg_id
@@ -365,7 +414,17 @@ class TopicQueue:
 
         topic = await db.get_topic(prompt.chat_id, thread_id)
         raw_ws = topic.get("workspace_path", "") if topic else ""
-        workspace = raw_ws if (raw_ws and os.path.isdir(raw_ws)) else str(config.PROJECT_DIR)
+        project_root = Path(config.PROJECT_DIR).resolve()
+        workspace = str(project_root)
+        if raw_ws:
+            try:
+                ws_path = Path(raw_ws).resolve()
+                if ws_path.is_dir() and (
+                    ws_path == project_root or ws_path.is_relative_to(project_root)
+                ):
+                    workspace = str(ws_path)
+            except Exception:
+                workspace = str(project_root)
         model = topic.get("model", config.DEFAULT_MODEL) if topic else config.DEFAULT_MODEL
         session = TurnSession(
             chat_id=prompt.chat_id,
@@ -416,11 +475,10 @@ class TopicQueue:
                 )
         except (asyncio.CancelledError, Exception) as exc:
             is_cancel = isinstance(exc, asyncio.CancelledError)
-            logger.info(
-                "Task for thread %d was cancelled.", thread_id
-            ) if is_cancel else logger.exception(
-                "Error executing turn for thread %d: %s", thread_id, exc
-            )
+            if is_cancel:
+                logger.info("Task for thread %d was cancelled.", thread_id)
+            else:
+                logger.exception("Error executing turn for thread %d: %s", thread_id, exc)
             if prompt.user_message_id and prompt.bot:
                 with contextlib.suppress(Exception):
                     await presentation.set_reaction(
@@ -525,22 +583,26 @@ class TopicQueue:
     async def cancel_all(self, timeout: float = 3.0) -> None:
         """Set shutdown flag, cancel all active tasks, drain all queues, and await consumer termination cleanly."""
         self._is_shutting_down = True
-        all_threads = (
-            set(self._queues.keys())
-            | set(self._active_tasks.keys())
-            | set(self._active_turns.keys())
-        )
-        for thread_id in all_threads:
-            await self.drain(thread_id)
-        workers = [w for w in self._workers.values() if not w.done()]
-        for w in workers:
-            w.cancel()
-        if workers:
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    asyncio.gather(*workers, return_exceptions=True),
-                    timeout=timeout,
+
+        async def _teardown() -> None:
+            all_threads = (
+                set(self._queues.keys())
+                | set(self._active_tasks.keys())
+                | set(self._active_turns.keys())
+            )
+            if all_threads:
+                await asyncio.gather(
+                    *(self.drain(thread_id) for thread_id in all_threads),
+                    return_exceptions=True,
                 )
+            workers = [w for w in self._workers.values() if not w.done()]
+            for w in workers:
+                w.cancel()
+            if workers:
+                await asyncio.gather(*workers, return_exceptions=True)
+
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(_teardown(), timeout=timeout)
 
 
 # Backwards-compatibility aliases

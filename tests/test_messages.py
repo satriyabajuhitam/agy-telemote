@@ -643,12 +643,14 @@ async def test_media_group_slow_download_aggregated_cleanly(tmp_db_path, tmp_pat
 
 @pytest.mark.asyncio
 async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkeypatch):
-    """Verifies that TopicQueue respects custom workspace_path if valid directory,
-    and falls back to config.PROJECT_DIR when missing or invalid."""
+    """Verifies that TopicQueue respects custom workspace_path if valid directory within PROJECT_DIR,
+    and falls back to config.PROJECT_DIR when missing, invalid, or external."""
     default_dir = tmp_path / "default_proj"
     default_dir.mkdir(parents=True, exist_ok=True)
-    custom_dir = tmp_path / "custom_proj"
+    custom_dir = default_dir / "custom_proj"
     custom_dir.mkdir(parents=True, exist_ok=True)
+    external_dir = tmp_path / "external_proj"
+    external_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "PROJECT_DIR", default_dir)
     monkeypatch.setattr(config, "GATEWAY_DIR", default_dir / ".gateway")
     monkeypatch.setattr(config, "UPLOADS_DIR", default_dir / ".gateway" / "uploads")
@@ -675,7 +677,7 @@ async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkey
 
     queue = TopicQueue()
 
-    # 1. Custom directory exists -> uses custom
+    # 1. Custom directory within PROJECT_DIR exists -> uses custom
     prompt1 = IngestedPrompt(
         chat_id=1, thread_id=1, user_message_id=None, prompt="hello", files=(), bot=mock_bot
     )
@@ -683,7 +685,15 @@ async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkey
         await queue._execute_turn(QueuedTurn(prompt=prompt1, enqueued_at=0))
     assert recorded_cwds[-1] == str(custom_dir)
 
-    # 2. Invalid directory -> fallback to PROJECT_DIR
+    # 2. External directory outside PROJECT_DIR -> fallback to PROJECT_DIR
+    prompt_ext = IngestedPrompt(
+        chat_id=1, thread_id=1, user_message_id=None, prompt="hello", files=(), bot=mock_bot
+    )
+    with patch("src.db.get_topic", new=AsyncMock(return_value={"workspace_path": str(external_dir)})):
+        await queue._execute_turn(QueuedTurn(prompt=prompt_ext, enqueued_at=0))
+    assert recorded_cwds[-1] == str(default_dir)
+
+    # 3. Invalid directory -> fallback to PROJECT_DIR
     prompt2 = IngestedPrompt(
         chat_id=1, thread_id=1, user_message_id=None, prompt="hello", files=(), bot=mock_bot
     )
@@ -691,7 +701,7 @@ async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkey
         await queue._execute_turn(QueuedTurn(prompt=prompt2, enqueued_at=0))
     assert recorded_cwds[-1] == str(default_dir)
 
-    # 3. None topic -> fallback to PROJECT_DIR
+    # 4. None topic -> fallback to PROJECT_DIR
     prompt3 = IngestedPrompt(
         chat_id=1, thread_id=1, user_message_id=None, prompt="hello", files=(), bot=mock_bot
     )
