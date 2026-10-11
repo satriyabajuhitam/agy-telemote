@@ -35,6 +35,9 @@ class QueuedTurn:
     prompt: IngestedPrompt
     enqueued_at: float
     status_msg_id: Optional[int] = None
+    is_executing: bool = False
+    _drained: bool = False
+    initial_position: int = 0
 
 
 @runtime_checkable
@@ -175,14 +178,16 @@ class TopicQueue:
         sink_factory: Optional[
             Callable[[IngestedPrompt, TurnSession, Optional[int]], ProgressSink]
         ] = None,
+        concurrency_semaphore: Optional[asyncio.Semaphore] = None,
     ) -> None:
-        self._concurrency_semaphore = asyncio.Semaphore(max_concurrent)
+        self._concurrency_semaphore = concurrency_semaphore or asyncio.Semaphore(max_concurrent)
         self._turn_runner = turn_runner
         self._notifier: QueueNotifier = notifier or TelegramQueueNotifier()
         self._sink_factory = sink_factory
         self._queues: dict[int, asyncio.Queue[QueuedTurn]] = {}
         self._workers: dict[int, asyncio.Task[None]] = {}
         self._active_tasks: dict[int, asyncio.Task[None]] = {}
+        self._active_turns: dict[int, QueuedTurn] = {}
         self._active_prompts: dict[int, str] = {}
         self._dispatching: dict[int, int] = {}
         self._is_shutting_down: bool = False
@@ -206,7 +211,14 @@ class TopicQueue:
         self._dispatching[thread_id] = self._dispatching.get(thread_id, 0) + 1
         try:
             q = self._get_or_create_queue(thread_id)
-            position = (1 + q.qsize()) if self.is_active(thread_id) else q.qsize()
+            active_turn = self._active_turns.get(thread_id)
+            if active_turn:
+                offset = 1 if active_turn.is_executing else 2
+                position = offset + q.qsize()
+            elif self._concurrency_semaphore.locked():
+                position = 1 + q.qsize()
+            else:
+                position = q.qsize()
 
             status_msg_id = prompt.status_msg_id
             notified_id = await self._notifier.notify_queued(thread_id, prompt, position)
@@ -220,6 +232,7 @@ class TopicQueue:
                 prompt=prompt,
                 enqueued_at=time.time(),
                 status_msg_id=status_msg_id,
+                initial_position=position,
             )
             q = self._get_or_create_queue(thread_id)
             await q.put(turn)
@@ -244,7 +257,14 @@ class TopicQueue:
     async def enqueue(self, thread_id: int, item: QueueItem) -> int:
         """Legacy enqueue method for backwards compatibility."""
         q = self._get_or_create_queue(thread_id)
-        position = (1 + q.qsize()) if self.is_active(thread_id) else q.qsize()
+        active_turn = self._active_turns.get(thread_id)
+        if active_turn:
+            offset = 1 if active_turn.is_executing else 2
+            position = offset + q.qsize()
+        elif self._concurrency_semaphore.locked():
+            position = 1 + q.qsize()
+        else:
+            position = q.qsize()
 
         prompt = IngestedPrompt(
             chat_id=0,
@@ -253,7 +273,7 @@ class TopicQueue:
             prompt=item.prompt,
             files=(),
         )
-        turn = QueuedTurn(prompt=prompt, enqueued_at=time.time())
+        turn = QueuedTurn(prompt=prompt, enqueued_at=time.time(), initial_position=position)
         turn._legacy_execute_fn = getattr(item, "execute_fn", None)  # type: ignore[attr-defined]
         await q.put(turn)
 
@@ -268,13 +288,31 @@ class TopicQueue:
             q = self._get_or_create_queue(thread_id)
             while not q.empty():
                 turn = await q.get()
+                self._active_turns[thread_id] = turn
 
                 async def _run_wrapped() -> None:
-                    async with self._concurrency_semaphore:
-                        if hasattr(turn, "_legacy_execute_fn") and turn._legacy_execute_fn:  # type: ignore[attr-defined]
-                            await turn._legacy_execute_fn()  # type: ignore[attr-defined]
-                        else:
-                            await self._execute_turn(turn)
+                    acquired = False
+                    try:
+                        async with self._concurrency_semaphore:
+                            acquired = True
+                            turn.is_executing = True
+                            if turn.initial_position > 0 and turn.status_msg_id is not None:
+                                with contextlib.suppress(Exception):
+                                    await self._notifier.notify_position_changed(
+                                        thread_id, turn.prompt, 0, turn.status_msg_id
+                                    )
+                            if hasattr(turn, "_legacy_execute_fn") and turn._legacy_execute_fn:  # type: ignore[attr-defined]
+                                await turn._legacy_execute_fn()  # type: ignore[attr-defined]
+                            else:
+                                await self._execute_turn(turn)
+                    except asyncio.CancelledError:
+                        if not acquired and not getattr(turn, "_drained", False):
+                            turn._drained = True
+                            with contextlib.suppress(Exception):
+                                await self._notifier.notify_drained(
+                                    thread_id, turn.prompt, turn.status_msg_id
+                                )
+                        raise
 
                 turn_task = asyncio.create_task(_run_wrapped())
                 self._active_tasks[thread_id] = turn_task
@@ -284,11 +322,18 @@ class TopicQueue:
                     await turn_task
                 except asyncio.CancelledError:
                     logger.info("Thread %d: turn execution cancelled", thread_id)
+                    if not turn.is_executing and not getattr(turn, "_drained", False):
+                        turn._drained = True
+                        with contextlib.suppress(Exception):
+                            await self._notifier.notify_drained(
+                                thread_id, turn.prompt, turn.status_msg_id
+                            )
                 except Exception as e:
                     logger.exception("Thread %d: turn execution failed: %s", thread_id, e)
                 finally:
                     self._active_tasks.pop(thread_id, None)
                     self._active_prompts.pop(thread_id, None)
+                    self._active_turns.pop(thread_id, None)
                     q.task_done()
 
                 # Recalculate positions and notify waiting items
@@ -403,12 +448,23 @@ class TopicQueue:
         """
         # 1. Cancel active turn task
         active_task = self._active_tasks.get(thread_id)
+        active_turn = self._active_turns.get(thread_id)
+        drained_turns: list[QueuedTurn] = []
+
+        was_contended = bool(
+            active_task
+            and not active_task.done()
+            and active_turn
+            and not active_turn.is_executing
+        )
+        if was_contended and active_turn:
+            drained_turns.append(active_turn)
+
         if active_task and not active_task.done():
             active_task.cancel()
 
         # 2. Immediately purge all pending queued items from q so consumer cannot pick up new work
         q = self._queues.get(thread_id)
-        drained_turns: list[QueuedTurn] = []
         if q:
             while not q.empty():
                 try:
@@ -423,9 +479,15 @@ class TopicQueue:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await active_task
 
+        worker = self._workers.get(thread_id)
+        if worker and not worker.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await worker
+
         # 4. Notify drained items defensively
         for turn in drained_turns:
-            if hasattr(turn, "prompt"):
+            if hasattr(turn, "prompt") and not getattr(turn, "_drained", False):
+                turn._drained = True
                 with contextlib.suppress(Exception):
                     await self._notifier.notify_drained(
                         thread_id, turn.prompt, getattr(turn, "status_msg_id", None)
@@ -463,7 +525,11 @@ class TopicQueue:
     async def cancel_all(self, timeout: float = 3.0) -> None:
         """Set shutdown flag, cancel all active tasks, drain all queues, and await consumer termination cleanly."""
         self._is_shutting_down = True
-        all_threads = set(self._queues.keys()) | set(self._active_tasks.keys())
+        all_threads = (
+            set(self._queues.keys())
+            | set(self._active_tasks.keys())
+            | set(self._active_turns.keys())
+        )
         for thread_id in all_threads:
             await self.drain(thread_id)
         workers = [w for w in self._workers.values() if not w.done()]

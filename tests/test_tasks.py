@@ -912,3 +912,295 @@ async def test_topic_queue_preexisting_status_msg_id_preserved():
 
     await queue.join(505)
     assert received_status_ids == [9876]
+
+
+class ContentionBarrierSemaphore(asyncio.Semaphore):
+    """Semaphore that signals an asyncio.Event barrier upon saturated contention."""
+
+    def __init__(self, value: int):
+        super().__init__(value)
+        self.contention_reached = asyncio.Event()
+
+    async def acquire(self) -> bool:
+        if self.locked():
+            self.contention_reached.set()
+        return await super().acquire()
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_concurrency_contention_drain_and_status_cleanup():
+    notifier = TestQueueNotifier()
+    sem = ContentionBarrierSemaphore(2)
+
+    turn_a_started = asyncio.Event()
+    turn_a_release = asyncio.Event()
+    turn_b_started = asyncio.Event()
+    turn_b_release = asyncio.Event()
+
+    class ContentionRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            if prompt == "task-a":
+                turn_a_started.set()
+                await turn_a_release.wait()
+            elif prompt == "task-b":
+                turn_b_started.set()
+                await turn_b_release.wait()
+            elif prompt == "task-c":
+                raise AssertionError("Task C should have been drained before execution!")
+            return TurnResult("c1", "done", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=2,
+        turn_runner=ContentionRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+        concurrency_semaphore=sem,
+    )
+
+    p_a = IngestedPrompt(chat_id=1, thread_id=100, user_message_id=1, prompt="task-a", files=())
+    p_b = IngestedPrompt(chat_id=1, thread_id=200, user_message_id=2, prompt="task-b", files=())
+    p_c = IngestedPrompt(
+        chat_id=1, thread_id=300, user_message_id=3, prompt="task-c", files=(), status_msg_id=3001
+    )
+
+    await queue.dispatch(p_a)
+    await queue.dispatch(p_b)
+    await turn_a_started.wait()
+    await turn_b_started.wait()
+    assert queue.count() == 2
+
+    # Dispatch 3rd turn in Topic C under saturated concurrency
+    pos_c = await queue.dispatch(p_c)
+    assert pos_c == 1
+    assert any(pos == 1 and t_id == 300 for t_id, _, pos, _ in notifier.queued_events)
+
+    # Wait deterministically until consumer dequeues prompt into active task and blocks on semaphore
+    await sem.contention_reached.wait()
+
+    assert queue.is_active(300) is True
+    assert 300 in queue._active_turns
+    assert queue._active_turns[300].is_executing is False
+
+    # Drain topic 300 while turn is blocked on concurrency contention
+    drained = await queue.drain(300)
+    assert drained == 1
+
+    # Verify notifier received notify_drained with prompt and status_msg_id
+    assert len(notifier.drained_events) == 1
+    t_id, drained_prompt, drained_status_id, _ = notifier.drained_events[0]
+    assert t_id == 300
+    assert drained_prompt == p_c
+    assert drained_status_id == 3001
+
+    # Topic 300 state is fully cleaned up
+    assert queue.is_active(300) is False
+    assert 300 not in queue._active_turns
+    assert 300 not in queue._active_tasks
+    assert queue.queue_size(300) == 0
+
+    turn_a_release.set()
+    turn_b_release.set()
+    await queue.join(100)
+    await queue.join(200)
+    assert queue.count() == 0
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_concurrency_contention_cancel_cleans_status_bubble():
+    notifier = TestQueueNotifier()
+    sem = ContentionBarrierSemaphore(2)
+
+    turn_a_started = asyncio.Event()
+    turn_a_release = asyncio.Event()
+    turn_b_started = asyncio.Event()
+    turn_b_release = asyncio.Event()
+
+    class ContentionRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            if prompt == "task-a":
+                turn_a_started.set()
+                await turn_a_release.wait()
+            elif prompt == "task-b":
+                turn_b_started.set()
+                await turn_b_release.wait()
+            return TurnResult("c1", "done", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=2,
+        turn_runner=ContentionRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+        concurrency_semaphore=sem,
+    )
+
+    p_a = IngestedPrompt(chat_id=1, thread_id=100, user_message_id=1, prompt="task-a", files=())
+    p_b = IngestedPrompt(chat_id=1, thread_id=200, user_message_id=2, prompt="task-b", files=())
+    p_c = IngestedPrompt(
+        chat_id=1, thread_id=300, user_message_id=3, prompt="task-c", files=(), status_msg_id=4001
+    )
+
+    await queue.dispatch(p_a)
+    await queue.dispatch(p_b)
+    await turn_a_started.wait()
+    await turn_b_started.wait()
+
+    await queue.dispatch(p_c)
+    await sem.contention_reached.wait()
+
+    assert queue.is_active(300) is True
+    assert 300 in queue._active_turns
+    assert queue._active_turns[300].is_executing is False
+
+    # Cancel topic 300 active task directly
+    assert queue.cancel(300) is True
+
+    # Await active task completion
+    worker_c = queue._workers.get(300)
+    if worker_c:
+        await worker_c
+
+    # Verify notifier received notify_drained
+    assert len(notifier.drained_events) == 1
+    t_id, drained_prompt, drained_status_id, _ = notifier.drained_events[0]
+    assert t_id == 300
+    assert drained_prompt == p_c
+    assert drained_status_id == 4001
+
+    assert queue.is_active(300) is False
+    assert 300 not in queue._active_turns
+
+    turn_a_release.set()
+    turn_b_release.set()
+    await queue.join(100)
+    await queue.join(200)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_drain_contention_and_queued_items_combined():
+    notifier = TestQueueNotifier()
+    sem = ContentionBarrierSemaphore(2)
+
+    turn_a_started = asyncio.Event()
+    turn_a_release = asyncio.Event()
+    turn_b_started = asyncio.Event()
+    turn_b_release = asyncio.Event()
+
+    class ContentionRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            if prompt == "task-a":
+                turn_a_started.set()
+                await turn_a_release.wait()
+            elif prompt == "task-b":
+                turn_b_started.set()
+                await turn_b_release.wait()
+            return TurnResult("c1", "done", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=2,
+        turn_runner=ContentionRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+        concurrency_semaphore=sem,
+    )
+
+    p_a = IngestedPrompt(chat_id=1, thread_id=100, user_message_id=1, prompt="task-a", files=())
+    p_b = IngestedPrompt(chat_id=1, thread_id=200, user_message_id=2, prompt="task-b", files=())
+    p_c1 = IngestedPrompt(
+        chat_id=1, thread_id=300, user_message_id=3, prompt="task-c1", files=(), status_msg_id=5001
+    )
+    p_c2 = IngestedPrompt(
+        chat_id=1, thread_id=300, user_message_id=4, prompt="task-c2", files=(), status_msg_id=5002
+    )
+
+    await queue.dispatch(p_a)
+    await queue.dispatch(p_b)
+    await turn_a_started.wait()
+    await turn_b_started.wait()
+
+    await queue.dispatch(p_c1)
+    await sem.contention_reached.wait()  # C1 dequeued and waiting on semaphore
+
+    pos_c2 = await queue.dispatch(p_c2)  # C2 queued behind contended C1
+    assert pos_c2 == 2  # Correctly accounts for unexecuted C1 at pos 1 + C2 at pos 2
+    assert queue.queue_size(300) == 1
+
+    drained = await queue.drain(300)
+    assert drained == 2  # 1 contended + 1 queued
+
+    drained_status_ids = [msg_id for _, _, msg_id, _ in notifier.drained_events]
+    assert 5001 in drained_status_ids
+    assert 5002 in drained_status_ids
+
+    turn_a_release.set()
+    turn_b_release.set()
+    await queue.join(100)
+    await queue.join(200)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_contention_position_progression_and_turn_execution():
+    notifier = TestQueueNotifier()
+    sem = ContentionBarrierSemaphore(2)
+
+    turn_a_started = asyncio.Event()
+    turn_a_release = asyncio.Event()
+    turn_b_started = asyncio.Event()
+    turn_b_release = asyncio.Event()
+    turn_c_started = asyncio.Event()
+    turn_c_release = asyncio.Event()
+
+    class ContentionRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            if prompt == "task-a":
+                turn_a_started.set()
+                await turn_a_release.wait()
+            elif prompt == "task-b":
+                turn_b_started.set()
+                await turn_b_release.wait()
+            elif prompt == "task-c":
+                turn_c_started.set()
+                await turn_c_release.wait()
+            return TurnResult("c1", "done", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=2,
+        turn_runner=ContentionRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+        concurrency_semaphore=sem,
+    )
+
+    p_a = IngestedPrompt(chat_id=1, thread_id=100, user_message_id=1, prompt="task-a", files=())
+    p_b = IngestedPrompt(chat_id=1, thread_id=200, user_message_id=2, prompt="task-b", files=())
+    p_c = IngestedPrompt(
+        chat_id=1, thread_id=300, user_message_id=3, prompt="task-c", files=(), status_msg_id=6001
+    )
+
+    await queue.dispatch(p_a)
+    await queue.dispatch(p_b)
+    await turn_a_started.wait()
+    await turn_b_started.wait()
+
+    pos_c = await queue.dispatch(p_c)
+    assert pos_c == 1
+    await sem.contention_reached.wait()
+
+    assert queue.is_active(300) is True
+    assert queue._active_turns[300].is_executing is False
+
+    # Release topic A -> permits available, topic C acquires semaphore
+    turn_a_release.set()
+    await queue.join(100)
+
+    await turn_c_started.wait()
+    assert queue._active_turns[300].is_executing is True
+
+    # When C acquired semaphore, its status bubble transitioned to position 0 ("Thinking...")
+    assert any(t_id == 300 and pos == 0 and s_id == 6001 for t_id, _, pos, s_id, _ in notifier.changed_events)
+
+    turn_b_release.set()
+    turn_c_release.set()
+    await queue.join(200)
+    await queue.join(300)
+    assert queue.count() == 0
+
