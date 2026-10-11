@@ -333,6 +333,13 @@ class TopicQueue:
                 cwd=workspace,
                 model=model,
             )
+            logger.info(
+                "Turn completed for thread %d: conversation_id=%s, last_synced_step_index=%d, is_error=%s",
+                thread_id,
+                getattr(result, "conversation_id", None),
+                getattr(result, "last_synced_step_index", 0),
+                getattr(result, "is_error", False),
+            )
             if (
                 hasattr(result, "is_error")
                 and result.is_error
@@ -342,7 +349,11 @@ class TopicQueue:
                 await presentation.set_reaction(
                     prompt.bot, prompt.chat_id, prompt.user_message_id, None
                 )
-        except Exception:
+        except (asyncio.CancelledError, Exception) as exc:
+            is_cancel = isinstance(exc, asyncio.CancelledError)
+            logger.info("Task for thread %d was cancelled.", thread_id) if is_cancel else logger.exception(
+                "Error executing turn for thread %d: %s", thread_id, exc
+            )
             if prompt.user_message_id and prompt.bot:
                 with contextlib.suppress(Exception):
                     await presentation.set_reaction(

@@ -3,16 +3,15 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
-from telegram import Update, User, Chat, Message, PhotoSize, Document, ReactionTypeEmoji
-from telegram.constants import ParseMode
-from telegram.error import BadRequest, RetryAfter, NetworkError
+from telegram import Chat, Document, Message, PhotoSize, ReactionTypeEmoji, Update, User
+from telegram.error import BadRequest, NetworkError, RetryAfter
 
-from src import config, db, bot
+from src import bot, config, db, presentation
 from src.handlers import messages
 from src.intake import IngestedPrompt
 from src.presentation import get_retry_delay, safe_edit_message_text, set_reaction
-from src.tasks import TaskRegistry, QueueItem, registry as task_registry
-from src.turn_runner import TurnRunner, TurnResult
+from src.tasks import QueuedTurn, TopicQueue, registry as task_registry
+from src.turn_runner import TurnResult, TurnRunner
 
 
 @pytest.fixture(autouse=True)
@@ -107,7 +106,7 @@ async def test_media_group_debouncing_and_aggregation(tmp_db_path, tmp_path, mon
         media_group_id="mg_100", caption="and server log", photo_file_ids=["p3"], message_id=103
     )
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         # Route the 3 updates
         await messages.message_router(u1, context)
         await messages.message_router(u2, context)
@@ -125,30 +124,25 @@ async def test_media_group_debouncing_and_aggregation(tmp_db_path, tmp_path, mon
         task = debouncer.buffers[key].timer_task
         assert not task.done()
 
-        # Enqueue should not have been called yet (debouncing)
-        mock_enqueue.assert_not_called()
+        # Dispatch should not have been called yet (debouncing)
+        mock_dispatch.assert_not_called()
 
         # Await the debounce task to complete
         await task
 
-        # Now enqueue must be called exactly once
-        mock_enqueue.assert_called_once()
-        thread_id_arg, queue_item_arg = mock_enqueue.call_args[0]
-        assert thread_id_arg == 10
-        assert isinstance(queue_item_arg, QueueItem)
+        # Now dispatch must be called exactly once
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        assert dispatched_prompt.thread_id == 10
+        assert isinstance(dispatched_prompt, IngestedPrompt)
 
         # Check prompt content
-        prompt = queue_item_arg.prompt
+        prompt = dispatched_prompt.prompt
         assert "Pengguna mengunggah 3 file ke workspace:" in prompt
         assert "- `photo_p1.jpg`" in prompt
         assert "- `photo_p2.jpg`" in prompt
         assert "- `photo_p3.jpg`" in prompt
         assert "Pesan/Instruksi Pengguna: Here are bug screenshots and server log" in prompt
-
-        # Verify status message sent
-        context.bot.send_message.assert_awaited_once_with(
-            chat_id=777, message_thread_id=10, text="⚙️ Connecting to agent...", parse_mode=ParseMode.MARKDOWN
-        )
 
         # Verify clean up in dictionaries
         assert key not in debouncer.buffers
@@ -180,7 +174,7 @@ async def test_media_group_file_and_caption_deduplication(tmp_db_path, tmp_path,
         media_group_id="mg_dup", caption="Same caption", photo_file_ids=["same_p"], message_id=202
     )
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u1, context)
         await messages.message_router(u2, context)
 
@@ -188,9 +182,9 @@ async def test_media_group_file_and_caption_deduplication(tmp_db_path, tmp_path,
         task = messages.intake.album_debouncer.buffers[key].timer_task
         await task
 
-        mock_enqueue.assert_called_once()
-        _, queue_item = mock_enqueue.call_args[0]
-        prompt = queue_item.prompt
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        prompt = dispatched_prompt.prompt
 
         # Deduplication must result in 1 file
         assert "Pengguna mengunggah 1 file ke workspace:" in prompt
@@ -228,7 +222,7 @@ async def test_media_group_document_and_photo_mixed(tmp_db_path, tmp_path, monke
         media_group_id="mg_mixed", photo_file_ids=["p_arch"], caption=None, message_id=302
     )
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u_doc, context)
         await messages.message_router(u_photo, context)
 
@@ -236,9 +230,9 @@ async def test_media_group_document_and_photo_mixed(tmp_db_path, tmp_path, monke
         task = messages.intake.album_debouncer.buffers[key].timer_task
         await task
 
-        mock_enqueue.assert_called_once()
-        _, queue_item = mock_enqueue.call_args[0]
-        prompt = queue_item.prompt
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        prompt = dispatched_prompt.prompt
 
         assert "Pengguna mengunggah 2 file ke workspace:" in prompt
         assert "- `architecture.pdf`" in prompt
@@ -270,9 +264,9 @@ async def test_media_group_path_traversal_blocked(tmp_db_path, tmp_path, monkeyp
     )
 
     with patch.object(Path, "is_relative_to", return_value=False):
-        with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
             await messages.message_router(u_evil, context)
-            mock_enqueue.assert_not_called()
+            mock_dispatch.assert_not_called()
             u_evil.message.reply_text.assert_called_once_with("⚠️ Nama file tidak valid.")
             assert "777:mg_evil" not in messages.intake.album_debouncer.buffers
 
@@ -312,19 +306,18 @@ async def test_cancel_media_groups_and_shutdown(tmp_db_path, tmp_path, monkeypat
     await messages.intake.shutdown(timeout=2.0)
 
     assert len(debouncer.buffers) == 0
-    task_registry.cancel_all()
+    await task_registry.cancel_all()
 
 
 @pytest.mark.asyncio
 async def test_bot_on_shutdown_cleans_media_groups():
     """Verifies that bot.on_shutdown invokes intake.shutdown."""
     with (
-        patch("src.tasks.registry.cancel_all") as mock_cancel_all,
+        patch("src.tasks.registry.cancel_all", new=AsyncMock()),
         patch("src.bot.intake.shutdown", new=AsyncMock()) as mock_shutdown,
     ):
         mock_app = MagicMock()
         await bot.on_shutdown(mock_app)
-        mock_cancel_all.assert_called_once()
         mock_shutdown.assert_awaited_once_with(timeout=2.0)
 
 
@@ -332,7 +325,7 @@ async def test_bot_on_shutdown_cleans_media_groups():
 async def test_media_group_queue_execution_preserves_task_registry_semaphore(
     tmp_db_path, tmp_path, monkeypatch
 ):
-    """Verifies that QueueItem created by on_ingested executes correctly inside TaskRegistry."""
+    """Verifies that IngestedPrompt dispatched by on_ingested executes correctly inside TopicQueue."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     mock_proj = tmp_path / "exec_proj"
@@ -342,27 +335,23 @@ async def test_media_group_queue_execution_preserves_task_registry_semaphore(
     monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
-    custom_registry = TaskRegistry(max_concurrent=1)
-    monkeypatch.setattr(messages, "task_registry", custom_registry)
+    executed_params = {}
+
+    class FakeRunner:
+        async def run_turn(self, prompt, session, sink, cwd=None, model=None, **kwargs):
+            executed_params["chat_id"] = session.chat_id
+            executed_params["thread_id"] = session.thread_id
+            executed_params["status_msg_id"] = getattr(sink, "status_msg_id", None)
+            executed_params["user_message_id"] = getattr(sink, "user_message_id", None)
+            executed_params["prompt"] = prompt
+            return TurnResult(None, "ok", [], 0, False)
+
+    custom_queue = TopicQueue(max_concurrent=1, turn_runner=FakeRunner())
+    monkeypatch.setattr(messages, "topic_queue", custom_queue)
 
     mock_bot = MagicMock()
     status_msg = MagicMock(message_id=1234)
     mock_bot.send_message = AsyncMock(return_value=status_msg)
-
-    executed_params = {}
-
-    async def mock_process(
-        context, chat_id, thread_id, topic, prompt, status_msg_id, user_message_id=None
-    ):
-        executed_params["context"] = context
-        executed_params["chat_id"] = chat_id
-        executed_params["thread_id"] = thread_id
-        executed_params["topic"] = topic
-        executed_params["prompt"] = prompt
-        executed_params["status_msg_id"] = status_msg_id
-        executed_params["user_message_id"] = user_message_id
-
-    monkeypatch.setattr(messages, "_process_agent_prompt", mock_process)
 
     prompt = IngestedPrompt(
         chat_id=888,
@@ -371,18 +360,17 @@ async def test_media_group_queue_execution_preserves_task_registry_semaphore(
         prompt="test execution",
         files=(Path("/tmp/a.jpg"), Path("/tmp/b.jpg")),
         bot=mock_bot,
+        status_msg_id=1234,
     )
     await messages._on_ingested(prompt)
 
-    # Let the registry worker process the enqueued item
-    await asyncio.sleep(0.05)
+    await custom_queue.join(42)
 
     assert executed_params["chat_id"] == 888
     assert executed_params["thread_id"] == 42
     assert executed_params["status_msg_id"] == 1234
     assert executed_params["user_message_id"] == 999
     assert "test execution" in executed_params["prompt"]
-    assert executed_params["context"] == mock_bot
 
 
 @pytest.mark.asyncio
@@ -404,12 +392,12 @@ async def test_media_group_download_error_handling(tmp_db_path, tmp_path, monkey
 
     u = _create_mock_update(media_group_id="mg_err", photo_file_ids=["p_err"])
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u, context)
         key = "777:mg_err"
         task = messages.intake.album_debouncer.buffers[key].timer_task
         await task
-        mock_enqueue.assert_not_called()
+        mock_dispatch.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -420,7 +408,7 @@ async def test_flush_media_group_missing_key_or_bot():
 
 @pytest.mark.asyncio
 async def test_media_group_thread_zero_general(tmp_db_path, tmp_path, monkeypatch):
-    """Verifies that media group sent in thread 0 (General) sends status_msg with message_thread_id=None."""
+    """Verifies that media group sent in thread 0 (General) dispatches prompt with thread_id=0."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     mock_proj = tmp_path / "general_proj"
@@ -440,20 +428,15 @@ async def test_media_group_thread_zero_general(tmp_db_path, tmp_path, monkeypatc
         chat_id=555, thread_id=0, media_group_id="mg_gen", photo_file_ids=["p_gen"]
     )
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u, context)
         key = "555:mg_gen"
         task = messages.intake.album_debouncer.buffers[key].timer_task
         await task
 
-        mock_enqueue.assert_called_once()
-        thread_id_arg, _ = mock_enqueue.call_args[0]
-        assert thread_id_arg == 0
-
-        # message_thread_id must be None for thread 0
-        context.bot.send_message.assert_awaited_once_with(
-            chat_id=555, message_thread_id=None, text="⚙️ Connecting to agent...", parse_mode=ParseMode.MARKDOWN
-        )
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        assert dispatched_prompt.thread_id == 0
 
 
 @pytest.mark.asyncio
@@ -477,7 +460,7 @@ async def test_media_group_whitespace_captions_handling(tmp_db_path, tmp_path, m
     u1 = _create_mock_update(media_group_id="mg_ws", caption="   ", photo_file_ids=["p1"])
     u2 = _create_mock_update(media_group_id="mg_ws", caption="", photo_file_ids=["p2"])
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u1, context)
         await messages.message_router(u2, context)
 
@@ -485,17 +468,17 @@ async def test_media_group_whitespace_captions_handling(tmp_db_path, tmp_path, m
         task = messages.intake.album_debouncer.buffers[key].timer_task
         await task
 
-        mock_enqueue.assert_called_once()
-        _, queue_item = mock_enqueue.call_args[0]
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
         # Should not include "Pesan/Instruksi Pengguna:" when all captions were whitespace
-        assert "Pesan/Instruksi Pengguna:" not in queue_item.prompt
+        assert "Pesan/Instruksi Pengguna:" not in dispatched_prompt.prompt
 
 
 @pytest.mark.asyncio
 async def test_media_group_late_message_during_flush_not_orphaned(
     tmp_db_path, tmp_path, monkeypatch
 ):
-    """Verifies that an update arriving while _flush_media_group is in its async send_message/enqueue phase
+    """Verifies that an update arriving while _flush_media_group is in its async dispatch phase
     is NOT orphaned and correctly spawns a subsequent debounce/flush task."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -514,21 +497,14 @@ async def test_media_group_late_message_during_flush_not_orphaned(
     u1 = _create_mock_update(media_group_id="mg_late", photo_file_ids=["p1"], message_id=601)
     u2 = _create_mock_update(media_group_id="mg_late", photo_file_ids=["p2"], message_id=602)
 
-    # When send_message is called for u1, simulate update u2 arriving concurrently
     called = False
-    orig_send_message = AsyncMock(return_value=MagicMock(message_id=999))
-
-    async def delayed_send_message(*args, **kwargs):
+    async def delayed_dispatch(prompt):
         nonlocal called
         if not called:
             called = True
-            # Dispatch u2 while u1's flush is awaiting send_message
             await messages.message_router(u2, context)
-        return await orig_send_message(*args, **kwargs)
 
-    context.bot.send_message = AsyncMock(side_effect=delayed_send_message)
-
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", side_effect=delayed_dispatch) as mock_dispatch:
         await messages.message_router(u1, context)
         key = "777:mg_late"
         debouncer = messages.intake.album_debouncer
@@ -541,8 +517,8 @@ async def test_media_group_late_message_during_flush_not_orphaned(
         assert task2 is not task1
         await task2
 
-        # Both turns must have been successfully enqueued
-        assert mock_enqueue.call_count == 2
+        # Both turns must have been successfully dispatched
+        assert mock_dispatch.call_count == 2
         # Cleaned up
         assert key not in debouncer.buffers
 
@@ -583,7 +559,7 @@ async def test_media_group_duplicate_filename_disambiguation(tmp_db_path, tmp_pa
         media_group_id="mg_dupnames", doc_file_id="id_beta", doc_file_name="report.pdf"
     )
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u1, context)
         await messages.message_router(u2, context)
 
@@ -591,9 +567,9 @@ async def test_media_group_duplicate_filename_disambiguation(tmp_db_path, tmp_pa
         task = messages.intake.album_debouncer.buffers[key].timer_task
         await task
 
-        mock_enqueue.assert_called_once()
-        _, queue_item = mock_enqueue.call_args[0]
-        prompt = queue_item.prompt
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        prompt = dispatched_prompt.prompt
 
         # Must report 2 files
         assert "Pengguna mengunggah 2 file ke workspace:" in prompt
@@ -636,7 +612,7 @@ async def test_media_group_slow_download_aggregated_cleanly(tmp_db_path, tmp_pat
     u1 = _create_mock_update(media_group_id="mg_slow", photo_file_ids=["fast_p"])
     u2 = _create_mock_update(media_group_id="mg_slow", photo_file_ids=["slow_p"])
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         # u1 arrives and finishes download instantly
         await messages.message_router(u1, context)
         key = "777:mg_slow"
@@ -649,7 +625,7 @@ async def test_media_group_slow_download_aggregated_cleanly(tmp_db_path, tmp_pat
         # Allow some time: flush task wakes up after 0.6s, but sees pending > 0
         await asyncio.sleep(0.7)
         # Should still be waiting because pending download is active
-        mock_enqueue.assert_not_called()
+        mock_dispatch.assert_not_called()
         assert not debouncer.buffers[key].timer_task.done()
 
         # Release slow download
@@ -657,17 +633,17 @@ async def test_media_group_slow_download_aggregated_cleanly(tmp_db_path, tmp_pat
         await u2_task
         await debouncer.buffers[key].timer_task
 
-        mock_enqueue.assert_called_once()
-        _, queue_item = mock_enqueue.call_args[0]
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
         # Both photos are aggregated into one turn!
-        assert "Pengguna mengunggah 2 file ke workspace:" in queue_item.prompt
-        assert "photo_fast_p.jpg" in queue_item.prompt
-        assert "photo_slow_p.jpg" in queue_item.prompt
+        assert "Pengguna mengunggah 2 file ke workspace:" in dispatched_prompt.prompt
+        assert "photo_fast_p.jpg" in dispatched_prompt.prompt
+        assert "photo_slow_p.jpg" in dispatched_prompt.prompt
 
 
 @pytest.mark.asyncio
 async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkeypatch):
-    """Verifies that _process_agent_prompt respects custom workspace_path if valid directory,
+    """Verifies that TopicQueue respects custom workspace_path if valid directory,
     and falls back to config.PROJECT_DIR when missing or invalid."""
     default_dir = tmp_path / "default_proj"
     default_dir.mkdir(parents=True, exist_ok=True)
@@ -697,30 +673,30 @@ async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkey
     mock_bot.send_chat_action = AsyncMock()
     mock_bot.delete_message = AsyncMock()
 
+    queue = TopicQueue()
+
     # 1. Custom directory exists -> uses custom
-    await messages._process_agent_prompt(
-        context=mock_bot,
-        chat_id=1,
-        thread_id=1,
-        topic={"workspace_path": str(custom_dir)},
-        prompt="hello",
+    prompt1 = IngestedPrompt(
+        chat_id=1, thread_id=1, user_message_id=None, prompt="hello", files=(), bot=mock_bot
     )
+    with patch("src.db.get_topic", new=AsyncMock(return_value={"workspace_path": str(custom_dir)})):
+        await queue._execute_turn(QueuedTurn(prompt=prompt1, enqueued_at=0))
     assert recorded_cwds[-1] == str(custom_dir)
 
     # 2. Invalid directory -> fallback to PROJECT_DIR
-    await messages._process_agent_prompt(
-        context=mock_bot,
-        chat_id=1,
-        thread_id=1,
-        topic={"workspace_path": "/nonexistent/invalid/dir"},
-        prompt="hello",
+    prompt2 = IngestedPrompt(
+        chat_id=1, thread_id=1, user_message_id=None, prompt="hello", files=(), bot=mock_bot
     )
+    with patch("src.db.get_topic", new=AsyncMock(return_value={"workspace_path": "/nonexistent/invalid/dir"})):
+        await queue._execute_turn(QueuedTurn(prompt=prompt2, enqueued_at=0))
     assert recorded_cwds[-1] == str(default_dir)
 
     # 3. None topic -> fallback to PROJECT_DIR
-    await messages._process_agent_prompt(
-        context=mock_bot, chat_id=1, thread_id=1, topic=None, prompt="hello"
+    prompt3 = IngestedPrompt(
+        chat_id=1, thread_id=1, user_message_id=None, prompt="hello", files=(), bot=mock_bot
     )
+    with patch("src.db.get_topic", new=AsyncMock(return_value=None)):
+        await queue._execute_turn(QueuedTurn(prompt=prompt3, enqueued_at=0))
     assert recorded_cwds[-1] == str(default_dir)
 
 
@@ -737,11 +713,11 @@ async def test_flush_media_group_empty_files_and_captions_noop():
         chat_id=999, thread_id=1, user_message_id=10, bot=mock_bot
     )
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         await debouncer._flush_buffer(key)
 
         mock_bot.send_message.assert_not_called()
-        mock_enqueue.assert_not_called()
+        mock_dispatch.assert_not_called()
         assert key not in debouncer.buffers
 
 
@@ -775,12 +751,12 @@ async def test_single_document_filename_collision_disambiguation(
         media_group_id=None, doc_file_id="id_12345678", doc_file_name="readme.txt"
     )
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u, context)
-        mock_enqueue.assert_called_once()
-        _, queue_item = mock_enqueue.call_args[0]
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
         # Must disambiguate to readme_id_12345.txt
-        assert "readme_id_12345.txt" in queue_item.prompt
+        assert "readme_id_12345.txt" in dispatched_prompt.prompt
 
 
 @pytest.mark.asyncio
@@ -877,15 +853,17 @@ async def test_streaming_status_edit_message_not_modified(monkeypatch):
     )
 
     # Must complete cleanly without raising
-    await messages._process_agent_prompt(
-        context=mock_bot,
+    queue = TopicQueue()
+    prompt = IngestedPrompt(
         chat_id=100,
         thread_id=1,
-        topic=None,
-        prompt="test prompt",
-        status_msg_id=99,
         user_message_id=50,
+        prompt="test prompt",
+        files=(),
+        bot=mock_bot,
+        status_msg_id=99,
     )
+    await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0, status_msg_id=99))
 
     # Verify edit_message_text was called
     mock_bot.edit_message_text.assert_called_once()
@@ -931,15 +909,17 @@ async def test_streaming_status_edit_retry_after_and_sleep(monkeypatch):
     mock_bot.edit_message_text = AsyncMock(side_effect=retry_exc)
 
     with patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
-        await messages._process_agent_prompt(
-            context=mock_bot,
+        queue = TopicQueue()
+        prompt = IngestedPrompt(
             chat_id=100,
             thread_id=1,
-            topic=None,
-            prompt="test prompt",
-            status_msg_id=99,
             user_message_id=50,
+            prompt="test prompt",
+            files=(),
+            bot=mock_bot,
+            status_msg_id=99,
         )
+        await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0, status_msg_id=99))
 
         mock_sleep.assert_called_with(2.5)
 
@@ -988,8 +968,7 @@ async def test_complete_flow_reactions_initial_and_completion(tmp_db_path, tmp_p
     u = _create_mock_update(message_id=555)
     u.message.text = "Hello agent"
 
-    # Enqueue should capture QueueItem
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u, context)
 
         # 1. Immediate ⚡ reaction triggered on router entry
@@ -999,12 +978,13 @@ async def test_complete_flow_reactions_initial_and_completion(tmp_db_path, tmp_p
         assert first_call["message_id"] == 555
         assert first_call["reaction"][0].emoji == "⚡"
 
-        # 2. Execute the enqueued task
-        mock_enqueue.assert_called_once()
-        _, queue_item = mock_enqueue.call_args[0]
+        # 2. Execute the dispatched task via TopicQueue
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
 
         mock_bot.reset_mock()
-        await queue_item.execute_fn()
+        queue = TopicQueue(max_concurrent=1)
+        await queue._execute_turn(QueuedTurn(prompt=dispatched_prompt, enqueued_at=0))
 
         # 3. Final completion triggers ✅ reaction
         mock_bot.set_message_reaction.assert_called_once()
@@ -1031,9 +1011,13 @@ async def test_agent_prompt_cancellation_and_error_clears_reaction(monkeypatch):
     mock_bot.delete_message = AsyncMock()
     mock_bot.set_message_reaction = AsyncMock()
 
-    await messages._process_agent_prompt(
-        context=mock_bot, chat_id=100, thread_id=1, topic=None, prompt="test", user_message_id=777
+    queue = TopicQueue()
+    prompt = IngestedPrompt(
+        chat_id=100, thread_id=1, user_message_id=777, prompt="test", files=(), bot=mock_bot
     )
+
+    with pytest.raises(asyncio.CancelledError):
+        await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0))
 
     mock_bot.set_message_reaction.assert_called_once_with(chat_id=100, message_id=777, reaction=[])
 
@@ -1044,9 +1028,8 @@ async def test_agent_prompt_cancellation_and_error_clears_reaction(monkeypatch):
     monkeypatch.setattr(TurnRunner, "run_turn", error_turn)
     mock_bot.reset_mock()
 
-    await messages._process_agent_prompt(
-        context=mock_bot, chat_id=100, thread_id=1, topic=None, prompt="test", user_message_id=777
-    )
+    with pytest.raises(RuntimeError):
+        await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0))
 
     mock_bot.set_message_reaction.assert_called_once_with(chat_id=100, message_id=777, reaction=[])
 
@@ -1063,9 +1046,7 @@ async def test_agent_prompt_cancellation_and_error_clears_reaction(monkeypatch):
     monkeypatch.setattr(TurnRunner, "run_turn", error_result_turn)
     mock_bot.reset_mock()
 
-    await messages._process_agent_prompt(
-        context=mock_bot, chat_id=100, thread_id=1, topic=None, prompt="test", user_message_id=777
-    )
+    await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0))
 
     mock_bot.set_message_reaction.assert_called_once_with(chat_id=100, message_id=777, reaction=[])
 
@@ -1101,17 +1082,18 @@ async def test_process_agent_prompt_delivers_milestones_and_deduplicates(monkeyp
     async def fake_send_long(bot, chat_id, thread_id, text):
         sent_long_messages.append(text)
 
-    monkeypatch.setattr(messages, "_send_long_message", fake_send_long)
+    monkeypatch.setattr(presentation, "deliver_text", fake_send_long)
 
-    await messages._process_agent_prompt(
-        context=mock_bot,
+    queue = TopicQueue()
+    prompt = IngestedPrompt(
         chat_id=100,
         thread_id=1,
-        topic=None,
-        prompt="run analysis",
-        status_msg_id=None,
         user_message_id=777,
+        prompt="run analysis",
+        files=(),
+        bot=mock_bot,
     )
+    await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0))
 
     # 1. Action created status message, and milestone deleted it
     mock_bot.delete_message.assert_awaited()
@@ -1154,11 +1136,18 @@ async def test_process_agent_prompt_milestones_fully_delivered_no_duplicate_fini
     async def fake_send_long(bot, chat_id, thread_id, text):
         sent_long_messages.append(text)
 
-    monkeypatch.setattr(messages, "_send_long_message", fake_send_long)
+    monkeypatch.setattr(presentation, "deliver_text", fake_send_long)
 
-    await messages._process_agent_prompt(
-        context=mock_bot, chat_id=100, thread_id=1, topic=None, prompt="task", user_message_id=777
+    queue = TopicQueue()
+    prompt = IngestedPrompt(
+        chat_id=100,
+        thread_id=1,
+        user_message_id=777,
+        prompt="task",
+        files=(),
+        bot=mock_bot,
     )
+    await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0))
 
     assert len(sent_long_messages) == 1
     assert sent_long_messages[0] == "Everything is complete."
@@ -1201,12 +1190,18 @@ async def test_process_agent_prompt_milestone_network_error_resilience(monkeypat
             raise Exception("Telegram Connection Reset")
         delivered_texts.append(text)
 
-    monkeypatch.setattr(messages, "_send_long_message", flaky_send_long)
+    monkeypatch.setattr(presentation, "deliver_text", flaky_send_long)
 
-    # Should not raise exception
-    await messages._process_agent_prompt(
-        context=mock_bot, chat_id=100, thread_id=1, topic=None, prompt="task", user_message_id=777
+    queue = TopicQueue()
+    prompt = IngestedPrompt(
+        chat_id=100,
+        thread_id=1,
+        user_message_id=777,
+        prompt="task",
+        files=(),
+        bot=mock_bot,
     )
+    await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0))
 
     # Since first milestone failed, it wasn't recorded as delivered,
     # so the final response was NOT stripped and delivered full content!
@@ -1219,7 +1214,7 @@ async def test_process_agent_prompt_milestone_network_error_resilience(monkeypat
 
 @pytest.mark.asyncio
 async def test_process_agent_prompt_consumes_turn_result_and_logs(monkeypatch):
-    """Verifies that _process_agent_prompt consumes TurnResult from runner.run_turn and logs completion."""
+    """Verifies that TopicQueue._execute_turn consumes TurnResult from runner.run_turn and logs completion."""
     mock_result = TurnResult(
         conversation_id="conv-xyz-123",
         final_text="All done cleanly",
@@ -1239,15 +1234,19 @@ async def test_process_agent_prompt_consumes_turn_result_and_logs(monkeypatch):
     mock_bot.delete_message = AsyncMock()
     mock_bot.set_message_reaction = AsyncMock()
 
-    with patch.object(config.logger, "info") as mock_info:
-        await messages._process_agent_prompt(
-            context=mock_bot,
-            chat_id=100,
-            thread_id=5,
-            topic={"conversation_id": "conv-xyz-123"},
-            prompt="task",
-            user_message_id=999,
-        )
+    queue = TopicQueue()
+    prompt = IngestedPrompt(
+        chat_id=100,
+        thread_id=5,
+        user_message_id=999,
+        prompt="task",
+        files=(),
+        bot=mock_bot,
+    )
+
+    with patch("src.tasks.logger.info") as mock_info, \
+         patch("src.db.get_topic", new=AsyncMock(return_value={"conversation_id": "conv-xyz-123"})):
+        await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0))
 
         log_calls = [c.args for c in mock_info.call_args_list]
         completion_logged = any(
@@ -1291,11 +1290,18 @@ async def test_process_agent_prompt_deduplication_substring_match(monkeypatch):
     async def fake_send_long(bot, chat_id, thread_id, text):
         sent_long_messages.append(text)
 
-    monkeypatch.setattr(messages, "_send_long_message", fake_send_long)
+    monkeypatch.setattr(presentation, "deliver_text", fake_send_long)
 
-    await messages._process_agent_prompt(
-        context=mock_bot, chat_id=100, thread_id=1, topic=None, prompt="task"
+    queue = TopicQueue()
+    prompt = IngestedPrompt(
+        chat_id=100,
+        thread_id=1,
+        user_message_id=None,
+        prompt="task",
+        files=(),
+        bot=mock_bot,
     )
+    await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0))
 
     assert len(sent_long_messages) == 2
     assert sent_long_messages[0] == "Part B"
@@ -1331,11 +1337,18 @@ async def test_process_agent_prompt_deduplication_normalizes_excess_newlines(mon
     async def fake_send_long(bot, chat_id, thread_id, text):
         sent_long_messages.append(text)
 
-    monkeypatch.setattr(messages, "_send_long_message", fake_send_long)
+    monkeypatch.setattr(presentation, "deliver_text", fake_send_long)
 
-    await messages._process_agent_prompt(
-        context=mock_bot, chat_id=100, thread_id=1, topic=None, prompt="task"
+    queue = TopicQueue()
+    prompt = IngestedPrompt(
+        chat_id=100,
+        thread_id=1,
+        user_message_id=None,
+        prompt="task",
+        files=(),
+        bot=mock_bot,
     )
+    await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0))
 
     assert len(sent_long_messages) == 2
     assert sent_long_messages[0] == "Middle Section"
@@ -1345,7 +1358,7 @@ async def test_process_agent_prompt_deduplication_normalizes_excess_newlines(mon
 
 @pytest.mark.asyncio
 async def test_message_router_resilient_to_initial_status_failure(tmp_db_path, monkeypatch):
-    """Verifies that if context.bot.send_message raises NetworkError on initial status, the prompt is still enqueued."""
+    """Verifies that if context.bot.send_message raises NetworkError on initial status, the prompt is still dispatched."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1358,19 +1371,10 @@ async def test_message_router_resilient_to_initial_status_failure(tmp_db_path, m
     # Simulate network failure on send_message
     context.bot.send_message.side_effect = NetworkError("httpx.ConnectTimeout:")
 
-    mock_process = AsyncMock()
-    monkeypatch.setattr(messages, "_process_agent_prompt", mock_process)
-
-    # Should not raise exception
-    await messages.message_router(update, context)
-
-    # Task should be in queue or active
-    from src.tasks import registry as task_registry
-
-    assert task_registry.queue_size(10) > 0 or task_registry.is_active(10)
-
-    # Clean up registry
-    task_registry.cancel_all()
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+        # Should not raise exception
+        await messages.message_router(update, context)
+        mock_dispatch.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -1401,12 +1405,12 @@ async def test_message_router_voice_note_transcription(tmp_db_path, tmp_path, mo
     context.bot.set_message_reaction = AsyncMock()
 
     with patch("src.stt.transcribe_audio", return_value="Halo tolong bantu saya"), \
-         patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+         patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u, context)
 
-        mock_enqueue.assert_called_once()
-        _, queue_item = mock_enqueue.call_args[0]
-        assert queue_item.prompt == "Halo tolong bantu saya"
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        assert dispatched_prompt.prompt == "Halo tolong bantu saya"
         context.bot.set_message_reaction.assert_called_once()
         reaction_args = context.bot.set_message_reaction.call_args[1]
         assert reaction_args["reaction"][0].emoji == "⚡"

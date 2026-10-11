@@ -266,7 +266,7 @@ async def test_message_router_fallback_topic_creation(tmp_db_path, monkeypatch):
     context = MagicMock()
     context.bot.send_message = AsyncMock()
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()):
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()):
         await messages.message_router(update, context)
 
     saved = await db.get_topic(777, 600, db_path=tmp_db_path)
@@ -310,7 +310,7 @@ async def test_message_router_uploads_gitignore(tmp_db_path, tmp_path, monkeypat
     context.bot.get_file = AsyncMock(return_value=mock_tg_file)
     context.bot.send_message = AsyncMock()
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()):
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()):
         await messages.message_router(update, context)
 
     uploads_dir = config.UPLOADS_DIR
@@ -466,9 +466,9 @@ async def test_message_router_voice_note_with_underscores(tmp_db_path, tmp_path,
 
     monkeypatch.setattr(stt, "transcribe_audio", AsyncMock(return_value="check_file_syntax and test_run"))
 
-    with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(update, context)
-        mock_enqueue.assert_called_once()
+        mock_dispatch.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -509,9 +509,9 @@ async def test_message_router_upload_path_traversal_blocked(tmp_db_path, tmp_pat
     context.bot.get_file = AsyncMock(return_value=mock_tg_file)
 
     with patch.object(Path, "is_relative_to", return_value=False):
-        with patch("src.tasks.registry.enqueue", new=AsyncMock()) as mock_enqueue:
+        with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
             await messages.message_router(update, context)
-            mock_enqueue.assert_not_called()
+            mock_dispatch.assert_not_called()
             message.reply_text.assert_called_once_with("⚠️ Nama file tidak valid.")
 
 
