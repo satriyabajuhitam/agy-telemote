@@ -10,7 +10,7 @@ from .. import projects
 from .. import stt
 from ..auth import check_auth
 from ..identity import parse_agent_profile
-from ..presentation import safe_reply
+from ..presentation import deliver_text, safe_reply
 from ..tasks import registry as task_registry
 
 
@@ -139,19 +139,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "Silakan buka topiknya ya."
         )
 
-        try:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                message_thread_id=thread_id,
-                text=welcome_msg,
-                parse_mode=ParseMode.MARKDOWN,
-            )
-        except Exception:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                message_thread_id=thread_id,
-                text=welcome_msg.replace("*", "").replace("`", ""),
-            )
+        await deliver_text(context.bot, chat_id, thread_id, welcome_msg)
 
         if origin_thread != thread_id:
             await safe_reply(update.message, confirm_msg)

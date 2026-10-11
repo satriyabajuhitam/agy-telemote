@@ -2,6 +2,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telegram import Update, User, Chat, Message
+from telegram.constants import ParseMode
 from telegram.error import BadRequest
 
 from src import config, db, projects
@@ -334,8 +335,9 @@ async def test_new_handler_underscores_markdown_safety(tmp_db_path, monkeypatch)
 
     context.bot.send_message.assert_called_once()
     sent_text = context.bot.send_message.call_args[1]["text"]
-    assert "`feat_auth_oauth2`" in sent_text
-    assert f"`{config.PROJECT_DIR.name}`" in sent_text
+    assert "<code>feat_auth_oauth2</code>" in sent_text
+    assert f"<code>{config.PROJECT_DIR.name}</code>" in sent_text
+    assert context.bot.send_message.call_args[1]["parse_mode"] == ParseMode.HTML
 
 
 @pytest.mark.asyncio

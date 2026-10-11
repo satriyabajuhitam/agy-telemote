@@ -15,6 +15,7 @@ from src.turn_runner import ProgressSink
 from src.presentation import (
     MAX_RETRIES,
     TelegramProgressSink,
+    _execute_with_retry,
     deliver_text,
     get_retry_delay,
     safe_edit_message_text,
@@ -144,7 +145,7 @@ async def test_telegram_progress_sink_status_initial_send_and_markdown_fallback(
     # Fallback stripped markdown chars
     fallback_kwargs = bot.send_message.call_args_list[1].kwargs
     assert fallback_kwargs["parse_mode"] is None
-    assert fallback_kwargs["text"] == "Processing bold item1"
+    assert fallback_kwargs["text"] == "Processing bold item_1"
     assert sink.status_msg_id == 505
 
 
@@ -538,6 +539,48 @@ def test_get_retry_delay():
     mock_exc = MagicMock(spec=RetryAfter)
     del mock_exc.retry_after
     assert get_retry_delay(mock_exc) == 1.0
+
+
+@pytest.mark.asyncio
+async def test_execute_with_retry_success():
+    """Verify _execute_with_retry returns result immediately on success without sleeping."""
+    mock_fn = AsyncMock(return_value="success_val")
+    res = await _execute_with_retry(mock_fn, "arg1", kw="val", context_name="test_op")
+    assert res == "success_val"
+    mock_fn.assert_awaited_once_with("arg1", kw="val")
+
+
+@pytest.mark.asyncio
+async def test_execute_with_retry_backoff_and_retry():
+    """Verify _execute_with_retry sleeps on RetryAfter and retries up to success."""
+    mock_fn = AsyncMock(side_effect=[RetryAfter(2.5), "retried_val"])
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        res = await _execute_with_retry(mock_fn, context_name="test_backoff")
+        assert res == "retried_val"
+        mock_sleep.assert_awaited_once_with(2.5)
+        assert mock_fn.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_execute_with_retry_exhaustion_raises():
+    """Verify _execute_with_retry re-raises RetryAfter after MAX_RETRIES attempts."""
+    mock_fn = AsyncMock(side_effect=[RetryAfter(1.0)] * (MAX_RETRIES + 2))
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        with pytest.raises(RetryAfter):
+            await _execute_with_retry(mock_fn, context_name="test_exhaustion")
+        assert mock_sleep.await_count == MAX_RETRIES
+        assert mock_fn.call_count == MAX_RETRIES + 1
+
+
+@pytest.mark.asyncio
+async def test_execute_with_retry_propagates_non_retry_exceptions():
+    """Verify _execute_with_retry does not catch non-RetryAfter exceptions."""
+    mock_fn = AsyncMock(side_effect=BadRequest("Bad Request error"))
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        with pytest.raises(BadRequest):
+            await _execute_with_retry(mock_fn, context_name="test_error")
+        mock_sleep.assert_not_called()
+        assert mock_fn.call_count == 1
 
 
 @pytest.mark.asyncio
