@@ -27,11 +27,11 @@ Delete all manual `try ... except BadRequest` wrapper blocks and manual `.replac
 
 **Blocked by:** 01: Core Resilient Delivery Primitives & Zero-I/O Formatting
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 ## Acceptance Criteria
-- [ ] All user-facing reply calls in `src/handlers/commands.py` use `await safe_reply(...)`.
-- [ ] All redundant `try ... except BadRequest` reply wrappers in `src/handlers/commands.py` are eliminated.
-- [ ] Command handlers preserve keyboard markups (`reply_markup`) during normal and fallback replies.
-- [ ] Existing command test suite (`tests/test_commands.py`) passes without regressions.
-- [ ] `ruff check .` and `pytest tests/test_commands.py` pass cleanly.
+- [x] All user-facing reply calls in `src/handlers/commands.py` use `await safe_reply(...)`.
+- [x] All redundant `try ... except BadRequest` reply wrappers in `src/handlers/commands.py` are eliminated.
+- [x] Command handlers preserve keyboard markups (`reply_markup`) during normal and fallback replies.
+- [x] Existing command test suite (`tests/test_commands.py`) passes without regressions.
+- [x] `ruff check .` and `pytest tests/test_commands.py` pass cleanly.

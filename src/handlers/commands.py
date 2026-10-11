@@ -1,6 +1,5 @@
 import psutil
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
 
@@ -11,6 +10,7 @@ from .. import projects
 from .. import stt
 from ..auth import check_auth
 from ..identity import parse_agent_profile
+from ..presentation import safe_reply
 from ..tasks import registry as task_registry
 
 
@@ -37,10 +37,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "Kamu bisa langsung ketik instruksi koding, upload file/foto, atau kirim rekaman suara (Voice Note).\n\n"
         "💡 Butuh bantuan perintah? Ketik `/help` ya!"
     )
-    try:
-        await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
-    except BadRequest:
-        await update.message.reply_text(msg.replace("*", "").replace("`", "").replace("_", ""))
+    await safe_reply(update.message, msg)
 
 
 async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -65,10 +62,7 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "• Malas ngetik panjang? Kirim Voice Note aja, otomatis saya transkripsikan!\n"
         "• Mau kirim gambar/dokumen? Langsung upload, otomatis masuk ke folder `uploads/`."
     )
-    try:
-        await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
-    except BadRequest:
-        await update.message.reply_text(msg.replace("*", "").replace("`", "").replace("_", ""))
+    await safe_reply(update.message, msg)
 
 
 async def create_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -85,10 +79,7 @@ async def create_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
         "Kamu tidak perlu `/create` workspace lagi. Cukup ketik `/new [judul]` untuk membuat sesi thread baru ya!"
     )
-    try:
-        await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
-    except BadRequest:
-        await update.message.reply_text(msg.replace("*", "").replace("`", "").replace("_", ""))
+    await safe_reply(update.message, msg)
 
 
 async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -155,7 +146,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 text=welcome_msg,
                 parse_mode=ParseMode.MARKDOWN,
             )
-        except BadRequest:
+        except Exception:
             await context.bot.send_message(
                 chat_id=chat_id,
                 message_thread_id=thread_id,
@@ -163,20 +154,14 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
 
         if origin_thread != thread_id:
-            try:
-                await update.message.reply_text(confirm_msg, parse_mode=ParseMode.MARKDOWN)
-            except BadRequest:
-                await update.message.reply_text(confirm_msg.replace("*", "").replace("`", ""))
+            await safe_reply(update.message, confirm_msg)
     else:
         status_msg = (
             f"✅ Sesi baru untuk workspace `{safe_ws_name}` aktif di thread ini!\n"
             f"• Model: `{model}`\n\n"
             "Ketik instruksi teks atau kirim Voice Note untuk mulai coding bareng!"
         )
-        try:
-            await update.message.reply_text(status_msg, parse_mode=ParseMode.MARKDOWN)
-        except BadRequest:
-            await update.message.reply_text(status_msg.replace("*", "").replace("`", ""))
+        await safe_reply(update.message, status_msg)
 
 
 async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -193,10 +178,7 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
         "Perintah `/bind` dinonaktifkan. Langsung ketik `/new [judul]` untuk mulai sesi baru ya!"
     )
-    try:
-        await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
-    except BadRequest:
-        await update.message.reply_text(msg.replace("*", "").replace("`", ""))
+    await safe_reply(update.message, msg)
 
 
 async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -213,9 +195,9 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if args:
         target_model = args[0].strip().lower()
         if target_model not in config.ALLOWED_MODELS:
-            await update.message.reply_text(
+            await safe_reply(
+                update.message,
                 f"⚠️ Model `{target_model}` tidak valid. Pilihan: `flash_lite`, `flash`, `pro`.",
-                parse_mode=ParseMode.MARKDOWN,
             )
             return
 
@@ -232,8 +214,9 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
         else:
             await db.update_topic_model(thread_id, target_model)
-        await update.message.reply_text(
-            f"✅ Model untuk topic ini diubah ke: `{target_model}`", parse_mode=ParseMode.MARKDOWN
+        await safe_reply(
+            update.message,
+            f"✅ Model untuk topic ini diubah ke: `{target_model}`",
         )
         return
 
@@ -247,12 +230,12 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    await update.message.reply_text(
+    await safe_reply(
+        update.message,
         f"⚙️ *Pengaturan Model AI*\n\n"
         f"Saat ini kita pakai model: `{current_model}`\n"
         "Pilih model yang mau digunakan untuk topik ini:",
         reply_markup=reply_markup,
-        parse_mode=ParseMode.MARKDOWN,
     )
 
 
@@ -302,16 +285,24 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     drained = task_registry.drain(thread_id)
 
     if was_active and drained > 0:
-        await update.message.reply_text(
-            f"🛑 Siap, tugas aktif dan {drained} antreannya sudah saya hentikan!"
+        await safe_reply(
+            update.message,
+            f"🛑 Siap, tugas aktif dan {drained} antreannya sudah saya hentikan!",
         )
     elif drained > 0:
-        await update.message.reply_text(f"🛑 {drained} antrean tugas berhasil dibatalkan.")
+        await safe_reply(
+            update.message,
+            f"🛑 {drained} antrean tugas berhasil dibatalkan.",
+        )
     elif was_active:
-        await update.message.reply_text("🛑 Siap, tugas aktif sudah saya hentikan!")
+        await safe_reply(
+            update.message,
+            "🛑 Siap, tugas aktif sudah saya hentikan!",
+        )
     else:
-        await update.message.reply_text(
-            "ℹ️ Santai, saat ini tidak ada tugas yang lagi berjalan kok."
+        await safe_reply(
+            update.message,
+            "ℹ️ Santai, saat ini tidak ada tugas yang lagi berjalan kok.",
         )
 
 
@@ -347,9 +338,9 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     await db.update_last_synced_step(thread_id, 0)
     await db.update_conversation_id(thread_id, None)
-    await update.message.reply_text(
+    await safe_reply(
+        update.message,
         "🧹 Beres! Riwayat obrolan di topik ini sudah dibersihkan. Kita mulai dari sesi fresh ya!",
-        parse_mode=ParseMode.MARKDOWN,
     )
 
 
@@ -361,8 +352,9 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     thread_id = update.message.message_thread_id or 0
 
     if thread_id == 0:
-        await update.message.reply_text(
-            "⚠️ Thread General tidak dapat dihapus. Gunakan `/delete` di dalam topic yang ingin dihapus."
+        await safe_reply(
+            update.message,
+            "⚠️ Thread General tidak dapat dihapus. Gunakan `/delete` di dalam topic yang ingin dihapus.",
         )
         return
 
@@ -413,10 +405,7 @@ async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"Semua obrolan kita terpusat di workspace `{safe_ws_name}`.\n\n"
         "Ketik `/status` untuk melihat ringkasan sesi aktif dan kondisi server!"
     )
-    try:
-        await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
-    except BadRequest:
-        await update.message.reply_text(msg.replace("*", "").replace("`", ""))
+    await safe_reply(update.message, msg)
 
 
 async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -504,8 +493,4 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"• Whisper STT: `{config.WHISPER_MODEL}` (`{config.WHISPER_DEVICE}`) — `{stt_status}`"
     )
 
-    try:
-        await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
-    except BadRequest:
-        plain_msg = msg.replace("*", "").replace("`", "").replace("_", "")
-        await update.message.reply_text(plain_msg)
+    await safe_reply(update.message, msg)

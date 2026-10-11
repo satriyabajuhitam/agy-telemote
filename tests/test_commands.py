@@ -576,3 +576,84 @@ async def test_status_handler_displays_agent_profile_details(tmp_path, tmp_db_pa
     assert "Security Auditor" in reply
     assert "Pentest Specialist" in reply
     assert "soul" in reply
+
+
+@pytest.mark.asyncio
+async def test_model_handler_menu_keyboard_preservation(tmp_db_path, monkeypatch):
+    """Verifies that model_handler passes reply_markup when opening the model menu."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/model", args=[])
+    await commands.model_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    kwargs = update.message.reply_text.call_args[1]
+    assert "reply_markup" in kwargs
+    reply_markup = kwargs["reply_markup"]
+    assert reply_markup is not None
+    button_callbacks = [
+        btn.callback_data
+        for row in reply_markup.inline_keyboard
+        for btn in row
+    ]
+    assert "model_select:flash_lite" in button_callbacks
+    assert "model_select:flash" in button_callbacks
+    assert "model_select:pro" in button_callbacks
+
+
+@pytest.mark.asyncio
+async def test_model_handler_menu_keyboard_preservation_on_fallback(tmp_db_path, monkeypatch):
+    """Verifies that safe_reply preserves reply_markup when falling back from Markdown to plain text."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/model", args=[])
+    update.message.reply_text.side_effect = [
+        BadRequest("Can't parse entities in markdown"),
+        AsyncMock(),
+    ]
+
+    await commands.model_handler(update, context)
+
+    assert update.message.reply_text.call_count == 2
+    first_call_kwargs = update.message.reply_text.call_args_list[0][1]
+    second_call_kwargs = update.message.reply_text.call_args_list[1][1]
+
+    assert first_call_kwargs.get("reply_markup") is not None
+    assert second_call_kwargs.get("reply_markup") is not None
+    assert second_call_kwargs.get("parse_mode") is None
+    # Ensure same keyboard was preserved on fallback
+    assert (
+        first_call_kwargs["reply_markup"].inline_keyboard
+        == second_call_kwargs["reply_markup"].inline_keyboard
+    )
+
+
+def test_no_redundant_badrequest_reply_wrappers_in_commands():
+    """Audits src/handlers/commands.py AST to guarantee zero BadRequest wrappers or direct reply_text calls."""
+    import ast
+
+    commands_file = Path("src/handlers/commands.py")
+    tree = ast.parse(commands_file.read_text(encoding="utf-8"))
+
+    # Assert no BadRequest imports
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                assert alias.name != "BadRequest", "BadRequest should not be imported in commands.py"
+
+    # Assert no try ... except BadRequest blocks
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler):
+            if isinstance(node.type, ast.Name):
+                assert node.type.id != "BadRequest", "try ... except BadRequest must be eliminated"
+
+    # Assert no direct update.message.reply_text calls (all should use safe_reply)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "reply_text":
+                pytest.fail("Direct message.reply_text call found in commands.py; must use safe_reply instead")
+
