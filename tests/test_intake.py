@@ -1335,3 +1335,254 @@ async def test_album_debouncer_filename_collision_in_batch(tmp_path: Path):
     assert "data_id_beta4.csv" in file_names
 
 
+@pytest.mark.asyncio
+async def test_message_intake_shutdown_flushes_complete_debounced_album(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "shut_p1"
+    msg1 = MagicMock()
+    msg1.chat_id = 1100
+    msg1.message_thread_id = 30
+    msg1.message_id = 10001
+    msg1.media_group_id = "album_shutdown_flush"
+    msg1.text = None
+    msg1.caption = "Flush before shutdown"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    doc2 = MagicMock()
+    doc2.file_id = "shut_d2"
+    doc2.file_name = "report.pdf"
+    msg2 = MagicMock()
+    msg2.chat_id = 1100
+    msg2.message_thread_id = 30
+    msg2.message_id = 10002
+    msg2.media_group_id = "album_shutdown_flush"
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = doc2
+    msg2.photo = None
+    msg2.voice = None
+
+    async def fake_download(custom_path: Path):
+        await asyncio.sleep(0.01)
+        custom_path.write_bytes(b"payload")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+
+    # Immediately invoke shutdown with generous timeout
+    await intake.shutdown(timeout=1.0)
+
+    # Album was fully flushed and dispatched to on_ingested
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert len(prompt.files) == 2
+    p1_path = (uploads_dir / "photo_shut_p1.jpg").resolve()
+    d2_path = (uploads_dir / "report.pdf").resolve()
+    assert prompt.files == (p1_path, d2_path)
+    assert p1_path.exists()
+    assert d2_path.exists()
+
+    # Buffer and task tracking structures are empty
+    assert intake.album_debouncer.buffers == {}
+
+
+@pytest.mark.asyncio
+async def test_message_intake_shutdown_cancels_tasks_and_unlinks_partial_files_on_timeout(
+    tmp_path: Path,
+):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.02,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "shut_fast"
+    msg1 = MagicMock()
+    msg1.chat_id = 1200
+    msg1.message_thread_id = 31
+    msg1.message_id = 10003
+    msg1.media_group_id = "album_shutdown_cancel"
+    msg1.text = None
+    msg1.caption = "Timeout test"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    photo2 = MagicMock()
+    photo2.file_id = "shut_slow"
+    msg2 = MagicMock()
+    msg2.chat_id = 1200
+    msg2.message_thread_id = 31
+    msg2.message_id = 10004
+    msg2.media_group_id = "album_shutdown_cancel"
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = None
+    msg2.photo = [photo2]
+    msg2.voice = None
+
+    async def fake_get_file(file_id: str):
+        mf = MagicMock()
+        if file_id == "shut_fast":
+            async def fast_dl(custom_path: Path):
+                await asyncio.sleep(0.01)
+                custom_path.write_bytes(b"fast_downloaded")
+            mf.download_to_drive = AsyncMock(side_effect=fast_dl)
+        else:
+            async def slow_dl(custom_path: Path):
+                await asyncio.sleep(5.0)  # Exceeds shutdown timeout
+                custom_path.write_bytes(b"slow_downloaded")
+            mf.download_to_drive = AsyncMock(side_effect=slow_dl)
+        return mf
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=fake_get_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+
+    # Let fast item finish download so photo1 is on disk, but slow item is still downloading
+    await asyncio.sleep(0.025)
+    fast_path = (uploads_dir / "photo_shut_fast.jpg").resolve()
+    assert fast_path.exists()
+
+    # Trigger shutdown with small grace timeout (0.04s)
+    await intake.shutdown(timeout=0.04)
+
+    # Incomplete album was NOT dispatched
+    on_ingested.assert_not_called()
+
+    # Partial file from fast download was unlinked by partial cleanup
+    assert not fast_path.exists()
+    slow_path = (uploads_dir / "photo_shut_slow.jpg").resolve()
+    assert not slow_path.exists()
+
+    # Buffer and task tracking structures are empty
+    assert intake.album_debouncer.buffers == {}
+
+
+@pytest.mark.asyncio
+async def test_message_intake_shutdown_clean_when_empty(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+    )
+
+    # Calling shutdown with no active buffers returns cleanly and immediately
+    await intake.shutdown(timeout=2.0)
+    assert intake.album_debouncer.buffers == {}
+    on_ingested.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_shutdown_cancels_in_flight_debounce_timer_on_timeout(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=2.0,  # Long debounce window
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "timer_p1"
+    msg1 = MagicMock()
+    msg1.chat_id = 1300
+    msg1.message_thread_id = 32
+    msg1.message_id = 10005
+    msg1.media_group_id = "album_timer_cancel"
+    msg1.text = None
+    msg1.caption = "Timer cancel test"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(
+        side_effect=lambda custom_path: custom_path.write_bytes(b"content")
+    )
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg1, bot=bot)
+
+    # Active timer task exists and is not done
+    key = "1300:album_timer_cancel"
+    assert key in intake.album_debouncer.buffers
+    buf = intake.album_debouncer.buffers[key]
+    assert buf.timer_task is not None
+    assert not buf.timer_task.done()
+
+    # Shutdown with small timeout cancels the active timer task
+    await intake.shutdown(timeout=0.03)
+
+    on_ingested.assert_not_called()
+    assert intake.album_debouncer.buffers == {}
+    assert not (uploads_dir / "photo_timer_p1.jpg").exists()
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_shutdown_direct_lifecycle(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    storage = UploadStorage(uploads_dir)
+    on_ingested = AsyncMock()
+    debouncer = AlbumDebouncer(
+        storage=storage,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    # Empty shutdown
+    await debouncer.shutdown(timeout=1.0)
+    assert debouncer.buffers == {}
+
+    # Active album flush
+    photo = MagicMock()
+    photo.file_id = "direct_p1"
+    msg = MagicMock()
+    msg.chat_id = 1400
+    msg.message_thread_id = 1
+    msg.message_id = 10006
+    msg.media_group_id = "direct_album"
+    msg.text = None
+    msg.caption = "Direct album"
+    msg.document = None
+    msg.photo = [photo]
+    msg.voice = None
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(
+        side_effect=lambda custom_path: custom_path.write_bytes(b"direct_content")
+    )
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await debouncer.add_message(msg, bot=bot)
+    await debouncer.shutdown(timeout=1.0)
+
+    on_ingested.assert_awaited_once()
+    assert debouncer.buffers == {}
+    assert (uploads_dir / "photo_direct_p1.jpg").exists()
+
+
+

@@ -166,6 +166,7 @@ class _MediaGroupBuffer:
     target_paths: set[Path] = field(default_factory=set)
     ordered_target_paths: list[Path] = field(default_factory=list)
     successful_paths: set[Path] = field(default_factory=set)
+    cancelled: bool = False
 
 
 class AlbumDebouncer:
@@ -254,12 +255,15 @@ class AlbumDebouncer:
 
     async def _flush_buffer(self, key: str) -> None:
         buf = self._buffers.get(key)
-        if not buf:
+        if not buf or buf.cancelled:
             return
 
         # Await all registered download tasks
         if buf.download_tasks:
             await asyncio.gather(*buf.download_tasks, return_exceptions=True)
+
+        if buf.cancelled:
+            return
 
         # Ensure buffer is still current in _buffers
         if self._buffers.get(key) is not buf:
@@ -404,6 +408,66 @@ class AlbumDebouncer:
         )
         buf.download_tasks.append(download_task)
 
+    async def shutdown(self, timeout: float = 2.0) -> None:
+        """Gracefully flushes in-flight album debouncing and awaits downloads within timeout.
+
+        Cancels straggling tasks and unlinks partial files if timeout expires.
+        """
+        if not self._buffers:
+            return
+
+        tasks_to_wait: list[asyncio.Task] = []
+        for key, buf in list(self._buffers.items()):
+            if buf.timer_task and not buf.timer_task.done():
+                tasks_to_wait.append(buf.timer_task)
+            else:
+                tasks_to_wait.append(asyncio.create_task(self._flush_buffer(key)))
+
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks_to_wait),
+                timeout=timeout,
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(
+                "Album debouncer shutdown timed out after %ss; cancelling active tasks",
+                timeout,
+            )
+            for buf in self._buffers.values():
+                buf.cancelled = True
+
+            tasks_to_cancel: list[asyncio.Task] = []
+            for buf in self._buffers.values():
+                if buf.timer_task and not buf.timer_task.done():
+                    buf.timer_task.cancel()
+                    tasks_to_cancel.append(buf.timer_task)
+                for dt in buf.download_tasks:
+                    if not dt.done():
+                        dt.cancel()
+                        tasks_to_cancel.append(dt)
+            for t in tasks_to_wait:
+                if not t.done():
+                    t.cancel()
+                    tasks_to_cancel.append(t)
+
+            if tasks_to_cancel:
+                await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+
+            for buf in list(self._buffers.values()):
+                all_paths = set(buf.target_paths) | set(buf.files) | set(buf.successful_paths)
+                for path in all_paths:
+                    if path.exists():
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+                buf.download_tasks.clear()
+                buf.target_paths.clear()
+                buf.ordered_target_paths.clear()
+                buf.successful_paths.clear()
+                buf.files.clear()
+            self._buffers.clear()
+
 
 class MessageIntake:
     """Deep module consolidating media group debouncing, file safety, voice transcription, and prompt intake."""
@@ -436,6 +500,13 @@ class MessageIntake:
             sleep_fn=self.sleep_fn,
             clock_fn=self.clock_fn,
         )
+
+    async def shutdown(self, timeout: float = 2.0) -> None:
+        """Gracefully flushes in-flight album debouncing and awaits downloads within timeout.
+
+        Cancels straggling tasks and unlinks partial files if timeout expires.
+        """
+        await self.album_debouncer.shutdown(timeout=timeout)
 
     async def _safe_invoke(self, target: Any, method_name: str, *args: Any, **kwargs: Any) -> Any:
         """Best-effort invoke of a method on target, handling async/sync and swallowing errors."""
