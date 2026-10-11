@@ -69,5 +69,10 @@ _Avoid_: Persona, agent character, prompt preset
 The SQLite database file (`.gateway/state.db`) colocated inside the Target Project storing Topics, Sessions, and sync milestones.
 _Avoid_: Central database, global store
 
+**Presentation**:
+The outbound delivery adapter module translating Turn execution events, status updates, and command replies into resilient Telegram messages, reactions, and document uploads.
+_Avoid_: View layer, sender service, delivery dispatcher, bot wrapper
+
+
 
 

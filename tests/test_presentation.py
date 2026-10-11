@@ -2,15 +2,25 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from datetime import timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
+from telegram import ReactionTypeEmoji
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, RetryAfter
 
 from src.turn_runner import ProgressSink
-from src.presentation import TelegramProgressSink
+from src.presentation import (
+    MAX_RETRIES,
+    TelegramProgressSink,
+    deliver_text,
+    get_retry_delay,
+    safe_edit_message_text,
+    safe_reply,
+    set_reaction,
+)
 
 
 def test_turn_runner_has_zero_telegram_imports():
@@ -30,6 +40,35 @@ def test_turn_runner_has_zero_telegram_imports():
             assert not mod.startswith("telegram"), (
                 f"Forbidden telegram from-import found in src/turn_runner.py: from {mod} import ..."
             )
+
+
+def test_formatting_has_zero_telegram_imports():
+    """Verify that src/formatting.py contains zero imports from the telegram package."""
+    formatting_path = Path(__file__).resolve().parent.parent / "src" / "formatting.py"
+    assert formatting_path.is_file(), f"formatting.py not found at {formatting_path}"
+
+    tree = ast.parse(formatting_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("telegram"), (
+                    f"Forbidden telegram import found in src/formatting.py: {alias.name}"
+                )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not mod.startswith("telegram"), (
+                f"Forbidden telegram from-import found in src/formatting.py: from {mod} import ..."
+            )
+
+
+def test_presentation_exports():
+    """Verify src/presentation.py exports required delivery and resilience primitives."""
+    assert MAX_RETRIES == 3
+    assert callable(deliver_text)
+    assert callable(safe_reply)
+    assert callable(safe_edit_message_text)
+    assert callable(set_reaction)
+    assert callable(get_retry_delay)
 
 
 def test_telegram_progress_sink_protocol_conformance():
@@ -304,3 +343,327 @@ async def test_safe_set_reaction_nested_bot_and_error_handling():
     # When set_message_reaction throws, error is absorbed
     nested_bot.bot.set_message_reaction.side_effect = RuntimeError("Reaction failed")
     await sink._safe_set_reaction("🔥")
+
+
+def test_get_retry_delay():
+    """Verify get_retry_delay parses numeric, timedelta, and fallback delays."""
+    assert get_retry_delay(RetryAfter(5)) == 5.0
+    assert get_retry_delay(RetryAfter(2.5)) == 2.5
+    assert get_retry_delay(RetryAfter(timedelta(seconds=4.0))) == 4.0
+
+    mock_invalid = MagicMock(spec=RetryAfter)
+    mock_invalid.retry_after = "invalid"
+    assert get_retry_delay(mock_invalid) == 1.0
+
+    mock_exc = MagicMock(spec=RetryAfter)
+    del mock_exc.retry_after
+    assert get_retry_delay(mock_exc) == 1.0
+
+
+@pytest.mark.asyncio
+async def test_deliver_text_empty_or_whitespace():
+    bot = AsyncMock()
+    assert await deliver_text(bot, chat_id=123, thread_id=456, text="") == []
+    assert await deliver_text(bot, chat_id=123, thread_id=None, text="   \n\n  ") == []
+    bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_deliver_text_basic_dispatch():
+    bot = AsyncMock()
+    sent_msg = MagicMock(message_id=999)
+    bot.send_message.return_value = sent_msg
+
+    text = "Hello **world**! Here is `code`."
+    msgs = await deliver_text(bot, chat_id=123, thread_id=456, text=text)
+
+    assert msgs == [sent_msg]
+    bot.send_message.assert_called_once()
+    kwargs = bot.send_message.call_args.kwargs
+    assert kwargs["chat_id"] == 123
+    assert kwargs["message_thread_id"] == 456
+    assert kwargs["parse_mode"] == ParseMode.HTML
+    assert "<b>world</b>" in kwargs["text"]
+    assert "<code>code</code>" in kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_deliver_text_thread_id_normalization():
+    bot = AsyncMock()
+    msg = MagicMock(message_id=101)
+    bot.send_message.return_value = msg
+
+    await deliver_text(bot, chat_id=1, thread_id=0, text="Hello")
+    assert bot.send_message.call_args.kwargs["message_thread_id"] is None
+
+    await deliver_text(bot, chat_id=1, thread_id=-5, text="Hello")
+    assert bot.send_message.call_args.kwargs["message_thread_id"] is None
+
+    await deliver_text(bot, chat_id=1, thread_id=77, text="Hello")
+    assert bot.send_message.call_args.kwargs["message_thread_id"] == 77
+
+
+@pytest.mark.asyncio
+async def test_deliver_text_repairs_unclosed_tags_across_chunks():
+    bot = AsyncMock()
+    unclosed_text = "<b>Unclosed bold text at start\n\nSecond paragraph without close"
+    await deliver_text(bot, chat_id=123, thread_id=10, text=unclosed_text)
+
+    assert bot.send_message.called
+    for call in bot.send_message.call_args_list:
+        text_arg = call.kwargs["text"]
+        assert text_arg.count("<b>") == text_arg.count("</b>")
+
+
+@pytest.mark.asyncio
+async def test_deliver_text_fallback_on_bad_request():
+    bot = AsyncMock()
+    fallback_msg = MagicMock(message_id=888)
+    bot.send_message.side_effect = [
+        BadRequest("Can't parse entities: can't find end tag"),
+        fallback_msg,
+    ]
+
+    text = "Some **text** with `broken` structure."
+    msgs = await deliver_text(bot, chat_id=99, thread_id=1, text=text)
+
+    assert msgs == [fallback_msg]
+    assert bot.send_message.call_count == 2
+    assert bot.send_message.call_args_list[0].kwargs["parse_mode"] == ParseMode.HTML
+    fallback_kwargs = bot.send_message.call_args_list[1].kwargs
+    assert fallback_kwargs.get("parse_mode") is None
+    assert "Some text with broken structure." in fallback_kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_deliver_text_chunks_markdown_over_4000_chars():
+    bot = AsyncMock()
+    msg = MagicMock(message_id=1)
+    bot.send_message.return_value = msg
+
+    long_text = "".join(f"Paragraph {i}: " + ("x" * 100) + "\n\n" for i in range(50))
+    assert len(long_text) > 4000
+
+    msgs = await deliver_text(bot, chat_id=1, thread_id=None, text=long_text)
+    assert len(msgs) > 1
+    for call in bot.send_message.call_args_list:
+        assert len(call.kwargs["text"]) <= 4096
+
+
+@pytest.mark.asyncio
+async def test_deliver_text_retry_after_backoff():
+    bot = AsyncMock()
+    sent_msg = MagicMock(message_id=77)
+    bot.send_message.side_effect = [RetryAfter(2.5), sent_msg]
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        msgs = await deliver_text(bot, chat_id=10, thread_id=20, text="Hello retry")
+        assert msgs == [sent_msg]
+        mock_sleep.assert_awaited_once_with(2.5)
+        assert bot.send_message.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_deliver_text_retry_exhaustion():
+    bot = AsyncMock()
+    bot.send_message.side_effect = [
+        RetryAfter(1.0),
+        RetryAfter(1.0),
+        RetryAfter(1.0),
+        RetryAfter(1.0),
+    ]
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        msgs = await deliver_text(bot, chat_id=10, thread_id=20, text="Exhaust retry")
+        assert msgs == []
+        assert mock_sleep.await_count == MAX_RETRIES
+        assert bot.send_message.call_count == MAX_RETRIES + 1
+
+
+@pytest.mark.asyncio
+async def test_safe_reply_normal():
+    msg = AsyncMock()
+    reply_msg = MagicMock(message_id=42)
+    msg.reply_text.return_value = reply_msg
+    markup = MagicMock()
+
+    res = await safe_reply(msg, text="*bold*", parse_mode=ParseMode.MARKDOWN, reply_markup=markup)
+    assert res == reply_msg
+    msg.reply_text.assert_called_once_with(
+        "*bold*",
+        parse_mode=ParseMode.MARKDOWN,
+        reply_markup=markup,
+    )
+
+
+@pytest.mark.asyncio
+async def test_safe_reply_bad_request_fallback_preserves_markup():
+    msg = AsyncMock()
+    fallback_res = MagicMock(message_id=43)
+    msg.reply_text.side_effect = [BadRequest("Can't parse entities"), fallback_res]
+    markup = MagicMock()
+
+    res = await safe_reply(
+        msg, text="*broken* `code`", parse_mode=ParseMode.MARKDOWN, reply_markup=markup
+    )
+    assert res == fallback_res
+    assert msg.reply_text.call_count == 2
+
+    fallback_call = msg.reply_text.call_args_list[1]
+    assert fallback_call.args[0] == "broken code"
+    assert fallback_call.kwargs["parse_mode"] is None
+    assert fallback_call.kwargs["reply_markup"] == markup
+
+
+@pytest.mark.asyncio
+async def test_safe_reply_retry_after_backoff():
+    msg = AsyncMock()
+    sent_res = MagicMock(message_id=44)
+    msg.reply_text.side_effect = [RetryAfter(1.5), sent_res]
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        res = await safe_reply(msg, text="Hello reply backoff")
+        assert res == sent_res
+        mock_sleep.assert_awaited_once_with(1.5)
+        assert msg.reply_text.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_safe_reply_retry_exhaustion():
+    msg = AsyncMock()
+    msg.reply_text.side_effect = [RetryAfter(1.0)] * 5
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        res = await safe_reply(msg, text="Exhaust reply")
+        assert res is None
+        assert mock_sleep.await_count == MAX_RETRIES
+        assert msg.reply_text.call_count == MAX_RETRIES + 1
+
+
+@pytest.mark.asyncio
+async def test_safe_reply_empty_or_none():
+    assert await safe_reply(None, text="hello") is None
+    msg = AsyncMock()
+    assert await safe_reply(msg, text="") is None
+
+
+@pytest.mark.asyncio
+async def test_safe_edit_message_text_normal():
+    bot = AsyncMock()
+    res = await safe_edit_message_text(bot, chat_id=1, message_id=2, text="new text")
+    assert res is True
+    bot.edit_message_text.assert_called_once_with(
+        chat_id=1,
+        message_id=2,
+        text="new text",
+        reply_markup=None,
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
+@pytest.mark.asyncio
+async def test_safe_edit_message_text_suppresses_message_not_modified():
+    bot = AsyncMock()
+    bot.edit_message_text.side_effect = BadRequest(
+        "Message is not modified: specified new message content and reply markup are exactly the same"
+    )
+    res = await safe_edit_message_text(bot, chat_id=1, message_id=2, text="same text")
+    assert res is True
+
+
+@pytest.mark.asyncio
+async def test_safe_edit_message_text_formatting_fallback_preserves_markup():
+    bot = AsyncMock()
+    bot.edit_message_text.side_effect = [BadRequest("Can't parse entities"), MagicMock()]
+    markup = MagicMock()
+
+    res = await safe_edit_message_text(
+        bot, chat_id=1, message_id=2, text="*bad* `syntax`", reply_markup=markup
+    )
+    assert res is True
+    assert bot.edit_message_text.call_count == 2
+
+    fallback_call = bot.edit_message_text.call_args_list[1]
+    assert fallback_call.kwargs["text"] == "bad syntax"
+    assert fallback_call.kwargs["parse_mode"] is None
+    assert fallback_call.kwargs["reply_markup"] == markup
+
+
+@pytest.mark.asyncio
+async def test_safe_edit_message_text_retry_after_backoff():
+    bot = AsyncMock()
+    bot.edit_message_text.side_effect = [RetryAfter(2.0), MagicMock()]
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        res = await safe_edit_message_text(bot, chat_id=1, message_id=2, text="retried edit")
+        assert res is True
+        mock_sleep.assert_awaited_once_with(2.0)
+        assert bot.edit_message_text.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_safe_edit_message_text_retry_exhaustion():
+    bot = AsyncMock()
+    bot.edit_message_text.side_effect = [RetryAfter(1.0)] * 5
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        res = await safe_edit_message_text(bot, chat_id=1, message_id=2, text="exhaust edit")
+        assert res is False
+        assert mock_sleep.await_count == MAX_RETRIES
+        assert bot.edit_message_text.call_count == MAX_RETRIES + 1
+
+
+@pytest.mark.asyncio
+async def test_safe_edit_message_text_invalid_bot():
+    assert await safe_edit_message_text(None, chat_id=1, message_id=2, text="text") is False
+    assert await safe_edit_message_text(object(), chat_id=1, message_id=2, text="text") is False
+
+
+@pytest.mark.asyncio
+async def test_set_reaction_direct_bot():
+    bot = AsyncMock()
+    res = await set_reaction(bot, chat_id=1, message_id=2, emoji="⚡")
+    assert res is True
+    bot.set_message_reaction.assert_called_once()
+    kwargs = bot.set_message_reaction.call_args.kwargs
+    assert kwargs["chat_id"] == 1
+    assert kwargs["message_id"] == 2
+    assert len(kwargs["reaction"]) == 1
+    assert isinstance(kwargs["reaction"][0], ReactionTypeEmoji)
+    assert kwargs["reaction"][0].emoji == "⚡"
+
+
+@pytest.mark.asyncio
+async def test_set_reaction_clear():
+    bot = AsyncMock()
+    res = await set_reaction(bot, chat_id=1, message_id=2, emoji=None)
+    assert res is True
+    bot.set_message_reaction.assert_called_once()
+    assert bot.set_message_reaction.call_args.kwargs["reaction"] == []
+
+
+@pytest.mark.asyncio
+async def test_set_reaction_application_wrapper():
+    wrapper = MagicMock(spec=["bot"])
+    wrapper.bot = MagicMock()
+    wrapper.bot.set_message_reaction = AsyncMock()
+
+    res = await set_reaction(wrapper, chat_id=1, message_id=2, emoji="✅")
+    assert res is True
+    wrapper.bot.set_message_reaction.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_set_reaction_suppresses_exception():
+    bot = AsyncMock()
+    bot.set_message_reaction.side_effect = BadRequest("Reactions disabled in chat")
+    res = await set_reaction(bot, chat_id=1, message_id=2, emoji="✅")
+    assert res is False
+
+
+@pytest.mark.asyncio
+async def test_set_reaction_missing_params():
+    bot = AsyncMock()
+    assert await set_reaction(None, chat_id=1, message_id=2) is False
+    assert await set_reaction(bot, chat_id=1, message_id=None) is False
+    assert await set_reaction(bot, chat_id=0, message_id=2) is False

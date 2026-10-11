@@ -1,11 +1,10 @@
-from unittest.mock import AsyncMock, MagicMock
-import pytest
-from telegram.error import BadRequest
+import ast
+from pathlib import Path
+
 from src.formatting import (
     _char_display_width,
     _strip_md,
     clean_agent_response,
-    deliver_markdown_message,
     extract_transient_status,
     markdown_to_telegram_html,
     render_markdown_table_box,
@@ -478,39 +477,6 @@ def test_extract_transient_status():
     assert extract_transient_status("") is None
 
 
-@pytest.mark.asyncio
-async def test_deliver_markdown_message_empty_or_whitespace():
-    bot = AsyncMock()
-    # Empty string
-    msgs = await deliver_markdown_message(bot, chat_id=123, thread_id=456, text="")
-    assert msgs == []
-    bot.send_message.assert_not_called()
-
-    # Whitespace only
-    msgs = await deliver_markdown_message(bot, chat_id=123, thread_id=None, text="   \n\n  ")
-    assert msgs == []
-    bot.send_message.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_deliver_markdown_message_basic_dispatch():
-    bot = AsyncMock()
-    sent_msg = MagicMock(message_id=999)
-    bot.send_message.return_value = sent_msg
-
-    text = "Hello **world**! Here is `code`."
-    msgs = await deliver_markdown_message(bot, chat_id=123, thread_id=456, text=text)
-
-    assert msgs == [sent_msg]
-    bot.send_message.assert_called_once()
-    kwargs = bot.send_message.call_args.kwargs
-    assert kwargs["chat_id"] == 123
-    assert kwargs["message_thread_id"] == 456
-    assert kwargs["parse_mode"] == "HTML"
-    assert "<b>world</b>" in kwargs["text"]
-    assert "<code>code</code>" in kwargs["text"]
-
-
 def test_split_markdown_chunks_preserves_code_blocks_with_blank_lines():
     code_block = (
         "```python\ndef first_func():\n    return 1\n\ndef second_func():\n    return 2\n```"
@@ -558,76 +524,21 @@ def test_split_markdown_chunks_splits_oversized_code_block():
         assert "</code></pre>" in html_out
 
 
-@pytest.mark.asyncio
-async def test_deliver_markdown_message_repairs_unclosed_tags_across_chunks():
-    bot = AsyncMock()
-    # Markdown with unclosed formatting
-    unclosed_text = "<b>Unclosed bold text at start\n\nSecond paragraph without close"
-    await deliver_markdown_message(bot, chat_id=123, thread_id=10, text=unclosed_text)
+def test_formatting_has_zero_telegram_imports():
+    """Verify that src/formatting.py contains zero imports from the telegram package."""
+    formatting_path = Path(__file__).resolve().parent.parent / "src" / "formatting.py"
+    assert formatting_path.is_file(), f"formatting.py not found at {formatting_path}"
 
-    assert bot.send_message.called
-    for call in bot.send_message.call_args_list:
-        text_arg = call.kwargs["text"]
-        # Must have balanced tags
-        assert text_arg.count("<b>") == text_arg.count("</b>")
+    tree = ast.parse(formatting_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("telegram"), (
+                    f"Forbidden telegram import found in src/formatting.py: {alias.name}"
+                )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not mod.startswith("telegram"), (
+                f"Forbidden telegram from-import found in src/formatting.py: from {mod} import ..."
+            )
 
-
-@pytest.mark.asyncio
-async def test_deliver_markdown_message_fallback_on_bad_request():
-    bot = AsyncMock()
-    fallback_msg = MagicMock(message_id=888)
-    # First attempt with HTML fails with BadRequest, second with plain text succeeds
-    bot.send_message.side_effect = [
-        BadRequest("Can't parse entities: can't find end tag"),
-        fallback_msg,
-    ]
-
-    text = "Some **text** with `broken` structure."
-    msgs = await deliver_markdown_message(bot, chat_id=99, thread_id=1, text=text)
-
-    assert msgs == [fallback_msg]
-    assert bot.send_message.call_count == 2
-
-    # Call 1: HTML attempt
-    call1 = bot.send_message.call_args_list[0]
-    assert call1.kwargs["parse_mode"] == "HTML"
-
-    # Call 2: Fallback attempt (plain text, no parse_mode)
-    call2 = bot.send_message.call_args_list[1]
-    assert "parse_mode" not in call2.kwargs
-    assert "Some text with broken structure." in call2.kwargs["text"]
-
-
-@pytest.mark.asyncio
-async def test_deliver_markdown_message_thread_id_normalization():
-    bot = AsyncMock()
-    msg = MagicMock(message_id=101)
-    bot.send_message.return_value = msg
-
-    # thread_id = 0 -> None
-    await deliver_markdown_message(bot, chat_id=1, thread_id=0, text="Hello")
-    assert bot.send_message.call_args.kwargs["message_thread_id"] is None
-
-    # thread_id = -5 -> None
-    await deliver_markdown_message(bot, chat_id=1, thread_id=-5, text="Hello")
-    assert bot.send_message.call_args.kwargs["message_thread_id"] is None
-
-    # thread_id = 77 -> 77
-    await deliver_markdown_message(bot, chat_id=1, thread_id=77, text="Hello")
-    assert bot.send_message.call_args.kwargs["message_thread_id"] == 77
-
-
-@pytest.mark.asyncio
-async def test_deliver_markdown_message_splits_long_formatted_entities():
-    bot = AsyncMock()
-    msg = MagicMock(message_id=1)
-    bot.send_message.return_value = msg
-
-    # Text that expands greatly in HTML: many '<' entities
-    # 800 occurrences of '<tag>' -> 800 * 10 = 8000 chars of HTML
-    heavy_entities = "Check this: " + ("<tag> " * 700)
-    msgs = await deliver_markdown_message(bot, chat_id=1, thread_id=None, text=heavy_entities)
-
-    assert len(msgs) >= 2
-    for call in bot.send_message.call_args_list:
-        assert len(call.kwargs["text"]) <= 4096

@@ -12,9 +12,8 @@ from telegram.ext import ContextTypes
 
 from .. import config, db
 from ..auth import check_auth
-from ..formatting import deliver_markdown_message
 from ..intake import IngestedPrompt, MessageIntake
-from ..presentation import TelegramProgressSink
+from ..presentation import TelegramProgressSink, deliver_text
 from ..tasks import QueueItem, registry as task_registry
 from ..turn_runner import TurnResult, TurnRunner, TurnSession
 
@@ -59,8 +58,8 @@ async def _safe_bot_edit_message_text(bot: Any, chat_id: int, message_id: int, t
             break
 
 
-send_long_message = deliver_markdown_message
-_send_long_message = deliver_markdown_message
+send_long_message = deliver_text
+_send_long_message = deliver_text
 
 
 async def _process_agent_prompt(

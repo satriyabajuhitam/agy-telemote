@@ -3,15 +3,12 @@ import logging
 import re
 import unicodedata
 import uuid
-from typing import Any, Optional
-
-from telegram.constants import ParseMode
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "clean_agent_response",
-    "deliver_markdown_message",
     "extract_transient_status",
     "markdown_to_telegram_html",
     "render_markdown_table_box",
@@ -594,67 +591,3 @@ def split_markdown_chunks(text: str, chunk_size: int = 2800) -> list[str]:
 
     return chunks
 
-
-async def deliver_markdown_message(
-    bot_or_context: Any,
-    chat_id: int,
-    thread_id: Optional[int],
-    text: str,
-    chunk_size: int = 2800,
-) -> list[Any]:
-    """
-    Converts markdown text to Telegram HTML, splits it cleanly into chunks,
-    repairs tags, and delivers them to Telegram. Falls back to plain text
-    if HTML transmission fails.
-    """
-    if not text or not text.strip():
-        return []
-
-    bot = (
-        bot_or_context
-        if hasattr(bot_or_context, "send_message")
-        else getattr(bot_or_context, "bot", bot_or_context)
-    )
-    send_thread_id = thread_id if thread_id and thread_id > 0 else None
-
-    chunks = split_markdown_chunks(text, chunk_size=chunk_size)
-    sent_messages: list[Any] = []
-
-    for chunk in chunks:
-        if not chunk.strip():
-            continue
-        formatted_html = markdown_to_telegram_html(chunk)
-
-        sub_chunks = [chunk]
-        if len(formatted_html) > 4000:
-            half = len(chunk) // 2
-            sub_chunks = [chunk[:half], chunk[half:]]
-
-        for sc in sub_chunks:
-            sc_html = markdown_to_telegram_html(sc)
-            if len(sc_html) <= 4096:
-                try:
-                    msg = await bot.send_message(
-                        chat_id=chat_id,
-                        message_thread_id=send_thread_id,
-                        text=sc_html,
-                        parse_mode=ParseMode.HTML,
-                    )
-                    sent_messages.append(msg)
-                    continue
-                except Exception as e:
-                    logger.warning("HTML send failed (%s), falling back to plain text", e)
-
-            # Plain text fallback (guaranteed <= 4000 characters)
-            clean_fallback = _strip_md(sc)
-            for i in range(0, len(clean_fallback), 4000):
-                part = clean_fallback[i : i + 4000]
-                if part.strip():
-                    msg = await bot.send_message(
-                        chat_id=chat_id,
-                        message_thread_id=send_thread_id,
-                        text=part,
-                    )
-                    sent_messages.append(msg)
-
-    return sent_messages

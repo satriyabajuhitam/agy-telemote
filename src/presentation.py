@@ -19,12 +19,369 @@ from telegram import ReactionTypeEmoji
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, RetryAfter
 
-from .formatting import deliver_markdown_message
+from .formatting import (
+    _strip_md,
+    markdown_to_telegram_html,
+    split_markdown_chunks,
+)
 from .turn_runner import ProgressSink
 
 logger = logging.getLogger("agy_telemote.presentation")
 
-__all__ = ["TelegramProgressSink"]
+__all__ = [
+    "MAX_RETRIES",
+    "TelegramProgressSink",
+    "deliver_markdown_message",
+    "deliver_text",
+    "get_retry_delay",
+    "safe_edit_message_text",
+    "safe_reply",
+    "set_reaction",
+]
+
+MAX_RETRIES: int = 3
+
+
+def get_retry_delay(exc: RetryAfter) -> float:
+    """Extracts seconds from a Telegram RetryAfter exception, supporting both
+    numeric values and datetime.timedelta objects.
+    """
+    ra = getattr(exc, "retry_after", 1.0)
+    if hasattr(ra, "total_seconds"):
+        return float(ra.total_seconds())
+    try:
+        return float(ra)
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def _subdivide_chunk(chunk: str) -> list[str]:
+    """Recursively subdivide chunk if raw markdown > 4000 or rendered HTML > 4000."""
+    if len(chunk) <= 4000:
+        rendered = markdown_to_telegram_html(chunk)
+        if len(rendered) <= 4000:
+            return [chunk]
+    if len(chunk) <= 500:
+        return [chunk]
+    half = len(chunk) // 2
+    return _subdivide_chunk(chunk[:half]) + _subdivide_chunk(chunk[half:])
+
+
+async def deliver_text(
+    bot_or_context: Any,
+    chat_id: int,
+    thread_id: Optional[int],
+    text: str,
+    chunk_size: int = 2800,
+) -> list[Any]:
+    """Splits markdown text into clean Telegram HTML chunks, repairs tags,
+    and delivers them sequentially with 3-attempt RetryAfter backoff and
+    plain-text BadRequest fallback.
+    """
+    if not text or not text.strip():
+        return []
+
+    bot = (
+        bot_or_context
+        if hasattr(bot_or_context, "send_message")
+        else getattr(bot_or_context, "bot", bot_or_context)
+    )
+    if not bot or not hasattr(bot, "send_message"):
+        logger.error("deliver_text called without valid bot or send_message capability")
+        return []
+
+    send_thread_id = thread_id if thread_id and thread_id > 0 else None
+
+    chunks = split_markdown_chunks(text, chunk_size=chunk_size)
+    sent_messages: list[Any] = []
+
+    for chunk in chunks:
+        if not chunk.strip():
+            continue
+
+        sub_chunks = _subdivide_chunk(chunk)
+
+        for sc in sub_chunks:
+            if not sc.strip():
+                continue
+            sc_html = markdown_to_telegram_html(sc)
+            try_html = len(sc_html) <= 4096
+            html_sent = False
+
+            if try_html:
+                for attempt in range(MAX_RETRIES + 1):
+                    try:
+                        msg = await bot.send_message(
+                            chat_id=chat_id,
+                            message_thread_id=send_thread_id,
+                            text=sc_html,
+                            parse_mode=ParseMode.HTML,
+                        )
+                        sent_messages.append(msg)
+                        html_sent = True
+                        break
+                    except RetryAfter as e:
+                        if attempt >= MAX_RETRIES:
+                            logger.error(
+                                "deliver_text HTML send exhausted %d retries on RetryAfter",
+                                MAX_RETRIES,
+                            )
+                            return sent_messages
+                        delay = get_retry_delay(e)
+                        logger.warning(
+                            "Telegram Flood Control in deliver_text: sleep %.1fs (attempt %d/%d)",
+                            delay,
+                            attempt + 1,
+                            MAX_RETRIES,
+                        )
+                        await asyncio.sleep(delay)
+                    except BadRequest as e:
+                        logger.warning(
+                            "HTML send failed with BadRequest (%s), falling back to plain text", e
+                        )
+                        break
+                    except Exception as e:
+                        logger.warning("HTML send failed (%s), falling back to plain text", e)
+                        break
+
+            if not html_sent:
+                clean_fallback = _strip_md(sc)
+                if not clean_fallback.strip():
+                    clean_fallback = sc.replace("*", "").replace("`", "")
+
+                for i in range(0, len(clean_fallback), 4000):
+                    part = clean_fallback[i : i + 4000]
+                    if not part.strip():
+                        continue
+                    part_sent = False
+                    for attempt in range(MAX_RETRIES + 1):
+                        try:
+                            msg = await bot.send_message(
+                                chat_id=chat_id,
+                                message_thread_id=send_thread_id,
+                                text=part,
+                            )
+                            sent_messages.append(msg)
+                            part_sent = True
+                            break
+                        except RetryAfter as e:
+                            if attempt >= MAX_RETRIES:
+                                logger.error(
+                                    "deliver_text plain fallback exhausted %d retries on RetryAfter",
+                                    MAX_RETRIES,
+                                )
+                                return sent_messages
+                            delay = get_retry_delay(e)
+                            logger.warning(
+                                "Telegram Flood Control in deliver_text fallback: sleep %.1fs (attempt %d/%d)",
+                                delay,
+                                attempt + 1,
+                                MAX_RETRIES,
+                            )
+                            await asyncio.sleep(delay)
+                        except Exception as e:
+                            logger.error("deliver_text plain fallback send failed: %s", e)
+                            break
+                    if not part_sent:
+                        return sent_messages
+
+    return sent_messages
+
+
+deliver_markdown_message = deliver_text
+
+
+async def safe_reply(
+    message: Any,
+    text: str,
+    parse_mode: Optional[str] = ParseMode.MARKDOWN,
+    reply_markup: Any = None,
+) -> Optional[Any]:
+    """Resilient reply helper for Telegram Message objects.
+    Attempts delivery with the requested parse_mode (default: MARKDOWN);
+    upon BadRequest, automatically strips formatting characters and retries
+    with parse_mode=None while preserving reply_markup.
+    Handles RetryAfter with bounded asynchronous backoff.
+    """
+    if not message or not text:
+        return None
+
+    current_parse_mode = parse_mode
+    current_text = text
+
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            return await message.reply_text(
+                current_text,
+                parse_mode=current_parse_mode,
+                reply_markup=reply_markup,
+            )
+        except RetryAfter as e:
+            if attempt >= MAX_RETRIES:
+                logger.warning("safe_reply exhausted %d retries on RetryAfter", MAX_RETRIES)
+                return None
+            delay = get_retry_delay(e)
+            logger.warning(
+                "Telegram Flood Control in safe_reply: sleep %.1fs (attempt %d/%d)",
+                delay,
+                attempt + 1,
+                MAX_RETRIES,
+            )
+            await asyncio.sleep(delay)
+        except BadRequest as e:
+            if current_parse_mode is not None:
+                current_parse_mode = None
+                current_text = text.replace("*", "").replace("`", "")
+                try:
+                    return await message.reply_text(
+                        current_text,
+                        parse_mode=None,
+                        reply_markup=reply_markup,
+                    )
+                except RetryAfter as re_err:
+                    if attempt >= MAX_RETRIES:
+                        logger.warning(
+                            "safe_reply fallback exhausted %d retries on RetryAfter", MAX_RETRIES
+                        )
+                        return None
+                    delay = get_retry_delay(re_err)
+                    logger.warning(
+                        "Telegram Flood Control in safe_reply fallback: sleep %.1fs (attempt %d/%d)",
+                        delay,
+                        attempt + 1,
+                        MAX_RETRIES,
+                    )
+                    await asyncio.sleep(delay)
+                except Exception as ex:
+                    logger.debug("safe_reply plain text fallback failed: %s", ex)
+                    return None
+            else:
+                logger.debug("safe_reply failed with BadRequest: %s", e)
+                return None
+        except Exception as e:
+            logger.debug("safe_reply unexpected error: %s", e)
+            return None
+
+    return None
+
+
+async def safe_edit_message_text(
+    bot: Any,
+    chat_id: int,
+    message_id: int,
+    text: str,
+    reply_markup: Any = None,
+    parse_mode: Optional[str] = ParseMode.MARKDOWN,
+) -> bool:
+    """Safely edits an existing message. Suppresses 'message is not modified'
+    BadRequest errors. Falls back to plain text on entity parsing errors.
+    Handles RetryAfter backoff. Returns True if edited successfully, False otherwise.
+    """
+    effective_bot = bot if hasattr(bot, "edit_message_text") else getattr(bot, "bot", bot)
+    if not effective_bot or not hasattr(effective_bot, "edit_message_text"):
+        return False
+
+    current_parse_mode = parse_mode
+    current_text = text
+
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            await effective_bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=current_text,
+                reply_markup=reply_markup,
+                parse_mode=current_parse_mode,
+            )
+            return True
+        except RetryAfter as e:
+            if attempt >= MAX_RETRIES:
+                logger.warning(
+                    "safe_edit_message_text exhausted %d retries on RetryAfter", MAX_RETRIES
+                )
+                return False
+            delay = get_retry_delay(e)
+            logger.warning(
+                "Telegram Flood Control in safe_edit_message_text: sleep %.1fs (attempt %d/%d)",
+                delay,
+                attempt + 1,
+                MAX_RETRIES,
+            )
+            await asyncio.sleep(delay)
+        except BadRequest as e:
+            if "message is not modified" in str(e).lower():
+                return True
+            if current_parse_mode is not None:
+                current_parse_mode = None
+                current_text = text.replace("*", "").replace("`", "")
+                try:
+                    await effective_bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        text=current_text,
+                        reply_markup=reply_markup,
+                        parse_mode=None,
+                    )
+                    return True
+                except RetryAfter as re_err:
+                    if attempt >= MAX_RETRIES:
+                        logger.warning(
+                            "safe_edit_message_text fallback exhausted %d retries on RetryAfter",
+                            MAX_RETRIES,
+                        )
+                        return False
+                    delay = get_retry_delay(re_err)
+                    logger.warning(
+                        "Telegram Flood Control in safe_edit_message_text fallback: sleep %.1fs (attempt %d/%d)",
+                        delay,
+                        attempt + 1,
+                        MAX_RETRIES,
+                    )
+                    await asyncio.sleep(delay)
+                except BadRequest as re_b:
+                    if "message is not modified" in str(re_b).lower():
+                        return True
+                    logger.debug("safe_edit_message_text plain text fallback BadRequest: %s", re_b)
+                    return False
+                except Exception as ex:
+                    logger.debug("safe_edit_message_text plain text fallback error: %s", ex)
+                    return False
+            else:
+                logger.debug("safe_edit_message_text failed with BadRequest: %s", e)
+                return False
+        except Exception as e:
+            logger.debug("safe_edit_message_text unexpected error: %s", e)
+            return False
+
+    return False
+
+
+async def set_reaction(
+    bot: Any,
+    chat_id: int,
+    message_id: Optional[int],
+    emoji: Optional[str] = "✅",
+) -> bool:
+    """Safely sets or clears emoji reactions on a message.
+    Inspects bot capabilities, handles both direct bot and wrapped Application contexts,
+    and suppresses missing permissions or unsupported emoji exceptions.
+    """
+    if not bot or not message_id or not chat_id:
+        return False
+    reaction = [ReactionTypeEmoji(emoji=emoji)] if emoji else []
+    try:
+        fn = getattr(bot, "set_message_reaction", None)
+        if not callable(fn) and hasattr(bot, "bot"):
+            fn = getattr(bot.bot, "set_message_reaction", None)
+        if callable(fn):
+            res = fn(chat_id=chat_id, message_id=message_id, reaction=reaction)
+            if inspect.isawaitable(res):
+                await res
+            return True
+        return False
+    except Exception as e:
+        logger.debug("Failed setting Telegram reaction: %s", e)
+        return False
 
 
 class TelegramProgressSink(ProgressSink):
@@ -81,25 +438,7 @@ class TelegramProgressSink(ProgressSink):
 
     async def _safe_set_reaction(self, emoji: Optional[str] = "✅") -> None:
         """Safely set or clear emoji reactions on the user's prompt message."""
-        if not self.bot or not self.user_message_id or not self.chat_id:
-            return
-        reaction = [ReactionTypeEmoji(emoji=emoji)] if emoji else []
-        try:
-            fn = getattr(self.bot, "set_message_reaction", None)
-            if callable(fn):
-                res = fn(chat_id=self.chat_id, message_id=self.user_message_id, reaction=reaction)
-                if inspect.isawaitable(res):
-                    await res
-            elif hasattr(self.bot, "bot") and callable(
-                getattr(self.bot.bot, "set_message_reaction", None)
-            ):
-                res = self.bot.bot.set_message_reaction(
-                    chat_id=self.chat_id, message_id=self.user_message_id, reaction=reaction
-                )
-                if inspect.isawaitable(res):
-                    await res
-        except Exception as e:
-            logger.debug("Failed setting Telegram reaction: %s", e)
+        await set_reaction(self.bot, self.chat_id, self.user_message_id, emoji)
 
     async def _safe_delete_status(self) -> None:
         """Cancel any pending status debounce task and delete ephemeral status message."""
