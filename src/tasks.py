@@ -208,7 +208,9 @@ class TopicQueue:
 
         status_msg_id = prompt.status_msg_id
         if position > 0:
-            status_msg_id = await self._notifier.notify_queued(thread_id, prompt, position)
+            notified_id = await self._notifier.notify_queued(thread_id, prompt, position)
+            if status_msg_id is None:
+                status_msg_id = notified_id
 
         turn = QueuedTurn(
             prompt=prompt,
@@ -360,31 +362,43 @@ class TopicQueue:
             return True
         return False
 
-    def drain(self, thread_id: int) -> int:
-        """Cancel current task AND clear all pending items in the queue. Returns items drained."""
-        self.cancel(thread_id)
+    async def drain(self, thread_id: int) -> int:
+        """Cancel active turn AND drain all pending queued prompts for a topic.
+
+        Cleans up status bubbles and reactions for unexecuted pending prompts via notifier.
+        Returns total number of pending items drained.
+        """
+        # 1. Cancel active turn task
+        active_task = self._active_tasks.get(thread_id)
+        if active_task and not active_task.done():
+            active_task.cancel()
+
+        # 2. Immediately purge all pending queued items from q so consumer cannot pick up new work
         q = self._queues.get(thread_id)
-        if not q:
-            return 0
-        drained = 0
-        while not q.empty():
-            try:
-                turn = q.get_nowait()
-                q.task_done()
-                drained += 1
-                if hasattr(turn, "prompt"):
-                    try:
-                        loop = asyncio.get_running_loop()
-                        loop.create_task(
-                            self._notifier.notify_drained(
-                                thread_id, turn.prompt, getattr(turn, "status_msg_id", None)
-                            )
-                        )
-                    except RuntimeError:
-                        pass
-            except asyncio.QueueEmpty:
-                break
-        return drained
+        drained_turns: list[QueuedTurn] = []
+        if q:
+            while not q.empty():
+                try:
+                    turn = q.get_nowait()
+                    q.task_done()
+                    drained_turns.append(turn)
+                except asyncio.QueueEmpty:
+                    break
+
+        # 3. Await active task cancellation to guarantee permit release and cleanup
+        if active_task and not active_task.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await active_task
+
+        # 4. Notify drained items defensively
+        for turn in drained_turns:
+            if hasattr(turn, "prompt"):
+                with contextlib.suppress(Exception):
+                    await self._notifier.notify_drained(
+                        thread_id, turn.prompt, getattr(turn, "status_msg_id", None)
+                    )
+
+        return len(drained_turns)
 
     def is_active(self, thread_id: int) -> bool:
         task = self._active_tasks.get(thread_id)
@@ -413,13 +427,21 @@ class TopicQueue:
         if q:
             await q.join()
 
-    def cancel_all(self) -> None:
+    async def cancel_all(self, timeout: float = 3.0) -> None:
+        """Set shutdown flag, cancel all active tasks, drain all queues, and await consumer termination cleanly."""
+        self._is_shutting_down = True
         all_threads = set(self._queues.keys()) | set(self._active_tasks.keys())
         for thread_id in all_threads:
-            self.drain(thread_id)
-        for w in list(self._workers.values()):
-            if not w.done():
-                w.cancel()
+            await self.drain(thread_id)
+        workers = [w for w in self._workers.values() if not w.done()]
+        for w in workers:
+            w.cancel()
+        if workers:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*workers, return_exceptions=True),
+                    timeout=timeout,
+                )
 
 
 # Backwards-compatibility aliases

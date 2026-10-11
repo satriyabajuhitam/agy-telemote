@@ -56,7 +56,7 @@ async def test_task_registry_drain():
     await registry.enqueue(thread_id=2, item=item3)
 
     # Immediately drain thread 2
-    drained = registry.drain(thread_id=2)
+    drained = await registry.drain(thread_id=2)
     assert drained >= 1
 
     await asyncio.sleep(0.3)
@@ -97,16 +97,15 @@ async def test_task_registry_queued_count():
     assert registry.queued_count() == 3
 
     # Drain thread 10
-    registry.drain(thread_id=10)
+    await registry.drain(thread_id=10)
     # Only thread 20's 1 item remains in queue
     assert registry.queued_count() == 1
 
     # Unblock and drain thread 20
     block_event_10.set()
     block_event_20.set()
-    registry.drain(thread_id=20)
+    await registry.drain(thread_id=20)
     assert registry.queued_count() == 0
-
 
 
 @pytest.mark.asyncio
@@ -123,7 +122,7 @@ async def test_task_registry_cancel_all_clears_queued_count():
     await registry.enqueue(thread_id=2, item=QueueItem("q2", lambda: None))
 
     assert registry.queued_count() >= 1
-    registry.cancel_all()
+    await registry.cancel_all()
     assert registry.queued_count() == 0
     block_event.set()
 
@@ -144,7 +143,7 @@ class TestQueueNotifier:
         ev = asyncio.Event()
         self.queued_events.append((thread_id, prompt, position, ev))
         ev.set()
-        return 1000 + position
+        return prompt.status_msg_id if prompt.status_msg_id is not None else (1000 + position)
 
     async def notify_position_changed(
         self, thread_id: int, prompt: IngestedPrompt, new_position: int, status_msg_id: Optional[int]
@@ -534,6 +533,154 @@ async def test_topic_queue_exception_releases_permit_and_continues():
 
     turn2_release.set()
     await queue.join(10)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_async_drain_and_bubble_cleanup():
+    notifier = TestQueueNotifier()
+    active_started = asyncio.Event()
+
+    class BarrierRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            active_started.set()
+            await asyncio.Event().wait()  # Block until cancelled
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=BarrierRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p_active = IngestedPrompt(chat_id=1, thread_id=50, user_message_id=1, prompt="active", files=())
+    p_q1 = IngestedPrompt(chat_id=1, thread_id=50, user_message_id=2, prompt="q1", files=(), status_msg_id=2001)
+    p_q2 = IngestedPrompt(chat_id=1, thread_id=50, user_message_id=3, prompt="q2", files=(), status_msg_id=2002)
+
+    await queue.dispatch(p_active)
+    await active_started.wait()
+    assert queue.is_active(50) is True
+
+    await queue.dispatch(p_q1)
+    await queue.dispatch(p_q2)
+    assert queue.queue_size(50) == 2
+
+    # Drain topic 50
+    drained = await queue.drain(50)
+    assert drained == 2
+    assert queue.queue_size(50) == 0
+    assert queue.is_active(50) is False
+
+    # Verify notifier.notify_drained was called for both queued items with their status_msg_id
+    drained_status_ids = [msg_id for _, _, msg_id, _ in notifier.drained_events]
+    assert 2001 in drained_status_ids
+    assert 2002 in drained_status_ids
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_drain_defensive_notification_exception_suppression():
+    active_started = asyncio.Event()
+
+    class FaultyNotifier(TestQueueNotifier):
+        async def notify_drained(self, thread_id, prompt, status_msg_id):
+            raise RuntimeError("Telegram API network failure")
+
+    class BarrierRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            active_started.set()
+            await asyncio.Event().wait()
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=BarrierRunner(),
+        notifier=FaultyNotifier(),
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p_active = IngestedPrompt(chat_id=1, thread_id=60, user_message_id=1, prompt="active", files=())
+    p_q1 = IngestedPrompt(chat_id=1, thread_id=60, user_message_id=2, prompt="q1", files=())
+    p_q2 = IngestedPrompt(chat_id=1, thread_id=60, user_message_id=3, prompt="q2", files=())
+
+    await queue.dispatch(p_active)
+    await active_started.wait()
+    await queue.dispatch(p_q1)
+    await queue.dispatch(p_q2)
+
+    # drain must not raise despite FaultyNotifier exception
+    drained = await queue.drain(60)
+    assert drained == 2
+    assert queue.queue_size(60) == 0
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_cancel_method():
+    active_started = asyncio.Event()
+
+    class BarrierRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            active_started.set()
+            await asyncio.Event().wait()
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=BarrierRunner(),
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    # When no task active, cancel returns False
+    assert queue.cancel(999) is False
+
+    p = IngestedPrompt(chat_id=1, thread_id=70, user_message_id=1, prompt="active", files=())
+    await queue.dispatch(p)
+    await active_started.wait()
+
+    # When task active, cancel returns True
+    assert queue.cancel(70) is True
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_cancel_all_and_shutdown_rejection():
+    started_70 = asyncio.Event()
+    started_80 = asyncio.Event()
+
+    class BarrierRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            if prompt == "p70":
+                started_70.set()
+            elif prompt == "p80":
+                started_80.set()
+            await asyncio.Event().wait()
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=2,
+        turn_runner=BarrierRunner(),
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p70 = IngestedPrompt(chat_id=1, thread_id=70, user_message_id=1, prompt="p70", files=())
+    p80 = IngestedPrompt(chat_id=1, thread_id=80, user_message_id=2, prompt="p80", files=())
+    p70_q = IngestedPrompt(chat_id=1, thread_id=70, user_message_id=3, prompt="p70_q", files=())
+
+    await queue.dispatch(p70)
+    await queue.dispatch(p80)
+    await started_70.wait()
+    await started_80.wait()
+    await queue.dispatch(p70_q)
+
+    # cancel_all terminates workers, sets shutdown flag, drains all queues
+    await queue.cancel_all(timeout=1.0)
+    assert queue._is_shutting_down is True
+    assert queue.queued_count() == 0
+    assert queue.count() == 0
+
+    # New dispatch must be rejected with RuntimeError
+    p_new = IngestedPrompt(chat_id=1, thread_id=90, user_message_id=4, prompt="p90", files=())
+    with pytest.raises(RuntimeError, match="TopicQueue is shutting down"):
+        await queue.dispatch(p_new)
+
 
 
 
