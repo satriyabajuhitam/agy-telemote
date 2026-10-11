@@ -147,7 +147,7 @@ async def test_media_group_debouncing_and_aggregation(tmp_db_path, tmp_path, mon
 
         # Verify status message sent
         context.bot.send_message.assert_awaited_once_with(
-            chat_id=777, message_thread_id=10, text="⚙️ Menghubungkan ke agen...", parse_mode=ParseMode.MARKDOWN
+            chat_id=777, message_thread_id=10, text="⚙️ Connecting to agent...", parse_mode=ParseMode.MARKDOWN
         )
 
         # Verify clean up in dictionaries
@@ -452,7 +452,7 @@ async def test_media_group_thread_zero_general(tmp_db_path, tmp_path, monkeypatc
 
         # message_thread_id must be None for thread 0
         context.bot.send_message.assert_awaited_once_with(
-            chat_id=555, message_thread_id=None, text="⚙️ Menghubungkan ke agen...", parse_mode=ParseMode.MARKDOWN
+            chat_id=555, message_thread_id=None, text="⚙️ Connecting to agent...", parse_mode=ParseMode.MARKDOWN
         )
 
 

@@ -434,7 +434,7 @@ async def test_message_intake_voice_success_lifecycle(tmp_path: Path, monkeypatc
 
     # 1. Listening status sent
     msg.reply_text.assert_awaited_once_with(
-        "🎧 _Mendengarkan rekaman suaramu sebentar..._", parse_mode="Markdown"
+        "🎧 _Listening to voice note..._", parse_mode="Markdown"
     )
 
     # 2. File downloaded to uploads/voice_<file_id>.oga
@@ -514,7 +514,7 @@ async def test_message_intake_voice_cleanup_on_failure(tmp_path: Path, monkeypat
 
     # Error notice updated on status bubble
     status_msg.edit_text.assert_awaited_once_with(
-        "❌ Gagal mentranskripsikan audio: `Whisper model segmentation error`"
+        "❌ Failed to transcribe audio: `Whisper model segmentation error`"
     )
 
 
@@ -565,7 +565,7 @@ async def test_message_intake_voice_0_byte_pruned(tmp_path: Path, monkeypatch):
     assert not expected_voice_file.exists()
     mock_transcriber.assert_not_called()
     on_ingested.assert_not_called()
-    status_msg.edit_text.assert_awaited_once_with("⚠️ File audio rekaman suara kosong (0-byte).")
+    status_msg.edit_text.assert_awaited_once_with("⚠️ Audio voice note is empty (0-byte).")
 
 
 @pytest.mark.asyncio

@@ -565,7 +565,7 @@ class TelegramProgressSink(ProgressSink):
                     await effective_bot.send_message(
                         chat_id=self.chat_id,
                         message_thread_id=self.send_thread_id,
-                        text="✅ Beres! Semua instruksi sudah selesai dikerjakan.",
+                        text="✅ Done! All instructions completed successfully.",
                     )
             except Exception as e:
                 logger.warning("Failed sending default completion message: %s", e)

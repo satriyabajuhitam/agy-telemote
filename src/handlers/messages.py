@@ -92,9 +92,9 @@ async def _on_ingested(prompt: IngestedPrompt) -> None:
     if status_msg_id is None and bot:
         pos = task_registry.queue_size(thread_id)
         txt = (
-            f"📥 Masuk antrean #{pos}. Tunggu sebentar ya, saya selesaikan tugas sebelumnya!"
+            f"📥 Queued at position #{pos}. Waiting for previous task to complete..."
             if pos > 0
-            else ("⚙️ Menghubungkan ke agen..." if prompt.files else "🤔 Sebentar ...")
+            else ("⚙️ Connecting to agent..." if prompt.files else "🤔 Thinking...")
         )
         try:
             msg = await bot.send_message(

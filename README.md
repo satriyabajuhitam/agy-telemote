@@ -22,15 +22,14 @@ Native Telegram Remote Gateway bridging Google Antigravity AI Agent to Telegram 
 
 3. **Headless Turn Runner Engine & Live Action Streaming**
    - Decoupled turn execution architecture (`TurnRunner`) managing stream decoding, heartbeats, and session persistence behind a transport-agnostic `ProgressSink` protocol.
-   - Live status bubble updates (`⚙️ Sedang menjalankan: action_name...`) with automated 0.8s interval debouncing to strictly prevent Telegram Flood Control limits.
-   - Decoupled workspace triage hook detecting specialist capabilities (`⚙️ [Cody]`, `🔍 [Drew]`, `✍️ [Alex]`, `🎨 [Tom]`).
+   - Live status bubble updates (`⚙️ Running: action_name...`) with automated 0.8s interval debouncing to strictly prevent Telegram Flood Control limits.
    - Periodic typing heartbeat every 4.0s keeping Telegram active during multi-minute CLI tool calls.
    - Instant visual feedback: Telegram message reactions set to `⚡` on arrival and `✅` upon turn completion.
 
 4. **Progressive Milestone Streaming & Artifact Auto-Delivery**
    - Progressive milestone streaming: discrete sub-goal completions are delivered immediately during long-running tasks, with automatic deduplication against final response text.
    - Deliverable artifacts (Markdown plans, Python scripts, diffs, images) are automatically detected and uploaded as native Telegram document attachments.
-   - User uploads (photos & documents) are saved directly into the project's `uploads/` directory with automated `.gitignore` safeguards.
+   - User uploads (photos & documents) are saved directly into the project's `.gateway/uploads/` directory with automated `.gitignore` safeguards.
 
 5. **Consolidated Markdown Delivery & Auto-Repair Tag Balancing**
    - Block-aware message chunking (`split_markdown_chunks`) splits responses cleanly across paragraph (`\n\n`) and code fence boundaries without exceeding Telegram's 4096-character limit.
@@ -91,6 +90,45 @@ Every provisioned agent creates and owns a `.gateway/` directory inside its targ
 - `uploads/`: Downloaded Telegram photos and documents.
 An automatic `.gitignore` is generated inside `.gateway/` to prevent committing agent state or uploads to the project repository.
 
+#### 💡 Example: Activating a Dedicated Agent Gateway (e.g. `researcher`)
+
+To integrate and activate a dedicated agent for a specific Target Project (for instance, a `researcher` agent bound to `/srv/workspaces/deep-research`):
+
+1. **Provision the Gateway Instance (`manage.py`):**
+   Run `./manage.py` from your **`agy-telemote` repository directory** (do not `cd` into the target project; specify its absolute path via `--project-dir`):
+   ```bash
+   cd /path/to/agy-telemote
+   ./manage.py new researcher \
+     --token "123456789:ABCdefGHIjklMNOpqrsTUVwxyz" \
+     --project-dir "/srv/workspaces/deep-research" \
+     --allowed-users "12345678" \
+     --model "pro"
+   ```
+   *(Or run `./manage.py new researcher` interactively to input values step-by-step)*
+
+   This command performs the complete setup:
+   - Creates the isolated configuration file at `environments/researcher.env`.
+   - Initializes the `.gateway/` directory (`state.db`, `uploads/`, and `.gitignore`) inside the Target Project directory (`/srv/workspaces/deep-research/.gateway`).
+   - Automatically enables and starts the systemd user service (`agy-telemote@researcher`).
+
+2. **Verify Service & Fleet Status:**
+   ```bash
+   # Check service state and Target Project path across your agent fleet
+   ./manage.py list
+
+   # Check unit status or stream live logs
+   ./manage.py status researcher
+   ./manage.py logs researcher
+   ```
+
+3. **Activate & Interact in Telegram:**
+   - Open Telegram and message the bot dedicated to `researcher`.
+   - Send `/start` to verify the connection and confirm the active Target Project path.
+   - Create a dedicated Topic (e.g., via `/new Market Analysis` or Telegram's native "New Topic" button).
+   - Send prompts directly in the topic. The Subprocess Runner executes turns strictly within `/srv/workspaces/deep-research`, with isolated Sessions and trajectories per topic.
+
+*(For manual execution without systemd, launch directly with: `python -m src.bot --env environments/researcher.env`)*
+
 ---
 
 ### Option B: Docker Compose
@@ -136,7 +174,7 @@ python -m src.bot
 | `TELEGRAM_ALLOWED_USERS` | *Required* | Comma-separated allowed Telegram user IDs (fail-closed security). |
 | `PROJECT_DIR` | `~/agy-workspaces/default` | Target project workspace root directory locked for all agent tasks and sessions. |
 | `DEFAULT_MODEL` | `flash` | Default model tier (`flash_lite`, `flash`, `pro`). |
-| `ENABLE_VOICE` | `False` | Toggle Voice Transcriber on (`True`) or off (`False`). |
+| `ENABLE_VOICE` | `True` | Toggle Voice Transcriber on (`True`) or off (`False`). |
 | `WHISPER_MODEL` | `base` | Voice Transcriber model size (`tiny`, `base`, `small`, `medium`). |
 | `STT_IDLE_TTL` | `300` | STT idle timeout (watchdog) in seconds before unloading from RAM (defaults to 300s). |
 | `LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
@@ -148,7 +186,7 @@ python -m src.bot
 ### ⚙️ Gateway & Session Management
 - `/start`: Display bot welcome status, active project details, and quick links.
 - `/help`: Detailed operational guide and usage instructions.
-- `/new [title]`: Start a new conversation thread/topic dedicated to the project (defaults to `<project_name> (Sesi Baru)`).
+- `/new [title]`: Start a new conversation thread/topic dedicated to the project (defaults to `<project_name> (New Session)`).
 - `/model`: Select model tier (`flash_lite`, `flash`, `pro`) via interactive buttons.
 - `/clear`: Clear conversation context history for the active topic.
 - `/stop`: Cancel currently active agent task or flush topic queue.
@@ -166,9 +204,9 @@ python -m src.bot
 - `/schedule`: Schedule background jobs or create reminders.
 - `/plan`: Deep analysis, research, and Markdown plan generation before coding.
 - `/boost`: Strict reasoning and multi-perspective verification.
-- `/grill_me`: Interactive user interview to refine requirements.
+- `/grill-me`: Interactive user interview to refine requirements.
 - `/browser`: Internet search and web documentation retrieval.
-- `/teamwork`: Multi-subagent parallel orchestration.
+- `/teamwork-preview`: Multi-subagent parallel orchestration.
 - `/learn`: Record and persist project-specific conventions.
 
 ---
@@ -179,7 +217,7 @@ Under 100% Single-Project Mode, the gateway anchors entirely to `PROJECT_DIR`. T
 - **Zero Configuration per Topic:** Every topic created (via `/new [title]` or Telegram's native "New Topic" button) is immediately bound to `PROJECT_DIR`.
 - **Isolated Conversation History:** Each topic maintains its own Antigravity conversation trajectory, context, and model settings.
 - **Unified Workspace Files:** All topics operate on the exact same project directory, ensuring changes made in one session are directly visible to other threads.
-- **Centralized Uploads:** Documents and photos sent in any topic are placed in `PROJECT_DIR/uploads/`, safely shielded by an auto-generated `.gitignore`.
+- **Centralized Uploads:** Documents and photos sent in any topic are placed in `PROJECT_DIR/.gateway/uploads/`, safely shielded by an auto-generated `.gitignore`.
 
 ---
 

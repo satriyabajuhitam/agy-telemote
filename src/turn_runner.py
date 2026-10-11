@@ -13,16 +13,8 @@ from typing import Any, Optional, Protocol, runtime_checkable, Callable, Awaitab
 
 from . import config, db, agentapi
 from .formatting import clean_agent_response, extract_transient_status
-from .workspace_hook import run_workspace_triage
 
 logger = logging.getLogger("agy_telemote.turn_runner")
-
-SPECIALIST_EMOJI_MAP: dict[str, str] = {
-    "cody": "⚙️ [Cody]",
-    "drew": "🔍 [Drew]",
-    "alex": "✍️ [Alex]",
-    "tom": "🎨 [Tom]",
-}
 
 @runtime_checkable
 class ProgressSink(Protocol):
@@ -145,18 +137,6 @@ class TurnRunner:
         current_conv_id = sess.conversation_id
 
         await sink.on_heartbeat()
-
-        try:
-            triage_data = await run_workspace_triage(workspace, prompt, timeout=2.5)
-            if triage_data:
-                specialist = str(triage_data.get("primary_specialist") or "").lower()
-                intent = str(triage_data.get("intent", "task"))
-                if specialist in SPECIALIST_EMOJI_MAP:
-                    badge = SPECIALIST_EMOJI_MAP[specialist]
-                    status_text = f"{badge} Memproses `{intent}`..."
-                    await sink.on_status(status_text)
-        except Exception as hook_err:
-            logger.debug("Workspace triage hook bypassed: %s", hook_err)
 
         collected_artifacts: set[str] = set()
         delivered_milestones: list[str] = []
@@ -320,11 +300,11 @@ class TurnRunner:
                             await _forward_artifact(target_file)
 
                     if step_type == "tool" and state == "ACTIVE":
-                        display_name = agentapi.TOOL_NAME_MAP.get(tool_name, tool_name or "Bekerja")
+                        display_name = agentapi.TOOL_NAME_MAP.get(tool_name, tool_name or "Working")
                         if display_name != last_action_name:
                             last_action_name = display_name
                             last_status_text = ""
-                            status_text = f"⚙️ Sedang: `{display_name}`..."
+                            status_text = f"⚙️ Running: `{display_name}`..."
                             await sink.on_status(status_text)
 
                     elif step_type in ("thinking", "thought") or su.get("thinking"):
@@ -378,12 +358,12 @@ class TurnRunner:
 
                     if status == "ERROR" or (not resp_text and err_msg):
                         is_error = True
-                        error_details = err_msg or "Terjadi kesalahan internal pada agent."
+                        error_details = err_msg or "Internal agent execution error."
                         if final_content:
                             final_content = clean_agent_response(final_content)
-                            final_content += f"\n\n⚠️ **Error Agent:** `{error_details}`"
+                            final_content += f"\n\n⚠️ **Agent Error:** `{error_details}`"
                         else:
-                            final_content = f"⚠️ Eksekusi agent gagal: `{error_details}`"
+                            final_content = f"⚠️ Agent execution failed: `{error_details}`"
                     elif resp_text:
                         final_content = clean_agent_response(resp_text)
                     else:

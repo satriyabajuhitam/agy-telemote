@@ -650,7 +650,7 @@ class MessageIntake:
             try:
                 status_msg = await self._safe_reply_text(
                     message,
-                    "🎧 _Mendengarkan rekaman suaramu sebentar..._",
+                    "🎧 _Listening to voice note..._",
                     parse_mode="Markdown",
                 )
                 voice_path = self.storage.get_voice_path(voice_file_id)
@@ -663,7 +663,7 @@ class MessageIntake:
 
                 if self.storage.prune_if_empty(voice_path):
                     logger.warning("Rejected/pruned 0-byte voice note: %s", voice_path)
-                    error_msg = "⚠️ File audio rekaman suara kosong (0-byte)."
+                    error_msg = "⚠️ Audio voice note is empty (0-byte)."
                     if status_msg:
                         await self._safe_edit_text(status_msg, error_msg)
                     else:
@@ -691,7 +691,7 @@ class MessageIntake:
                 await self.on_ingested(ingested)
             except Exception as exc:
                 logger.error("Failed to transcribe voice: %s", exc)
-                error_msg = f"❌ Gagal mentranskripsikan audio: `{exc}`"
+                error_msg = f"❌ Failed to transcribe audio: `{exc}`"
                 if status_msg:
                     await self._safe_edit_text(status_msg, error_msg)
                 else:

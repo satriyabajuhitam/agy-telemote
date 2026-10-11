@@ -474,7 +474,7 @@ async def test_telegram_progress_sink_on_complete_default_message():
 
     await sink.on_complete("", artifacts=[])
     assert bot.send_message.call_count == 1
-    assert "✅ Beres!" in bot.send_message.call_args.kwargs["text"]
+    assert "✅ Done!" in bot.send_message.call_args.kwargs["text"]
 
     # If milestone was already delivered, no default completion message sent
     bot.send_message.reset_mock()

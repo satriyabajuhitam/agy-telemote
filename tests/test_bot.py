@@ -215,7 +215,7 @@ async def test_error_handler_with_message():
 
     await bot.error_handler(mock_update, mock_context)
     mock_msg.reply_text.assert_called_once_with(
-        "⚠️ Maaf, terjadi kesalahan internal pada sistem (Uncaught Exception)."
+        "⚠️ Internal system error (Uncaught Exception)."
     )
 
 
@@ -232,7 +232,7 @@ async def test_error_handler_network_error():
 
     await bot.error_handler(mock_update, mock_context)
     mock_msg.reply_text.assert_called_once_with(
-        "⚠️ Koneksi ke server Telegram sedang mengalami gangguan jaringan. Silakan coba kirim ulang pesan Anda."
+        "⚠️ Telegram network issue. Please retry sending your message."
     )
 
 

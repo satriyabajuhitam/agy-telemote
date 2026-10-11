@@ -36,7 +36,7 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     model = config.DEFAULT_MODEL
-    topic_name = raw_name if raw_name.lower() not in ["/start", "start", "new topic", ""] else f"{config.PROJECT_DIR.name} (Sesi Baru)"
+    topic_name = raw_name if raw_name.lower() not in ["/start", "start", "new topic", ""] else f"{config.PROJECT_DIR.name} (New Session)"
 
     await db.save_topic(
         thread_id=thread_id,

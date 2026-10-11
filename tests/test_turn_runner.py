@@ -84,7 +84,7 @@ async def test_turn_runner_basic_execution_and_stream(mock_process_factory):
 
     assert sink.heartbeats >= 1
     assert "💭 Berpikir: Berpikir..." in sink.statuses
-    assert "⚙️ Sedang: `Membaca file`..." in sink.statuses
+    assert "⚙️ Running: `Reading file`..." in sink.statuses
     assert sink.completed_text == "Turn completed successfully."
     assert sink.completed_artifacts == []
     assert len(sink.errors) == 0
@@ -92,35 +92,6 @@ async def test_turn_runner_basic_execution_and_stream(mock_process_factory):
     assert isinstance(result, TurnResult)
     assert result.conversation_id == "conv-1"
     assert result.final_text == "Turn completed successfully."
-
-
-@pytest.mark.asyncio
-async def test_turn_runner_triage_hook_forwards_badge_to_sink(mock_process_factory):
-    sink = InMemoryProgressSink()
-    runner = TurnRunner(process_launcher=mock_process_factory([
-        b'{"event": "result", "result": {"response": "Done", "status": "SUCCESS"}}\n'
-    ]))
-    session = TurnSession(chat_id=1, thread_id=2, workspace_path="/tmp/test_ws")
-
-    with patch("src.turn_runner.run_workspace_triage", return_value={"primary_specialist": "drew", "intent": "investigation"}):
-        await runner.run_turn(prompt="Investigate bug", session=session, sink=sink)
-
-    assert any("🔍 [Drew] Memproses `investigation`..." in s for s in sink.statuses)
-    assert sink.completed_text == "Done"
-
-
-@pytest.mark.asyncio
-async def test_turn_runner_triage_hook_failure_handled_safely(mock_process_factory):
-    sink = InMemoryProgressSink()
-    runner = TurnRunner(process_launcher=mock_process_factory([
-        b'{"event": "result", "result": {"response": "Done", "status": "SUCCESS"}}\n'
-    ]))
-    session = TurnSession(chat_id=1, thread_id=2, workspace_path="/tmp/test_ws")
-
-    with patch("src.turn_runner.run_workspace_triage", side_effect=RuntimeError("Hook crashed")):
-        await runner.run_turn(prompt="Any prompt", session=session, sink=sink)
-
-    assert sink.completed_text == "Done"
 
 
 @pytest.mark.asyncio
@@ -161,8 +132,7 @@ async def test_turn_runner_periodic_heartbeats(mock_process_factory):
     runner = TurnRunner(heartbeat_interval=0.05, process_launcher=slow_launcher)
     session = TurnSession(chat_id=1, thread_id=2, workspace_path="/tmp/test_ws")
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        await runner.run_turn(prompt="Long task", session=session, sink=sink)
+    await runner.run_turn(prompt="Long task", session=session, sink=sink)
 
     assert sink.heartbeats >= 3
     assert sink.completed_text == "Done"
@@ -179,8 +149,7 @@ async def test_turn_runner_detects_and_forwards_artifacts_with_mime_type(mock_pr
     runner = TurnRunner(process_launcher=mock_process_factory(stream))
     session = TurnSession(chat_id=1, thread_id=2, workspace_path="/tmp/test_ws")
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        await runner.run_turn(prompt="Generate files", session=session, sink=sink)
+    await runner.run_turn(prompt="Generate files", session=session, sink=sink)
 
     assert len(sink.artifacts) >= 1
     paths = [p for p, _ in sink.artifacts]
@@ -219,8 +188,7 @@ async def test_turn_runner_persists_conversation_id_and_step_index_to_db(mock_pr
     runner = TurnRunner(db_path=tmp_db_path, process_launcher=mock_process_factory(stream))
     session = TurnSession(chat_id=202, thread_id=101, conversation_id=None)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        await runner.run_turn(prompt="Persist test", session=session, sink=sink)
+    await runner.run_turn(prompt="Persist test", session=session, sink=sink)
 
     topic = await db.get_topic(chat_id=202, thread_id=101, db_path=tmp_db_path)
     assert topic is not None
@@ -240,8 +208,7 @@ async def test_turn_runner_stream_error_forwards_to_sink_on_error(mock_process_f
     runner = TurnRunner(process_launcher=mock_process_factory(stream))
     session = TurnSession(chat_id=1, thread_id=2)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        res = await runner.run_turn(prompt="Failing prompt", session=session, sink=sink)
+    res = await runner.run_turn(prompt="Failing prompt", session=session, sink=sink)
 
     assert sink.completed_text is None
     assert len(sink.errors) == 1
@@ -259,8 +226,7 @@ async def test_turn_runner_exception_forwards_to_sink_on_error(mock_process_fact
     runner = TurnRunner(process_launcher=crash_launcher)
     session = TurnSession(chat_id=1, thread_id=2)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        res = await runner.run_turn(prompt="Pipe fail", session=session, sink=sink)
+    res = await runner.run_turn(prompt="Pipe fail", session=session, sink=sink)
 
     assert sink.completed_text is None
     assert len(sink.errors) == 1
@@ -285,8 +251,7 @@ async def test_turn_runner_dict_session_compatibility(mock_process_factory):
         "model": "pro",
     }
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        await runner.run_turn(prompt="Dict test", session=raw_session, sink=sink)
+    await runner.run_turn(prompt="Dict test", session=raw_session, sink=sink)
 
     assert sink.completed_text == "Success from dict session"
 
@@ -320,12 +285,11 @@ async def test_turn_runner_cancellation_preserved(mock_process_factory):
     runner = TurnRunner(heartbeat_interval=0.01, process_launcher=sleep_launcher)
     session = TurnSession(chat_id=1, thread_id=2)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        task = asyncio.create_task(runner.run_turn(prompt="Cancel test", session=session, sink=sink))
-        await asyncio.sleep(0.05)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+    task = asyncio.create_task(runner.run_turn(prompt="Cancel test", session=session, sink=sink))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 @pytest.mark.asyncio
@@ -353,14 +317,13 @@ async def test_turn_runner_idle_timeout():
     runner = TurnRunner(process_launcher=hanging_launcher)
     session = TurnSession(chat_id=1, thread_id=2)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        res = await runner.run_turn(
-            prompt="Timeout test",
-            session=session,
-            sink=sink,
-            timeout=0.02,
-            max_total_timeout=10.0,
-        )
+    res = await runner.run_turn(
+        prompt="Timeout test",
+        session=session,
+        sink=sink,
+        timeout=0.02,
+        max_total_timeout=10.0,
+    )
 
     assert res.is_error is True
     assert "Output terhenti karena tidak ada aktivitas" in res.final_text
@@ -393,14 +356,13 @@ async def test_turn_runner_max_total_timeout():
     runner = TurnRunner(process_launcher=slow_launcher)
     session = TurnSession(chat_id=1, thread_id=2)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        res = await runner.run_turn(
-            prompt="Ceiling timeout test",
-            session=session,
-            sink=sink,
-            timeout=10.0,
-            max_total_timeout=0.03,
-        )
+    res = await runner.run_turn(
+        prompt="Ceiling timeout test",
+        session=session,
+        sink=sink,
+        timeout=10.0,
+        max_total_timeout=0.03,
+    )
 
     assert res.is_error is True
     assert "batas waktu total" in res.final_text
@@ -439,12 +401,11 @@ async def test_turn_runner_process_group_sigterm_and_sigkill_escalation():
     runner._kill_process_group = mock_kill_pg
     session = TurnSession(chat_id=1, thread_id=2)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        await runner.run_turn(
-            prompt="Kill escalation test",
-            session=session,
-            sink=sink,
-        )
+    await runner.run_turn(
+        prompt="Kill escalation test",
+        session=session,
+        sink=sink,
+    )
 
     assert (555, signal.SIGTERM) in kill_calls
     assert (555, signal.SIGKILL) in kill_calls
@@ -470,8 +431,7 @@ async def test_turn_runner_malformed_json_and_negative_or_invalid_step_index(moc
     runner = TurnRunner(process_launcher=mock_process_factory(stream))
     session = TurnSession(chat_id=1, thread_id=2)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        res = await runner.run_turn(prompt="Defensive parsing test", session=session, sink=sink)
+    res = await runner.run_turn(prompt="Defensive parsing test", session=session, sink=sink)
 
     assert res.is_error is False
     assert res.final_text == "Completed successfully."
@@ -493,8 +453,7 @@ async def test_turn_runner_nonzero_exit_code_reports_stderr_error(mock_process_f
     )
     session = TurnSession(chat_id=1, thread_id=2)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        res = await runner.run_turn(prompt="Failing CLI", session=session, sink=sink)
+    res = await runner.run_turn(prompt="Failing CLI", session=session, sink=sink)
 
     assert res.is_error is True
     assert "Eksekusi agent terhenti dengan kode 2" in res.final_text
@@ -514,8 +473,7 @@ async def test_turn_runner_milestones_cleaned_from_final_text(mock_process_facto
     runner = TurnRunner(process_launcher=mock_process_factory(stream))
     session = TurnSession(chat_id=1, thread_id=2)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        res = await runner.run_turn(prompt="Milestone test", session=session, sink=sink)
+    res = await runner.run_turn(prompt="Milestone test", session=session, sink=sink)
 
     assert res.is_error is False
     assert "Part 1 done." in sink.milestones
@@ -639,8 +597,7 @@ async def test_turn_runner_milestone_deduplication_substring_match(mock_process_
     runner = TurnRunner(process_launcher=mock_process_factory(stream))
     session = TurnSession(chat_id=1, thread_id=2)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        result = await runner.run_turn(prompt="Deduplicate test", session=session, sink=sink)
+    result = await runner.run_turn(prompt="Deduplicate test", session=session, sink=sink)
 
     assert sink.milestones == ["Part B"]
     assert "Part B" not in result.final_text
@@ -662,8 +619,7 @@ async def test_turn_runner_milestone_deduplication_collapses_excess_newlines(moc
     runner = TurnRunner(process_launcher=mock_process_factory(stream))
     session = TurnSession(chat_id=1, thread_id=2)
 
-    with patch("src.turn_runner.run_workspace_triage", return_value=None):
-        result = await runner.run_turn(prompt="Newline collapse test", session=session, sink=sink)
+    result = await runner.run_turn(prompt="Newline collapse test", session=session, sink=sink)
 
     assert sink.milestones == ["Middle Section"]
     assert result.final_text == "Top Section\n\nBottom Section"

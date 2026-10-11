@@ -37,18 +37,18 @@ MODEL_CLI_MAP = {
 }
 
 TOOL_NAME_MAP = {
-    "run_command": "Menjalankan perintah terminal",
-    "write_to_file": "Menulis file",
-    "replace_file_content": "Mengedit file",
-    "multi_replace_file_content": "Mengedit file",
-    "view_file": "Membaca file",
-    "list_dir": "Melihat daftar file",
-    "grep_search": "Mencari teks di kode",
-    "find_by_name": "Mencari file",
-    "search_web": "Mencari di internet",
-    "read_url_content": "Membaca halaman web",
-    "browse_web": "Membuka browser",
-    "ask_question": "Menanyakan pertanyaan",
+    "run_command": "Running terminal command",
+    "write_to_file": "Writing file",
+    "replace_file_content": "Editing file",
+    "multi_replace_file_content": "Editing file",
+    "view_file": "Reading file",
+    "list_dir": "Listing directory",
+    "grep_search": "Searching code",
+    "find_by_name": "Finding file",
+    "search_web": "Searching the web",
+    "read_url_content": "Reading web page",
+    "browse_web": "Opening browser",
+    "ask_question": "Asking question",
 }
 
 def map_model(model: Optional[str]) -> str:

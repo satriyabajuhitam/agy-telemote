@@ -101,7 +101,7 @@ async def test_new_handler_default_title(tmp_db_path, monkeypatch):
 
     await commands.new_handler(update, context)
 
-    expected_title = f"{config.PROJECT_DIR.name} (Sesi Baru)"
+    expected_title = f"{config.PROJECT_DIR.name} (New Session)"
     context.bot.create_forum_topic.assert_called_once_with(chat_id=777, name=expected_title)
     saved = await db.get_topic(777, 99, db_path=tmp_db_path)
     assert saved is not None
@@ -189,7 +189,7 @@ async def test_clear_handler_auto_registers_project_dir(tmp_db_path, monkeypatch
     assert saved["workspace_path"] == str(config.PROJECT_DIR)
     assert saved["conversation_id"] is None
     update.message.reply_text.assert_called_once()
-    assert "dibersihkan" in update.message.reply_text.call_args[0][0]
+    assert "Cleared" in update.message.reply_text.call_args[0][0]
 
 
 @pytest.mark.asyncio

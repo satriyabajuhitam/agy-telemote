@@ -48,28 +48,28 @@ async def post_init(application: Application) -> None:
 
     config.logger.info("Registering bot commands menu to Telegram...")
     commands_list = [
-        BotCommand("start", "Kenalan & ringkasan kemampuan asisten"),
-        BotCommand("help", "Panduan praktis cara pakai bot"),
-        BotCommand("new", "Buka sesi topik baru untuk workspace ini"),
-        BotCommand("model", "Pilih model AI (Flash Lite / Flash / Pro)"),
-        BotCommand("clear", "Bersihkan memori obrolan di topik ini"),
-        BotCommand("stop", "Hentikan tugas yang lagi berjalan"),
-        BotCommand("status", "Cek kondisi server, RAM, & antrean"),
+        BotCommand("start", "Introduction & assistant capability summary"),
+        BotCommand("help", "Operational guide and command reference"),
+        BotCommand("new", "Start a new topic session for this project"),
+        BotCommand("model", "Select AI model (Flash Lite / Flash / Pro)"),
+        BotCommand("clear", "Reset conversation history in this topic"),
+        BotCommand("stop", "Cancel active task or drain queue"),
+        BotCommand("status", "Check system resources, session state, and queue"),
 
-        BotCommand("goal", "Mode fokus mandiri sampai target beres"),
-        BotCommand("schedule", "Pasang reminder atau cron job otomatis"),
-        BotCommand("plan", "Bikin rencana pengerjaan dulu sebelum koding"),
-        BotCommand("browser", "Riset & baca halaman web via asisten"),
-        BotCommand("boost", "Deep thinking & analisa mendalam untuk bug sulit"),
-        BotCommand("grill_me", "Wawancara interaktif untuk mematangkan ide"),
-        BotCommand("teamwork", "Keroyok tugas bareng tim subagent"),
-        BotCommand("learn", "Pelajari & simpan kebiasaan koding di workspace ini"),
+        BotCommand("goal", "Autonomous focus mode to achieve target"),
+        BotCommand("schedule", "Schedule reminders or recurring cron jobs"),
+        BotCommand("plan", "Plan implementation strategy before coding"),
+        BotCommand("browser", "Research and retrieve web pages via agent"),
+        BotCommand("boost", "Deep reasoning and multi-perspective verification"),
+        BotCommand("grill_me", "Interactive interview to refine requirements"),
+        BotCommand("teamwork", "Execute task with parallel subagents"),
+        BotCommand("learn", "Persist project-specific conventions"),
     ]
     try:
         await application.bot.set_my_commands(commands_list)
         config.logger.info("Bot commands successfully registered.")
     except Exception as e:
-        config.logger.error("Gagal mendaftarkan bot commands: %s", e)
+        config.logger.error("Failed to register bot commands: %s", e)
 
 async def on_shutdown(app: Application) -> None:
     config.logger.info("Shutting down... cancelling active agent tasks.")
@@ -83,7 +83,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
         if isinstance(update, Update) and update.effective_message:
             try:
                 await update.effective_message.reply_text(
-                    "⚠️ Koneksi ke server Telegram sedang mengalami gangguan jaringan. Silakan coba kirim ulang pesan Anda."
+                    "⚠️ Telegram network issue. Please retry sending your message."
                 )
             except Exception:
                 pass
@@ -93,7 +93,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     if isinstance(update, Update) and update.effective_message:
         try:
             await update.effective_message.reply_text(
-                "⚠️ Maaf, terjadi kesalahan internal pada sistem (Uncaught Exception)."
+                "⚠️ Internal system error (Uncaught Exception)."
             )
         except Exception:
             pass

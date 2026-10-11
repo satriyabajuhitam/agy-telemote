@@ -30,12 +30,12 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     safe_ws_path = str(config.PROJECT_DIR).replace("`", "")
 
     msg = (
-        f"👋 *Halo! Saya {safe_agent_name}{safe_archetype}, asisten Antigravity kamu.*\n"
+        f"👋 *Hello! I am {safe_agent_name}{safe_archetype}, your Antigravity assistant.*\n"
         "────────────────────────\n"
-        f"Saat ini kita terhubung langsung ke workspace:\n"
+        "Currently connected directly to workspace:\n"
         f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
-        "Kamu bisa langsung ketik instruksi koding, upload file/foto, atau kirim rekaman suara (Voice Note).\n\n"
-        "💡 Butuh bantuan perintah? Ketik `/help` ya!"
+        "You can send coding instructions, upload files/photos, or send voice notes.\n\n"
+        "💡 Need command help? Type `/help`!"
     )
     await safe_reply(update.message, msg)
 
@@ -48,19 +48,19 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     safe_ws_path = str(config.PROJECT_DIR).replace("`", "")
 
     msg = (
-        "📖 *Panduan Penggunaan Asisten (Single-Project)*\n"
+        "📖 *Assistant Usage Guide (Single-Project)*\n"
         "────────────────────────\n"
-        f"Semua yang kita obrolkan di sini otomatis dikerjakan langsung pada Single-Project workspace `{safe_ws_name}` (`{safe_ws_path}`).\n\n"
-        "🎯 *Perintah Utama:*\n"
-        "• `/new [judul]` — Buka topik/sesi baru untuk task terpisah\n"
-        "• `/status` — Intip kondisi VPS, resource, & sesi aktif\n"
-        "• `/model` — Ganti model AI (Flash Lite / Flash / Pro)\n"
-        "• `/clear` — Reset memori obrolan di topik ini (mulai fresh)\n"
-        "• `/stop` — Batalkan tugas yang sedang berjalan\n"
-        "• `/delete` — Hapus topik ini beserta memorinya permanen\n\n"
-        "🎙️ *Tips Praktis:*\n"
-        "• Malas ngetik panjang? Kirim Voice Note aja, otomatis saya transkripsikan!\n"
-        "• Mau kirim gambar/dokumen? Langsung upload, otomatis masuk ke folder `uploads/`."
+        f"All conversations here operate directly on the Single-Project workspace `{safe_ws_name}` (`{safe_ws_path}`).\n\n"
+        "🎯 *Key Commands:*\n"
+        "• `/new [title]` — Start a new topic/session for a separate task\n"
+        "• `/status` — View VPS resources, server health, & active session\n"
+        "• `/model` — Switch AI model (Flash Lite / Flash / Pro)\n"
+        "• `/clear` — Reset conversation history in this topic (fresh start)\n"
+        "• `/stop` — Cancel active task or clear queue\n"
+        "• `/delete` — Delete this topic and permanently purge session memory\n\n"
+        "🎙️ *Practical Tips:*\n"
+        "• Send voice notes for hands-free prompt transcription!\n"
+        "• Upload images/documents directly into the project's `uploads/`."
     )
     await safe_reply(update.message, msg)
 
@@ -73,11 +73,11 @@ async def create_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     safe_ws_path = str(config.PROJECT_DIR).replace("`", "")
 
     msg = (
-        "ℹ️ *Mode Single-Project (Single-Workspace) Aktif*\n"
+        "ℹ️ *Single-Project Mode Active*\n"
         "────────────────────────\n"
-        "Kita sudah berada di mode Single-Project yang terkunci pada:\n"
+        "Locked to target project workspace:\n"
         f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
-        "Kamu tidak perlu `/create` workspace lagi. Cukup ketik `/new [judul]` untuk membuat sesi thread baru ya!"
+        "You do not need to `/create` workspaces anymore. Simply use `/new [title]` to create a new session topic!"
     )
     await safe_reply(update.message, msg)
 
@@ -96,7 +96,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     args = context.args or []
     custom_title = " ".join(args).strip() if args else ""
-    topic_name = custom_title if custom_title else f"{config.PROJECT_DIR.name} (Sesi Baru)"
+    topic_name = custom_title if custom_title else f"{config.PROJECT_DIR.name} (New Session)"
     target_workspace = str(config.PROJECT_DIR)
 
     created_topic = False
@@ -107,7 +107,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         thread_id = topic.message_thread_id
         created_topic = True
     except Exception as e:
-        config.logger.warning("Gagal membuat forum topic pada /new: %s", e)
+        config.logger.warning("Failed to create forum topic on /new: %s", e)
         thread_id = origin_thread
 
     # Save new session topic (lazy conversation initialization)
@@ -127,7 +127,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if created_topic:
         welcome_msg = (
-            f"🚀 *Sesi Baru Siap:* `{safe_topic_name}`\n"
+            f"🚀 *New Session Ready:* `{safe_topic_name}`\n"
             "────────────────────────\n"
             f"• Workspace: `{safe_ws_name}`\n"
             f"• Path: `{safe_workspace}`\n"
@@ -135,8 +135,8 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"• Topic ID: `{thread_id}`\n\n"
         )
         confirm_msg = (
-            f"✅ Sesi baru `{safe_topic_name}` sudah dibuat di tab sebelah untuk workspace `{safe_ws_name}`!\n"
-            "Silakan buka topiknya ya."
+            f"✅ New session `{safe_topic_name}` created in the adjacent tab for workspace `{safe_ws_name}`!\n"
+            "Please open the topic to proceed."
         )
 
         await deliver_text(context.bot, chat_id, thread_id, welcome_msg)
@@ -145,9 +145,9 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await safe_reply(update.message, confirm_msg)
     else:
         status_msg = (
-            f"✅ Sesi baru untuk workspace `{safe_ws_name}` aktif di thread ini!\n"
+            f"✅ New session for workspace `{safe_ws_name}` active in this thread!\n"
             f"• Model: `{model}`\n\n"
-            "Ketik instruksi teks atau kirim Voice Note untuk mulai coding bareng!"
+            "Send text instructions or voice notes to start coding!"
         )
         await safe_reply(update.message, status_msg)
 
@@ -160,11 +160,11 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     safe_ws_path = str(config.PROJECT_DIR).replace("`", "")
 
     msg = (
-        "ℹ️ *Mode Single-Project (Single-Workspace) Aktif*\n"
+        "ℹ️ *Single-Project Mode Active*\n"
         "────────────────────────\n"
-        "Semua sesi otomatis terhubung ke mode Single-Project workspace:\n"
+        "All sessions are automatically bound to Single-Project workspace:\n"
         f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
-        "Perintah `/bind` dinonaktifkan. Langsung ketik `/new [judul]` untuk mulai sesi baru ya!"
+        "`/bind` is disabled. Use `/new [title]` to start a new session topic!"
     )
     await safe_reply(update.message, msg)
 
@@ -275,22 +275,22 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if was_active and drained > 0:
         await safe_reply(
             update.message,
-            f"🛑 Siap, tugas aktif dan {drained} antreannya sudah saya hentikan!",
+            f"🛑 Active task and {drained} queued task(s) cancelled!",
         )
     elif drained > 0:
         await safe_reply(
             update.message,
-            f"🛑 {drained} antrean tugas berhasil dibatalkan.",
+            f"🛑 {drained} queued task(s) cancelled.",
         )
     elif was_active:
         await safe_reply(
             update.message,
-            "🛑 Siap, tugas aktif sudah saya hentikan!",
+            "🛑 Active task stopped!",
         )
     else:
         await safe_reply(
             update.message,
-            "ℹ️ Santai, saat ini tidak ada tugas yang lagi berjalan kok.",
+            "ℹ️ No active task is currently running.",
         )
 
 
@@ -328,7 +328,7 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await db.update_conversation_id(thread_id, None)
     await safe_reply(
         update.message,
-        "🧹 Beres! Riwayat obrolan di topik ini sudah dibersihkan. Kita mulai dari sesi fresh ya!",
+        "🧹 Cleared! Conversation history in this topic has been reset. Ready for a fresh session!",
     )
 
 
@@ -342,7 +342,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if thread_id == 0:
         await safe_reply(
             update.message,
-            "⚠️ Thread General tidak dapat dihapus. Gunakan `/delete` di dalam topic yang ingin dihapus.",
+            "⚠️ The General thread cannot be deleted. Use `/delete` inside the specific topic you want to remove.",
         )
         return
 
@@ -367,11 +367,11 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         await context.bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
     except Exception as e:
-        config.logger.warning("Gagal delete_forum_topic %d di Telegram: %s", thread_id, e)
+        config.logger.warning("Failed to delete_forum_topic %d on Telegram: %s", thread_id, e)
 
     # Inform user in General
     safe_topic_name = topic_name.replace("`", "")
-    del_msg = f"🗑️ Topik `{safe_topic_name}` (ID: `{thread_id}`) dan seluruh memorinya sudah dihapus permanen."
+    del_msg = f"🗑️ Topic `{safe_topic_name}` (ID: `{thread_id}`) and its session history have been permanently deleted."
     try:
         await context.bot.send_message(chat_id=chat_id, text=del_msg, parse_mode=ParseMode.MARKDOWN)
     except Exception:
@@ -388,10 +388,10 @@ async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     safe_ws_name = config.PROJECT_DIR.name.replace("`", "")
 
     msg = (
-        "ℹ️ *Mode Single-Workspace Aktif*\n"
+        "ℹ️ *Single-Workspace Mode Active*\n"
         "────────────────────────\n"
-        f"Semua obrolan kita terpusat di workspace `{safe_ws_name}`.\n\n"
-        "Ketik `/status` untuk melihat ringkasan sesi aktif dan kondisi server!"
+        f"All interactions are centered on workspace `{safe_ws_name}`.\n\n"
+        "Type `/status` to view active session summary and server health!"
     )
     await safe_reply(update.message, msg)
 
@@ -421,7 +421,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     topic_model = topic.get("model", config.DEFAULT_MODEL) if topic else config.DEFAULT_MODEL
     cli_model = agentapi.map_model(topic_model)
     conv_id = topic.get("conversation_id") if topic else None
-    conv_display = f"`{conv_id}`" if conv_id else "`Belum dimulai (Fresh)`"
+    conv_display = f"`{conv_id}`" if conv_id else "`Not started (Fresh)`"
     last_step = topic.get("last_synced_step_index", 0) if topic else 0
 
     thread_label = (
@@ -445,7 +445,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     queued_tasks = task_registry.queued_count()
 
     stt_loaded = stt.is_model_loaded()
-    stt_status = "Siap di RAM 🟢" if stt_loaded else "Idle / Standby 💤"
+    stt_status = "Ready in RAM 🟢" if stt_loaded else "Idle / Standby 💤"
 
     profile = parse_agent_profile(config.PROJECT_DIR)
     safe_profile_name = profile.name.replace("`", "")
@@ -457,27 +457,27 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
     msg = (
-        "📊 *Laporan Status Asisten & Server*\n"
+        "📊 *Assistant & Server Status Report*\n"
         "────────────────────────\n"
         "🤖 *Agent Profile:*\n"
         f"• Persona: `{safe_profile_name}`\n"
         f"{profile_archetype_line}"
         f"• Identity Source: `{safe_profile_source}`\n\n"
-        "📁 *Workspace Aktif:*\n"
+        "📁 *Active Workspace:*\n"
         f"• Workspace: `{ws_name}`\n"
         f"• Path: `{ws_path}`\n"
         f"• Workspace ID: `{project_id}`\n\n"
-        "💬 *Sesi Obrolan Ini:*\n"
+        "💬 *Active Session:*\n"
         f"• Thread: {thread_label}\n"
         f"• AI Model: `{topic_model}` (`{cli_model}`)\n"
         f"• Conversation ID: {conv_display}\n"
-        f"• Langkah Selesai: `{last_step}`\n\n"
-        "🖥️ *Kondisi VPS & STT:*\n"
+        f"• Completed Steps: `{last_step}`\n\n"
+        "🖥️ *VPS & STT Status:*\n"
         f"• CPU Usage: `{cpu_pct}%`\n"
         f"• Memory: `{mem.percent}%` (Used: `{mem.used // (1024**2)}MB` / Free: `{mem.available // (1024**2)}MB`)\n"
         f"• Disk Free: `{disk_free_gb}GB` ({disk_percent}% used)\n"
-        f"• Active Agent Tasks: `{active_tasks}` aktif\n"
-        f"• Queued Tasks: `{queued_tasks}` menunggu\n"
+        f"• Active Agent Tasks: `{active_tasks}` active\n"
+        f"• Queued Tasks: `{queued_tasks}` waiting\n"
         f"• Whisper STT: `{config.WHISPER_MODEL}` (`{config.WHISPER_DEVICE}`) — `{stt_status}`"
     )
 
