@@ -62,7 +62,7 @@ async def test_post_init_successful(tmp_path, monkeypatch):
 
     # Verify retained commands
     expected_retained = [
-        "start", "help", "new", "model", "clear", "stop", "status",
+        "start", "help", "new", "model", "clear", "stop", "status", "delete",
         "goal", "schedule", "plan", "browser", "boost", "grill_me", "teamwork", "learn"
     ]
     assert registered_names == expected_retained

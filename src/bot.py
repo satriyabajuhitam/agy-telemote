@@ -55,6 +55,7 @@ async def post_init(application: Application) -> None:
         BotCommand("clear", "Reset conversation history in this topic"),
         BotCommand("stop", "Cancel active task or drain queue"),
         BotCommand("status", "Check system resources, session state, and queue"),
+        BotCommand("delete", "Delete this topic and permanently purge session memory"),
 
         BotCommand("goal", "Autonomous focus mode to achieve target"),
         BotCommand("schedule", "Schedule reminders or recurring cron jobs"),
