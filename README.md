@@ -8,6 +8,26 @@ Native Telegram Remote Gateway bridging Google Antigravity AI Agent to Telegram 
 
 ---
 
+## 📑 Table of Contents
+
+- [⚡ Key Highlights](#-key-highlights)
+- [🚀 Quick Start & Installation](#-quick-start--installation)
+  - [Step 0: Prerequisites & Credentials](#step-0-prerequisites--credentials)
+  - [Tier 1 (Beginner): Direct Run](#tier-1-beginner-direct-run)
+  - [Tier 2 (VPS Standalone): Automated Linux Background Service](#tier-2-vps-standalone-automated-linux-background-service)
+  - [Tier 3 (Advanced): Multi-Agent Fleet Coordinator](#tier-3-advanced-multi-agent-fleet-coordinator)
+  - [Docker Compose (Container Deployment)](#docker-compose-container-deployment)
+- [🧵 Dual-Interface Paradigm: 1-on-1 DM vs. Supergroup Topics](#-dual-interface-paradigm-1-on-1-dm-vs-supergroup-topics)
+- [⚙️ Configuration Reference (`.env`)](#️-configuration-reference-env)
+- [📜 Available Telegram Commands](#-available-telegram-commands)
+- [🧵 How Forum Topics Function in Single-Project Mode](#-how-forum-topics-function-in-single-project-mode)
+- [🛑 Stopping, Disabling & Uninstalling (Teardown)](#-stopping-disabling--uninstalling-teardown)
+- [🔧 Troubleshooting & FAQ](#-troubleshooting--faq)
+- [🧪 Testing & Contributing](#-testing--contributing)
+- [📄 License](#-license)
+
+---
+
 ## ⚡ Key Highlights
 
 1. **Zero External AI Keys (Native Subprocess Streaming)**
@@ -293,6 +313,101 @@ Under 100% Single-Project Mode, the Gateway anchors entirely to `PROJECT_DIR`. T
 - **Isolated Session History:** Each Topic maintains its own Antigravity turn trajectory, Session context, and model settings.
 - **Unified Target Project Files:** All Topics operate on the exact same Target Project directory, ensuring changes made in one session are directly visible to other threads.
 - **Centralized Uploads:** Documents and photos sent in any Topic are placed in `PROJECT_DIR/.gateway/uploads/`, safely shielded by an auto-generated `.gitignore`.
+
+---
+
+## 🛑 Stopping, Disabling & Uninstalling (Teardown)
+
+### 1. Graceful Shutdown & Stopping Services
+Halt active Gateway instances cleanly according to your deployment tier:
+
+- **Tier 1 (Direct Run):** Press `Ctrl+C` in the running terminal. The Gateway traps `SIGINT`/`SIGTERM`, safely completes or terminates active Subprocess Runner turns, flushes pending state, and exits.
+- **Tier 2 (Linux Background Service):**
+  ```bash
+  systemctl --user stop agy-telemote
+  ```
+- **Tier 3 (Multi-Agent Fleet):**
+  ```bash
+  ./manage.py stop <slug>
+  ```
+- **Docker Compose:**
+  ```bash
+  docker compose down
+  ```
+
+---
+
+### 2. Disabling Autostart
+Prevent the Gateway service from starting automatically upon system boot:
+
+```bash
+# Disable standalone background service:
+systemctl --user disable agy-telemote
+
+# Disable specific fleet agent service:
+systemctl --user disable agy-telemote@<slug>
+
+# (Optional) Disable user lingering if the host no longer runs background services:
+loginctl disable-linger $USER
+```
+
+---
+
+### 3. De-provisioning a Fleet Agent (`manage.py`)
+To decommission an individual agent instance from your fleet:
+
+```bash
+# 1. Stop and disable the agent's systemd user service
+systemctl --user disable --now agy-telemote@<slug>
+
+# 2. Remove the agent's environment configuration file
+rm environments/<slug>.env
+# Or if stored in the global configuration path:
+# rm ~/.config/agy-telemote/<slug>.env
+
+# 3. Reload systemd daemon to unregister the instance
+systemctl --user daemon-reload
+```
+
+---
+
+### 4. Resetting State Database & Uploads
+To purge conversation history and uploaded media for a fresh start:
+
+- **Via Telegram (Session Purge):** Send `/delete` inside any Topic to purge that specific Topic and Session trajectory permanently from the State Database.
+- **Via Filesystem (Hard Reset):**
+  Remove the `.gateway/` runtime files inside your Target Project directory:
+  ```bash
+  # Remove SQLite State Database
+  rm -f /path/to/target/project/.gateway/state.db*
+
+  # Remove uploaded user media and documents
+  rm -rf /path/to/target/project/.gateway/uploads/*
+  ```
+
+---
+
+### 5. Complete Uninstallation (Total Teardown)
+To completely remove `agy-telemote` and all associated system artifacts from your machine:
+
+1. **Stop and remove all systemd service units:**
+   ```bash
+   systemctl --user disable --now agy-telemote
+   rm -f ~/.config/systemd/user/agy-telemote.service
+   rm -f ~/.config/systemd/user/agy-telemote@.service
+   systemctl --user daemon-reload
+   ```
+
+2. **Remove virtual environment, build artifacts, and configurations:**
+   ```bash
+   cd agy-telemote
+   rm -rf .venv build dist *.egg-info
+   rm -f .env environments/*.env
+   rm -rf ~/.config/agy-telemote
+   ```
+
+3. **(Optional) Decommission Bot on Telegram:**
+   Open [@BotFather](https://t.me/BotFather), send `/deletebot`, and select your bot to permanently revoke the token and delete the bot from Telegram's servers.
 
 ---
 
