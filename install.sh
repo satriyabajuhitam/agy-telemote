@@ -89,24 +89,6 @@ EOF
 
 REPO_DIR="$(pwd)"
 PYTHON_BIN="$(pwd)/.venv/bin/python"
-cat > systemd/agy-telemote@.service <<EOF
-[Unit]
-Description=Antigravity Telemote Gateway - Agent: %I
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=${REPO_DIR}
-Environment=AGY_AGENT=%I
-EnvironmentFile=-%h/.config/agy-telemote/%I.env
-EnvironmentFile=-${REPO_DIR}/environments/%I.env
-ExecStart=${PYTHON_BIN} -m src.bot
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-EOF
 
 # 5. Pasang Systemd User Service (jika didukung)
 SYSTEMD_AVAILABLE=false
@@ -118,7 +100,7 @@ if [ "$SYSTEMD_AVAILABLE" = true ]; then
     echo "🔗 Mendaftarkan systemd user service..."
     mkdir -p ~/.config/systemd/user/
     cp systemd/agy-telemote.service ~/.config/systemd/user/
-    cp systemd/agy-telemote@.service ~/.config/systemd/user/
+    sed -e "s|@REPO_DIR@|${REPO_DIR}|g" -e "s|@PYTHON_BIN@|${PYTHON_BIN}|g" systemd/agy-telemote@.service > ~/.config/systemd/user/agy-telemote@.service
     systemctl --user daemon-reload
     systemctl --user enable agy-telemote.service
     if command -v loginctl &>/dev/null; then

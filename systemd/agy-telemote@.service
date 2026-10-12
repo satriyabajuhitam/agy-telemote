@@ -6,8 +6,8 @@ After=network.target
 Type=simple
 WorkingDirectory=@REPO_DIR@
 Environment=AGY_AGENT=%I
-EnvironmentFile=-%h/.config/agy-telemote/%I.env
 EnvironmentFile=-@REPO_DIR@/environments/%I.env
+EnvironmentFile=-%h/.config/agy-telemote/%I.env
 ExecStart=@PYTHON_BIN@ -m src.bot
 Restart=always
 RestartSec=5

@@ -322,8 +322,8 @@ After=network.target
 Type=simple
 WorkingDirectory=@REPO_DIR@
 Environment=AGY_AGENT=%I
-EnvironmentFile=-%h/.config/agy-telemote/%I.env
 EnvironmentFile=-@REPO_DIR@/environments/%I.env
+EnvironmentFile=-%h/.config/agy-telemote/%I.env
 ExecStart=@PYTHON_BIN@ -m src.bot
 Restart=always
 RestartSec=5
@@ -414,14 +414,14 @@ def find_agent_config(slug: str) -> Optional[Path]:
     """Resolve an agent configuration file path by precedence.
 
     Order:
-    1. get_default_env_dir() / f"{slug}.env"
+    1. USER_HOME_DIR / ".config" / "agy-telemote" / f"{slug}.env"
     2. BASE_DIR / "environments" / f"{slug}.env"
-    3. USER_HOME_DIR / ".config" / "agy-telemote" / f"{slug}.env"
+    3. get_default_env_dir() / f"{slug}.env"
     """
     for candidate in [
-        get_default_env_dir() / f"{slug}.env",
-        BASE_DIR / "environments" / f"{slug}.env",
         USER_HOME_DIR / ".config" / "agy-telemote" / f"{slug}.env",
+        BASE_DIR / "environments" / f"{slug}.env",
+        get_default_env_dir() / f"{slug}.env",
     ]:
         if candidate.is_file():
             return candidate
@@ -638,8 +638,8 @@ def cmd_new(args):
 def cmd_list(args):
     agents = {}
 
-    # Scan directories in precedence order: default env dir, repo environments, user config dir
-    env_dirs = [get_default_env_dir(), BASE_DIR / "environments", USER_HOME_DIR / ".config" / "agy-telemote"]
+    # Scan directories in precedence order: user config dir, repo environments, default env dir
+    env_dirs = [USER_HOME_DIR / ".config" / "agy-telemote", BASE_DIR / "environments", get_default_env_dir()]
     seen_dirs = set()
     for d in env_dirs:
         try:

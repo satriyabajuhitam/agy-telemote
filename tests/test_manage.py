@@ -1536,13 +1536,49 @@ def test_find_agent_config_precedence(tmp_path, monkeypatch):
     # When no config exists
     assert manage.find_agent_config("agent-x") is None
 
-    # When only in user home
+    # When only in repo environments
+    (repo_env / "agent-x.env").write_text("SRC=repo")
+    assert manage.find_agent_config("agent-x") == repo_env / "agent-x.env"
+
+    # When also in user home (~/.config/agy-telemote takes higher precedence)
     (home_env / "agent-x.env").write_text("SRC=home")
     assert manage.find_agent_config("agent-x") == home_env / "agent-x.env"
 
-    # When also in repo environments (higher precedence)
-    (repo_env / "agent-x.env").write_text("SRC=repo")
-    assert manage.find_agent_config("agent-x") == repo_env / "agent-x.env"
+
+def test_cmd_list_precedence_user_config_over_repo_environments(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path / "repo")
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "inactive")
+
+    repo_env = tmp_path / "repo" / "environments"
+    repo_env.mkdir(parents=True)
+    home_env = tmp_path / "home" / ".config" / "agy-telemote"
+    home_env.mkdir(parents=True)
+
+    (repo_env / "agent-x.env").write_text(
+        "PROJECT_DIR=/repo/project\nTELEGRAM_BOT_TOKEN=123:REPO\n"
+    )
+    (home_env / "agent-x.env").write_text(
+        "PROJECT_DIR=/home/project\nTELEGRAM_BOT_TOKEN=123:HOME\n"
+    )
+
+    args = MagicMock()
+    manage.cmd_list(args)
+
+    captured = capsys.readouterr()
+    assert "agent-x" in captured.out
+    assert "/home/project" in captured.out
+    assert "/repo/project" not in captured.out
+
+
+def test_default_systemd_template_environment_file_precedence():
+    content = manage.DEFAULT_SYSTEMD_TEMPLATE
+    env_repo = "EnvironmentFile=-@REPO_DIR@/environments/%I.env"
+    env_user = "EnvironmentFile=-%h/.config/agy-telemote/%I.env"
+    assert env_repo in content
+    assert env_user in content
+    # In systemd, later directives override earlier ones, so %h/.config/ must come after @REPO_DIR@/environments/
+    assert content.index(env_repo) < content.index(env_user)
 
 
 @patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))

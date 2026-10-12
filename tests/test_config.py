@@ -217,8 +217,14 @@ def test_systemd_template_service_syntax(tmp_path):
     assert "Description=Antigravity Telemote Gateway - Agent: %I" in content
     assert "[Service]" in content
     assert "Environment=AGY_AGENT=%I" in content
-    assert "EnvironmentFile=-%h/.config/agy-telemote/%I.env" in content
-    assert "EnvironmentFile=-@REPO_DIR@/environments/%I.env" in content
+    env_repo = "EnvironmentFile=-@REPO_DIR@/environments/%I.env"
+    env_user = "EnvironmentFile=-%h/.config/agy-telemote/%I.env"
+    assert env_repo in content
+    assert env_user in content
+    # In systemd, later directives override earlier ones, so %h/.config/ must come after @REPO_DIR@/environments/
+    assert content.index(env_repo) < content.index(env_user)
+    assert "@REPO_DIR@" in content
+    assert "@PYTHON_BIN@" in content
     assert "ExecStart=@PYTHON_BIN@ -m src.bot" in content
     assert "%h/agy-telemote" not in content
     assert "[Install]" in content
@@ -285,6 +291,40 @@ def test_install_script_includes_template_service():
     assert install_file.is_file()
     content = install_file.read_text()
     assert "systemd/agy-telemote@.service" in content
-    assert "cp systemd/agy-telemote@.service ~/.config/systemd/user/" in content
+    assert 'sed -e "s|@REPO_DIR@|${REPO_DIR}|g" -e "s|@PYTHON_BIN@|${PYTHON_BIN}|g"' in content
+    assert "~/.config/systemd/user/agy-telemote@.service" in content
+    assert "cat > systemd/agy-telemote@.service" not in content
+
+
+def test_install_script_rendering_output(tmp_path):
+    import subprocess
+    repo_dir = "/srv/custom/repo"
+    python_bin = "/srv/custom/repo/.venv/bin/python"
+    dest_file = tmp_path / "agy-telemote@.service"
+
+    cmd = (
+        f'sed -e "s|@REPO_DIR@|{repo_dir}|g" -e "s|@PYTHON_BIN@|{python_bin}|g" '
+        f'systemd/agy-telemote@.service'
+    )
+    res = subprocess.run(
+        cmd,
+        shell=True,
+        cwd=config.BASE_DIR,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    dest_file.write_text(res.stdout)
+
+    content = dest_file.read_text()
+    assert f"WorkingDirectory={repo_dir}" in content
+    assert f"ExecStart={python_bin} -m src.bot" in content
+    assert f"EnvironmentFile=-{repo_dir}/environments/%I.env" in content
+    assert "EnvironmentFile=-%h/.config/agy-telemote/%I.env" in content
+    assert content.index(f"EnvironmentFile=-{repo_dir}/environments/%I.env") < content.index(
+        "EnvironmentFile=-%h/.config/agy-telemote/%I.env"
+    )
+    assert "@REPO_DIR@" not in content
+    assert "@PYTHON_BIN@" not in content
 
 
