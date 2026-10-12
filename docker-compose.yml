@@ -10,13 +10,10 @@ services:
     env_file:
       - .env
     volumes:
-      # Persistent database storage
-      - ./gateway.db:/app/gateway.db
-      # Uploads buffer
-      - ./uploads:/app/uploads
-      # Antigravity CLI binary and brain mounts (adjust to host environment if running agy on host)
+      # Antigravity CLI binary and brain mounts
       - ${HOME}/.local/bin/agy:/home/agyuser/.local/bin/agy:ro
       - ${HOME}/.gemini:/home/agyuser/.gemini
+      # Target Project directory: state.db & uploads encapsulated in .gateway/
       - ${PROJECT_DIR:-/srv/agy-workspaces/default}:${PROJECT_DIR:-/srv/agy-workspaces/default}
     environment:
       - HOME=/home/agyuser

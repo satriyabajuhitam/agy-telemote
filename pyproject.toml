@@ -8,13 +8,12 @@ version = "1.0.0"
 description = "Antigravity Telemote: Native Telegram Forum Topics bridge and remote control for Google Antigravity Agent"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 authors = [
     { name = "satriyabajuhitam" }
 ]
 dependencies = [
     "aiosqlite>=0.20.0",
-    "faster-whisper>=1.0.0",
     "httpx>=0.27.0",
     "psutil>=5.9.0",
     "python-dotenv>=1.0.0",
@@ -23,11 +22,30 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+voice = [
+    "faster-whisper>=1.0.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
     "ruff>=0.4.0",
+    "tomli>=2.0.0; python_version < '3.11'",
 ]
+
+[project.scripts]
+agy-telemote = "src.bot:main"
+agy-telemote-manage = "manage:main"
+
+[tool.setuptools]
+py-modules = ["manage"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*", "migrations*"]
+
+[tool.setuptools.package-data]
+migrations = ["*.sql"]
+src = ["../systemd/*.service"]
 
 [tool.pytest.ini_options]
 minversion = "7.0"
@@ -52,10 +70,3 @@ exclude = [
 [tool.ruff.lint]
 select = ["E", "F", "W"]
 ignore = ["E501"]
-
-[dependency-groups]
-dev = [
-    "pytest>=9.1.1",
-    "pytest-asyncio>=1.4.0",
-    "ruff>=0.16.10",
-]

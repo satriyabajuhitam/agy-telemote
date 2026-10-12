@@ -1,7 +1,10 @@
 aiosqlite>=0.20.0
-faster-whisper>=1.0.0
 httpx>=0.27.0
 psutil>=5.9.0
 python-dotenv>=1.0.0
 python-telegram-bot>=21.0,<23.0
 PyYAML>=6.0
+
+# Optional Voice Transcription (Speech-to-Text):
+# To enable voice support, install: pip install -e .[voice]
+# or: pip install faster-whisper>=1.0.0
