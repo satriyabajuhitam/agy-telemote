@@ -240,6 +240,19 @@ class TopicQueue:
             self._queues[thread_id] = _TopicQueueBuffer()
         return self._queues[thread_id]
 
+    def _calculate_position(self, thread_id: int, q: _TopicQueueBuffer) -> int:
+        """Calculate queue position taking into account active turn, semaphore status, and in-flight dispatches."""
+        active_turn = self._active_turns.get(thread_id)
+        if active_turn:
+            offset = 1 if active_turn.is_executing else 2
+        elif self._concurrency_semaphore.locked():
+            offset = 1
+        else:
+            offset = 0
+
+        in_flight = max(0, self._dispatching.get(thread_id, 0) - 1)
+        return offset + q.qsize() + in_flight
+
     async def dispatch(self, prompt: IngestedPrompt) -> int:
         """Enqueue an IngestedPrompt for execution. Returns 0-based queue position.
 
@@ -252,23 +265,20 @@ class TopicQueue:
 
         thread_id = prompt.thread_id
         self._dispatching[thread_id] = self._dispatching.get(thread_id, 0) + 1
+        status_msg_id = prompt.status_msg_id
+        notified = False
         try:
             q = self._get_or_create_queue(thread_id)
-            active_turn = self._active_turns.get(thread_id)
-            if active_turn:
-                offset = 1 if active_turn.is_executing else 2
-                position = offset + q.qsize()
-            elif self._concurrency_semaphore.locked():
-                position = 1 + q.qsize()
-            else:
-                position = q.qsize()
+            position = self._calculate_position(thread_id, q)
 
-            status_msg_id = prompt.status_msg_id
             notified_id = await self._notifier.notify_queued(thread_id, prompt, position)
+            notified = True
             if status_msg_id is None:
                 status_msg_id = notified_id
 
             if self._is_shutting_down:
+                with contextlib.suppress(Exception):
+                    await self._notifier.notify_drained(thread_id, prompt, status_msg_id)
                 raise RuntimeError("Cannot dispatch turn: TopicQueue is shutting down.")
 
             turn = QueuedTurn(
@@ -284,6 +294,11 @@ class TopicQueue:
                 self._workers[thread_id] = asyncio.create_task(self._consumer(thread_id))
 
             return position
+        except asyncio.CancelledError:
+            if notified and status_msg_id is not None:
+                with contextlib.suppress(Exception):
+                    await self._notifier.notify_drained(thread_id, prompt, status_msg_id)
+            raise
         finally:
             self._dispatching[thread_id] -= 1
             if self._dispatching[thread_id] <= 0:
@@ -300,14 +315,7 @@ class TopicQueue:
     async def enqueue(self, thread_id: int, item: QueueItem) -> int:
         """Legacy enqueue method for backwards compatibility."""
         q = self._get_or_create_queue(thread_id)
-        active_turn = self._active_turns.get(thread_id)
-        if active_turn:
-            offset = 1 if active_turn.is_executing else 2
-            position = offset + q.qsize()
-        elif self._concurrency_semaphore.locked():
-            position = 1 + q.qsize()
-        else:
-            position = q.qsize()
+        position = self._calculate_position(thread_id, q)
 
         prompt = IngestedPrompt(
             chat_id=0,
@@ -386,7 +394,7 @@ class TopicQueue:
                     q.task_done()
 
                 # Recalculate positions and notify waiting items
-                for new_pos, remaining in enumerate(q.get_pending()):
+                for new_pos, remaining in enumerate(q.get_pending(), 1):
                     try:
                         await self._notifier.notify_position_changed(
                             thread_id, remaining.prompt, new_pos, remaining.status_msg_id

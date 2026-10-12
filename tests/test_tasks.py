@@ -871,7 +871,8 @@ async def test_topic_queue_dispatch_shutdown_during_notification():
 
     # Cancel all / shut down while dispatch is in flight
     cancel_task = asyncio.create_task(queue.cancel_all(timeout=1.0))
-    await asyncio.sleep(0.01)
+    while not queue._is_shutting_down:
+        await asyncio.sleep(0)
 
     # Allow notify_queued to resume
     turn_notify_allow_resume.set()
@@ -883,6 +884,13 @@ async def test_topic_queue_dispatch_shutdown_during_notification():
     assert queue.queued_count() == 0
     assert queue.is_active(404) is False
     assert queue._dispatching.get(404, 0) == 0
+
+    # Verify notifier received notify_drained to clean up the status bubble
+    assert len(notifier.drained_events) == 1
+    t_id, drained_p, drained_msg_id, _ = notifier.drained_events[0]
+    assert t_id == 404
+    assert drained_p == prompt
+    assert drained_msg_id == 1000
 
 
 @pytest.mark.asyncio
@@ -1337,6 +1345,126 @@ def test_topic_queue_no_private_queue_attribute_access():
     assert not re.search(
         r"\._queue\b", src
     ), "Private attribute ._queue of asyncio.Queue must not be accessed in src/tasks.py"
+
+
+def test_topic_queue_calculate_position():
+    """Verify _calculate_position shared helper calculates accurate queue positions."""
+    sem = asyncio.Semaphore(1)
+    queue = TopicQueue(max_concurrent=1, concurrency_semaphore=sem)
+    q = queue._get_or_create_queue(10)
+
+    # Empty queue, unlocked semaphore, no in-flight -> position 0
+    assert queue._calculate_position(10, q) == 0
+
+    # Semaphore locked -> offset 1
+    sem._value = 0
+    assert queue._calculate_position(10, q) == 1
+    sem._value = 1
+
+    # Active turn executing -> offset 1
+    prompt = IngestedPrompt(chat_id=1, thread_id=10, user_message_id=1, prompt="p", files=())
+    t = QueuedTurn(prompt=prompt, enqueued_at=1.0)
+    t.is_executing = True
+    queue._active_turns[10] = t
+    assert queue._calculate_position(10, q) == 1
+
+    # Active turn waiting for semaphore permit (not executing) -> offset 2
+    t.is_executing = False
+    assert queue._calculate_position(10, q) == 2
+
+    # In-flight dispatches account for offset
+    queue._dispatching[10] = 3
+    # in_flight = max(0, 3 - 1) = 2. position = 2 (offset) + 0 (qsize) + 2 (in_flight) = 4
+    assert queue._calculate_position(10, q) == 4
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_concurrent_dispatches_monotonic_positions():
+    """Verify concurrent in-flight dispatches on the same thread receive strictly sequential positions."""
+    started_barrier = asyncio.Barrier(3)
+
+    class BarrierNotifier(TestQueueNotifier):
+        async def notify_queued(
+            self, thread_id: int, prompt: IngestedPrompt, position: int
+        ) -> Optional[int]:
+            await started_barrier.wait()
+            return await super().notify_queued(thread_id, prompt, position)
+
+    notifier = BarrierNotifier()
+    runner = DummyTurnRunner()
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p1 = IngestedPrompt(chat_id=1, thread_id=10, user_message_id=1, prompt="p1", files=())
+    p2 = IngestedPrompt(chat_id=1, thread_id=10, user_message_id=2, prompt="p2", files=())
+    p3 = IngestedPrompt(chat_id=1, thread_id=10, user_message_id=3, prompt="p3", files=())
+
+    pos1, pos2, pos3 = await asyncio.gather(
+        queue.dispatch(p1),
+        queue.dispatch(p2),
+        queue.dispatch(p3),
+    )
+
+    assert pos1 == 0
+    assert pos2 == 1
+    assert pos3 == 2
+    await queue.join(10)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_consumer_1_based_position_recalculation():
+    """Verify waiting turn positions in queue decrement to 1-based positions, never 0."""
+    notifier = TestQueueNotifier()
+    t1_started = asyncio.Event()
+    t1_resume = asyncio.Event()
+
+    class PausingRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            if prompt == "t1":
+                t1_started.set()
+                await t1_resume.wait()
+            return TurnResult("c1", "done", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=PausingRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p1 = IngestedPrompt(
+        chat_id=1, thread_id=50, user_message_id=1, prompt="t1", files=(), status_msg_id=101
+    )
+    p2 = IngestedPrompt(
+        chat_id=1, thread_id=50, user_message_id=2, prompt="t2", files=(), status_msg_id=102
+    )
+    p3 = IngestedPrompt(
+        chat_id=1, thread_id=50, user_message_id=3, prompt="t3", files=(), status_msg_id=103
+    )
+
+    pos1 = await queue.dispatch(p1)
+    assert pos1 == 0
+    await t1_started.wait()
+
+    pos2 = await queue.dispatch(p2)
+    pos3 = await queue.dispatch(p3)
+    assert pos2 == 1
+    assert pos3 == 2
+
+    # Allow t1 to complete
+    t1_resume.set()
+    await queue.join(50)
+
+    p2_positions = [ev[2] for ev in notifier.changed_events if ev[1].prompt == "t2"]
+    p3_positions = [ev[2] for ev in notifier.changed_events if ev[1].prompt == "t3"]
+
+    assert p2_positions == [1, 0]
+    assert p3_positions == [2, 1, 0]
+
 
 
 
