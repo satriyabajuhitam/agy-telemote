@@ -30,6 +30,7 @@ __all__ = [
     "DEFAULT_SYSTEMD_TEMPLATE",
     "validate_slug",
     "mask_token",
+    "write_secure_env_file",
     "cmd_new",
     "cmd_run",
     "cmd_list",
@@ -455,6 +456,26 @@ def validate_slug(slug: Optional[str]) -> bool:
     return bool(SLUG_REGEX.match(slug))
 
 
+def write_secure_env_file(target_file: Path, content: str) -> None:
+    """Write configuration content to target file atomically with mode 0600."""
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(target_file, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        elif hasattr(os, "chmod"):
+            os.chmod(target_file, 0o600)
+        with open(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def cmd_new(args):
     slug = args.slug
     if not validate_slug(slug):
@@ -584,13 +605,16 @@ def cmd_new(args):
         print(f"Error: Failed to initialize gateway directory at '{proj_path}': {e}")
         sys.exit(1)
 
-    # Save configuration to .env
-    env_dir.mkdir(parents=True, exist_ok=True)
-    with open(target_env_file, "w") as f:
-        f.write(f"TELEGRAM_BOT_TOKEN={token}\n")
-        f.write(f"PROJECT_DIR={proj_path}\n")
-        f.write(f"TELEGRAM_ALLOWED_USERS={','.join(str(u) for u in parsed_ids)}\n")
-        f.write(f"DEFAULT_MODEL={model}\n")
+    # Save configuration to .env with secure permissions (0600)
+    env_content = (
+        f"TELEGRAM_BOT_TOKEN={token}\n"
+        f"PROJECT_DIR={proj_path}\n"
+        f"TELEGRAM_ALLOWED_USERS={','.join(str(u) for u in parsed_ids)}\n"
+        f"DEFAULT_MODEL={model}\n"
+        "ENABLE_VOICE=false\n"
+        "LOG_LEVEL=INFO\n"
+    )
+    write_secure_env_file(target_env_file, env_content)
 
     print(f"Created config at {target_env_file}")
 
@@ -671,7 +695,7 @@ def cmd_run(args, runner=None) -> int:
         return 1
     return 0
 
-def cmd_lifecycle(args):
+def cmd_lifecycle(args) -> int:
     action = args.command
     slug = args.slug
     if not validate_slug(slug):
@@ -679,11 +703,10 @@ def cmd_lifecycle(args):
         sys.exit(1)
 
     unit = f"agy-telemote@{slug}"
+    cmd = ["journalctl", "--user", "-u", unit] if action == "logs" else ["systemctl", "--user", action, unit]
     try:
-        if action == "logs":
-            subprocess.run(["journalctl", "--user", "-u", unit])
-        else:
-            subprocess.run(["systemctl", "--user", action, unit])
+        res = subprocess.run(cmd)
+        return res.returncode
     except FileNotFoundError:
         print("Error: systemctl/journalctl not found.")
         sys.exit(1)

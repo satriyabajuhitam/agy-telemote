@@ -1,5 +1,6 @@
 import os
 import sys
+import stat
 import subprocess
 from pathlib import Path
 import pytest
@@ -95,23 +96,27 @@ def test_list(mock_dotenv, mock_systemctl, tmp_path, monkeypatch, capsys):
 
 @patch('manage.subprocess.run')
 def test_lifecycle(mock_run):
+    mock_run.return_value = MagicMock(returncode=0)
     args = MagicMock()
     args.command = "restart"
     args.slug = "test-agent"
 
-    manage.cmd_lifecycle(args)
+    ret = manage.cmd_lifecycle(args)
 
     mock_run.assert_called_once_with(["systemctl", "--user", "restart", "agy-telemote@test-agent"])
+    assert ret == 0
 
 @patch('manage.subprocess.run')
 def test_lifecycle_logs(mock_run):
+    mock_run.return_value = MagicMock(returncode=0)
     args = MagicMock()
     args.command = "logs"
     args.slug = "test-agent"
 
-    manage.cmd_lifecycle(args)
+    ret = manage.cmd_lifecycle(args)
 
     mock_run.assert_called_once_with(["journalctl", "--user", "-u", "agy-telemote@test-agent"])
+    assert ret == 0
 
 @patch('manage.print')
 def test_lifecycle_invalid_slug(mock_print):
@@ -1626,6 +1631,146 @@ def test_new_systemctl_generic_subprocess_error(mock_ensure, mock_token, tmp_pat
 
     captured = capsys.readouterr()
     assert "Warning: Failed to enable/start systemd unit:" in captured.out
+
+
+# --- Ticket 06: Lifecycle Exit Code Propagation & Credential Permissions ---
+
+
+def test_lifecycle_exit_code_propagation():
+    args = MagicMock()
+    args.command = "start"
+    args.slug = "test-agent"
+
+    with patch("manage.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(returncode=3)
+        ret = manage.cmd_lifecycle(args)
+        assert ret == 3
+
+
+def test_lifecycle_logs_exit_code_propagation():
+    args = MagicMock()
+    args.command = "logs"
+    args.slug = "test-agent"
+
+    with patch("manage.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(returncode=5)
+        ret = manage.cmd_lifecycle(args)
+        assert ret == 5
+
+
+def test_main_lifecycle_exits_nonzero_when_systemctl_fails():
+    with patch("sys.argv", ["manage.py", "start", "test-agent"]):
+        with patch("manage.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=2)
+            with pytest.raises(SystemExit) as exc:
+                manage.main()
+            assert exc.value.code == 2
+
+
+def test_main_lifecycle_success():
+    with patch("sys.argv", ["manage.py", "start", "test-agent"]):
+        with patch("manage.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            # Should not raise SystemExit
+            manage.main()
+
+
+def test_lifecycle_file_not_found(capsys):
+    args = MagicMock()
+    args.command = "start"
+    args.slug = "test-agent"
+
+    with patch("manage.subprocess.run", side_effect=FileNotFoundError):
+        with pytest.raises(SystemExit) as exc:
+            manage.cmd_lifecycle(args)
+        assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: systemctl/journalctl not found." in captured.out
+
+
+def test_cmd_new_file_permissions_and_schema(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+    monkeypatch.setattr(manage, "validate_token", lambda token: manage.TokenValidationResult(is_valid=True))
+    monkeypatch.setattr(manage, "verify_agy_binary", lambda path=None: (True, "OK"))
+
+    proj_dir = tmp_path / "project"
+    proj_dir.mkdir()
+
+    args = MagicMock()
+    args.slug = "secure-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "987654"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+
+    env_file = tmp_path / "environments" / "secure-agent.env"
+    assert env_file.is_file()
+
+    # Verify mode is strictly 0600 on POSIX platforms
+    if os.name != "nt":
+        file_mode = stat.S_IMODE(env_file.stat().st_mode)
+        assert file_mode == 0o600
+
+    # Verify complete schema
+    content = env_file.read_text(encoding="utf-8")
+    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    assert "TELEGRAM_BOT_TOKEN=123:ABC" in lines
+    assert f"PROJECT_DIR={proj_dir.resolve()}" in lines
+    assert "TELEGRAM_ALLOWED_USERS=987654" in lines
+    assert "DEFAULT_MODEL=flash" in lines
+    assert "ENABLE_VOICE=false" in lines
+    assert "LOG_LEVEL=INFO" in lines
+
+
+def test_cmd_new_overwrite_preserves_0600_permissions(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+    monkeypatch.setattr(manage, "validate_token", lambda token: manage.TokenValidationResult(is_valid=True))
+    monkeypatch.setattr(manage, "verify_agy_binary", lambda path=None: (True, "OK"))
+
+    proj_dir = tmp_path / "project"
+    proj_dir.mkdir()
+
+    env_dir = tmp_path / "environments"
+    env_dir.mkdir(parents=True)
+    env_file = env_dir / "secure-agent.env"
+    env_file.write_text("OLD_CONTENT=1")
+    os.chmod(env_file, 0o644)
+    if os.name != "nt":
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o644
+
+    args = MagicMock()
+    args.slug = "secure-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "987654"
+    args.model = "flash"
+    args.overwrite = True
+    args.create_project_dir = False
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+
+    if os.name != "nt":
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_write_secure_env_file_error_handling(tmp_path):
+    target = tmp_path / "test.env"
+    with patch("os.fchmod", side_effect=OSError("chmod failed")):
+        with pytest.raises(OSError, match="chmod failed"):
+            manage.write_secure_env_file(target, "KEY=VAL\n")
+
 
 
 
