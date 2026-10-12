@@ -1,7 +1,15 @@
+import inspect
 import psutil
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
+from telegram import error as tg_error
+from telegram.error import (
+    Forbidden,
+    NetworkError,
+    RetryAfter,
+    TimedOut,
+)
 
 from .. import config
 from .. import db
@@ -32,7 +40,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     msg = (
         f"👋 *Hello! I am {safe_agent_name}{safe_archetype}, your Antigravity assistant.*\n"
         "────────────────────────\n"
-        "Currently connected directly to workspace:\n"
+        "Currently connected directly to Target Project:\n"
         f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
         "You can send coding instructions, upload files/photos, or send voice notes.\n\n"
         "💡 Need command help? Type `/help`!"
@@ -50,10 +58,10 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     msg = (
         "📖 *Assistant Usage Guide (Single-Project)*\n"
         "────────────────────────\n"
-        f"All conversations here operate directly on the Single-Project workspace `{safe_ws_name}` (`{safe_ws_path}`).\n\n"
+        f"All conversations here operate directly on the Single-Project Target Project `{safe_ws_name}` (`{safe_ws_path}`).\n\n"
         "🎯 *Key Commands:*\n"
         "• `/new [title]` — Start a new topic/session for a separate task\n"
-        "• `/status` — View VPS resources, server health, & active session\n"
+        "• `/status` — View VPS resources, Gateway health, & active session\n"
         "• `/model` — Switch AI model (Flash Lite / Flash / Pro)\n"
         "• `/clear` — Reset conversation history in this topic (fresh start)\n"
         "• `/stop` — Cancel active task or clear queue\n"
@@ -75,9 +83,9 @@ async def create_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     msg = (
         "ℹ️ *Single-Project Mode Active*\n"
         "────────────────────────\n"
-        "Locked to target project workspace:\n"
+        "Locked to Target Project:\n"
         f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
-        "You do not need to `/create` workspaces anymore. Simply use `/new [title]` to create a new session topic!"
+        "You do not need to `/create` Target Projects anymore. Simply use `/new [title]` to create a new session topic!"
     )
     await safe_reply(update.message, msg)
 
@@ -89,26 +97,76 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     chat_id = update.effective_chat.id
     origin_thread = update.message.message_thread_id or 0
 
-    current_topic = await db.get_topic(chat_id, origin_thread) if origin_thread > 0 else None
+    current_topic = await db.get_topic(chat_id, origin_thread)
     model = (
         current_topic.get("model", config.DEFAULT_MODEL) if current_topic else config.DEFAULT_MODEL
     )
 
     args = context.args or []
     custom_title = " ".join(args).strip() if args else ""
-    topic_name = custom_title if custom_title else f"{config.PROJECT_DIR.name} (New Session)"
+    raw_title = custom_title if custom_title else f"{config.PROJECT_DIR.name} (New Session)"
+    clean_title = " ".join(raw_title.replace("\n", " ").split()).strip()
+    default_name = " ".join(
+        f"{config.PROJECT_DIR.name} (New Session)".replace("\n", " ").split()
+    )[:128]
+    topic_name = clean_title[:128] if clean_title else default_name
     target_workspace = str(config.PROJECT_DIR)
 
     created_topic = False
-    thread_id = 0
+    thread_id = origin_thread
 
     try:
         topic = await context.bot.create_forum_topic(chat_id=chat_id, name=topic_name)
         thread_id = topic.message_thread_id
         created_topic = True
-    except Exception as e:
-        config.logger.warning("Failed to create forum topic on /new: %s", e)
+    except RetryAfter as e:
+        config.logger.warning(
+            "Rate-limited creating forum topic in chat %d: retry in %ss", chat_id, e.retry_after
+        )
+        raw_s = getattr(e, "retry_after", 1)
+        try:
+            s = max(1, int(float(raw_s)))
+        except (ValueError, TypeError):
+            s = 1
+        await safe_reply(update.message, f"⏳ Telegram rate limit reached. Please retry in {s}s.")
+        return
+    except (tg_error.BadRequest, Forbidden) as e:
+        config.logger.info(
+            "Terminal failure creating forum topic in chat %d (falling back to flat DM): %s",
+            chat_id,
+            e,
+        )
         thread_id = origin_thread
+        created_topic = False
+    except (TimedOut, NetworkError) as e:
+        config.logger.warning("Network failure creating forum topic in chat %d: %s", chat_id, e)
+        await safe_reply(
+            update.message,
+            "⚠️ Network timeout communicating with Telegram. Active session preserved; please retry.",
+        )
+        return
+    except Exception as e:
+        config.logger.error(
+            "Unexpected error creating forum topic in chat %d: %s", chat_id, e, exc_info=True
+        )
+        thread_id = origin_thread
+        created_topic = False
+
+    if not created_topic:
+        cancel_res = task_registry.cancel(origin_thread)
+        if inspect.isawaitable(cancel_res):
+            await cancel_res
+        await task_registry.drain(origin_thread)
+
+        if current_topic:
+            old_conv_id = current_topic.get("conversation_id")
+            if old_conv_id:
+                try:
+                    await agentapi.delete_conversation(old_conv_id)
+                except Exception as e:
+                    config.logger.warning(
+                        "Failed to delete old conversation %s on flat reset: %s", old_conv_id, e
+                    )
 
     # Save new session topic (lazy conversation initialization)
     await db.save_topic(
@@ -129,13 +187,13 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         welcome_msg = (
             f"🚀 *New Session Ready:* `{safe_topic_name}`\n"
             "────────────────────────\n"
-            f"• Workspace: `{safe_ws_name}`\n"
+            f"• Target Project: `{safe_ws_name}`\n"
             f"• Path: `{safe_workspace}`\n"
             f"• AI Model: `{model}`\n"
             f"• Topic ID: `{thread_id}`\n\n"
         )
         confirm_msg = (
-            f"✅ New session `{safe_topic_name}` created in the adjacent tab for workspace `{safe_ws_name}`!\n"
+            f"✅ New session `{safe_topic_name}` created in the adjacent tab for Target Project `{safe_ws_name}`!\n"
             "Please open the topic to proceed."
         )
 
@@ -145,10 +203,15 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await safe_reply(update.message, confirm_msg)
     else:
         status_msg = (
-            f"✅ New session for workspace `{safe_ws_name}` active in this thread!\n"
+            f"✅ New session for Target Project `{safe_ws_name}` active in this thread!\n"
             f"• Model: `{model}`\n\n"
             "Send text instructions or voice notes to start coding!"
         )
+        if chat_id > 0:
+            status_msg += (
+                "\n\n💡 Tip: To enable dedicated topic tabs in 1-on-1 private chat, "
+                "open @BotFather → Mini App → Bot Settings → enable Threaded Mode."
+            )
         await safe_reply(update.message, status_msg)
 
 
@@ -162,7 +225,7 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     msg = (
         "ℹ️ *Single-Project Mode Active*\n"
         "────────────────────────\n"
-        "All sessions are automatically bound to Single-Project workspace:\n"
+        "All sessions are automatically bound to Target Project:\n"
         f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
         "`/bind` is disabled. Use `/new [title]` to start a new session topic!"
     )
@@ -300,6 +363,9 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or 0
 
+    cancel_res = task_registry.cancel(thread_id)
+    if inspect.isawaitable(cancel_res):
+        await cancel_res
     await task_registry.drain(thread_id)
 
     topic = await db.get_topic(chat_id, thread_id)
@@ -338,18 +404,27 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     thread_id = update.message.message_thread_id or 0
 
     if thread_id == 0:
-        await safe_reply(
-            update.message,
-            "⚠️ The General thread cannot be deleted. Use `/delete` inside the specific topic you want to remove.",
-        )
+        if chat_id > 0:
+            await safe_reply(
+                update.message,
+                "⚠️ Flat DM session cannot be deleted. Use /clear to reset session history, or enable Threaded Mode in @BotFather to use deletable topic tabs.",
+            )
+        else:
+            await safe_reply(
+                update.message,
+                "⚠️ The General thread cannot be deleted. Use `/delete` inside the specific topic you want to remove.",
+            )
         return
 
     topic = await db.get_topic(chat_id, thread_id)
     topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"
     conv_id = topic.get("conversation_id") if topic else None
 
-    # Stop active agent task if any
-    task_registry.cancel(thread_id)
+    # Stop active agent task if any and drain pending turns
+    cancel_res = task_registry.cancel(thread_id)
+    if inspect.isawaitable(cancel_res):
+        await cancel_res
+    await task_registry.drain(thread_id)
 
     # Delete conversation from disk if present
     if conv_id:
@@ -386,10 +461,10 @@ async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     safe_ws_name = config.PROJECT_DIR.name.replace("`", "")
 
     msg = (
-        "ℹ️ *Single-Workspace Mode Active*\n"
+        "ℹ️ *Single-Project Mode Active*\n"
         "────────────────────────\n"
-        f"All interactions are centered on workspace `{safe_ws_name}`.\n\n"
-        "Type `/status` to view active session summary and server health!"
+        f"All interactions are centered on Target Project `{safe_ws_name}`.\n\n"
+        "Type `/status` to view active session summary and Gateway health!"
     )
     await safe_reply(update.message, msg)
 
@@ -455,16 +530,16 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
     msg = (
-        "📊 *Assistant & Server Status Report*\n"
+        "📊 *Assistant & Gateway Status Report*\n"
         "────────────────────────\n"
         "🤖 *Agent Profile:*\n"
         f"• Persona: `{safe_profile_name}`\n"
         f"{profile_archetype_line}"
         f"• Identity Source: `{safe_profile_source}`\n\n"
-        "📁 *Active Workspace:*\n"
-        f"• Workspace: `{ws_name}`\n"
+        "📁 *Active Target Project:*\n"
+        f"• Target Project: `{ws_name}`\n"
         f"• Path: `{ws_path}`\n"
-        f"• Workspace ID: `{project_id}`\n\n"
+        f"• Project ID: `{project_id}`\n\n"
         "💬 *Active Session:*\n"
         f"• Thread: {thread_label}\n"
         f"• AI Model: `{topic_model}` (`{cli_model}`)\n"

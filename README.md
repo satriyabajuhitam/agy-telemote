@@ -372,7 +372,7 @@ systemctl --user daemon-reload
 ---
 
 ### 4. Resetting State Database & Uploads
-To purge conversation history and uploaded media for a fresh start:
+To purge Session history and uploaded media for a fresh start:
 
 - **Via Telegram (Session Purge):** Send `/delete` inside any Topic to purge that specific Topic and Session trajectory permanently from the State Database.
 - **Via Filesystem (Hard Reset):**

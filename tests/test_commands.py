@@ -3,7 +3,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telegram import Update, User, Chat, Message
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
+from telegram.error import (
+    BadRequest,
+    Forbidden,
+    NetworkError,
+    RetryAfter,
+    TimedOut,
+)
 
 from src import config, db, projects
 from src.handlers import commands
@@ -736,5 +742,364 @@ async def test_clear_handler_awaits_drain(tmp_db_path, monkeypatch):
     with patch("src.tasks.registry.drain", new=AsyncMock(return_value=1)) as mock_drain:
         await commands.clear_handler(update, context)
         mock_drain.assert_awaited_once_with(20)
+
+
+@pytest.mark.asyncio
+async def test_new_handler_retry_after_preserves_session(tmp_db_path, monkeypatch):
+    """Verifies RetryAfter rate limiting notifies user and preserves active session without DB modifications."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    # Establish an active session in thread 12
+    await db.save_topic(
+        chat_id=777,
+        thread_id=12,
+        topic_name="Active Task",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-preserved-retry",
+        model="pro",
+        last_synced_step_index=5,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=12, text="/new Next Feature", args=["Next", "Feature"]
+    )
+    context.bot.create_forum_topic.side_effect = RetryAfter(5)
+
+    await commands.new_handler(update, context)
+
+    # User should be notified with rate limit message containing retry time
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "Telegram rate limit reached" in reply
+    assert "5s" in reply
+
+    # Existing session must be completely preserved
+    saved = await db.get_topic(777, 12, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["conversation_id"] == "conv-preserved-retry"
+    assert saved["last_synced_step_index"] == 5
+    assert saved["topic_name"] == "Active Task"
+
+
+@pytest.mark.asyncio
+async def test_new_handler_timed_out_preserves_session(tmp_db_path, monkeypatch):
+    """Verifies TimedOut network error notifies user and preserves active session."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=15,
+        topic_name="Timeout Task",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-preserved-timeout",
+        model="flash",
+        last_synced_step_index=3,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=15, text="/new Timeout Test", args=["Timeout", "Test"]
+    )
+    context.bot.create_forum_topic.side_effect = TimedOut("Telegram timed out")
+
+    await commands.new_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "Network timeout communicating with Telegram" in reply
+    assert "Active session preserved" in reply
+
+    saved = await db.get_topic(777, 15, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["conversation_id"] == "conv-preserved-timeout"
+    assert saved["last_synced_step_index"] == 3
+
+
+@pytest.mark.asyncio
+async def test_new_handler_network_error_preserves_session(tmp_db_path, monkeypatch):
+    """Verifies NetworkError notifies user and preserves active session."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=16,
+        topic_name="Net Task",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-preserved-net",
+        model="flash_lite",
+        last_synced_step_index=1,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=16, text="/new Net Test", args=["Net", "Test"]
+    )
+    context.bot.create_forum_topic.side_effect = NetworkError("Connection reset")
+
+    await commands.new_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "Network timeout communicating with Telegram" in reply
+    assert "Active session preserved" in reply
+
+    saved = await db.get_topic(777, 16, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["conversation_id"] == "conv-preserved-net"
+
+
+@pytest.mark.asyncio
+async def test_new_handler_title_sanitization_and_truncation(tmp_db_path, monkeypatch):
+    """Verifies that multi-line titles and titles > 128 chars are cleaned and truncated."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    long_title = "Feature\nwith\nnewlines " + ("A" * 150)
+    args = long_title.split()
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=0, text=f"/new {long_title}", args=args
+    )
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 999
+    context.bot.create_forum_topic.return_value = mock_topic
+
+    await commands.new_handler(update, context)
+
+    context.bot.create_forum_topic.assert_called_once()
+    passed_name = context.bot.create_forum_topic.call_args[1]["name"]
+    assert len(passed_name) <= 128
+    assert "\n" not in passed_name
+    assert passed_name.startswith("Feature with newlines")
+
+
+@pytest.mark.asyncio
+async def test_new_handler_empty_whitespace_title_fallback(tmp_db_path, monkeypatch):
+    """Verifies that empty or all-whitespace titles fallback to default project title."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=0, text="/new    ", args=["   \n   "]
+    )
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 998
+    context.bot.create_forum_topic.return_value = mock_topic
+
+    await commands.new_handler(update, context)
+
+    expected_default = f"{config.PROJECT_DIR.name} (New Session)"[:128]
+    context.bot.create_forum_topic.assert_called_once_with(chat_id=777, name=expected_default)
+
+
+@pytest.mark.asyncio
+async def test_new_handler_flat_fallback_cancels_task_and_shows_botfather_tip(tmp_db_path, monkeypatch):
+    """Verifies that flat fallback cancels active task and appends BotFather tip in private DM."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    # In private DM (chat_id > 0)
+    update, context = make_mock_update(user_id=123, chat_id=888, thread_id=0, text="/new", args=[])
+    context.bot.create_forum_topic.side_effect = BadRequest("Chat is not a forum")
+
+    with patch("src.tasks.registry.cancel", return_value=True) as mock_cancel:
+        await commands.new_handler(update, context)
+        mock_cancel.assert_called_once_with(0)
+
+    # Session is reset in database
+    saved = await db.get_topic(888, 0, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["conversation_id"] is None
+    assert saved["last_synced_step_index"] == 0
+
+    # Reply contains canonical Target Project and BotFather onboarding tip
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "Target Project" in reply
+    assert "workspace" not in reply.lower()
+    assert "@BotFather" in reply
+    assert "Threaded Mode" in reply
+
+
+@pytest.mark.asyncio
+async def test_new_handler_flat_fallback_supergroup_omits_botfather_tip(tmp_db_path, monkeypatch):
+    """Verifies that flat fallback in supergroup (chat_id < 0) cancels task but omits BotFather tip."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    # In supergroup (chat_id < 0)
+    update, context = make_mock_update(
+        user_id=123, chat_id=-1009876543, thread_id=0, text="/new", args=[]
+    )
+    context.bot.create_forum_topic.side_effect = Forbidden("Bot lacks rights")
+
+    with patch("src.tasks.registry.cancel", return_value=True) as mock_cancel:
+        await commands.new_handler(update, context)
+        mock_cancel.assert_called_once_with(0)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "Target Project" in reply
+    assert "@BotFather" not in reply
+
+
+@pytest.mark.asyncio
+async def test_delete_handler_thread_zero_private_dm(monkeypatch):
+    """Verifies delete_handler on thread_id = 0 in private DM directs user to /clear and BotFather."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/delete")
+
+    await commands.delete_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "Flat DM session cannot be deleted" in reply
+    assert "Use /clear to reset session history" in reply
+    assert "enable Threaded Mode in @BotFather" in reply
+
+
+@pytest.mark.asyncio
+async def test_delete_handler_thread_zero_supergroup(monkeypatch):
+    """Verifies delete_handler on thread_id = 0 in supergroup directs user that General thread cannot be deleted."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(
+        user_id=123, chat_id=-1001234567, thread_id=0, text="/delete"
+    )
+
+    await commands.delete_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "General thread cannot be deleted" in reply
+
+
+@pytest.mark.asyncio
+async def test_new_handler_inherits_model_from_origin_thread_zero(tmp_db_path, monkeypatch):
+    """Verifies /new executed from flat DM (thread_id=0) inherits custom configured model."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    # Save a custom model in thread 0
+    await db.save_topic(
+        chat_id=777,
+        thread_id=0,
+        topic_name="General",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-flat-orig",
+        model="pro",
+        last_synced_step_index=2,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=0, text="/new Inherit Test", args=["Inherit", "Test"]
+    )
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 77
+    context.bot.create_forum_topic.return_value = mock_topic
+
+    await commands.new_handler(update, context)
+
+    # Saved topic must inherit 'pro' model, not default 'flash'
+    saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["model"] == "pro"
+
+
+@pytest.mark.asyncio
+async def test_new_handler_flat_fallback_cleans_old_conversation_and_preserves_model(
+    tmp_db_path, monkeypatch
+):
+    """Verifies flat fallback /new cleans up old conversation and preserves custom model."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    # Save custom model and active conversation in thread 0
+    await db.save_topic(
+        chat_id=888,
+        thread_id=0,
+        topic_name="General",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-to-delete",
+        model="flash_lite",
+        last_synced_step_index=4,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(user_id=123, chat_id=888, thread_id=0, text="/new", args=[])
+    context.bot.create_forum_topic.side_effect = BadRequest("Chat is not a forum")
+
+    with patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv, \
+         patch("src.tasks.registry.cancel", return_value=True) as mock_cancel, \
+         patch("src.tasks.registry.drain", new=AsyncMock(return_value=0)) as mock_drain:
+        await commands.new_handler(update, context)
+        mock_del_conv.assert_awaited_once_with("conv-to-delete")
+        mock_cancel.assert_called_once_with(0)
+        mock_drain.assert_awaited_once_with(0)
+
+    saved = await db.get_topic(888, 0, db_path=tmp_db_path)
+    assert saved is not None
+    assert saved["conversation_id"] is None
+    assert saved["last_synced_step_index"] == 0
+    assert saved["model"] == "flash_lite"
+
+
+@pytest.mark.asyncio
+async def test_delete_handler_cancels_and_drains_tasks(tmp_db_path, monkeypatch):
+    """Verifies /delete on thread_id > 0 cancels active task and drains pending queue."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=50,
+        topic_name="Task to Delete",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-to-del",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=50, text="/delete")
+
+    with patch("src.tasks.registry.cancel", return_value=True) as mock_cancel, \
+         patch("src.tasks.registry.drain", new=AsyncMock(return_value=2)) as mock_drain, \
+         patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del:
+        await commands.delete_handler(update, context)
+        mock_cancel.assert_called_once_with(50)
+        mock_drain.assert_awaited_once_with(50)
+        mock_del.assert_awaited_once_with("conv-to-del")
+
+
+@pytest.mark.asyncio
+async def test_new_handler_retry_after_zero_or_float_rounds_safely(tmp_db_path, monkeypatch):
+    """Verifies RetryAfter with small float interval renders safe >= 1s message."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new")
+    context.bot.create_forum_topic.side_effect = RetryAfter(0.2)
+
+    await commands.new_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "Telegram rate limit reached" in reply
+    assert "1s" in reply
+
+
 
 

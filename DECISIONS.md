@@ -109,5 +109,24 @@ Audits of `README.md`, `pyproject.toml`, `manage.py`, and `install.sh` identifie
 - **Positive:** Realistic user expectations regarding Telegram topics in DMs vs Supergroups.
 - **Positive:** macOS and container users can run agents via `./manage.py run <slug>` without systemd.
 
+---
+
+## ADR-009: Adaptive DM Threaded Mode Support and Composite Topic Relational Identity
+
+### Context
+Telegram Bot API 9.3 (Dec 2025) and 9.4 (Feb 2026) introduced Forum Topics in 1-on-1 private direct messages (known as Threaded Mode for Bots) when enabled via `@BotFather`. Prior documentation and assumptions treated 1-on-1 DMs as strictly flat single-session channels. Supporting this requires adaptive handling for bots with and without Threaded Mode enabled, as well as fixing a relational identity defect where `topics.thread_id` was a single primary key, risking collision at `thread_id = 0` across multiple users.
+
+### Decision
+1. **Adaptive Dual-Mode Support**: Introspect `bot.get_me().has_topics_enabled`. If Threaded Mode is active, allow full native forum topic creation in 1-on-1 DMs. If disabled, fall back to single continuous session in thread `0` and provide actionable guidance on `/new` explaining how to enable Threaded Mode in `@BotFather` Mini App.
+2. **Composite Relational Identity**: Migrate State Database `topics` table to `PRIMARY KEY (chat_id, thread_id)` via migration `003_composite_topic_pk.sql` and update SQLite upserts to ensure multi-user isolation in flat fallback mode.
+3. **Standardize `/new` Semantics**: In threaded contexts (Supergroup or Threaded DM), always spawn a fresh topic tab via `createForumTopic` and post the welcome message into the new tab. In flat mode, reset the session in-place.
+
+### Consequences
+- **Positive:** Native multi-topic parallel task workflows available directly in 1-on-1 private DMs without requiring a Supergroup.
+- **Positive:** Backward compatibility preserved for bots without Threaded Mode enabled.
+- **Positive:** Multi-user isolation in the State Database hardened against collision at `thread_id = 0`.
+- **Negative:** Schema migration required for existing deployments (handled automatically by `src/db.py:apply_migrations`).
+
+
 
 
