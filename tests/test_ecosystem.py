@@ -83,6 +83,70 @@ def test_readme_single_project_overhaul():
     assert "conversations" not in content.lower()
 
 
+def test_readme_packaging_and_onboarding_overhaul():
+    readme_file = ROOT_DIR / "README.md"
+    assert readme_file.exists(), "README.md must exist"
+    content = readme_file.read_text(encoding="utf-8")
+
+    # 1. Tier 1 (Direct Run) as recommended first step for beginners
+    assert "Step 0: Prerequisites & Credentials" in content
+    assert "@BotFather" in content
+    assert "@userinfobot" in content
+    assert "Do not enter your @username" in content or "Do NOT enter your @username" in content
+
+    idx_step0 = content.find("Step 0: Prerequisites & Credentials")
+    idx_tier1 = content.find("Tier 1 (Beginner): Direct Run")
+    idx_tier2 = content.find("Tier 2 (VPS Standalone)")
+    idx_tier3 = content.find("Tier 3 (Advanced): Multi-Agent Fleet Coordinator")
+
+    assert idx_step0 != -1, "README must contain Step 0"
+    assert idx_tier1 != -1, "README must contain Tier 1 (Direct Run)"
+    assert idx_tier2 != -1, "README must contain Tier 2"
+    assert idx_tier3 != -1, "README must contain Tier 3"
+    assert idx_step0 < idx_tier1 < idx_tier2 < idx_tier3, (
+        "Quick start tiers must be ordered: Step 0 -> Tier 1 -> Tier 2 -> Tier 3"
+    )
+
+    # 2. Dual-interface section
+    assert "Dual-Interface" in content
+    assert "1-on-1" in content
+    assert "Supergroup" in content
+    assert "Single Continuous Session" in content
+    assert "Multi-Topic Parallel Sessions" in content
+
+    # 3. Telegram commands list
+    assert "- `/grill_me`:" in content
+    assert "- `/teamwork`:" in content
+    assert "- `/grill-me`:" not in content
+    assert "- `/teamwork-preview`:" not in content
+
+    # 4. Lifecycle commands in manage.py
+    assert "./manage.py run <slug>" in content
+    assert "./manage.py restart <slug>" in content
+
+    # 5. Voice Transcriber TTL consistently 300s
+    assert "300" in content
+    assert "20 minutes" not in content
+    assert "stt model" not in content.lower()
+
+    # 6. Obsolete touch gateway.db removed
+    assert "touch gateway.db" not in content
+
+    # 7. Troubleshooting section with 5 failure modes
+    assert "Troubleshooting" in content
+    # Mode 1: silent bot / user ID
+    assert "TELEGRAM_ALLOWED_USERS" in content
+    # Mode 2: voice / ffmpeg
+    assert "ffmpeg" in content
+    # Mode 3: FileNotFoundError agy / AGY_BIN
+    assert "FileNotFoundError" in content or "agy" in content
+    assert "AGY_BIN" in content
+    # Mode 4: SSH disconnect / loginctl enable-linger
+    assert "loginctl enable-linger" in content
+    # Mode 5: 409 Conflict
+    assert "409 Conflict" in content
+
+
 def test_decisions_record_adr_003():
     decisions_file = ROOT_DIR / "DECISIONS.md"
     assert decisions_file.exists(), "DECISIONS.md must exist"
