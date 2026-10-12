@@ -1,5 +1,5 @@
 import pytest
-from src import db
+from src import config, db
 
 @pytest.mark.asyncio
 async def test_init_db_and_migrations(tmp_db_path):
@@ -37,7 +37,7 @@ async def test_topic_crud_lifecycle(tmp_db_path):
     assert topic["conversation_id"] == "conv-12345"
 
     # 3. Update model
-    await db.update_topic_model(thread_id=101, model="pro", db_path=tmp_db_path)
+    await db.update_topic_model(chat_id=5555, thread_id=101, model="pro", db_path=tmp_db_path)
     updated = await db.get_topic(chat_id=5555, thread_id=101, db_path=tmp_db_path)
     assert updated["model"] == "pro"
 
@@ -51,7 +51,7 @@ async def test_topic_crud_lifecycle(tmp_db_path):
     assert len(all_topics) == 1
 
     # 6. Delete topic
-    await db.delete_topic(thread_id=101, db_path=tmp_db_path)
+    await db.delete_topic(chat_id=5555, thread_id=101, db_path=tmp_db_path)
     deleted = await db.get_topic(chat_id=5555, thread_id=101, db_path=tmp_db_path)
     assert deleted is None
 
@@ -241,7 +241,7 @@ async def test_sync_all_topics_workspace_default_fallback(tmp_db_path):
     assert t["last_synced_step_index"] == 0
 
     # Save again with explicit path, then sync with empty string -> defaults to config.PROJECT_DIR
-    await db.update_workspace_path(thread_id=320, workspace_path="/another/path", db_path=tmp_db_path)
+    await db.update_workspace_path(chat_id=888, thread_id=320, workspace_path="/another/path", db_path=tmp_db_path)
     await db.sync_all_topics_workspace("", db_path=tmp_db_path)
     t2 = await db.get_topic(chat_id=888, thread_id=320, db_path=tmp_db_path)
     assert t2["workspace_path"] == str(config.PROJECT_DIR)
@@ -310,3 +310,155 @@ async def test_sync_all_topics_workspace_with_nullable_null(tmp_path):
             assert row["workspace_path"] == "/srv/agy-workspaces/tele-space"
             assert row["conversation_id"] is None
             assert row["last_synced_step_index"] == 0
+
+
+@pytest.mark.asyncio
+async def test_migration_003_composite_primary_key_and_preservation(tmp_db_path):
+    # 1. Setup DB with migrations 1 & 2 applied manually to simulate legacy schema
+    async with db.get_db_connection(tmp_db_path) as conn:
+        await conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+        )
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS topics (
+                thread_id INTEGER PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                topic_name TEXT,
+                workspace_path TEXT,
+                conversation_id TEXT,
+                model TEXT,
+                created_at TIMESTAMP,
+                updated_at TIMESTAMP,
+                last_synced_step_index INTEGER
+            )
+        """)
+        await conn.execute("INSERT INTO schema_migrations (version) VALUES (1), (2)")
+        # Insert legacy topics with old single PK (thread_id)
+        await conn.execute("""
+            INSERT INTO topics (thread_id, chat_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index)
+            VALUES (10, 1001, 'Legacy Topic 1', '/srv/ws1', 'conv-legacy-1', 'flash', 3)
+        """)
+        await conn.execute("""
+            INSERT INTO topics (thread_id, chat_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index)
+            VALUES (20, 1002, 'Legacy Topic 2', '/srv/ws2', 'conv-legacy-2', 'pro', 8)
+        """)
+        # Insert legacy topic with NULL values in nullable columns to verify COALESCE defaults
+        await conn.execute("""
+            INSERT INTO topics (thread_id, chat_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index)
+            VALUES (30, 1003, NULL, NULL, 'conv-legacy-3', NULL, NULL)
+        """)
+        await conn.commit()
+
+    # 2. Run apply_migrations to execute 003_composite_topic_pk.sql
+    await db.apply_migrations(db_path=tmp_db_path)
+
+    # 3. Verify schema: PRIMARY KEY is now composite (chat_id, thread_id)
+    async with db.get_db_connection(tmp_db_path) as conn:
+        async with conn.execute("PRAGMA table_info(topics)") as cursor:
+            cols = await cursor.fetchall()
+            pk_cols = {r["name"]: r["pk"] for r in cols if r["pk"] > 0}
+            assert "chat_id" in pk_cols and pk_cols["chat_id"] > 0
+            assert "thread_id" in pk_cols and pk_cols["thread_id"] > 0
+            assert len(pk_cols) == 2
+
+    # 4. Verify data preservation
+    t1 = await db.get_topic(chat_id=1001, thread_id=10, db_path=tmp_db_path)
+    assert t1 is not None
+    assert t1["topic_name"] == "Legacy Topic 1"
+    assert t1["workspace_path"] == "/srv/ws1"
+    assert t1["conversation_id"] == "conv-legacy-1"
+    assert t1["model"] == "flash"
+    assert t1["last_synced_step_index"] == 3
+
+    t2 = await db.get_topic(chat_id=1002, thread_id=20, db_path=tmp_db_path)
+    assert t2 is not None
+    assert t2["topic_name"] == "Legacy Topic 2"
+    assert t2["model"] == "pro"
+    assert t2["last_synced_step_index"] == 8
+
+    # Verify NULL columns received proper COALESCE defaults
+    t3 = await db.get_topic(chat_id=1003, thread_id=30, db_path=tmp_db_path)
+    assert t3 is not None
+    assert t3["topic_name"] == "General"
+    assert t3["workspace_path"] == ""
+    assert t3["conversation_id"] == "conv-legacy-3"
+    assert t3["model"] == "flash"
+    assert t3["last_synced_step_index"] == 0
+
+    # 5. Verify migration idempotency: re-running apply_migrations is a safe no-op
+    await db.apply_migrations(db_path=tmp_db_path)
+
+    # 6. Verify raw DDL script idempotency: re-executing 003_composite_topic_pk.sql directly preserves records
+    migration_sql = (config.BASE_DIR / "migrations" / "003_composite_topic_pk.sql").read_text(encoding="utf-8")
+    async with db.get_db_connection(tmp_db_path) as conn:
+        await conn.executescript(migration_sql)
+
+    t1_after = await db.get_topic(chat_id=1001, thread_id=10, db_path=tmp_db_path)
+    assert t1_after is not None
+    assert t1_after["topic_name"] == "Legacy Topic 1"
+    assert t1_after["conversation_id"] == "conv-legacy-1"
+
+
+@pytest.mark.asyncio
+async def test_multi_user_flat_dm_thread_zero_isolation(tmp_db_path):
+    await db.init_db(db_path=tmp_db_path)
+
+    # User 1 and User 2 both create flat DM sessions (thread_id = 0)
+    await db.save_topic(
+        chat_id=101,
+        thread_id=0,
+        topic_name="User 1 DM",
+        workspace_path="/ws/user1",
+        conversation_id="conv-u1",
+        model="flash",
+        last_synced_step_index=0,
+        db_path=tmp_db_path,
+    )
+    await db.save_topic(
+        chat_id=202,
+        thread_id=0,
+        topic_name="User 2 DM",
+        workspace_path="/ws/user2",
+        conversation_id="conv-u2",
+        model="pro",
+        last_synced_step_index=0,
+        db_path=tmp_db_path,
+    )
+
+    # Verify both exist independently
+    u1 = await db.get_topic(chat_id=101, thread_id=0, db_path=tmp_db_path)
+    u2 = await db.get_topic(chat_id=202, thread_id=0, db_path=tmp_db_path)
+    assert u1 is not None and u2 is not None
+    assert u1["chat_id"] == 101 and u1["thread_id"] == 0
+    assert u2["chat_id"] == 202 and u2["thread_id"] == 0
+    assert u1["conversation_id"] == "conv-u1"
+    assert u2["conversation_id"] == "conv-u2"
+
+    # Mutate User 1 fields and verify User 2 remains completely untouched
+    await db.update_conversation_id(chat_id=101, thread_id=0, conversation_id="conv-u1-updated", db_path=tmp_db_path)
+    await db.update_last_synced_step(chat_id=101, thread_id=0, step_index=12, db_path=tmp_db_path)
+    await db.update_topic_model(chat_id=101, thread_id=0, model="opus", db_path=tmp_db_path)
+    await db.update_topic_name(chat_id=101, thread_id=0, topic_name="User 1 Renamed", db_path=tmp_db_path)
+    await db.update_workspace_path(chat_id=101, thread_id=0, workspace_path="/ws/user1-new", db_path=tmp_db_path)
+
+    u1_after = await db.get_topic(chat_id=101, thread_id=0, db_path=tmp_db_path)
+    u2_after = await db.get_topic(chat_id=202, thread_id=0, db_path=tmp_db_path)
+
+    assert u1_after["conversation_id"] == "conv-u1-updated"
+    assert u1_after["last_synced_step_index"] == 12
+    assert u1_after["model"] == "opus"
+    assert u1_after["topic_name"] == "User 1 Renamed"
+    assert u1_after["workspace_path"] == "/ws/user1-new"
+
+    # User 2 must NOT have been changed
+    assert u2_after["conversation_id"] == "conv-u2"
+    assert u2_after["last_synced_step_index"] == 0
+    assert u2_after["model"] == "pro"
+    assert u2_after["topic_name"] == "User 2 DM"
+    assert u2_after["workspace_path"] == "/ws/user2"
+
+    # Delete User 1 flat DM, User 2 must persist
+    await db.delete_topic(chat_id=101, thread_id=0, db_path=tmp_db_path)
+    assert await db.get_topic(chat_id=101, thread_id=0, db_path=tmp_db_path) is None
+    assert await db.get_topic(chat_id=202, thread_id=0, db_path=tmp_db_path) is not None
+

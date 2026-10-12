@@ -115,14 +115,14 @@ async def get_topic(chat_id: int, thread_id: int, db_path: Optional[Path] = None
             return None
 
 async def save_topic(
-    thread_id: int,
     chat_id: int,
+    thread_id: int,
     topic_name: str,
     workspace_path: Optional[Union[str, Path]] = None,
     conversation_id: Optional[str] = None,
     model: str = "flash",
     last_synced_step_index: Optional[int] = None,
-    db_path: Optional[Path] = None
+    db_path: Optional[Path] = None,
 ) -> None:
     if workspace_path is not None:
         ws_str = str(workspace_path).strip()
@@ -135,10 +135,9 @@ async def save_topic(
 
     async with get_db_connection(db_path) as conn:
         await conn.execute("""
-            INSERT INTO topics (thread_id, chat_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index, updated_at)
+            INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, 0), CURRENT_TIMESTAMP)
-            ON CONFLICT(thread_id) DO UPDATE SET
-                chat_id = excluded.chat_id,
+            ON CONFLICT(chat_id, thread_id) DO UPDATE SET
                 topic_name = excluded.topic_name,
                 workspace_path = excluded.workspace_path,
                 conversation_id = excluded.conversation_id,
@@ -148,72 +147,77 @@ async def save_topic(
                     ELSE topics.last_synced_step_index
                 END,
                 updated_at = CURRENT_TIMESTAMP
-        """, (thread_id, chat_id, topic_name, final_workspace, conversation_id, model, last_synced_step_index, last_synced_step_index, last_synced_step_index))
+        """, (chat_id, thread_id, topic_name, final_workspace, conversation_id, model, last_synced_step_index, last_synced_step_index, last_synced_step_index))
         await conn.commit()
 
 async def update_last_synced_step(
+    chat_id: int,
     thread_id: int,
     step_index: int,
-    db_path: Optional[Path] = None
+    db_path: Optional[Path] = None,
 ) -> None:
     async with get_db_connection(db_path) as conn:
         await conn.execute("""
             UPDATE topics
             SET last_synced_step_index = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE thread_id = ?
-        """, (step_index, thread_id))
+            WHERE chat_id = ? AND thread_id = ?
+        """, (step_index, chat_id, thread_id))
         await conn.commit()
 
 async def update_conversation_id(
+    chat_id: int,
     thread_id: int,
-    conversation_id: str,
-    db_path: Optional[Path] = None
+    conversation_id: Optional[str],
+    db_path: Optional[Path] = None,
 ) -> None:
     async with get_db_connection(db_path) as conn:
         await conn.execute("""
             UPDATE topics
             SET conversation_id = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE thread_id = ?
-        """, (conversation_id, thread_id))
+            WHERE chat_id = ? AND thread_id = ?
+        """, (conversation_id, chat_id, thread_id))
         await conn.commit()
 
 async def update_topic_model(
+    chat_id: int,
     thread_id: int,
     model: str,
-    db_path: Optional[Path] = None
+    db_path: Optional[Path] = None,
 ) -> None:
     async with get_db_connection(db_path) as conn:
         await conn.execute("""
             UPDATE topics
             SET model = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE thread_id = ?
-        """, (model, thread_id))
+            WHERE chat_id = ? AND thread_id = ?
+        """, (model, chat_id, thread_id))
         await conn.commit()
 
 async def update_topic_name(
+    chat_id: int,
     thread_id: int,
     topic_name: str,
-    db_path: Optional[Path] = None
+    db_path: Optional[Path] = None,
 ) -> None:
     async with get_db_connection(db_path) as conn:
         await conn.execute("""
             UPDATE topics
             SET topic_name = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE thread_id = ?
-        """, (topic_name, thread_id))
+            WHERE chat_id = ? AND thread_id = ?
+        """, (topic_name, chat_id, thread_id))
         await conn.commit()
 
 async def update_workspace_path(
+    chat_id: int,
     thread_id: int,
     workspace_path: str,
-    db_path: Optional[Path] = None
+    db_path: Optional[Path] = None,
 ) -> None:
     async with get_db_connection(db_path) as conn:
         await conn.execute("""
             UPDATE topics
             SET workspace_path = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE thread_id = ?
-        """, (workspace_path, thread_id))
+            WHERE chat_id = ? AND thread_id = ?
+        """, (workspace_path, chat_id, thread_id))
         await conn.commit()
 
 async def sync_all_topics_workspace(
@@ -255,9 +259,9 @@ async def list_topics(chat_id: int, db_path: Optional[Path] = None) -> List[Dict
             rows = await cursor.fetchall()
             return [dict(r) for r in rows]
 
-async def delete_topic(thread_id: int, db_path: Optional[Path] = None) -> None:
+async def delete_topic(chat_id: int, thread_id: int, db_path: Optional[Path] = None) -> None:
     async with get_db_connection(db_path) as conn:
-        await conn.execute("DELETE FROM topics WHERE thread_id = ?", (thread_id,))
+        await conn.execute("DELETE FROM topics WHERE chat_id = ? AND thread_id = ?", (chat_id, thread_id))
         await conn.commit()
 
 async def get_registered_conversation_ids(db_path: Optional[Path] = None) -> set[str]:

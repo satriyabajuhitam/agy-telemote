@@ -51,7 +51,13 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not await db.get_topic(chat_id, thread_id):
         name = "General" if thread_id == 0 else f"Topic-{thread_id}"
         await db.save_topic(
-            thread_id, chat_id, name, str(config.PROJECT_DIR), None, config.DEFAULT_MODEL, 0
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=name,
+            workspace_path=str(config.PROJECT_DIR),
+            conversation_id=None,
+            model=config.DEFAULT_MODEL,
+            last_synced_step_index=0,
         )
         config.logger.info("Auto-registered topic %d for project %s", thread_id, config.PROJECT_DIR.name)
     global _current_bot

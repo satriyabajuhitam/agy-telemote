@@ -112,8 +112,8 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     # Save new session topic (lazy conversation initialization)
     await db.save_topic(
-        thread_id=thread_id,
         chat_id=chat_id,
+        thread_id=thread_id,
         topic_name=topic_name,
         workspace_path=target_workspace,
         conversation_id=None,
@@ -192,8 +192,8 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if not topic:
             default_name = "General" if thread_id == 0 else f"Topic {thread_id}"
             await db.save_topic(
-                thread_id=thread_id,
                 chat_id=chat_id,
+                thread_id=thread_id,
                 topic_name=default_name,
                 workspace_path=str(config.PROJECT_DIR),
                 conversation_id=None,
@@ -201,7 +201,7 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 last_synced_step_index=0,
             )
         else:
-            await db.update_topic_model(thread_id, target_model)
+            await db.update_topic_model(chat_id, thread_id, target_model)
         await safe_reply(
             update.message,
             f"✅ Model untuk topic ini diubah ke: `{target_model}`",
@@ -246,8 +246,8 @@ async def model_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         if not topic:
             default_name = "General" if thread_id == 0 else f"Topic {thread_id}"
             await db.save_topic(
-                thread_id=thread_id,
                 chat_id=chat_id,
+                thread_id=thread_id,
                 topic_name=default_name,
                 workspace_path=str(config.PROJECT_DIR),
                 conversation_id=None,
@@ -255,7 +255,7 @@ async def model_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                 last_synced_step_index=0,
             )
         else:
-            await db.update_topic_model(thread_id, selected_model)
+            await db.update_topic_model(chat_id, thread_id, selected_model)
 
         await query.edit_message_text(
             f"✅ Mantap! Model untuk topik ini diubah ke: `{selected_model}`",
@@ -306,8 +306,8 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not topic:
         default_name = "General" if thread_id == 0 else f"Topic {thread_id}"
         await db.save_topic(
-            thread_id=thread_id,
             chat_id=chat_id,
+            thread_id=thread_id,
             topic_name=default_name,
             workspace_path=str(config.PROJECT_DIR),
             conversation_id=None,
@@ -322,8 +322,8 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         except Exception as e:
             config.logger.warning("Failed to delete old conversation %s: %s", old_conv_id, e)
 
-    await db.update_last_synced_step(thread_id, 0)
-    await db.update_conversation_id(thread_id, None)
+    await db.update_last_synced_step(chat_id, thread_id, 0)
+    await db.update_conversation_id(chat_id, thread_id, None)
     await safe_reply(
         update.message,
         "🧹 Cleared! Conversation history in this topic has been reset. Ready for a fresh session!",
@@ -359,7 +359,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             config.logger.warning("Failed to delete conversation %s: %s", conv_id, e)
 
     # Delete topic from database
-    await db.delete_topic(thread_id)
+    await db.delete_topic(chat_id, thread_id)
 
     # Delete forum topic from Telegram DM
     try:

@@ -39,13 +39,13 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     topic_name = raw_name if raw_name.lower() not in ["/start", "start", "new topic", ""] else f"{config.PROJECT_DIR.name} (New Session)"
 
     await db.save_topic(
-        thread_id=thread_id,
         chat_id=chat_id,
+        thread_id=thread_id,
         topic_name=topic_name,
         workspace_path=str(config.PROJECT_DIR),
         conversation_id=None,
         model=model,
-        last_synced_step_index=0
+        last_synced_step_index=0,
     )
 
     # If user created topic with /start, let start_handler handle the single greeting
@@ -102,17 +102,17 @@ async def topic_edited_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     topic = await db.get_topic(chat_id, thread_id)
     if topic:
         old_name = topic.get("topic_name")
-        await db.update_topic_name(thread_id, new_name)
+        await db.update_topic_name(chat_id, thread_id, new_name)
         logger.info("Database sync: thread %d topic_name updated from '%s' to '%s'", thread_id, old_name, new_name)
     else:
         await db.save_topic(
-            thread_id=thread_id,
             chat_id=chat_id,
+            thread_id=thread_id,
             topic_name=new_name,
             workspace_path=str(config.PROJECT_DIR),
             conversation_id=None,
             model=config.DEFAULT_MODEL,
-            last_synced_step_index=0
+            last_synced_step_index=0,
         )
         logger.info("Database sync: new thread %d registered on rename event -> '%s'", thread_id, new_name)
 

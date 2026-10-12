@@ -199,6 +199,84 @@ async def test_turn_runner_persists_conversation_id_and_step_index_to_db(mock_pr
 
 
 @pytest.mark.asyncio
+async def test_turn_runner_flat_dm_persists_conversation_id_and_step_index(mock_process_factory, tmp_db_path):
+    from src import db
+
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=303,
+        thread_id=0,
+        topic_name="Flat DM Session",
+        conversation_id=None,
+        last_synced_step_index=0,
+        db_path=tmp_db_path,
+    )
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "init", "conversation_id": "flat-dm-conv-123"}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 5, "state": "ACTIVE"}}\n',
+        b'{"event": "result", "result": {"response": "Turn finished", "status": "SUCCESS"}}\n',
+    ]
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=303, thread_id=0, conversation_id=None)
+
+    await runner.run_turn(prompt="Flat DM persist test", session=session, sink=sink)
+
+    topic = await db.get_topic(chat_id=303, thread_id=0, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["conversation_id"] == "flat-dm-conv-123"
+    assert topic["last_synced_step_index"] == 5
+    assert session.conversation_id == "flat-dm-conv-123"
+    assert session.last_synced_step_index == 5
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_multi_user_flat_dm_persistence_isolation(mock_process_factory, tmp_db_path):
+    from src import db
+
+    await db.init_db(tmp_db_path)
+    # User 1 and User 2 both have flat DM topics (thread_id = 0)
+    await db.save_topic(
+        chat_id=101,
+        thread_id=0,
+        topic_name="User 1 DM",
+        conversation_id="u1-conv-initial",
+        last_synced_step_index=2,
+        db_path=tmp_db_path,
+    )
+    await db.save_topic(
+        chat_id=202,
+        thread_id=0,
+        topic_name="User 2 DM",
+        conversation_id="u2-conv-initial",
+        last_synced_step_index=10,
+        db_path=tmp_db_path,
+    )
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "init", "conversation_id": "u1-conv-new"}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 7, "state": "ACTIVE"}}\n',
+        b'{"event": "result", "result": {"response": "Turn done", "status": "SUCCESS"}}\n',
+    ]
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=mock_process_factory(stream))
+    session1 = TurnSession(chat_id=101, thread_id=0, conversation_id="u1-conv-initial", last_synced_step_index=2)
+
+    await runner.run_turn(prompt="User 1 prompt", session=session1, sink=sink)
+
+    # User 1 must be updated
+    u1_topic = await db.get_topic(chat_id=101, thread_id=0, db_path=tmp_db_path)
+    assert u1_topic["conversation_id"] == "u1-conv-new"
+    assert u1_topic["last_synced_step_index"] == 7
+
+    # User 2 must remain completely untouched
+    u2_topic = await db.get_topic(chat_id=202, thread_id=0, db_path=tmp_db_path)
+    assert u2_topic["conversation_id"] == "u2-conv-initial"
+    assert u2_topic["last_synced_step_index"] == 10
+
+
+@pytest.mark.asyncio
 async def test_turn_runner_stream_error_forwards_to_sink_on_error(mock_process_factory):
     sink = InMemoryProgressSink()
 

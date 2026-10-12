@@ -272,9 +272,9 @@ class TurnRunner:
                     if cid and cid != current_conv_id:
                         current_conv_id = cid
                         sess.conversation_id = cid
-                        if sess.thread_id:
+                        if sess.thread_id is not None:
                             await db.update_conversation_id(
-                                sess.thread_id, cid, db_path=self.db_path
+                                sess.chat_id, sess.thread_id, cid, db_path=self.db_path
                             )
 
                 elif event_type == "step_update":
@@ -348,9 +348,9 @@ class TurnRunner:
                     if cid and cid != current_conv_id:
                         current_conv_id = cid
                         sess.conversation_id = cid
-                        if sess.thread_id:
+                        if sess.thread_id is not None:
                             await db.update_conversation_id(
-                                sess.thread_id, cid, db_path=self.db_path
+                                sess.chat_id, sess.thread_id, cid, db_path=self.db_path
                             )
                     resp_text = res.get("response", "")
                     status = res.get("status", "SUCCESS")
@@ -406,13 +406,13 @@ class TurnRunner:
                 with contextlib.suppress(asyncio.CancelledError):
                     await stderr_drain_task
 
-        if max_step_index > sess.last_synced_step_index and sess.thread_id:
+        if max_step_index > sess.last_synced_step_index and sess.thread_id is not None:
             try:
-                await db.update_last_synced_step(sess.thread_id, max_step_index, db_path=self.db_path)
+                await db.update_last_synced_step(sess.chat_id, sess.thread_id, max_step_index, db_path=self.db_path)
                 sess.last_synced_step_index = max_step_index
             except Exception as e:
                 logger.debug(
-                    "Could not update last_synced_step for thread %d: %s", sess.thread_id, e
+                    "Could not update last_synced_step for chat %d thread %d: %s", sess.chat_id, sess.thread_id, e
                 )
 
         if proc and proc.returncode is not None and proc.returncode != 0 and not is_error:
