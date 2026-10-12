@@ -1,4 +1,7 @@
+import os
 import sys
+import subprocess
+from pathlib import Path
 import pytest
 from unittest.mock import patch, MagicMock
 import httpx
@@ -12,6 +15,10 @@ def test_validate_slug():
     assert not manage.validate_slug("invalid/slug")
     assert not manage.validate_slug("../traversal")
     assert not manage.validate_slug("")
+    assert not manage.validate_slug(None)
+    assert not manage.validate_slug(123)  # type: ignore
+    assert not manage.validate_slug([])  # type: ignore
+
 
 @patch('manage.print')
 def test_new_invalid_slug(mock_print):
@@ -22,13 +29,15 @@ def test_new_invalid_slug(mock_print):
     assert exc.value.code == 1
     mock_print.assert_called_once_with("Error: Invalid slug 'invalid slug'. Must match ^[a-zA-Z0-9_-]+$")
 
+@patch('manage.validate_token', return_value=manage.TokenValidationResult(is_valid=True))
 @patch('manage.run_systemctl')
 @patch('manage.ensure_gateway_directory')
-def test_new_non_interactive(mock_ensure, mock_systemctl, tmp_path, monkeypatch):
+def test_new_non_interactive(mock_ensure, mock_systemctl, mock_token, tmp_path, monkeypatch):
     # Setup tmp environments dir
     (tmp_path / "pyproject.toml").touch()
     monkeypatch.setattr(manage, 'BASE_DIR', tmp_path)
     monkeypatch.setattr(manage, 'USER_HOME_DIR', tmp_path)
+    monkeypatch.setattr(manage, 'is_systemd_available', lambda: True)
 
     args = MagicMock()
     args.slug = "test-agent"
@@ -36,6 +45,8 @@ def test_new_non_interactive(mock_ensure, mock_systemctl, tmp_path, monkeypatch)
     args.project_dir = str(tmp_path / "project")
     args.allowed_users = "123,456"
     args.model = "pro"
+    args.overwrite = False
+    args.create_project_dir = True
 
     manage.cmd_new(args)
 
@@ -48,7 +59,8 @@ def test_new_non_interactive(mock_ensure, mock_systemctl, tmp_path, monkeypatch)
     assert "DEFAULT_MODEL=pro" in content
 
     mock_ensure.assert_called_once()
-    assert mock_systemctl.call_count == 2
+    assert mock_systemctl.call_count == 3
+    mock_systemctl.assert_any_call("is-active", "test-agent", check=False)
     mock_systemctl.assert_any_call("enable", "test-agent", check=True)
     mock_systemctl.assert_any_call("start", "test-agent", check=True)
 
@@ -668,4 +680,953 @@ def test_get_default_env_dir_outside_repo(tmp_path, monkeypatch):
     monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
 
     assert manage.get_default_env_dir() == fake_home / ".config" / "agy-telemote"
+
+
+# --- Ticket 03: cmd_new Hardening & cmd_run Foreground Runner Tests ---
+
+def test_new_rejects_overwrite_existing_slug_without_flag(tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+
+    env_dir = tmp_path / "environments"
+    env_dir.mkdir(parents=True)
+    existing_env = env_dir / "existing-agent.env"
+    existing_env.write_text("TELEGRAM_BOT_TOKEN=123:ABC\n")
+
+    args = MagicMock()
+    args.slug = "existing-agent"
+    args.overwrite = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Agent configuration for 'existing-agent' already exists. Use --overwrite to replace." in captured.out
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+@patch("manage.run_systemctl")
+@patch("manage.ensure_gateway_directory")
+def test_new_allows_overwrite_with_flag(mock_ensure, mock_systemctl, mock_token, tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+
+    env_dir = tmp_path / "environments"
+    env_dir.mkdir(parents=True)
+    existing_env = env_dir / "existing-agent.env"
+    existing_env.write_text("TELEGRAM_BOT_TOKEN=old_token\n")
+
+    proj_dir = tmp_path / "project"
+    proj_dir.mkdir()
+
+    args = MagicMock()
+    args.slug = "existing-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = True
+    args.create_project_dir = False
+
+    manage.cmd_new(args)
+
+    content = existing_env.read_text()
+    assert "TELEGRAM_BOT_TOKEN=123:ABC" in content
+
+
+def test_new_aborts_if_service_active(tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "active")
+
+    args = MagicMock()
+    args.slug = "active-agent"
+    args.overwrite = True
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Cannot overwrite active agent 'active-agent'. Stop the service first." in captured.out
+
+
+def test_new_non_interactive_missing_token(tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = None
+    args.overwrite = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Missing required argument '--token'." in captured.out
+
+
+def test_new_non_interactive_missing_project_dir(tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = None
+    args.overwrite = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Missing required argument '--project-dir'." in captured.out
+
+
+def test_new_non_interactive_missing_allowed_users(tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(tmp_path / "project")
+    args.allowed_users = None
+    args.overwrite = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Missing required argument '--allowed-users'." in captured.out
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_new_project_dir_non_interactive_without_create_flag(mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    non_existent = tmp_path / "non_existent_project"
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(non_existent)
+    args.allowed_users = "123"
+    args.create_project_dir = False
+    args.overwrite = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert f"Error: Target Project directory '{non_existent.resolve()}' does not exist. Use --create-project-dir to create it." in captured.out
+    # Ensure .env was NOT created
+    assert not (tmp_path / "environments" / "test-agent.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+@patch("manage.run_systemctl")
+@patch("manage.ensure_gateway_directory")
+def test_new_project_dir_non_interactive_with_create_flag(mock_ensure, mock_systemctl, mock_token, tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    non_existent = tmp_path / "new_project_dir"
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(non_existent)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.create_project_dir = True
+    args.overwrite = False
+
+    manage.cmd_new(args)
+
+    assert non_existent.is_dir()
+    assert (tmp_path / "environments" / "test-agent.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+@patch("manage.run_systemctl")
+@patch("manage.ensure_gateway_directory")
+def test_new_project_dir_interactive_prompt_yes(mock_ensure, mock_systemctl, mock_token, tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+
+    non_existent = tmp_path / "interactive_project"
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(non_existent)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    manage.cmd_new(args)
+
+    assert non_existent.is_dir()
+    assert (tmp_path / "environments" / "test-agent.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_new_project_dir_interactive_prompt_no(mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+
+    non_existent = tmp_path / "interactive_project_no"
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(non_existent)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert f"Error: Target Project directory '{non_existent.resolve()}' does not exist." in captured.out
+    assert not (tmp_path / "environments" / "test-agent.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_new_project_dir_not_writable(mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+
+    proj_dir = tmp_path / "unwritable_project"
+    proj_dir.mkdir()
+
+    # Simulate read-only directory via os.access
+    real_access = os.access
+    monkeypatch.setattr(os, "access", lambda path, mode: False if mode == os.W_OK and str(path) == str(proj_dir.resolve()) else real_access(path, mode))
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert f"Error: Target Project directory '{proj_dir.resolve()}' is not writable." in captured.out
+    # Transactional safety: .env MUST NOT be written
+    assert not (tmp_path / "environments" / "test-agent.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_new_creates_gateway_dir_before_writing_env(mock_token, tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+
+    proj_dir = tmp_path / "project_tx"
+    proj_dir.mkdir()
+
+    call_order = []
+
+    def mock_ensure_gateway(p):
+        call_order.append("gateway_dir_created")
+        assert not (tmp_path / "environments" / "test-agent.env").exists()
+
+    monkeypatch.setattr(manage, "ensure_gateway_directory", mock_ensure_gateway)
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    manage.cmd_new(args)
+
+    assert call_order == ["gateway_dir_created"]
+    assert (tmp_path / "environments" / "test-agent.env").exists()
+
+
+def test_new_validates_token_failure(tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "invalid_token_format"
+    args.project_dir = str(tmp_path)
+    args.allowed_users = "123"
+    args.overwrite = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Invalid token format" in captured.out
+    assert not (tmp_path / "environments" / "test-agent.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_new_validates_allowed_users_failure(mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(tmp_path)
+    args.allowed_users = "@username"
+    args.overwrite = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "not a valid numeric Telegram ID" in captured.out
+    assert not (tmp_path / "environments" / "test-agent.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+@patch("manage.run_systemctl")
+@patch("manage.ensure_systemd_template")
+@patch("manage.ensure_gateway_directory")
+def test_new_systemd_bypass_when_unavailable(mock_ensure_gw, mock_ensure_tpl, mock_systemctl, mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+
+    proj_dir = tmp_path / "project"
+    proj_dir.mkdir()
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    manage.cmd_new(args)
+
+    mock_ensure_tpl.assert_called_once_with(tmp_path)
+    mock_systemctl.assert_not_called()
+    captured = capsys.readouterr()
+    assert "systemd is not available; skipping service registration" in captured.out
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+@patch("manage.verify_agy_binary", return_value=(False, "agy not found in path"))
+@patch("manage.ensure_gateway_directory")
+def test_new_verify_agy_binary_warning(mock_ensure, mock_verify_agy, mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+
+    proj_dir = tmp_path / "project"
+    proj_dir.mkdir()
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    manage.cmd_new(args)
+
+    captured = capsys.readouterr()
+    assert "Warning: agy not found in path" in captured.out
+    assert (tmp_path / "environments" / "test-agent.env").exists()
+
+
+# --- cmd_run Tests ---
+
+def test_run_invalid_slug(capsys):
+    args = MagicMock()
+    args.slug = "invalid slug"
+
+    ret = manage.cmd_run(args)
+    assert ret == 1
+    captured = capsys.readouterr()
+    assert "Error: Invalid slug 'invalid slug'" in captured.out
+
+
+def test_run_config_not_found(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+
+    args = MagicMock()
+    args.slug = "nonexistent-agent"
+
+    ret = manage.cmd_run(args)
+    assert ret == 1
+    captured = capsys.readouterr()
+    assert "Error: Configuration for agent 'nonexistent-agent' not found." in captured.out
+
+
+def test_run_rejects_active_service_without_force(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+
+    env_dir = tmp_path / "environments"
+    env_dir.mkdir(parents=True)
+    (env_dir / "my-agent.env").touch()
+
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "active")
+
+    args = MagicMock()
+    args.slug = "my-agent"
+    args.force = False
+
+    ret = manage.cmd_run(args)
+    assert ret == 1
+    captured = capsys.readouterr()
+    assert "Error: Systemd service 'agy-telemote@my-agent' is already active." in captured.out
+    assert "Stop the background service first" in captured.out
+
+
+def test_run_allows_active_service_with_force(tmp_path, monkeypatch):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+
+    env_dir = tmp_path / "environments"
+    env_dir.mkdir(parents=True)
+    env_file = env_dir / "my-agent.env"
+    env_file.touch()
+
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "active")
+
+    mock_runner = MagicMock()
+    args = MagicMock()
+    args.slug = "my-agent"
+    args.force = True
+
+    ret = manage.cmd_run(args, runner=mock_runner)
+    assert ret == 0
+    mock_runner.assert_called_once()
+
+
+def test_run_injects_agy_agent_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "inactive")
+
+    env_dir = tmp_path / "environments"
+    env_dir.mkdir(parents=True)
+    env_file = env_dir / "my-agent.env"
+    env_file.touch()
+
+    captured_env = {}
+
+    def mock_runner(exe, cmd_args, env):
+        captured_env.update(env)
+
+    args = MagicMock()
+    args.slug = "my-agent"
+    args.force = False
+
+    ret = manage.cmd_run(args, runner=mock_runner)
+    assert ret == 0
+    assert captured_env.get("AGY_AGENT") == "my-agent"
+
+
+def test_run_runner_dispatch_command_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "inactive")
+
+    env_dir = tmp_path / "environments"
+    env_dir.mkdir(parents=True)
+    env_file = env_dir / "dispatched-agent.env"
+    env_file.touch()
+
+    mock_runner = MagicMock()
+
+    args = MagicMock()
+    args.slug = "dispatched-agent"
+    args.force = False
+
+    ret = manage.cmd_run(args, runner=mock_runner)
+    assert ret == 0
+    mock_runner.assert_called_once_with(
+        sys.executable,
+        [sys.executable, "-m", "src.bot", "--env", str(env_file)],
+        mock_runner.call_args[0][2],
+    )
+
+
+def test_main_cli_run_dispatch(monkeypatch):
+    mock_cmd_run = MagicMock(return_value=0)
+    monkeypatch.setattr(manage, "cmd_run", mock_cmd_run)
+    monkeypatch.setattr(sys, "argv", ["manage.py", "run", "test-agent", "--force"])
+
+    manage.main()
+
+    mock_cmd_run.assert_called_once()
+    called_args = mock_cmd_run.call_args[0][0]
+    assert called_args.slug == "test-agent"
+    assert called_args.force is True
+
+
+def test_run_slug_none(capsys):
+    args = MagicMock()
+    args.slug = None
+
+    ret = manage.cmd_run(args)
+    assert ret == 1
+    captured = capsys.readouterr()
+    assert "Error: Invalid slug 'None'" in captured.out
+
+
+def test_run_runner_returns_exit_code(tmp_path, monkeypatch):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "inactive")
+
+    env_dir = tmp_path / "environments"
+    env_dir.mkdir(parents=True)
+    (env_dir / "my-agent.env").touch()
+
+    args = MagicMock()
+    args.slug = "my-agent"
+    args.force = False
+
+    ret = manage.cmd_run(args, runner=lambda exe, cmd, env: 42)
+    assert ret == 42
+
+
+def test_run_execvpe_oserror(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "inactive")
+    monkeypatch.setattr(os, "execvpe", MagicMock(side_effect=OSError("Exec binary missing")))
+
+    env_dir = tmp_path / "environments"
+    env_dir.mkdir(parents=True)
+    (env_dir / "my-agent.env").touch()
+
+    args = MagicMock()
+    args.slug = "my-agent"
+    args.force = False
+
+    ret = manage.cmd_run(args)
+    assert ret == 1
+    captured = capsys.readouterr()
+    assert "Error executing agent 'my-agent': Exec binary missing" in captured.out
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_new_gateway_dir_initialization_failure(mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(
+        manage,
+        "ensure_gateway_directory",
+        MagicMock(side_effect=RuntimeError("Disk failure initializing .gateway")),
+    )
+
+    proj_dir = tmp_path / "project_fail"
+    proj_dir.mkdir()
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Failed to initialize gateway directory at" in captured.out
+    assert "Disk failure initializing .gateway" in captured.out
+    assert not (tmp_path / "environments" / "test-agent.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_new_project_dir_is_not_a_directory(mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+
+    regular_file = tmp_path / "file_not_dir.txt"
+    regular_file.touch()
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(regular_file)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert f"Error: Target Project directory '{regular_file.resolve()}' is not a directory." in captured.out
+    assert not (tmp_path / "environments" / "test-agent.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_new_project_dir_mkdir_exception(mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    target_dir = tmp_path / "fail_dir"
+    monkeypatch.setattr(Path, "mkdir", MagicMock(side_effect=PermissionError("Permission denied")))
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(target_dir)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Failed to create project directory" in captured.out
+    assert not (tmp_path / "environments" / "test-agent.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+@patch("manage.ensure_gateway_directory")
+def test_new_systemctl_start_called_process_error(mock_ensure, mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+
+    def mock_run_systemctl(action, slug, check=True):
+        if action == "is-active":
+            return MagicMock(returncode=1)
+        if action == "enable":
+            return MagicMock(returncode=0)
+        raise subprocess.CalledProcessError(1, ["systemctl", "start"], stderr="Unit failed to start")
+
+    monkeypatch.setattr(manage, "run_systemctl", mock_run_systemctl)
+
+    proj_dir = tmp_path / "project"
+    proj_dir.mkdir()
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+
+    captured = capsys.readouterr()
+    assert "Warning: Failed to enable/start systemd unit: Unit failed to start" in captured.out
+    assert (tmp_path / "environments" / "test-agent.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+@patch("manage.ensure_gateway_directory")
+def test_new_interactive_create_project_dir_flag_skips_prompt(mock_ensure, mock_token, tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+
+    non_existent = tmp_path / "skip_prompt_dir"
+    mock_input = MagicMock(side_effect=AssertionError("input() should not be called"))
+    monkeypatch.setattr("builtins.input", mock_input)
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(non_existent)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+    assert non_existent.is_dir()
+    mock_input.assert_not_called()
+
+
+def test_new_interactive_empty_project_dir_input_rejected(tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = None
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Target Project Directory is required." in captured.out
+
+
+def test_new_interactive_eof_handled(tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+
+    def mock_eof(prompt=""):
+        raise EOFError()
+
+    monkeypatch.setattr("builtins.input", mock_eof)
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = None
+    args.project_dir = None
+    args.allowed_users = None
+    args.overwrite = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Aborted." in captured.out
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="sample_bot"))
+@patch("manage.ensure_gateway_directory")
+def test_new_overwrite_existing_user_config_dir(mock_ensure, mock_token, tmp_path, monkeypatch, capsys):
+    # BASE_DIR has environments/, but existing config is in USER_HOME_DIR/.config/agy-telemote/
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    user_home = tmp_path / "home"
+    monkeypatch.setattr(manage, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+
+    user_config_dir = user_home / ".config" / "agy-telemote"
+    user_config_dir.mkdir(parents=True)
+    existing_file = user_config_dir / "user-agent.env"
+    existing_file.write_text("TELEGRAM_BOT_TOKEN=old_token\n")
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+
+    args = MagicMock()
+    args.slug = "user-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = True
+    args.create_project_dir = False
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+
+    assert existing_file.exists()
+    content = existing_file.read_text()
+    assert "TELEGRAM_BOT_TOKEN=123:ABC" in content
+    # Ensure no duplicate was written to BASE_DIR/environments/
+    assert not (tmp_path / "environments" / "user-agent.env").exists()
+    captured = capsys.readouterr()
+    assert "Validated bot token for @sample_bot" in captured.out
+
+
+def test_get_service_status_generic_exception(monkeypatch):
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(
+        manage, "run_systemctl", MagicMock(side_effect=subprocess.SubprocessError("Unexpected failure"))
+    )
+
+    status = manage.get_service_status("test-agent")
+    assert status == "inactive"
+
+
+def test_find_agent_config_precedence(tmp_path, monkeypatch):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path / "repo")
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    repo_env = tmp_path / "repo" / "environments"
+    repo_env.mkdir(parents=True)
+    home_env = tmp_path / "home" / ".config" / "agy-telemote"
+    home_env.mkdir(parents=True)
+
+    # When no config exists
+    assert manage.find_agent_config("agent-x") is None
+
+    # When only in user home
+    (home_env / "agent-x.env").write_text("SRC=home")
+    assert manage.find_agent_config("agent-x") == home_env / "agent-x.env"
+
+    # When also in repo environments (higher precedence)
+    (repo_env / "agent-x.env").write_text("SRC=repo")
+    assert manage.find_agent_config("agent-x") == repo_env / "agent-x.env"
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+@patch("manage.ensure_gateway_directory")
+def test_new_non_interactive_model_default(mock_ensure, mock_token, tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+
+    args = MagicMock()
+    args.slug = "default-model-bot"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "123"
+    args.model = None  # omitted
+    args.overwrite = False
+    args.create_project_dir = False
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+
+    env_file = tmp_path / "environments" / "default-model-bot.env"
+    assert env_file.exists()
+    assert "DEFAULT_MODEL=flash\n" in env_file.read_text()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_new_interactive_mkdir_exception(mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+
+    target_dir = tmp_path / "fail_interactive_dir"
+    monkeypatch.setattr(Path, "mkdir", MagicMock(side_effect=PermissionError("Permission denied")))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(target_dir)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert f"Error: Failed to create project directory '{target_dir.resolve()}': Permission denied" in captured.out
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+@patch("manage.ensure_gateway_directory")
+def test_new_systemctl_generic_subprocess_error(mock_ensure, mock_token, tmp_path, monkeypatch, capsys):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+
+    monkeypatch.setattr(
+        manage, "run_systemctl", MagicMock(side_effect=subprocess.TimeoutExpired(cmd=["systemctl"], timeout=5.0))
+    )
+
+    proj_dir = tmp_path / "project"
+    proj_dir.mkdir()
+
+    args = MagicMock()
+    args.slug = "test-agent"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+
+    captured = capsys.readouterr()
+    assert "Warning: Failed to enable/start systemd unit:" in captured.out
+
+
+
 

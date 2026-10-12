@@ -26,10 +26,12 @@ __all__ = [
     "is_systemd_available",
     "ensure_systemd_template",
     "get_default_env_dir",
+    "find_agent_config",
     "DEFAULT_SYSTEMD_TEMPLATE",
     "validate_slug",
     "mask_token",
     "cmd_new",
+    "cmd_run",
     "cmd_list",
     "cmd_lifecycle",
     "main",
@@ -407,25 +409,51 @@ def get_default_env_dir() -> Path:
     return USER_HOME_DIR / ".config" / "agy-telemote"
 
 
-def validate_slug(slug: str) -> bool:
-    return bool(SLUG_REGEX.match(slug))
+def find_agent_config(slug: str) -> Optional[Path]:
+    """Resolve an agent configuration file path by precedence.
+
+    Order:
+    1. get_default_env_dir() / f"{slug}.env"
+    2. BASE_DIR / "environments" / f"{slug}.env"
+    3. USER_HOME_DIR / ".config" / "agy-telemote" / f"{slug}.env"
+    """
+    for candidate in [
+        get_default_env_dir() / f"{slug}.env",
+        BASE_DIR / "environments" / f"{slug}.env",
+        USER_HOME_DIR / ".config" / "agy-telemote" / f"{slug}.env",
+    ]:
+        if candidate.is_file():
+            return candidate
+    return None
+
 
 def mask_token(token: str) -> str:
     if not token:
         return "None"
     return "***...***"
 
+
 def run_systemctl(action: str, slug: str, check: bool = True) -> subprocess.CompletedProcess:
     unit = f"agy-telemote@{slug}"
     cmd = ["systemctl", "--user", action, unit]
     return subprocess.run(cmd, capture_output=True, text=True, check=check)
 
+
 def get_service_status(slug: str) -> str:
+    if not is_systemd_available():
+        return "inactive"
     try:
         res = run_systemctl("is-active", slug, check=False)
         return "active" if res.returncode == 0 else "inactive"
-    except FileNotFoundError:
-        return "unknown (systemctl missing)"
+    except Exception:
+        return "inactive"
+
+
+def validate_slug(slug: Optional[str]) -> bool:
+    if not slug or not isinstance(slug, str):
+        return False
+    return bool(SLUG_REGEX.match(slug))
+
 
 def cmd_new(args):
     slug = args.slug
@@ -433,66 +461,172 @@ def cmd_new(args):
         print(f"Error: Invalid slug '{slug}'. Must match ^[a-zA-Z0-9_-]+$")
         sys.exit(1)
 
-    token = args.token
-    if not token:
-        token = input("Telegram Bot Token: ").strip()
+    # Check if target agent service is currently running
+    if get_service_status(slug) == "active":
+        print(f"Error: Cannot overwrite active agent '{slug}'. Stop the service first.")
+        sys.exit(1)
 
-    project_dir = args.project_dir
-    if not project_dir:
-        project_dir = input("Target Project Directory (absolute path): ").strip()
-
-    allowed_users = args.allowed_users
-    if not allowed_users:
-        allowed_users = input("Allowed Users (comma separated IDs): ").strip()
-
-    model = args.model
-    if not model:
-        model = input("Default Model (flash/pro/flash_lite) [flash]: ").strip() or "flash"
-
-    # Save to environments/<slug>.env or ~/.config/agy-telemote/<slug>.env
+    # Check if configuration already exists
     env_dir = get_default_env_dir()
-    env_dir.mkdir(parents=True, exist_ok=True)
-    env_file = env_dir / f"{slug}.env"
+    target_env_file = env_dir / f"{slug}.env"
+    existing_config = find_agent_config(slug)
 
-    with open(env_file, "w") as f:
+    overwrite = bool(getattr(args, "overwrite", False))
+    if existing_config and not overwrite:
+        print(f"Error: Agent configuration for '{slug}' already exists. Use --overwrite to replace.")
+        sys.exit(1)
+
+    if existing_config and overwrite:
+        target_env_file = existing_config
+        env_dir = target_env_file.parent
+
+    # Detect interactive vs non-interactive environment
+    is_interactive = hasattr(sys.stdin, "isatty") and sys.stdin.isatty()
+
+    token = getattr(args, "token", None)
+    project_dir = getattr(args, "project_dir", None)
+    allowed_users = getattr(args, "allowed_users", None)
+    model = getattr(args, "model", None)
+
+    if not is_interactive:
+        if not token:
+            print("Error: Missing required argument '--token'.")
+            sys.exit(1)
+        if not project_dir:
+            print("Error: Missing required argument '--project-dir'.")
+            sys.exit(1)
+        if not allowed_users:
+            print("Error: Missing required argument '--allowed-users'.")
+            sys.exit(1)
+        if not model:
+            model = "flash"
+    else:
+        try:
+            if not token:
+                token = input("Telegram Bot Token: ").strip()
+            if not project_dir:
+                project_dir = input("Target Project Directory (absolute path): ").strip()
+            if not allowed_users:
+                allowed_users = input("Allowed Users (comma separated IDs): ").strip()
+            if not model:
+                model = input("Default Model (flash/pro/flash_lite) [flash]: ").strip() or "flash"
+        except (EOFError, KeyboardInterrupt):
+            print("\nAborted.")
+            sys.exit(1)
+
+        if not project_dir:
+            print("Error: Target Project Directory is required.")
+            sys.exit(1)
+
+    # Pre-flight token validation
+    token_res = validate_token(token)
+    if not token_res.is_valid:
+        print(f"Error: {token_res.error}")
+        sys.exit(1)
+    if token_res.warning:
+        print(f"Warning: {token_res.warning}")
+    if token_res.bot_username:
+        print(f"Validated bot token for @{token_res.bot_username}")
+
+    # Pre-flight allowed users validation
+    ok, parsed_ids, err = validate_allowed_users(allowed_users)
+    if not ok:
+        print(err)
+        sys.exit(1)
+
+    # Pre-flight agy binary verification
+    agy_ok, agy_msg = verify_agy_binary()
+    if not agy_ok:
+        print(f"Warning: {agy_msg}")
+
+    # Target project directory validation & permissions
+    proj_path = Path(project_dir).expanduser().resolve()
+    create_project_dir = bool(getattr(args, "create_project_dir", False))
+    if not proj_path.exists():
+        if create_project_dir:
+            try:
+                proj_path.mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                print(f"Error: Failed to create project directory '{proj_path}': {e}")
+                sys.exit(1)
+        elif not is_interactive:
+            print(f"Error: Target Project directory '{proj_path}' does not exist. Use --create-project-dir to create it.")
+            sys.exit(1)
+        else:
+            try:
+                prompt_ans = input("Target Project directory does not exist. Create it? [Y/n]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print(f"\nError: Target Project directory '{proj_path}' does not exist.")
+                sys.exit(1)
+            if prompt_ans in ("", "y", "yes"):
+                try:
+                    proj_path.mkdir(parents=True, exist_ok=True)
+                except Exception as e:
+                    print(f"Error: Failed to create project directory '{proj_path}': {e}")
+                    sys.exit(1)
+            else:
+                print(f"Error: Target Project directory '{proj_path}' does not exist.")
+                sys.exit(1)
+
+    if not proj_path.is_dir():
+        print(f"Error: Target Project directory '{proj_path}' is not a directory.")
+        sys.exit(1)
+
+    if not os.access(proj_path, os.W_OK):
+        print(f"Error: Target Project directory '{proj_path}' is not writable.")
+        sys.exit(1)
+
+    # Initialize gateway directory BEFORE writing .env
+    try:
+        ensure_gateway_directory(proj_path)
+        print(f"Initialized gateway directory at {proj_path / '.gateway'}")
+    except Exception as e:
+        print(f"Error: Failed to initialize gateway directory at '{proj_path}': {e}")
+        sys.exit(1)
+
+    # Save configuration to .env
+    env_dir.mkdir(parents=True, exist_ok=True)
+    with open(target_env_file, "w") as f:
         f.write(f"TELEGRAM_BOT_TOKEN={token}\n")
-        f.write(f"PROJECT_DIR={project_dir}\n")
-        f.write(f"TELEGRAM_ALLOWED_USERS={allowed_users}\n")
+        f.write(f"PROJECT_DIR={proj_path}\n")
+        f.write(f"TELEGRAM_ALLOWED_USERS={','.join(str(u) for u in parsed_ids)}\n")
         f.write(f"DEFAULT_MODEL={model}\n")
 
-    print(f"Created config at {env_file}")
-
-    # ensure gateway directory
-    proj_path = Path(project_dir).expanduser().resolve()
-    ensure_gateway_directory(proj_path)
-    print(f"Initialized gateway directory at {proj_path / '.gateway'}")
+    print(f"Created config at {target_env_file}")
 
     # Register systemd unit
-    try:
-        ensure_systemd_template(BASE_DIR)
-        run_systemctl("enable", slug, check=True)
-        run_systemctl("start", slug, check=True)
-        print(f"Enabled and started systemd unit agy-telemote@{slug}")
-    except FileNotFoundError:
-        print("Warning: systemctl not found, skipping service registration.")
-    except subprocess.CalledProcessError as e:
-        print(f"Warning: Failed to enable/start systemd unit: {e.stderr}")
+    ensure_systemd_template(BASE_DIR)
+    if is_systemd_available():
+        try:
+            run_systemctl("enable", slug, check=True)
+            run_systemctl("start", slug, check=True)
+            print(f"Enabled and started systemd unit agy-telemote@{slug}")
+        except FileNotFoundError:
+            print("Warning: systemctl not found, skipping service registration.")
+        except (subprocess.SubprocessError, OSError) as e:
+            msg = getattr(e, "stderr", None) or str(e)
+            print(f"Warning: Failed to enable/start systemd unit: {msg}")
+    else:
+        print("Warning: systemd is not available; skipping service registration. Run with './manage.py run <slug>' for foreground execution.")
+
+    return 0
 
 def cmd_list(args):
     agents = {}
 
-    # scan user config dir
-    user_config_dir = USER_HOME_DIR / ".config" / "agy-telemote"
-    if user_config_dir.is_dir():
-        for p in user_config_dir.glob("*.env"):
-            agents[p.stem] = p
-
-    # scan environments dir
-    env_dir = BASE_DIR / "environments"
-    if env_dir.is_dir():
-        for p in env_dir.glob("*.env"):
-            if p.stem not in agents:
-                agents[p.stem] = p
+    # Scan directories in precedence order: default env dir, repo environments, user config dir
+    env_dirs = [get_default_env_dir(), BASE_DIR / "environments", USER_HOME_DIR / ".config" / "agy-telemote"]
+    seen_dirs = set()
+    for d in env_dirs:
+        try:
+            resolved = d.resolve() if d.exists() else d
+        except Exception:
+            resolved = d
+        if resolved not in seen_dirs and d.is_dir():
+            seen_dirs.add(resolved)
+            for p in d.glob("*.env"):
+                if p.stem not in agents:
+                    agents[p.stem] = p
 
     print(f"{'Agent Slug':<20} | {'Target Project Path':<40} | {'Token':<15} | {'Status'}")
     print("-" * 95)
@@ -504,6 +638,38 @@ def cmd_list(args):
         token = env_vars.get("TELEGRAM_BOT_TOKEN", "")
         status = get_service_status(slug)
         print(f"{slug:<20} | {project:<40} | {mask_token(token):<15} | {status}")
+
+def cmd_run(args, runner=None) -> int:
+    slug = getattr(args, "slug", None)
+    if not validate_slug(slug):
+        print(f"Error: Invalid slug '{slug}'. Must match ^[a-zA-Z0-9_-]+$")
+        return 1
+
+    env_file = find_agent_config(slug)
+    if not env_file:
+        print(f"Error: Configuration for agent '{slug}' not found.")
+        return 1
+
+    if get_service_status(slug) == "active" and not getattr(args, "force", False):
+        print(f"Error: Systemd service 'agy-telemote@{slug}' is already active.")
+        print(f"Stop the background service first ('./manage.py stop {slug}') or pass '--force'.")
+        return 1
+
+    env = os.environ.copy()
+    env["AGY_AGENT"] = slug
+
+    if runner is not None:
+        res = runner(sys.executable, [sys.executable, "-m", "src.bot", "--env", str(env_file)], env)
+        if isinstance(res, int):
+            return res
+        return 0
+
+    try:
+        os.execvpe(sys.executable, [sys.executable, "-m", "src.bot", "--env", str(env_file)], env)
+    except OSError as e:
+        print(f"Error executing agent '{slug}': {e}")
+        return 1
+    return 0
 
 def cmd_lifecycle(args):
     action = args.command
@@ -532,7 +698,14 @@ def main():
     p_new.add_argument("--project-dir", help="Target Project Directory")
     p_new.add_argument("--allowed-users", help="Allowed Users (comma separated)")
     p_new.add_argument("--model", help="Default Model")
+    p_new.add_argument("--overwrite", action="store_true", help="Overwrite existing configuration")
+    p_new.add_argument("--create-project-dir", action="store_true", help="Create project directory if it does not exist")
     p_new.set_defaults(func=cmd_new)
+
+    p_run = subparsers.add_parser("run", help="Run an agent in the foreground")
+    p_run.add_argument("slug", help="Agent slug")
+    p_run.add_argument("--force", action="store_true", help="Force run even if systemd service is active")
+    p_run.set_defaults(func=cmd_run)
 
     p_list = subparsers.add_parser("list", help="List all agents")
     p_list.set_defaults(func=cmd_list)
@@ -543,7 +716,9 @@ def main():
         p_act.set_defaults(func=cmd_lifecycle)
 
     args = parser.parse_args()
-    args.func(args)
+    ret = args.func(args)
+    if isinstance(ret, int) and ret != 0:
+        sys.exit(ret)
 
 if __name__ == "__main__":
     main()
