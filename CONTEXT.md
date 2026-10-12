@@ -9,7 +9,7 @@ The persistent application process bridging Telegram events and Antigravity CLI 
 _Avoid_: Server, proxy, middleman
 
 **Topic**:
-A Telegram forum topic within a private DM forum representing an isolated task thread.
+An isolated task thread represented by a Telegram forum topic within a Supergroup, or the active conversation thread within a 1-on-1 DM.
 _Avoid_: Channel, room, group, chat
 
 **Session**:

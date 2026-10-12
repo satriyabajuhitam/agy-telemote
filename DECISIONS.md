@@ -85,4 +85,29 @@ To support arbitrary teams of specialized agents with distinct personas and proj
 - **Positive:** Clean, self-contained Target Projects with encapsulated `.gateway/` storage.
 - **Negative:** Each concurrent agent requires a distinct Telegram Bot token and systemd user process.
 
+---
+
+## ADR-005: Packaging Modernization, Pre-Flight Verification & Transparent Dual-Interface Paradigm
+
+### Context
+Audits of `README.md`, `pyproject.toml`, `manage.py`, and `install.sh` identified several disconnects that severely hampered onboarding and caused runtime failures:
+1. Packaging: Flat layout in `src/` combined with lack of package-dir and missing SQL migrations in package-data caused `pip install .` and wheel builds to fail with `ModuleNotFoundError: No module named 'src'` and missing database tables. Additionally, `faster-whisper` (>500MB) was mandatory, causing VPS OOM crashes.
+2. Misleading Topic UX: Documentation promised native "New Topic" forum buttons in 1-on-1 private DMs, which Telegram Bot API architecturally disallows (forum topics are only valid in Supergroups).
+3. Fragile Onboarding: `manage.py new` lacked pre-flight validation (usernames in `allowed_users` caused silent fail-closed rejection), `agy` CLI binary was not verified, and systemd service templates were not dynamically copied without hardcoded paths.
+
+### Decision
+1. **Packaging Fixes without Breaking Path Layout**: Configure `pyproject.toml` package finding to properly map `src`, bundle `migrations/*.sql` into package-data, and isolate `faster-whisper` into `[project.optional-dependencies] voice = ["faster-whisper>=1.0.0"]`, preserving the stability of all existing tests.
+2. **Transparent Dual-Interface Paradigm**: Transparently document and treat 1-on-1 DM as a Single Continuous Session (where `/new` resets active session context) and Supergroup with Topics as Multi-Topic Parallel Sessions (with native Telegram topic tabs).
+3. **Comprehensive Pre-Flight Provisioning**: Update `manage.py` and `install.sh` to validate Telegram Bot Tokens via `getMe`, strictly reject non-numeric User IDs with instructions for `@userinfobot`, check `agy` binary presence, and dynamically copy systemd service templates matching the host repository root.
+4. **Foreground Runner**: Add `./manage.py run <slug>` to allow foreground execution for macOS, custom Docker containers, and interactive terminal debugging.
+5. **Tiered Documentation Hierarchy**: Restructure `README.md` into 3 explicit onboarding tiers (Direct Run -> Linux Background Service -> Multi-Agent Fleet).
+
+### Consequences
+- **Positive:** Zero OOM crashes on low-spec VPS when voice is not required.
+- **Positive:** Wheel distribution and `pip install .` work reliably with SQL migrations bundled.
+- **Positive:** Complete elimination of silent auth rejection and missing systemd template crashes.
+- **Positive:** Realistic user expectations regarding Telegram topics in DMs vs Supergroups.
+- **Positive:** macOS and container users can run agents via `./manage.py run <slug>` without systemd.
+
+
 
