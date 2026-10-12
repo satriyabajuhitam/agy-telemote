@@ -204,9 +204,10 @@ def test_enable_voice_variations(monkeypatch):
         importlib.reload(config)
 
 
-def test_systemd_template_service_syntax():
+def test_systemd_template_service_syntax(tmp_path):
     import shutil
     import subprocess
+    import sys
 
     service_file = config.BASE_DIR / "systemd" / "agy-telemote@.service"
     assert service_file.is_file(), "systemd/agy-telemote@.service must exist"
@@ -217,13 +218,22 @@ def test_systemd_template_service_syntax():
     assert "[Service]" in content
     assert "Environment=AGY_AGENT=%I" in content
     assert "EnvironmentFile=-%h/.config/agy-telemote/%I.env" in content
-    assert "EnvironmentFile=-%h/agy-telemote/environments/%I.env" in content
-    assert "ExecStart=%h/agy-telemote/.venv/bin/python -m src.bot" in content
+    assert "EnvironmentFile=-@REPO_DIR@/environments/%I.env" in content
+    assert "ExecStart=@PYTHON_BIN@ -m src.bot" in content
+    assert "%h/agy-telemote" not in content
     assert "[Install]" in content
 
     if shutil.which("systemd-analyze"):
+        # Verify syntax against systemd-analyze on rendered unit
+        rendered_unit = tmp_path / "test-verify-service.service"
+        rendered_content = (
+            content.replace("@REPO_DIR@", str(config.BASE_DIR.resolve()))
+            .replace("@PYTHON_BIN@", sys.executable)
+        )
+        rendered_unit.write_text(rendered_content)
+
         res = subprocess.run(
-            ["systemd-analyze", "verify", str(service_file)],
+            ["systemd-analyze", "verify", str(rendered_unit)],
             capture_output=True,
             text=True,
         )

@@ -31,6 +31,15 @@ else
     echo "✅ ffmpeg terdeteksi."
 fi
 
+# Cek Google Antigravity CLI binary
+AGY_BIN_PATH="${AGY_BIN:-$HOME/.local/bin/agy}"
+if [ ! -x "$AGY_BIN_PATH" ] && ! command -v agy &>/dev/null; then
+    echo "⚠️  Peringatan: Antigravity CLI ('agy') tidak ditemukan di $AGY_BIN_PATH atau \$PATH."
+    echo "   Pastikan Google Antigravity CLI telah terpasang sebelum memulai bot."
+else
+    echo "✅ Antigravity CLI terdeteksi."
+fi
+
 # 1. Setup Virtual Environment
 if [ ! -d ".venv" ]; then
     echo "📦 Membuat virtual environment (.venv)..."
@@ -78,7 +87,8 @@ EnvironmentFile=$(pwd)/.env
 WantedBy=default.target
 EOF
 
-if [ ! -f "systemd/agy-telemote@.service" ]; then
+REPO_DIR="$(pwd)"
+PYTHON_BIN="$(pwd)/.venv/bin/python"
 cat > systemd/agy-telemote@.service <<EOF
 [Unit]
 Description=Antigravity Telemote Gateway - Agent: %I
@@ -86,18 +96,17 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/agy-telemote
+WorkingDirectory=${REPO_DIR}
 Environment=AGY_AGENT=%I
 EnvironmentFile=-%h/.config/agy-telemote/%I.env
-EnvironmentFile=-%h/agy-telemote/environments/%I.env
-ExecStart=%h/agy-telemote/.venv/bin/python -m src.bot
+EnvironmentFile=-${REPO_DIR}/environments/%I.env
+ExecStart=${PYTHON_BIN} -m src.bot
 Restart=always
 RestartSec=5
 
 [Install]
 WantedBy=default.target
 EOF
-fi
 
 # 5. Pasang Systemd User Service (jika didukung)
 SYSTEMD_AVAILABLE=false

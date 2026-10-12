@@ -23,6 +23,10 @@ __all__ = [
     "validate_token",
     "validate_allowed_users",
     "verify_agy_binary",
+    "is_systemd_available",
+    "ensure_systemd_template",
+    "get_default_env_dir",
+    "DEFAULT_SYSTEMD_TEMPLATE",
     "validate_slug",
     "mask_token",
     "cmd_new",
@@ -339,7 +343,7 @@ def ensure_systemd_template(
     If systemd is functional and reload_daemon is True, runs 'systemctl --user daemon-reload'.
     Safely returns None when systemd is unavailable.
     """
-    if not is_systemd_available():
+    if dest_dir is None and not is_systemd_available():
         return None
 
     try:
@@ -394,7 +398,11 @@ def get_default_env_dir() -> Path:
     Otherwise (e.g. installed package outside a git repo or pyproject.toml root),
     falls back to USER_HOME_DIR / '.config' / 'agy-telemote'.
     """
-    if (BASE_DIR / ".git").exists() or (BASE_DIR / "pyproject.toml").is_file():
+    if (
+        (BASE_DIR / ".git").exists()
+        or (BASE_DIR / "pyproject.toml").is_file()
+        or (BASE_DIR / "environments").is_dir()
+    ):
         return BASE_DIR / "environments"
     return USER_HOME_DIR / ".config" / "agy-telemote"
 

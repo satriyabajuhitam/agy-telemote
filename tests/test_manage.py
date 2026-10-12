@@ -1,3 +1,4 @@
+import sys
 import pytest
 from unittest.mock import patch, MagicMock
 import httpx
@@ -486,3 +487,185 @@ def test_validate_allowed_users_zero_and_unicode_rejection():
     assert ok4 is False
     assert ids4 == []
     assert "not a valid numeric Telegram ID" in err4
+
+
+def test_is_systemd_available_true(monkeypatch):
+    monkeypatch.setattr("manage.shutil.which", lambda cmd: "/bin/systemctl" if cmd == "systemctl" else None)
+    mock_run = MagicMock()
+    mock_run.return_value = MagicMock(returncode=0)
+    monkeypatch.setattr("manage.subprocess.run", mock_run)
+
+    assert manage.is_systemd_available() is True
+    mock_run.assert_called_once_with(["systemctl", "--user", "status"], capture_output=True, timeout=5.0)
+
+
+def test_is_systemd_available_missing_systemctl(monkeypatch):
+    monkeypatch.setattr("manage.shutil.which", lambda cmd: None)
+    assert manage.is_systemd_available() is False
+
+
+def test_is_systemd_available_nonzero_returncode(monkeypatch):
+    monkeypatch.setattr("manage.shutil.which", lambda cmd: "/bin/systemctl" if cmd == "systemctl" else None)
+    mock_run = MagicMock()
+    mock_run.return_value = MagicMock(returncode=1)
+    monkeypatch.setattr("manage.subprocess.run", mock_run)
+
+    assert manage.is_systemd_available() is False
+
+
+def test_is_systemd_available_exceptions_handled(monkeypatch):
+    monkeypatch.setattr("manage.shutil.which", lambda cmd: "/bin/systemctl" if cmd == "systemctl" else None)
+    mock_run = MagicMock(side_effect=FileNotFoundError("systemctl not found"))
+    monkeypatch.setattr("manage.subprocess.run", mock_run)
+
+    assert manage.is_systemd_available() is False
+
+
+def test_ensure_systemd_template_systemd_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr("manage.is_systemd_available", lambda: False)
+    mock_run = MagicMock()
+    monkeypatch.setattr("manage.subprocess.run", mock_run)
+
+    res = manage.ensure_systemd_template(tmp_path)
+    assert res is None
+    mock_run.assert_not_called()
+
+
+def test_ensure_systemd_template_dynamic_substitution(tmp_path, monkeypatch):
+    monkeypatch.setattr("manage.is_systemd_available", lambda: True)
+    mock_run = MagicMock()
+    monkeypatch.setattr("manage.subprocess.run", mock_run)
+
+    sys_dir = tmp_path / "systemd"
+    sys_dir.mkdir(parents=True)
+    tpl_file = sys_dir / "agy-telemote@.service"
+    tpl_file.write_text(
+        "[Unit]\nDescription=%I\n\n[Service]\nWorkingDirectory=@REPO_DIR@\nExecStart=@PYTHON_BIN@ -m src.bot\n"
+    )
+
+    dest_dir = tmp_path / "custom_dest"
+    res = manage.ensure_systemd_template(tmp_path, dest_dir=dest_dir, reload_daemon=True)
+
+    assert res == dest_dir / "agy-telemote@.service"
+    assert res.is_file()
+    content = res.read_text()
+    assert f"WorkingDirectory={tmp_path.resolve()}" in content
+    assert f"ExecStart={sys.executable} -m src.bot" in content
+    assert "@REPO_DIR@" not in content
+    assert "@PYTHON_BIN@" not in content
+    mock_run.assert_called_once_with(["systemctl", "--user", "daemon-reload"], capture_output=True, check=True)
+
+
+def test_ensure_systemd_template_embedded_fallback_when_template_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr("manage.is_systemd_available", lambda: True)
+
+    dest_dir = tmp_path / "fallback_dest"
+    res = manage.ensure_systemd_template(tmp_path, dest_dir=dest_dir, reload_daemon=False)
+
+    assert res == dest_dir / "agy-telemote@.service"
+    assert res.is_file()
+    content = res.read_text()
+    assert f"WorkingDirectory={tmp_path.resolve()}" in content
+    assert f"ExecStart={sys.executable} -m src.bot" in content
+    assert "@REPO_DIR@" not in content
+    assert "@PYTHON_BIN@" not in content
+
+
+def test_ensure_systemd_template_legacy_placeholder_substitution(tmp_path, monkeypatch):
+    monkeypatch.setattr("manage.is_systemd_available", lambda: True)
+
+    sys_dir = tmp_path / "systemd"
+    sys_dir.mkdir(parents=True)
+    tpl_file = sys_dir / "agy-telemote@.service"
+    tpl_file.write_text(
+        "[Unit]\nDescription=%I\n[Service]\nWorkingDirectory=%h/agy-telemote\nExecStart=%h/agy-telemote/.venv/bin/python -m src.bot\n"
+    )
+
+    dest_dir = tmp_path / "legacy_dest"
+    res = manage.ensure_systemd_template(tmp_path, dest_dir=dest_dir, reload_daemon=False)
+
+    assert res is not None
+    content = res.read_text()
+    assert f"WorkingDirectory={tmp_path.resolve()}" in content
+    assert f"ExecStart={sys.executable} -m src.bot" in content
+    assert "%h/agy-telemote" not in content
+
+
+def test_ensure_systemd_template_skips_daemon_reload_when_flag_false(tmp_path, monkeypatch):
+    monkeypatch.setattr("manage.is_systemd_available", lambda: True)
+    mock_run = MagicMock()
+    monkeypatch.setattr("manage.subprocess.run", mock_run)
+
+    res = manage.ensure_systemd_template(tmp_path, dest_dir=tmp_path / "dest", reload_daemon=False)
+    assert res is not None
+    mock_run.assert_not_called()
+
+
+def test_ensure_systemd_template_skips_daemon_reload_when_systemd_inactive(tmp_path, monkeypatch):
+    monkeypatch.setattr("manage.is_systemd_available", lambda: False)
+    mock_run = MagicMock()
+    monkeypatch.setattr("manage.subprocess.run", mock_run)
+
+    dest_dir = tmp_path / "inactive_dest"
+    res = manage.ensure_systemd_template(tmp_path, dest_dir=dest_dir, reload_daemon=True)
+
+    assert res == dest_dir / "agy-telemote@.service"
+    assert res.is_file()
+    content = res.read_text()
+    assert f"WorkingDirectory={tmp_path.resolve()}" in content
+    assert f"ExecStart={sys.executable} -m src.bot" in content
+    mock_run.assert_not_called()
+
+
+def test_ensure_systemd_template_write_failure_returns_none(tmp_path, monkeypatch):
+    monkeypatch.setattr("manage.is_systemd_available", lambda: True)
+    # Pass a destination that points to an existing file where directory creation will fail
+    conflict_file = tmp_path / "conflict"
+    conflict_file.touch()
+    invalid_dest = conflict_file / "uncreatable_dir" / "agy-telemote@.service"
+
+    res = manage.ensure_systemd_template(tmp_path, dest_dir=invalid_dest, reload_daemon=True)
+    assert res is None
+
+
+def test_ensure_systemd_template_default_dest_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr("manage.is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
+    monkeypatch.setattr("manage.subprocess.run", MagicMock())
+
+    res = manage.ensure_systemd_template(tmp_path, reload_daemon=True)
+    assert res == tmp_path / ".config" / "systemd" / "user" / "agy-telemote@.service"
+    assert res.is_file()
+
+
+def test_get_default_env_dir_inside_git_repo(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "fakehome")
+
+    assert manage.get_default_env_dir() == tmp_path / "environments"
+
+
+def test_get_default_env_dir_inside_pyproject_root(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "fakehome")
+
+    assert manage.get_default_env_dir() == tmp_path / "environments"
+
+
+def test_get_default_env_dir_inside_environments_dir(tmp_path, monkeypatch):
+    (tmp_path / "environments").mkdir()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "fakehome")
+
+    assert manage.get_default_env_dir() == tmp_path / "environments"
+
+
+def test_get_default_env_dir_outside_repo(tmp_path, monkeypatch):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    fake_home = tmp_path / "fakehome"
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+
+    assert manage.get_default_env_dir() == fake_home / ".config" / "agy-telemote"
+

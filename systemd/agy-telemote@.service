@@ -4,11 +4,11 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/agy-telemote
+WorkingDirectory=@REPO_DIR@
 Environment=AGY_AGENT=%I
 EnvironmentFile=-%h/.config/agy-telemote/%I.env
-EnvironmentFile=-%h/agy-telemote/environments/%I.env
-ExecStart=%h/agy-telemote/.venv/bin/python -m src.bot
+EnvironmentFile=-@REPO_DIR@/environments/%I.env
+ExecStart=@PYTHON_BIN@ -m src.bot
 Restart=always
 RestartSec=5
 

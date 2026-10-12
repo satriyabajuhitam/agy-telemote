@@ -13,3 +13,5 @@ systemd/*.service
 .agents/
 *.egg-info/
 uv.lock
+.gateway/
+build/
