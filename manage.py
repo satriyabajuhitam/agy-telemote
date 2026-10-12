@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -458,22 +459,45 @@ def validate_slug(slug: Optional[str]) -> bool:
 
 def write_secure_env_file(target_file: Path, content: str) -> None:
     """Write configuration content to target file atomically with mode 0600."""
+    target_file = Path(target_file)
     target_file.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(target_file, flags, 0o600)
+    temp_file = target_file.with_name(f".{target_file.name}.{os.getpid()}.{time.time_ns()}.tmp")
+
+    fd: Optional[int] = None
+    committed = False
     try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        fd = os.open(temp_file, flags, 0o600)
+
+        payload = content.encode("utf-8")
+        total_written = 0
+        while total_written < len(payload):
+            written = os.write(fd, payload[total_written:])
+            total_written += written
+
+        os.fsync(fd)
+
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
         elif hasattr(os, "chmod"):
-            os.chmod(target_file, 0o600)
-        with open(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-    except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
+            os.chmod(temp_file, 0o600)
+
+        os.close(fd)
+        fd = None
+
+        os.replace(temp_file, target_file)
+        committed = True
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not committed:
+            try:
+                temp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def cmd_new(args):

@@ -1808,6 +1808,62 @@ def test_write_secure_env_file_error_handling(tmp_path):
             manage.write_secure_env_file(target, "KEY=VAL\n")
 
 
+def test_write_secure_env_file_preserves_preexisting_file_on_error(tmp_path):
+    target = tmp_path / "test.env"
+    target.write_text("ORIGINAL_CONTENT=123\n")
+    with patch("os.fchmod", side_effect=OSError("chmod failed")):
+        with pytest.raises(OSError, match="chmod failed"):
+            manage.write_secure_env_file(target, "NEW_CONTENT=456\n")
+    assert target.read_text() == "ORIGINAL_CONTENT=123\n"
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_write_secure_env_file_preserves_preexisting_file_on_write_error(tmp_path):
+    target = tmp_path / "test.env"
+    target.write_text("ORIGINAL_CONTENT=123\n")
+    with patch("os.write", side_effect=OSError("Disk full")):
+        with pytest.raises(OSError, match="Disk full"):
+            manage.write_secure_env_file(target, "NEW_CONTENT=456\n")
+    assert target.read_text() == "ORIGINAL_CONTENT=123\n"
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_write_secure_env_file_preserves_preexisting_file_on_fsync_error(tmp_path):
+    target = tmp_path / "test.env"
+    target.write_text("ORIGINAL_CONTENT=123\n")
+    with patch("os.fsync", side_effect=OSError("Sync error")):
+        with pytest.raises(OSError, match="Sync error"):
+            manage.write_secure_env_file(target, "NEW_CONTENT=456\n")
+    assert target.read_text() == "ORIGINAL_CONTENT=123\n"
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_write_secure_env_file_atomic_success(tmp_path):
+    nested_dir = tmp_path / "nested" / "environments"
+    target = nested_dir / "my_agent.env"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("OLD=1\n")
+
+    manage.write_secure_env_file(target, "NEW=2\n")
+
+    assert target.read_text() == "NEW=2\n"
+    if os.name != "nt":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert list(nested_dir.glob(".*.tmp")) == []
+
+
+def test_write_secure_env_file_preserves_preexisting_file_on_replace_error(tmp_path):
+    target = tmp_path / "test.env"
+    target.write_text("ORIGINAL_CONTENT=123\n")
+    with patch("os.replace", side_effect=OSError("Atomic replace failed")):
+        with pytest.raises(OSError, match="Atomic replace failed"):
+            manage.write_secure_env_file(target, "NEW_CONTENT=456\n")
+    assert target.read_text() == "ORIGINAL_CONTENT=123\n"
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+
+
 
 
 
