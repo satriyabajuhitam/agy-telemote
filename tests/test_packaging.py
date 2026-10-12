@@ -56,6 +56,22 @@ def test_pyproject_scripts_entrypoints():
         assert callable(func), f"Entrypoint {script_name} ({target}) is not callable"
 
 
+def test_pyproject_license_pep621_table():
+    """Assert pyproject.toml defines license as a table conforming strictly to PEP 621."""
+    data = _load_pyproject()
+    project = data.get("project", {})
+    license_field = project.get("license")
+    assert isinstance(license_field, dict), (
+        f"pyproject.toml license must be a table conforming to PEP 621, got: {type(license_field).__name__}"
+    )
+    assert set(license_field.keys()) == {"text"}, (
+        f"pyproject.toml license table keys must strictly be {{'text'}}, got: {set(license_field.keys())}"
+    )
+    assert license_field.get("text") == "MIT", (
+        f"pyproject.toml license table must specify text = 'MIT', got: {license_field}"
+    )
+
+
 def test_core_dependencies_do_not_include_faster_whisper():
     """Assert faster-whisper is NOT in core dependencies of pyproject.toml."""
     data = _load_pyproject()
@@ -252,6 +268,12 @@ def test_wheel_distribution_bundles_src_migrations_systemd():
                 ep_content = zf.read(entry_points_files[0]).decode("utf-8")
                 assert "agy-telemote = src.bot:main" in ep_content
                 assert "agy-telemote-manage = manage:main" in ep_content
+
+                # 6. Assert METADATA declares License: MIT from PEP 621 table
+                metadata_files = [n for n in namelist if n.endswith("METADATA")]
+                assert len(metadata_files) == 1, "METADATA missing from wheel dist-info"
+                metadata_content = zf.read(metadata_files[0]).decode("utf-8")
+                assert "License: MIT" in metadata_content
     finally:
         # Clean up any build artifacts generated in repo root
         shutil.rmtree(REPO_ROOT / "build", ignore_errors=True)
@@ -305,6 +327,12 @@ def test_sdist_distribution_bundles_src_migrations_systemd():
                 assert f"{prefix}/systemd/agy-telemote@.service" in names, (
                     "agy-telemote@.service missing from sdist"
                 )
+
+                # PKG-INFO metadata
+                pkg_info_file = tf.extractfile(f"{prefix}/PKG-INFO")
+                assert pkg_info_file is not None, "PKG-INFO missing from sdist root"
+                pkg_info_content = pkg_info_file.read().decode("utf-8")
+                assert "License: MIT" in pkg_info_content
     finally:
         shutil.rmtree(REPO_ROOT / "build", ignore_errors=True)
         shutil.rmtree(REPO_ROOT / "agy_telemote.egg-info", ignore_errors=True)

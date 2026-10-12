@@ -227,7 +227,7 @@ An automatic `.gitignore` is generated inside `.gateway/` to prevent committing 
 ### 1. 1-on-1 Private DM (Single Continuous Session)
 - The Telegram Bot API does **not** support forum topics or "New Topic" buttons in 1-on-1 private direct messages.
 - In private DM, interaction functions as a **single continuous Session** within your Target Project.
-- The `/new [title]` command resets conversation context and starts a fresh Session (clearing active trajectory while preserving all Target Project files).
+- The `/new [title]` command resets active Session context and starts a fresh Session (clearing active trajectory while preserving all Target Project files).
 - Commands like `/clear` reset context, and `/model` switches the active model tier.
 
 ### 2. Supergroup with Topics (Multi-Topic Parallel Sessions)
@@ -263,7 +263,7 @@ An automatic `.gitignore` is generated inside `.gateway/` to prevent committing 
 - `/help`: Detailed operational guide and command reference.
 - `/new [title]`: Start a new Topic session for this Target Project (or reset active Session in 1-on-1 DM).
 - `/model`: Select model tier (`flash_lite`, `flash`, `pro`) via interactive buttons.
-- `/clear`: Clear conversation context history for the active Topic.
+- `/clear`: Clear active Session context history for the active Topic.
 - `/stop`: Cancel currently active agent Turn or flush Topic Queue.
 - `/status`: Comprehensive live dashboard monitoring:
   - **Target Project & Directory**: Project folder name, absolute `PROJECT_DIR` path, and resolved Antigravity Project ID.
@@ -290,7 +290,7 @@ An automatic `.gitignore` is generated inside `.gateway/` to prevent committing 
 
 Under 100% Single-Project Mode, the Gateway anchors entirely to `PROJECT_DIR`. Telegram forum topics provide thread-level separation for tasks and discussions within that single codebase:
 - **Zero Configuration per Topic:** Every topic created (via `/new [title]` or Telegram's native "New Topic" button in Supergroups) is immediately bound to `PROJECT_DIR`.
-- **Isolated Conversation History:** Each Topic maintains its own Antigravity conversation trajectory, context, and model settings.
+- **Isolated Session History:** Each Topic maintains its own Antigravity turn trajectory, Session context, and model settings.
 - **Unified Target Project Files:** All Topics operate on the exact same Target Project directory, ensuring changes made in one session are directly visible to other threads.
 - **Centralized Uploads:** Documents and photos sent in any Topic are placed in `PROJECT_DIR/.gateway/uploads/`, safely shielded by an auto-generated `.gitignore`.
 

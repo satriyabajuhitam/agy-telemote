@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "Antigravity Telemote: Native Telegram Forum Topics bridge and remote control for Google Antigravity Agent"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT"
+license = { text = "MIT" }
 authors = [
     { name = "satriyabajuhitam" }
 ]

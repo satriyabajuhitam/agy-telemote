@@ -81,6 +81,9 @@ def test_readme_single_project_overhaul():
     assert "no project" not in content.lower()
     assert "scratch" not in content.lower()
     assert "conversations" not in content.lower()
+    assert "conversation context" not in content.lower()
+    assert "conversation trajectory" not in content.lower()
+    assert "conversation history" not in content.lower()
 
 
 def test_readme_packaging_and_onboarding_overhaul():
