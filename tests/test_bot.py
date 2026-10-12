@@ -12,15 +12,24 @@ from telegram.ext import (
 )
 
 from src import bot, config, db
-from src.handlers import commands, messages
+from src.handlers import commands, messages, topics
+
+
+def _make_mock_app() -> MagicMock:
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock()
+    mock_me = MagicMock()
+    mock_me.has_topics_enabled = True
+    mock_me.allows_users_to_create_topics = True
+    mock_app.bot.get_me = AsyncMock(return_value=mock_me)
+    return mock_app
 
 
 @pytest.mark.asyncio
 async def test_post_init_successful(tmp_path, monkeypatch):
     """Verifies that post_init initializes DB, creates PROJECT_DIR, syncs workspace, warms psutil, and sets pruned commands."""
-    mock_app = MagicMock(spec=Application)
-    mock_app.bot = MagicMock()
-    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app = _make_mock_app()
 
     target_dir = tmp_path / "my_project_workspace"
     assert not target_dir.exists()
@@ -71,9 +80,7 @@ async def test_post_init_successful(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_post_init_mkdir_oserror(monkeypatch):
     """Verifies that post_init safely handles OSError when creating PROJECT_DIR without crashing."""
-    mock_app = MagicMock(spec=Application)
-    mock_app.bot = MagicMock()
-    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app = _make_mock_app()
 
     mock_project_dir = MagicMock(spec=Path)
     mock_project_dir.mkdir.side_effect = OSError("Permission denied")
@@ -97,9 +104,7 @@ async def test_post_init_mkdir_oserror(monkeypatch):
 @pytest.mark.asyncio
 async def test_post_init_psutil_error(tmp_path, monkeypatch):
     """Verifies that post_init safely handles psutil failures without crashing."""
-    mock_app = MagicMock(spec=Application)
-    mock_app.bot = MagicMock()
-    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app = _make_mock_app()
 
     monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
     monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
@@ -116,8 +121,7 @@ async def test_post_init_psutil_error(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_post_init_set_my_commands_failure(tmp_path, monkeypatch):
     """Verifies that post_init catches Telegram API errors during set_my_commands."""
-    mock_app = MagicMock(spec=Application)
-    mock_app.bot = MagicMock()
+    mock_app = _make_mock_app()
     mock_app.bot.set_my_commands = AsyncMock(side_effect=Exception("Telegram connection timed out"))
 
     monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
@@ -188,6 +192,15 @@ def test_build_application_registered_handlers():
 
     # 4. Error handler registered
     assert len(app.error_handlers) > 0
+
+    # 5. Native Telegram topic event handlers registered
+    topic_callbacks = [
+        getattr(h, "callback", None) for h in registered_handlers
+        if isinstance(h, MessageHandler)
+    ]
+    assert topics.topic_created_handler in topic_callbacks
+    assert topics.topic_edited_handler in topic_callbacks
+    assert topics.topic_closed_handler in topic_callbacks
 
 
 @pytest.mark.asyncio
@@ -321,9 +334,7 @@ async def test_post_init_real_database_migration(tmp_path, monkeypatch):
         db_path=real_db
     )
 
-    mock_app = MagicMock(spec=Application)
-    mock_app.bot = MagicMock()
-    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app = _make_mock_app()
 
     # Call post_init with real DB operations
     await bot.post_init(mock_app)
@@ -353,9 +364,7 @@ async def test_post_init_existing_file_conflict(tmp_path, monkeypatch):
     conflict_file = tmp_path / "already_a_file.txt"
     conflict_file.write_text("sample content")
 
-    mock_app = MagicMock(spec=Application)
-    mock_app.bot = MagicMock()
-    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app = _make_mock_app()
 
     monkeypatch.setattr(config, "PROJECT_DIR", conflict_file)
     monkeypatch.setattr(config, "GATEWAY_DIR", conflict_file / ".gateway")
@@ -376,9 +385,7 @@ async def test_post_init_broken_symlink(tmp_path, monkeypatch):
     broken_link = tmp_path / "broken_link"
     broken_link.symlink_to(tmp_path / "non_existent_target")
 
-    mock_app = MagicMock(spec=Application)
-    mock_app.bot = MagicMock()
-    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app = _make_mock_app()
 
     monkeypatch.setattr(config, "PROJECT_DIR", broken_link)
     monkeypatch.setattr(config, "GATEWAY_DIR", broken_link / ".gateway")
@@ -398,9 +405,7 @@ async def test_post_init_project_dir_as_string(tmp_path, monkeypatch):
     """Verifies that post_init correctly handles config.PROJECT_DIR if it is a string."""
     str_dir = str(tmp_path / "string_path_proj")
 
-    mock_app = MagicMock(spec=Application)
-    mock_app.bot = MagicMock()
-    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app = _make_mock_app()
 
     monkeypatch.setattr(config, "PROJECT_DIR", str_dir)
     monkeypatch.setattr(config, "GATEWAY_DIR", Path(str_dir) / ".gateway")
@@ -448,3 +453,67 @@ def test_build_application_handler_ordering():
     assert len(message_router_indices) == 1
     # All CommandHandlers must appear before the message_router
     assert max(command_indices) < message_router_indices[0]
+
+
+@pytest.mark.asyncio
+async def test_post_init_threaded_mode_active(caplog):
+    """Verifies that post_init introspects and logs Threaded Mode ACTIVE status."""
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock()
+    mock_me = MagicMock()
+    mock_me.has_topics_enabled = True
+    mock_me.allows_users_to_create_topics = True
+    mock_app.bot.get_me = AsyncMock(return_value=mock_me)
+
+    with (
+        patch("src.db.init_db", new=AsyncMock()),
+        patch("src.db.sync_all_topics_workspace", new=AsyncMock()),
+        patch("psutil.cpu_percent", return_value=10.0),
+        caplog.at_level("INFO", logger="agy-telemote"),
+    ):
+        await bot.post_init(mock_app)
+
+    assert "Telegram Threaded Mode is ACTIVE (allows_user_topics=True): Forum topics enabled in 1-on-1 DMs." in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_post_init_threaded_mode_disabled(caplog):
+    """Verifies that post_init introspects and logs Threaded Mode DISABLED status."""
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock()
+    mock_me = MagicMock()
+    mock_me.has_topics_enabled = False
+    mock_me.allows_users_to_create_topics = False
+    mock_app.bot.get_me = AsyncMock(return_value=mock_me)
+
+    with (
+        patch("src.db.init_db", new=AsyncMock()),
+        patch("src.db.sync_all_topics_workspace", new=AsyncMock()),
+        patch("psutil.cpu_percent", return_value=10.0),
+        caplog.at_level("INFO", logger="agy-telemote"),
+    ):
+        await bot.post_init(mock_app)
+
+    assert "Telegram Threaded Mode is DISABLED: 1-on-1 DMs will operate as single continuous sessions." in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_post_init_threaded_mode_introspection_error(caplog):
+    """Verifies that post_init safely handles errors when introspecting bot capabilities."""
+    mock_app = MagicMock(spec=Application)
+    mock_app.bot = MagicMock()
+    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app.bot.get_me = AsyncMock(side_effect=RuntimeError("Network connection reset"))
+
+    with (
+        patch("src.db.init_db", new=AsyncMock()),
+        patch("src.db.sync_all_topics_workspace", new=AsyncMock()),
+        patch("psutil.cpu_percent", return_value=10.0),
+        caplog.at_level("WARNING", logger="agy-telemote"),
+    ):
+        await bot.post_init(mock_app)
+
+    assert "Failed to introspect bot capabilities during post_init: Network connection reset" in caplog.text
+

@@ -36,9 +36,9 @@ async def post_init(application: Application) -> None:
     except OSError as e:
         config.logger.error("Failed to create project directory %s: %s", config.PROJECT_DIR, e)
 
-    config.logger.info("Synchronizing topics workspace to %s...", config.PROJECT_DIR)
+    config.logger.info("Synchronizing topics Target Project to %s...", config.PROJECT_DIR)
     await db.sync_all_topics_workspace(str(config.PROJECT_DIR))
-    config.logger.info("Topics workspace synchronized successfully.")
+    config.logger.info("Topics Target Project synchronized successfully.")
 
     try:
         psutil.cpu_percent(interval=None)
@@ -46,13 +46,29 @@ async def post_init(application: Application) -> None:
     except Exception as e:
         config.logger.warning("Failed to calibrate psutil CPU percent: %s", e)
 
+    try:
+        me = await application.bot.get_me()
+        has_topics = getattr(me, "has_topics_enabled", False)
+        allows_user_topics = getattr(me, "allows_users_to_create_topics", False)
+        if has_topics:
+            config.logger.info(
+                "Telegram Threaded Mode is ACTIVE (allows_user_topics=%s): Forum topics enabled in 1-on-1 DMs.",
+                allows_user_topics,
+            )
+        else:
+            config.logger.info(
+                "Telegram Threaded Mode is DISABLED: 1-on-1 DMs will operate as single continuous sessions."
+            )
+    except Exception as e:
+        config.logger.warning("Failed to introspect bot capabilities during post_init: %s", e)
+
     config.logger.info("Registering bot commands menu to Telegram...")
     commands_list = [
         BotCommand("start", "Introduction & assistant capability summary"),
         BotCommand("help", "Operational guide and command reference"),
         BotCommand("new", "Start a new topic session for this project"),
         BotCommand("model", "Select AI model (Flash Lite / Flash / Pro)"),
-        BotCommand("clear", "Reset conversation history in this topic"),
+        BotCommand("clear", "Reset active Session trajectory in this topic"),
         BotCommand("stop", "Cancel active task or drain queue"),
         BotCommand("status", "Check system resources, session state, and queue"),
         BotCommand("delete", "Delete this topic and permanently purge session memory"),

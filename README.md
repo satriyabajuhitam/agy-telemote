@@ -36,7 +36,7 @@ Native Telegram Remote Gateway bridging Google Antigravity AI Agent to Telegram 
    - Complete process isolation with Linux `PR_SET_PDEATHSIG` process group tracking.
 
 2. **Dual-Interface Forum Topics (Threaded Project Sessions)**
-   - Supports both 1-on-1 Private DMs (single continuous Session) and Supergroups with Topics (multi-topic parallel Sessions).
+   - Supports Threaded 1-on-1 Private DMs (native topics via `@BotFather`), Flat 1-on-1 DMs (single continuous Session fallback), and Supergroups with Topics (multi-topic parallel Sessions).
    - Each Topic represents an independent task thread for the Target Project with isolated Session context and trajectory history.
    - Built-in session lifecycle: start fresh Sessions or create new Topics via `/new [title]`; deleting a Topic permanently purges Session memory from the State Database.
 
@@ -206,7 +206,7 @@ Antigravity Telemote supports coordinating a fleet of multiple isolated agents o
 Every provisioned agent creates and owns a `.gateway/` directory inside its Target Project (`PROJECT_DIR/.gateway`). This folder securely stores:
 - `state.db`: The isolated SQLite State Database for that specific agent.
 - `uploads/`: Downloaded Telegram photos and documents.
-An automatic `.gitignore` is generated inside `.gateway/` to prevent committing agent state or uploads to the Target Project repository.
+An automatic `.gitignore` is generated inside `.gateway/` to prevent committing agent state or uploads to the Target Project codebase.
 
 ---
 
@@ -233,25 +233,40 @@ An automatic `.gitignore` is generated inside `.gateway/` to prevent committing 
 
 ## 🧵 Dual-Interface Paradigm: 1-on-1 DM vs. Supergroup Topics
 
-`agy-telemote` supports two distinct interaction models:
+`agy-telemote` adaptively supports three interaction environments across private DMs and groups:
 
-| Feature | 1-on-1 Private DM | Supergroup with Topics |
-|---|---|---|
-| **Chat Type** | Direct chat with bot | Private Supergroup with bot as Admin |
-| **Session Model** | Single Continuous Session | Multi-Topic Parallel Sessions |
-| **Topic Tabs** | Not supported by Telegram | Native Telegram topic tabs |
-| **Starting New Tasks** | `/new [title]` resets Session context | `/new [title]` or Telegram "New Topic" button |
-| **Context Isolation** | One active context at a time | Each Topic has independent context & model tier |
-| **Target Project** | Bound to `PROJECT_DIR` | Bound to `PROJECT_DIR` |
+| Feature | Threaded 1-on-1 DM (Recommended) | Flat 1-on-1 DM (Fallback) | Supergroup with Topics |
+|---|---|---|---|
+| **Chat Type** | Direct chat with bot | Direct chat with bot | Private Supergroup with bot as Admin |
+| **Prerequisite** | Threaded Mode enabled in `@BotFather` | Default out-of-the-box | Supergroup with Topics enabled |
+| **Session Model** | Multi-Topic Parallel Sessions | Single Continuous Session | Multi-Topic Parallel Sessions |
+| **Topic Tabs** | Native Telegram topic tabs | Single chat timeline | Native Telegram topic tabs |
+| **Starting New Tasks** | `/new [title]` or Telegram "New Topic" button | `/new [title]` resets Session context | `/new [title]` or Telegram "New Topic" button |
+| **Context Isolation** | Independent Session per Topic | One active context at a time | Independent Session per Topic |
+| **Target Project** | Bound to `PROJECT_DIR` | Bound to `PROJECT_DIR` | Bound to `PROJECT_DIR` |
 
-### 1. 1-on-1 Private DM (Single Continuous Session)
-- The Telegram Bot API does **not** support forum topics or "New Topic" buttons in 1-on-1 private direct messages.
-- In private DM, interaction functions as a **single continuous Session** within your Target Project.
-- The `/new [title]` command resets active Session context and starts a fresh Session (clearing active trajectory while preserving all Target Project files).
-- Commands like `/clear` reset context, and `/model` switches the active model tier.
+### 1. Threaded 1-on-1 DM (Recommended)
+With **Telegram Bot API 9.3 & 9.4**, Telegram introduced native forum topic tabs directly inside 1-on-1 private direct messages when **Threaded Mode** is enabled for the bot.
 
-### 2. Supergroup with Topics (Multi-Topic Parallel Sessions)
-- For dedicated topic tabs and parallel Sessions, create a **Private Supergroup** in Telegram.
+- **Enabling Threaded Mode in [@BotFather](https://t.me/BotFather):**
+  1. Open [@BotFather](https://t.me/BotFather) in Telegram.
+  2. Open the BotFather Mini App (or send `/mybots` → Select your bot → **Bot Settings**).
+  3. Navigate to **Threaded Mode** and select **Enabled**.
+  4. Navigate to **Allow users to create topics** and toggle it to **Enabled** (required for the client "New Topic" button).
+- **Topic Lifecycle:** Tap Telegram's native **"New Topic"** button or send `/new <title>` to spawn an isolated Topic session.
+- **Independent Task Threads:** Each Topic maintains isolated Session trajectory, model configuration, and turn queues while operating on the shared `PROJECT_DIR`.
+- **Topic Deletion:** Use `/delete` inside any topic to delete the thread from Telegram and permanently purge its session state from SQLite.
+
+### 2. Flat 1-on-1 DM (Single Continuous Session Fallback)
+If Threaded Mode is disabled in `@BotFather`, the Gateway gracefully falls back to flat DM mode:
+- Interaction operates as a **single continuous Session** within your Target Project.
+- The `/new [title]` command cleanly resets the active Session context in-place (clearing active trajectory while preserving all Target Project files).
+- Commands like `/clear` reset session context, and `/model` switches the active model tier.
+- Running `/delete` in flat DM mode provides friendly guidance directing to `/clear`, as flat chats cannot be deleted via Bot API.
+
+### 3. Supergroup with Topics (Multi-Topic Parallel Sessions)
+For collaborative teams or shared group environments:
+- Create a **Private Supergroup** in Telegram.
 - Enable **Topics** in Group Settings (*Group Info → Edit → Topics → Toggle On*).
 - Add your bot to the Supergroup and promote it to **Administrator** with "Manage Topics" permission.
 - Create new Topics directly using Telegram's native **"New Topic"** button or via `/new <title>`.
@@ -283,7 +298,7 @@ An automatic `.gitignore` is generated inside `.gateway/` to prevent committing 
 - `/help`: Detailed operational guide and command reference.
 - `/new [title]`: Start a new Topic session for this Target Project (or reset active Session in 1-on-1 DM).
 - `/model`: Select model tier (`flash_lite`, `flash`, `pro`) via interactive buttons.
-- `/clear`: Clear active Session context history for the active Topic.
+- `/clear`: Reset active Session trajectory for the active Topic.
 - `/stop`: Cancel currently active agent Turn or flush Topic Queue.
 - `/status`: Comprehensive live dashboard monitoring:
   - **Target Project & Directory**: Project folder name, absolute `PROJECT_DIR` path, and resolved Antigravity Project ID.
@@ -292,7 +307,7 @@ An automatic `.gitignore` is generated inside `.gateway/` to prevent committing 
 - `/delete`: Delete the current Topic and permanently purge Session memory from the State Database.
 
 > **💡 Note on Legacy Commands:**
-> In 100% Single-Project Mode, multi-workspace routing commands (`/create`, `/bind`, `/list`) are deprecated and removed from the command menu. If typed, they provide friendly guidance redirecting to `PROJECT_DIR` configuration and `/status`.
+> In 100% Single-Project Mode, legacy multi-project routing commands (`/create`, `/bind`, `/list`) are deprecated and removed from the command menu. If typed, they provide friendly guidance redirecting to `PROJECT_DIR` configuration and `/status`.
 
 ### 🧠 Antigravity Slash Commands
 - `/goal`: Autonomous long-running execution mode.
@@ -309,7 +324,7 @@ An automatic `.gitignore` is generated inside `.gateway/` to prevent committing 
 ## 🧵 How Forum Topics Function in Single-Project Mode
 
 Under 100% Single-Project Mode, the Gateway anchors entirely to `PROJECT_DIR`. Telegram forum topics provide thread-level separation for tasks and discussions within that single codebase:
-- **Zero Configuration per Topic:** Every topic created (via `/new [title]` or Telegram's native "New Topic" button in Supergroups) is immediately bound to `PROJECT_DIR`.
+- **Zero Configuration per Topic:** Every topic created (via `/new [title]` or Telegram's native "New Topic" button in Threaded DMs or Supergroups) is immediately bound to `PROJECT_DIR`.
 - **Isolated Session History:** Each Topic maintains its own Antigravity turn trajectory, Session context, and model settings.
 - **Unified Target Project Files:** All Topics operate on the exact same Target Project directory, ensuring changes made in one session are directly visible to other threads.
 - **Centralized Uploads:** Documents and photos sent in any Topic are placed in `PROJECT_DIR/.gateway/uploads/`, safely shielded by an auto-generated `.gitignore`.

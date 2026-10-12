@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: completed
 
 # Specification: Telegram DM Threaded Mode Support & Composite Topic Relational Identity
 

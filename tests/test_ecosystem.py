@@ -203,7 +203,14 @@ import src.bot as bot
 from src.handlers import commands
 
 async def run_test():
-    with patch('telegram.ext.ExtBot.set_my_commands', new_callable=AsyncMock):
+    with (
+        patch('telegram.ext.ExtBot.set_my_commands', new_callable=AsyncMock),
+        patch('telegram.ext.ExtBot.get_me', new_callable=AsyncMock) as mock_get_me,
+    ):
+        mock_me = MagicMock()
+        mock_me.has_topics_enabled = True
+        mock_me.allows_users_to_create_topics = True
+        mock_get_me.return_value = mock_me
         app = bot.build_application()
         await bot.post_init(app)
 
@@ -268,3 +275,38 @@ if __name__ == '__main__':
     # Verify /start and /status render distinct persona metadata without cross-talk
     assert "Agent Alpha" in out_a
     assert "project_b" in out_b, f"B output did not contain 'project_b': {out_b}"
+
+
+def test_readme_threaded_mode_and_domain_terminology():
+    """Asserts that README.md documents Threaded Mode setup in @BotFather, eliminates obsolete statements, and handlers strictly use Target Project terminology."""
+    readme_file = ROOT_DIR / "README.md"
+    assert readme_file.exists(), "README.md must exist"
+    content = readme_file.read_text(encoding="utf-8")
+
+    # 1. Threaded Mode documented with BotFather Mini App setup
+    assert "Threaded Mode" in content
+    assert "Allow users to create topics" in content
+    assert "Bot Settings" in content
+    assert "Threaded 1-on-1 DM (Recommended)" in content
+    assert "Flat 1-on-1 DM (Fallback)" in content
+    assert "Telegram Bot API 9.3" in content or "Bot API 9.3" in content
+
+    # 2. Obsolete claims and forbidden domain synonyms eliminated from README
+    assert "not supported by telegram" not in content.lower()
+    assert "the telegram bot api does not support forum topics in 1-on-1" not in content.lower()
+    assert "the telegram bot api does not support forum topics" not in content.lower()
+    assert "conversation history" not in content.lower()
+    assert "multi-workspace" not in content.lower()
+    assert "target project repository" not in content.lower()
+
+    # 3. Canonical Target Project terminology strictly enforced in handlers and bot.py
+    topics_source = (ROOT_DIR / "src" / "handlers" / "topics.py").read_text(encoding="utf-8")
+    assert "• Target Project:" in topics_source
+    assert "• Workspace:" not in topics_source
+    assert "check_auth(update)" in topics_source
+
+    bot_source = (ROOT_DIR / "src" / "bot.py").read_text(encoding="utf-8")
+    assert "Reset active Session trajectory in this topic" in bot_source
+    assert "conversation history" not in bot_source.lower()
+    assert "topics workspace" not in bot_source.lower()
+
