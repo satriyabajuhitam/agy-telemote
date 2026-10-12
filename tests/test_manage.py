@@ -1571,6 +1571,72 @@ def test_cmd_list_precedence_user_config_over_repo_environments(tmp_path, monkey
     assert "/repo/project" not in captured.out
 
 
+def test_find_agent_config_evaluates_only_two_canonical_candidates(tmp_path, monkeypatch):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path / "repo")
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    mock_default_env_dir = MagicMock(side_effect=AssertionError("get_default_env_dir should not be called"))
+    monkeypatch.setattr(manage, "get_default_env_dir", mock_default_env_dir)
+
+    repo_env = tmp_path / "repo" / "environments"
+    repo_env.mkdir(parents=True)
+    home_env = tmp_path / "home" / ".config" / "agy-telemote"
+    home_env.mkdir(parents=True)
+
+    # Empty candidates
+    assert manage.find_agent_config("nonexistent") is None
+    mock_default_env_dir.assert_not_called()
+
+    # Repo candidate only
+    (repo_env / "repo-agent.env").write_text("PROJECT_DIR=/repo")
+    assert manage.find_agent_config("repo-agent") == repo_env / "repo-agent.env"
+    mock_default_env_dir.assert_not_called()
+
+    # Home candidate only
+    (home_env / "home-agent.env").write_text("PROJECT_DIR=/home")
+    assert manage.find_agent_config("home-agent") == home_env / "home-agent.env"
+    mock_default_env_dir.assert_not_called()
+
+    # Both candidates present: Home must take precedence
+    (repo_env / "both-agent.env").write_text("PROJECT_DIR=/repo/both")
+    (home_env / "both-agent.env").write_text("PROJECT_DIR=/home/both")
+    assert manage.find_agent_config("both-agent") == home_env / "both-agent.env"
+    mock_default_env_dir.assert_not_called()
+
+
+def test_cmd_list_scans_only_distinct_directories(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path / "repo")
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "inactive")
+
+    mock_default_env_dir = MagicMock(side_effect=AssertionError("get_default_env_dir should not be called"))
+    monkeypatch.setattr(manage, "get_default_env_dir", mock_default_env_dir)
+
+    repo_env = tmp_path / "repo" / "environments"
+    repo_env.mkdir(parents=True)
+    home_env = tmp_path / "home" / ".config" / "agy-telemote"
+    home_env.mkdir(parents=True)
+
+    (home_env / "agent-home.env").write_text("PROJECT_DIR=/proj/home\nTELEGRAM_BOT_TOKEN=1:A\n")
+    (repo_env / "agent-repo.env").write_text("PROJECT_DIR=/proj/repo\nTELEGRAM_BOT_TOKEN=2:B\n")
+    (home_env / "agent-shared.env").write_text("PROJECT_DIR=/proj/shared-home\nTELEGRAM_BOT_TOKEN=3:C\n")
+    (repo_env / "agent-shared.env").write_text("PROJECT_DIR=/proj/shared-repo\nTELEGRAM_BOT_TOKEN=4:D\n")
+
+    args = MagicMock()
+    manage.cmd_list(args)
+
+    mock_default_env_dir.assert_not_called()
+    captured = capsys.readouterr()
+    assert "agent-home" in captured.out
+    assert "/proj/home" in captured.out
+    assert "agent-repo" in captured.out
+    assert "/proj/repo" in captured.out
+    assert "agent-shared" in captured.out
+    assert "/proj/shared-home" in captured.out
+    assert "/proj/shared-repo" not in captured.out
+
+
+
 def test_default_systemd_template_environment_file_precedence():
     content = manage.DEFAULT_SYSTEMD_TEMPLATE
     env_repo = "EnvironmentFile=-@REPO_DIR@/environments/%I.env"

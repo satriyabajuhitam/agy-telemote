@@ -417,13 +417,12 @@ def find_agent_config(slug: str) -> Optional[Path]:
     Order:
     1. USER_HOME_DIR / ".config" / "agy-telemote" / f"{slug}.env"
     2. BASE_DIR / "environments" / f"{slug}.env"
-    3. get_default_env_dir() / f"{slug}.env"
     """
-    for candidate in [
+    candidates = [
         USER_HOME_DIR / ".config" / "agy-telemote" / f"{slug}.env",
         BASE_DIR / "environments" / f"{slug}.env",
-        get_default_env_dir() / f"{slug}.env",
-    ]:
+    ]
+    for candidate in candidates:
         if candidate.is_file():
             return candidate
     return None
@@ -662,8 +661,11 @@ def cmd_new(args):
 def cmd_list(args):
     agents = {}
 
-    # Scan directories in precedence order: user config dir, repo environments, default env dir
-    env_dirs = [USER_HOME_DIR / ".config" / "agy-telemote", BASE_DIR / "environments", get_default_env_dir()]
+    # Scan directories in precedence order: user config dir, repo environments
+    env_dirs = [
+        USER_HOME_DIR / ".config" / "agy-telemote",
+        BASE_DIR / "environments",
+    ]
     seen_dirs = set()
     for d in env_dirs:
         try:
