@@ -17,9 +17,16 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import warnings
 import zipfile
-import yaml
+
 from setuptools import build_meta
+try:
+    from setuptools.warnings import SetuptoolsDeprecationWarning
+except ImportError:
+    SetuptoolsDeprecationWarning = None  # type: ignore
+
+import yaml
 
 try:
     import tomllib
@@ -56,19 +63,24 @@ def test_pyproject_scripts_entrypoints():
         assert callable(func), f"Entrypoint {script_name} ({target}) is not callable"
 
 
-def test_pyproject_license_pep621_table():
-    """Assert pyproject.toml defines license as a table conforming strictly to PEP 621."""
+def test_pyproject_license_pep639():
+    """Assert pyproject.toml defines license and license-files conforming to PEP 639."""
     data = _load_pyproject()
     project = data.get("project", {})
     license_field = project.get("license")
-    assert isinstance(license_field, dict), (
-        f"pyproject.toml license must be a table conforming to PEP 621, got: {type(license_field).__name__}"
+    assert isinstance(license_field, str), (
+        f"pyproject.toml license must be a string per PEP 639, got: {type(license_field).__name__}"
     )
-    assert set(license_field.keys()) == {"text"}, (
-        f"pyproject.toml license table keys must strictly be {{'text'}}, got: {set(license_field.keys())}"
+    assert license_field == "MIT", (
+        f"pyproject.toml license must specify 'MIT', got: {license_field!r}"
     )
-    assert license_field.get("text") == "MIT", (
-        f"pyproject.toml license table must specify text = 'MIT', got: {license_field}"
+
+    license_files = project.get("license-files")
+    assert isinstance(license_files, list), (
+        f"pyproject.toml license-files must be a list per PEP 639, got: {type(license_files).__name__}"
+    )
+    assert "LICENSE*" in license_files, (
+        f"pyproject.toml license-files must include 'LICENSE*', got: {license_files}"
     )
 
 
@@ -207,8 +219,27 @@ def test_wheel_distribution_bundles_src_migrations_systemd():
     """
     try:
         with tempfile.TemporaryDirectory() as tmp_dist:
-            # Build wheel using PEP 517 build backend
-            wheel_filename = build_meta.build_wheel(tmp_dist)
+            # Build wheel using PEP 517 build backend and capture warnings
+            with warnings.catch_warnings(record=True) as recorded_warnings:
+                warnings.simplefilter("always")
+                wheel_filename = build_meta.build_wheel(tmp_dist)
+
+            # Assert zero SetuptoolsDeprecationWarning during wheel build
+            deprecation_warnings = [
+                w
+                for w in recorded_warnings
+                if (
+                    SetuptoolsDeprecationWarning is not None
+                    and issubclass(w.category, SetuptoolsDeprecationWarning)
+                )
+                or "SetuptoolsDeprecationWarning" in w.category.__name__
+                or "project.license" in str(w.message)
+            ]
+            assert not deprecation_warnings, (
+                f"Unexpected SetuptoolsDeprecationWarning during wheel build: "
+                f"{[str(w.message) for w in deprecation_warnings]}"
+            )
+
             wheel_path = Path(tmp_dist) / wheel_filename
             assert wheel_path.is_file(), f"Wheel file not generated: {wheel_path}"
 
@@ -269,11 +300,21 @@ def test_wheel_distribution_bundles_src_migrations_systemd():
                 assert "agy-telemote = src.bot:main" in ep_content
                 assert "agy-telemote-manage = manage:main" in ep_content
 
-                # 6. Assert METADATA declares License: MIT from PEP 621 table
+                # 6. Assert METADATA declares License per PEP 639
                 metadata_files = [n for n in namelist if n.endswith("METADATA")]
                 assert len(metadata_files) == 1, "METADATA missing from wheel dist-info"
                 metadata_content = zf.read(metadata_files[0]).decode("utf-8")
-                assert "License: MIT" in metadata_content
+                assert (
+                    "License: MIT" in metadata_content
+                    or "License-Expression: MIT" in metadata_content
+                )
+
+                # 7. Assert LICENSE is bundled under dist-info and NOT at root of wheel per PEP 427 / PEP 639
+                assert "LICENSE" not in namelist, "LICENSE must not be at root of wheel archive"
+                license_files = [
+                    n for n in namelist if ".dist-info/" in n and Path(n).name.startswith("LICENSE")
+                ]
+                assert len(license_files) >= 1, f"LICENSE file missing from wheel dist-info: {namelist}"
     finally:
         # Clean up any build artifacts generated in repo root
         shutil.rmtree(REPO_ROOT / "build", ignore_errors=True)
@@ -293,6 +334,9 @@ def _build_sdist_isolated(dest_dir: Path) -> Path:
         capture_output=True,
         text=True,
         check=True,
+    )
+    assert "SetuptoolsDeprecationWarning" not in result.stderr, (
+        f"Unexpected SetuptoolsDeprecationWarning in sdist build stderr: {result.stderr}"
     )
     sdist_name = result.stdout.strip().splitlines()[-1]
     return dest_dir / sdist_name
@@ -328,11 +372,17 @@ def test_sdist_distribution_bundles_src_migrations_systemd():
                     "agy-telemote@.service missing from sdist"
                 )
 
+                # LICENSE in sdist root
+                assert f"{prefix}/LICENSE" in names, f"LICENSE missing from sdist: {names}"
+
                 # PKG-INFO metadata
                 pkg_info_file = tf.extractfile(f"{prefix}/PKG-INFO")
                 assert pkg_info_file is not None, "PKG-INFO missing from sdist root"
                 pkg_info_content = pkg_info_file.read().decode("utf-8")
-                assert "License: MIT" in pkg_info_content
+                assert (
+                    "License: MIT" in pkg_info_content
+                    or "License-Expression: MIT" in pkg_info_content
+                )
     finally:
         shutil.rmtree(REPO_ROOT / "build", ignore_errors=True)
         shutil.rmtree(REPO_ROOT / "agy_telemote.egg-info", ignore_errors=True)
