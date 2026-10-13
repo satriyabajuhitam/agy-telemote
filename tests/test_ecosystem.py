@@ -68,11 +68,8 @@ def test_readme_single_project_overhaul():
     assert "- `/bind`:" not in content
     assert "- `/list`:" not in content
 
-    # Legacy commands note should exist explaining deprecation
-    assert "Note on Legacy Commands" in content
-    assert "`/create`" in content
-    assert "`/bind`" in content
-    assert "`/list`" in content
+    # Legacy commands note has been removed from README
+    assert "Note on Legacy Commands" not in content
 
     # Section for forum topics in single-project mode
     assert "How Forum Topics Function in Single-Project Mode" in content

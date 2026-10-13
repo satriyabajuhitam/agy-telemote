@@ -306,9 +306,6 @@ For collaborative teams or shared group environments:
   - **Host Resources & Voice Transcriber**: CPU usage (%), RAM usage (MB / %), free disk space (GB), active & queued background tasks, and Voice Transcriber memory state (`Loaded (active in RAM)` / `Idle (unloaded)`).
 - `/delete`: Delete the current Topic and permanently purge Session memory from the State Database.
 
-> **💡 Note on Legacy Commands:**
-> In 100% Single-Project Mode, legacy multi-project routing commands (`/create`, `/bind`, `/list`) are deprecated and removed from the command menu. If typed, they provide friendly guidance redirecting to `PROJECT_DIR` configuration and `/status`.
-
 ### 🧠 Antigravity Slash Commands
 - `/goal`: Autonomous long-running execution mode.
 - `/schedule`: Schedule reminders or recurring cron jobs.
