@@ -275,7 +275,7 @@ async def test_message_router_fallback_topic_creation(tmp_db_path, monkeypatch):
     context = MagicMock()
     context.bot.send_message = AsyncMock()
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()):
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()):
         await messages.message_router(update, context)
 
     saved = await db.get_topic(777, 600, db_path=tmp_db_path)
@@ -319,7 +319,7 @@ async def test_message_router_uploads_gitignore(tmp_db_path, tmp_path, monkeypat
     context.bot.get_file = AsyncMock(return_value=mock_tg_file)
     context.bot.send_message = AsyncMock()
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()):
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()):
         await messages.message_router(update, context)
 
     uploads_dir = config.UPLOADS_DIR
@@ -476,7 +476,7 @@ async def test_message_router_voice_note_with_underscores(tmp_db_path, tmp_path,
 
     monkeypatch.setattr(stt, "transcribe_audio", AsyncMock(return_value="check_file_syntax and test_run"))
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(update, context)
         mock_dispatch.assert_called_once()
 
@@ -519,7 +519,7 @@ async def test_message_router_upload_path_traversal_blocked(tmp_db_path, tmp_pat
     context.bot.get_file = AsyncMock(return_value=mock_tg_file)
 
     with patch.object(Path, "is_relative_to", return_value=False):
-        with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+        with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
             await messages.message_router(update, context)
             mock_dispatch.assert_not_called()
             message.reply_text.assert_called_once_with("⚠️ Nama file tidak valid.")
@@ -677,8 +677,8 @@ async def test_stop_handler_active_and_drained(monkeypatch):
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
 
     with (
-        patch("src.tasks.registry.is_active", return_value=True) as mock_is_active,
-        patch("src.tasks.registry.drain", new=AsyncMock(return_value=2)) as mock_drain,
+        patch("src.tasks.topic_queue.is_active", return_value=True) as mock_is_active,
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=2)) as mock_drain,
     ):
         await commands.stop_handler(update, context)
         mock_is_active.assert_called_once_with(10, chat_id=777)
@@ -694,8 +694,8 @@ async def test_stop_handler_only_drained(monkeypatch):
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
 
     with (
-        patch("src.tasks.registry.is_active", return_value=False) as mock_is_active,
-        patch("src.tasks.registry.drain", new=AsyncMock(return_value=3)) as mock_drain,
+        patch("src.tasks.topic_queue.is_active", return_value=False) as mock_is_active,
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=3)) as mock_drain,
     ):
         await commands.stop_handler(update, context)
         mock_is_active.assert_called_once_with(10, chat_id=777)
@@ -711,8 +711,8 @@ async def test_stop_handler_only_active(monkeypatch):
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
 
     with (
-        patch("src.tasks.registry.is_active", return_value=True) as mock_is_active,
-        patch("src.tasks.registry.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.tasks.topic_queue.is_active", return_value=True) as mock_is_active,
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
     ):
         await commands.stop_handler(update, context)
         mock_is_active.assert_called_once_with(10, chat_id=777)
@@ -728,8 +728,8 @@ async def test_stop_handler_idle(monkeypatch):
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
 
     with (
-        patch("src.tasks.registry.is_active", return_value=False) as mock_is_active,
-        patch("src.tasks.registry.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.tasks.topic_queue.is_active", return_value=False) as mock_is_active,
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
     ):
         await commands.stop_handler(update, context)
         mock_is_active.assert_called_once_with(10, chat_id=777)
@@ -740,14 +740,14 @@ async def test_stop_handler_idle(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_clear_handler_awaits_drain(tmp_db_path, monkeypatch):
-    """Verifies clear_handler awaits task_registry.drain with chat_id."""
+    """Verifies clear_handler awaits topic_queue.drain with chat_id."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
 
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=20, text="/clear")
 
-    with patch("src.tasks.registry.drain", new=AsyncMock(return_value=1)) as mock_drain:
+    with patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=1)) as mock_drain:
         await commands.clear_handler(update, context)
         mock_drain.assert_awaited_once_with(20, chat_id=777)
 
@@ -820,7 +820,7 @@ async def test_new_handler_timed_out_preserves_session(tmp_db_path, monkeypatch)
     update.message.reply_text.assert_called_once()
     reply = update.message.reply_text.call_args[0][0]
     assert "Network timeout communicating with Telegram" in reply
-    assert "Active session preserved" in reply
+    assert "Active Session preserved" in reply
 
     saved = await db.get_topic(777, 15, db_path=tmp_db_path)
     assert saved is not None
@@ -856,7 +856,7 @@ async def test_new_handler_network_error_preserves_session(tmp_db_path, monkeypa
     update.message.reply_text.assert_called_once()
     reply = update.message.reply_text.call_args[0][0]
     assert "Network timeout communicating with Telegram" in reply
-    assert "Active session preserved" in reply
+    assert "Active Session preserved" in reply
 
     saved = await db.get_topic(777, 16, db_path=tmp_db_path)
     assert saved is not None
@@ -919,7 +919,7 @@ async def test_new_handler_flat_fallback_cancels_task_and_shows_botfather_tip(tm
     update, context = make_mock_update(user_id=123, chat_id=888, thread_id=0, text="/new", args=[])
     context.bot.create_forum_topic.side_effect = BadRequest("Chat is not a forum")
 
-    with patch("src.tasks.registry.drain", new=AsyncMock(return_value=0)) as mock_drain:
+    with patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain:
         await commands.new_handler(update, context)
         mock_drain.assert_awaited_once_with(0, chat_id=888)
 
@@ -951,7 +951,7 @@ async def test_new_handler_flat_fallback_supergroup_omits_botfather_tip(tmp_db_p
     )
     context.bot.create_forum_topic.side_effect = Forbidden("Bot lacks rights")
 
-    with patch("src.tasks.registry.drain", new=AsyncMock(return_value=0)) as mock_drain:
+    with patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain:
         await commands.new_handler(update, context)
         mock_drain.assert_awaited_once_with(0, chat_id=-1009876543)
 
@@ -1050,7 +1050,7 @@ async def test_new_handler_flat_fallback_cleans_old_conversation_and_preserves_m
     context.bot.create_forum_topic.side_effect = BadRequest("Chat is not a forum")
 
     with patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv, \
-         patch("src.tasks.registry.drain", new=AsyncMock(return_value=0)) as mock_drain:
+         patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain:
         await commands.new_handler(update, context)
         mock_del_conv.assert_awaited_once_with("conv-to-delete")
         mock_drain.assert_awaited_once_with(0, chat_id=888)
@@ -1080,7 +1080,7 @@ async def test_delete_handler_cancels_and_drains_tasks(tmp_db_path, monkeypatch)
 
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=50, text="/delete")
 
-    with patch("src.tasks.registry.drain", new=AsyncMock(return_value=2)) as mock_drain, \
+    with patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=2)) as mock_drain, \
          patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del:
         await commands.delete_handler(update, context)
         mock_drain.assert_awaited_once_with(50, chat_id=777)
@@ -1106,26 +1106,30 @@ async def test_new_handler_retry_after_zero_or_float_rounds_safely(tmp_db_path, 
 
 
 @pytest.mark.asyncio
-async def test_status_handler_forwards_chat_id_to_task_registry(tmp_db_path, monkeypatch):
-    """Verifies status_handler forwards chat_id to task_registry.status(thread_id, chat_id=chat_id)."""
-    from src.tasks import TopicQueueStatus
-
+async def test_status_handler_queries_topic_queue_counts(tmp_db_path, monkeypatch):
+    """Verifies status_handler queries active and queued task counts from topic_queue."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
 
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=42, text="/status")
-    fake_status = TopicQueueStatus(thread_id=42, is_active=True, queued_count=2, active_prompt="work")
-    with patch("src.tasks.registry.status", return_value=fake_status) as mock_status:
+    with (
+        patch("src.tasks.topic_queue.count", return_value=3) as mock_count,
+        patch("src.tasks.topic_queue.queued_count", return_value=5) as mock_queued_count,
+    ):
         await commands.status_handler(update, context)
-        mock_status.assert_called_once_with(42, chat_id=777)
+        mock_count.assert_called_once()
+        mock_queued_count.assert_called_once()
+        reply = update.message.reply_text.call_args[0][0]
+        assert "Active Agent Tasks: `3` active" in reply
+        assert "Queued Tasks: `5` waiting" in reply
 
 
 def test_no_triplicated_isawaitable_cancel_boilerplate_in_commands():
     """Verifies inspect.isawaitable cancellation boilerplate is completely removed from src/handlers/commands.py."""
     src_text = Path("src/handlers/commands.py").read_text(encoding="utf-8")
     assert "isawaitable" not in src_text
-    assert "task_registry.cancel(" not in src_text
+    assert "task_registry" not in src_text
 
 
 @pytest.mark.asyncio
@@ -1161,7 +1165,7 @@ async def test_multi_user_flat_dm_commands_do_not_cross_cancel_or_drain(tmp_db_p
         turn_runner=IsolationRunner(),
         sink_factory=lambda p, s, sm: InMemoryProgressSink(),
     )
-    monkeypatch.setattr(commands, "task_registry", isolated_registry)
+    monkeypatch.setattr(commands, "topic_queue", isolated_registry)
 
     try:
         # User B (chat_id=202, thread_id=0) has 1 active turn and 1 queued turn
@@ -1285,7 +1289,7 @@ async def test_new_handler_badrequest_payload_error_preserves_session(tmp_db_pat
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new Bad Title", args=["Bad", "Title"])
     context.bot.create_forum_topic.side_effect = BadRequest(error_text)
 
-    with patch("src.tasks.registry.drain", new=AsyncMock()) as mock_drain, \
+    with patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain, \
          patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del:
         await commands.new_handler(update, context)
 
@@ -1325,7 +1329,7 @@ async def test_new_handler_badrequest_capability_error_falls_back_to_flat_dm(tmp
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new Fallback", args=["Fallback"])
     context.bot.create_forum_topic.side_effect = BadRequest("Chat is not a forum")
 
-    with patch("src.tasks.registry.drain", new=AsyncMock(return_value=0)) as mock_drain, \
+    with patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain, \
          patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del:
         await commands.new_handler(update, context)
 

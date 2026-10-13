@@ -10,7 +10,7 @@ from src import bot, config, db, presentation
 from src.handlers import messages
 from src.intake import IngestedPrompt
 from src.presentation import get_retry_delay, safe_edit_message_text, set_reaction
-from src.tasks import QueuedTurn, TopicQueue, registry as task_registry
+from src.tasks import QueuedTurn, TopicQueue, topic_queue
 from src.turn_runner import TurnResult, TurnRunner
 
 
@@ -106,7 +106,7 @@ async def test_media_group_debouncing_and_aggregation(tmp_db_path, tmp_path, mon
         media_group_id="mg_100", caption="and server log", photo_file_ids=["p3"], message_id=103
     )
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         # Route the 3 updates
         await messages.message_router(u1, context)
         await messages.message_router(u2, context)
@@ -174,7 +174,7 @@ async def test_media_group_file_and_caption_deduplication(tmp_db_path, tmp_path,
         media_group_id="mg_dup", caption="Same caption", photo_file_ids=["same_p"], message_id=202
     )
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u1, context)
         await messages.message_router(u2, context)
 
@@ -222,7 +222,7 @@ async def test_media_group_document_and_photo_mixed(tmp_db_path, tmp_path, monke
         media_group_id="mg_mixed", photo_file_ids=["p_arch"], caption=None, message_id=302
     )
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u_doc, context)
         await messages.message_router(u_photo, context)
 
@@ -264,7 +264,7 @@ async def test_media_group_path_traversal_blocked(tmp_db_path, tmp_path, monkeyp
     )
 
     with patch.object(Path, "is_relative_to", return_value=False):
-        with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+        with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
             await messages.message_router(u_evil, context)
             mock_dispatch.assert_not_called()
             u_evil.message.reply_text.assert_called_once_with("⚠️ Nama file tidak valid.")
@@ -306,14 +306,14 @@ async def test_cancel_media_groups_and_shutdown(tmp_db_path, tmp_path, monkeypat
     await messages.intake.shutdown(timeout=2.0)
 
     assert len(debouncer.buffers) == 0
-    await task_registry.cancel_all()
+    await topic_queue.cancel_all()
 
 
 @pytest.mark.asyncio
 async def test_bot_on_shutdown_cleans_media_groups():
     """Verifies that bot.on_shutdown invokes intake.shutdown."""
     with (
-        patch("src.tasks.registry.cancel_all", new=AsyncMock()),
+        patch("src.tasks.topic_queue.cancel_all", new=AsyncMock()),
         patch("src.bot.intake.shutdown", new=AsyncMock()) as mock_shutdown,
     ):
         mock_app = MagicMock()
@@ -322,7 +322,7 @@ async def test_bot_on_shutdown_cleans_media_groups():
 
 
 @pytest.mark.asyncio
-async def test_media_group_queue_execution_preserves_task_registry_semaphore(
+async def test_media_group_queue_execution_preserves_topic_queue_semaphore(
     tmp_db_path, tmp_path, monkeypatch
 ):
     """Verifies that IngestedPrompt dispatched by on_ingested executes correctly inside TopicQueue."""
@@ -392,7 +392,7 @@ async def test_media_group_download_error_handling(tmp_db_path, tmp_path, monkey
 
     u = _create_mock_update(media_group_id="mg_err", photo_file_ids=["p_err"])
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u, context)
         key = "777:mg_err"
         task = messages.intake.album_debouncer.buffers[key].timer_task
@@ -428,7 +428,7 @@ async def test_media_group_thread_zero_general(tmp_db_path, tmp_path, monkeypatc
         chat_id=555, thread_id=0, media_group_id="mg_gen", photo_file_ids=["p_gen"]
     )
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u, context)
         key = "555:mg_gen"
         task = messages.intake.album_debouncer.buffers[key].timer_task
@@ -460,7 +460,7 @@ async def test_media_group_whitespace_captions_handling(tmp_db_path, tmp_path, m
     u1 = _create_mock_update(media_group_id="mg_ws", caption="   ", photo_file_ids=["p1"])
     u2 = _create_mock_update(media_group_id="mg_ws", caption="", photo_file_ids=["p2"])
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u1, context)
         await messages.message_router(u2, context)
 
@@ -504,7 +504,7 @@ async def test_media_group_late_message_during_flush_not_orphaned(
             called = True
             await messages.message_router(u2, context)
 
-    with patch("src.tasks.registry.dispatch", side_effect=delayed_dispatch) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", side_effect=delayed_dispatch) as mock_dispatch:
         await messages.message_router(u1, context)
         key = "777:mg_late"
         debouncer = messages.intake.album_debouncer
@@ -559,7 +559,7 @@ async def test_media_group_duplicate_filename_disambiguation(tmp_db_path, tmp_pa
         media_group_id="mg_dupnames", doc_file_id="id_beta", doc_file_name="report.pdf"
     )
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u1, context)
         await messages.message_router(u2, context)
 
@@ -612,7 +612,7 @@ async def test_media_group_slow_download_aggregated_cleanly(tmp_db_path, tmp_pat
     u1 = _create_mock_update(media_group_id="mg_slow", photo_file_ids=["fast_p"])
     u2 = _create_mock_update(media_group_id="mg_slow", photo_file_ids=["slow_p"])
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         # u1 arrives and finishes download instantly
         await messages.message_router(u1, context)
         key = "777:mg_slow"
@@ -723,7 +723,7 @@ async def test_flush_media_group_empty_files_and_captions_noop():
         chat_id=999, thread_id=1, user_message_id=10, bot=mock_bot
     )
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await debouncer._flush_buffer(key)
 
         mock_bot.send_message.assert_not_called()
@@ -761,7 +761,7 @@ async def test_single_document_filename_collision_disambiguation(
         media_group_id=None, doc_file_id="id_12345678", doc_file_name="readme.txt"
     )
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u, context)
         mock_dispatch.assert_called_once()
         (dispatched_prompt,) = mock_dispatch.call_args[0]
@@ -978,7 +978,7 @@ async def test_complete_flow_reactions_initial_and_completion(tmp_db_path, tmp_p
     u = _create_mock_update(message_id=555)
     u.message.text = "Hello agent"
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u, context)
 
         # 1. Immediate ⚡ reaction triggered on router entry
@@ -1381,7 +1381,7 @@ async def test_message_router_resilient_to_initial_status_failure(tmp_db_path, m
     # Simulate network failure on send_message
     context.bot.send_message.side_effect = NetworkError("httpx.ConnectTimeout:")
 
-    with patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         # Should not raise exception
         await messages.message_router(update, context)
         mock_dispatch.assert_called_once()
@@ -1415,7 +1415,7 @@ async def test_message_router_voice_note_transcription(tmp_db_path, tmp_path, mo
     context.bot.set_message_reaction = AsyncMock()
 
     with patch("src.stt.transcribe_audio", return_value="Halo tolong bantu saya"), \
-         patch("src.tasks.registry.dispatch", new=AsyncMock()) as mock_dispatch:
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(u, context)
 
         mock_dispatch.assert_called_once()

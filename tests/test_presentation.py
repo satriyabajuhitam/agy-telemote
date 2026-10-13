@@ -21,6 +21,7 @@ from src.presentation import (
     safe_edit_message_text,
     safe_reply,
     set_reaction,
+    truncate_topic_title,
 )
 
 
@@ -890,3 +891,33 @@ async def test_set_reaction_missing_params():
     assert await set_reaction(None, chat_id=1, message_id=2) is False
     assert await set_reaction(bot, chat_id=1, message_id=None) is False
     assert await set_reaction(bot, chat_id=0, message_id=2) is False
+
+
+def test_truncate_topic_title_presentation():
+    """Verifies truncate_topic_title in src/presentation correctly bounds titles to 128 UTF-16 code units (<= 256 bytes in utf-16-le)."""
+    assert truncate_topic_title("Hello World") == "Hello World"
+    ascii_128 = "A" * 128
+    assert truncate_topic_title(ascii_128) == ascii_128
+    assert truncate_topic_title("A" * 200) == "A" * 128
+
+    # 65 astral emojis = 130 UTF-16 code units; truncates to 64 emojis (128 code units = 256 bytes in utf-16-le)
+    emojis_65 = "🎉" * 65
+    truncated = truncate_topic_title(emojis_65)
+    assert truncated == "🎉" * 64
+    assert len(truncated.encode("utf-16-le")) == 256
+
+    # Odd boundary: drops partial surrogate cleanly
+    odd_str = ("🎉" * 63) + "A" + "🚀"
+    odd_truncated = truncate_topic_title(odd_str)
+    assert odd_truncated == ("🎉" * 63) + "A"
+    assert len(odd_truncated.encode("utf-16-le")) <= 256
+
+    # Optional[str] / falsy handling
+    assert truncate_topic_title("") == ""
+    assert truncate_topic_title(None) == ""
+
+    # Zero and negative max_utf16_units bounds handling
+    assert truncate_topic_title("Hello World", max_utf16_units=0) == ""
+    assert truncate_topic_title("Hello World", max_utf16_units=-1) == ""
+    assert truncate_topic_title("Hello World", max_utf16_units=-10) == ""
+

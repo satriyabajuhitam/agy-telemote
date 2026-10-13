@@ -773,7 +773,8 @@ class TopicQueue:
             await asyncio.wait_for(_teardown(), timeout=timeout)
 
 
-# Backwards-compatibility aliases
+# Backwards-compatibility aliases (DEPRECATED: Use TopicQueue and topic_queue)
+# TaskRegistry and registry are deprecated and preserved solely for backwards-compatibility.
 TaskRegistry = TopicQueue
 topic_queue = TopicQueue()
 registry = topic_queue

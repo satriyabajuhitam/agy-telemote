@@ -22,7 +22,7 @@ from .handlers import commands
 from .handlers import messages
 from .handlers import topics
 from .handlers.messages import intake
-from .tasks import registry as task_registry
+from .tasks import topic_queue
 
 async def post_init(application: Application) -> None:
     config.logger.info("Initializing SQLite database at %s", config.DB_PATH)
@@ -90,7 +90,7 @@ async def post_init(application: Application) -> None:
 
 async def on_shutdown(app: Application) -> None:
     config.logger.info("Shutting down... cancelling active agent tasks.")
-    await task_registry.cancel_all()
+    await topic_queue.cancel_all()
     await intake.shutdown(timeout=2.0)
 
 

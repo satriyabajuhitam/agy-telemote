@@ -5,19 +5,10 @@ from telegram.ext import ContextTypes
 from .. import config
 from .. import db
 from ..auth import check_auth
-from ..presentation import deliver_text
-from ..tasks import registry as task_registry
+from ..presentation import deliver_text, truncate_topic_title
+from ..tasks import topic_queue
 
 logger = logging.getLogger("agy-telemote.topics")
-
-
-def truncate_topic_title(title: str, max_utf16_units: int = 128) -> str:
-    """Truncates a forum topic title to at most max_utf16_units UTF-16 code units
-    (where surrogate-pair astral emojis take 2 code units).
-    """
-    if not title:
-        return ""
-    return title.encode("utf-16-le")[: max_utf16_units * 2].decode("utf-16-le", errors="ignore")
 
 
 async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -138,5 +129,5 @@ async def topic_closed_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id
     if thread_id:
-        drained = await task_registry.drain(thread_id, chat_id=chat_id)
+        drained = await topic_queue.drain(thread_id, chat_id=chat_id)
         logger.info("Topic %d in chat %d closed by user. Active agent task cancelled and %d queued turns drained.", thread_id, chat_id, drained)

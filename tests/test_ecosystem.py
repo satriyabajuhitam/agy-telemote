@@ -347,3 +347,38 @@ def test_delete_handler_uses_deliver_text_no_raw_send_message():
                     )
 
 
+def test_no_task_registry_occurrences_in_handlers_and_bot():
+    """Asserts that the prohibited domain term 'task_registry' has zero occurrences
+    across src/handlers/ and src/bot.py, strictly replaced by topic_queue.
+    """
+    bot_file = ROOT_DIR / "src" / "bot.py"
+    bot_text = bot_file.read_text(encoding="utf-8")
+    assert "task_registry" not in bot_text, "Found forbidden term 'task_registry' in src/bot.py"
+
+    handlers_dir = ROOT_DIR / "src" / "handlers"
+    for py_file in handlers_dir.glob("*.py"):
+        content = py_file.read_text(encoding="utf-8")
+        assert "task_registry" not in content, (
+            f"Found forbidden term 'task_registry' in {py_file.name}"
+        )
+
+    # Also assert zero occurrences across all production source files in src/
+    src_dir = ROOT_DIR / "src"
+    for py_file in src_dir.rglob("*.py"):
+        content = py_file.read_text(encoding="utf-8")
+        assert "task_registry" not in content, (
+            f"Found forbidden term 'task_registry' in {py_file.relative_to(ROOT_DIR)}"
+        )
+
+
+def test_commands_active_session_preserved_capitalization_standardized():
+    """Asserts that 'Active Session preserved' is standardized in src/handlers/commands.py
+    with zero occurrences of lowercase 'active session preserved'.
+    """
+    commands_source = (ROOT_DIR / "src" / "handlers" / "commands.py").read_text(encoding="utf-8")
+    assert "Active Session preserved" in commands_source
+    assert "active session preserved" not in commands_source
+
+
+
+

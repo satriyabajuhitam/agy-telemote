@@ -39,9 +39,19 @@ __all__ = [
     "safe_edit_message_text",
     "safe_reply",
     "set_reaction",
+    "truncate_topic_title",
 ]
 
 MAX_RETRIES: int = 3
+
+
+def truncate_topic_title(title: Optional[str], max_utf16_units: int = 128) -> str:
+    """Truncates a forum topic title to at most max_utf16_units UTF-16 code units
+    (where surrogate-pair astral emojis take 2 code units).
+    """
+    if not title or max_utf16_units <= 0:
+        return ""
+    return title.encode("utf-16-le")[: max_utf16_units * 2].decode("utf-16-le", errors="ignore")
 
 
 def get_retry_delay(exc: RetryAfter) -> float:

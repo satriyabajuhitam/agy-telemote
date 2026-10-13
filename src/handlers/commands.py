@@ -17,9 +17,8 @@ from .. import projects
 from .. import stt
 from ..auth import check_auth
 from ..identity import parse_agent_profile
-from ..presentation import deliver_text, safe_reply
-from ..tasks import registry as task_registry
-from .topics import truncate_topic_title
+from ..presentation import deliver_text, safe_reply, truncate_topic_title
+from ..tasks import topic_queue
 
 
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -152,18 +151,6 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 "title invalid",
                 "invalid topic",
             )
-        ) or any(
-            keyword in err_msg
-            for keyword in (
-                "topic_title",
-                "topic_name",
-                "name_invalid",
-                "title_invalid",
-                "name_empty",
-                "title_empty",
-                "name_too_long",
-                "title_too_long",
-            )
         ):
             config.logger.warning("Invalid forum topic title in chat %d: %s", chat_id, e)
             await safe_reply(
@@ -190,7 +177,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         config.logger.warning("Network failure creating forum topic in chat %d: %s", chat_id, e)
         await safe_reply(
             update.message,
-            "⚠️ Network timeout communicating with Telegram. Active session preserved; please retry.",
+            "⚠️ Network timeout communicating with Telegram. Active Session preserved; please retry.",
         )
         return
     except Exception as e:
@@ -201,7 +188,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         created_topic = False
 
     if not created_topic:
-        await task_registry.drain(origin_thread, chat_id=chat_id)
+        await topic_queue.drain(origin_thread, chat_id=chat_id)
 
         if current_topic:
             old_conv_id = current_topic.get("conversation_id")
@@ -377,8 +364,8 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or 0
-    was_active = task_registry.is_active(thread_id, chat_id=chat_id)
-    drained = await task_registry.drain(thread_id, chat_id=chat_id)
+    was_active = topic_queue.is_active(thread_id, chat_id=chat_id)
+    drained = await topic_queue.drain(thread_id, chat_id=chat_id)
 
     if was_active and drained > 0:
         await safe_reply(
@@ -409,7 +396,7 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or 0
 
-    await task_registry.drain(thread_id, chat_id=chat_id)
+    await topic_queue.drain(thread_id, chat_id=chat_id)
 
     topic = await db.get_topic(chat_id, thread_id)
     if not topic:
@@ -464,7 +451,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     conv_id = topic.get("conversation_id") if topic else None
 
     # Stop active agent task if any and drain pending turns
-    await task_registry.drain(thread_id, chat_id=chat_id)
+    await topic_queue.drain(thread_id, chat_id=chat_id)
 
     # Delete conversation from disk if present
     if conv_id:
@@ -548,9 +535,8 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         disk_free_gb = 0
         disk_percent = 0
 
-    _topic_queue_status = task_registry.status(thread_id, chat_id=chat_id)
-    active_tasks = task_registry.count()
-    queued_tasks = task_registry.queued_count()
+    active_tasks = topic_queue.count()
+    queued_tasks = topic_queue.queued_count()
 
     stt_loaded = stt.is_model_loaded()
     stt_status = "Ready in RAM 🟢" if stt_loaded else "Idle / Standby 💤"

@@ -4,7 +4,7 @@ from telegram import Update, User, Chat, Message
 
 from src import config, db
 from src.handlers import topics
-from src.tasks import registry as task_registry
+from src.tasks import topic_queue
 
 
 def make_mock_topic_update(
@@ -349,7 +349,7 @@ async def test_topic_closed_handler_cancels_task(monkeypatch):
         is_closed=True,
     )
 
-    with patch.object(task_registry, "drain", new_callable=AsyncMock, return_value=1) as mock_drain:
+    with patch.object(topic_queue, "drain", new_callable=AsyncMock, return_value=1) as mock_drain:
         await topics.topic_closed_handler(update, context)
         mock_drain.assert_awaited_once_with(thread_id, chat_id=456)
 
@@ -366,7 +366,7 @@ async def test_topic_closed_handler_unauthorized_ignored(monkeypatch):
         is_closed=True,
     )
 
-    with patch.object(task_registry, "drain", new_callable=AsyncMock, return_value=1) as mock_drain:
+    with patch.object(topic_queue, "drain", new_callable=AsyncMock, return_value=1) as mock_drain:
         await topics.topic_closed_handler(update, context)
         mock_drain.assert_not_called()
 
