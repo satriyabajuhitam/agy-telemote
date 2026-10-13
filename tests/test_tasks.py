@@ -1,4 +1,5 @@
 import asyncio
+import collections
 from pathlib import Path
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock
@@ -13,6 +14,7 @@ from src.tasks import (
     TopicQueue,
     TopicQueueStatus,
     QueuedTurn,
+    _TopicKeyDict,
 )
 from src.turn_runner import InMemoryProgressSink, TurnResult
 
@@ -1381,13 +1383,26 @@ def test_topic_queue_calculate_position():
 @pytest.mark.asyncio
 async def test_topic_queue_concurrent_dispatches_monotonic_positions():
     """Verify concurrent in-flight dispatches on the same thread receive strictly sequential positions."""
-    started_barrier = asyncio.Barrier(3)
+    if hasattr(asyncio, "Barrier"):
+        started_barrier = asyncio.Barrier(3)
+        wait_fn = started_barrier.wait
+    else:
+        barrier_count = 0
+        barrier_event = asyncio.Event()
+
+        async def wait_fn() -> None:
+            nonlocal barrier_count
+            barrier_count += 1
+            if barrier_count == 3:
+                barrier_event.set()
+            else:
+                await barrier_event.wait()
 
     class BarrierNotifier(TestQueueNotifier):
         async def notify_queued(
             self, thread_id: int, prompt: IngestedPrompt, position: int
         ) -> Optional[int]:
-            await started_barrier.wait()
+            await wait_fn()
             return await super().notify_queued(thread_id, prompt, position)
 
     notifier = BarrierNotifier()
@@ -1799,4 +1814,349 @@ async def test_topic_queue_single_arg_backward_compat_across_all_methods():
         await asyncio.wait_for(queue.join(88), timeout=2.0)
     finally:
         await queue.cancel_all(timeout=1.0)
+
+
+def test_topic_key_dict_userdict_inheritance_and_mapping_contracts():
+    assert issubclass(_TopicKeyDict, collections.UserDict)
+    d = _TopicKeyDict()
+    assert isinstance(d, collections.UserDict)
+
+    # 1. Setting and getting via bare int normalizes to (0, thread_id)
+    d[42] = "val_42"
+    assert (0, 42) in d.data
+    assert (0, 42) in d
+    assert 42 in d
+    assert d[42] == "val_42"
+    assert d[(0, 42)] == "val_42"
+    assert d.get(42) == "val_42"
+    assert d.get((0, 42)) == "val_42"
+
+    # 2. setdefault normalizes and returns existing or default
+    assert d.setdefault(42, "new_val") == "val_42"
+    assert d.setdefault(99, "val_99") == "val_99"
+    assert (0, 99) in d.data
+    assert d[99] == "val_99"
+    assert d.setdefault((101, 5), "val_composite") == "val_composite"
+    assert (101, 5) in d.data
+
+    # 3. del normalizes keys
+    del d[42]
+    assert 42 not in d
+    assert (0, 42) not in d.data
+    with pytest.raises(KeyError):
+        del d[42]
+
+    del d[(101, 5)]
+    assert (101, 5) not in d
+    with pytest.raises(KeyError):
+        del d[(101, 5)]
+
+    # 4. pop normalizes keys
+    assert d.pop(99) == "val_99"
+    assert 99 not in d
+    assert d.pop(99, "default_val") == "default_val"
+    with pytest.raises(KeyError):
+        d.pop(99)
+
+    # 5. update normalizes keys
+    d.update({10: "val_10", 20: "val_20"})
+    assert (0, 10) in d.data
+    assert (0, 20) in d.data
+    assert d[10] == "val_10"
+    assert d[20] == "val_20"
+
+    d.update([(30, "val_30")])
+    assert (0, 30) in d.data
+    assert d[30] == "val_30"
+
+    # 6. |= operator normalizes keys
+    d |= {40: "val_40"}
+    assert (0, 40) in d.data
+    assert d[40] == "val_40"
+
+    # 7. popitem and clear
+    k, v = d.popitem()
+    assert isinstance(k, tuple)
+    assert len(d) == 3
+    d.clear()
+    assert len(d) == 0
+
+    # 8. Initializer with mapping
+    d2 = _TopicKeyDict({55: "val_55"})
+    assert (0, 55) in d2.data
+    assert d2[55] == "val_55"
+
+
+def test_topic_key_dict_fallback_resolution_for_composite_keys():
+    d = _TopicKeyDict()
+
+    # Pre-populate with composite key (chat_id, thread_id)
+    d[(123, 77)] = "foo"
+    assert (123, 77) in d.data
+    assert (0, 77) not in d.data
+
+    # Lookup via bare int resolves to composite key
+    assert 77 in d
+    assert d[77] == "foo"
+    assert d.get(77) == "foo"
+    assert d.setdefault(77, "bar") == "foo"
+
+    # Deleting via bare int deletes the underlying composite key
+    del d[77]
+    assert 77 not in d
+    assert (123, 77) not in d.data
+    with pytest.raises(KeyError):
+        del d[77]
+
+    # Pop via bare int when stored under composite
+    d[(456, 88)] = "bar"
+    assert d.pop(88) == "bar"
+    assert (456, 88) not in d.data
+    assert 88 not in d
+
+
+def test_topic_key_dict_boolean_keys_prevent_coercion():
+    d = _TopicKeyDict()
+
+    # Store with boolean keys True and False
+    d[True] = "bool_true"
+    d[False] = "bool_false"
+
+    # Crucial assertion: boolean keys must NOT be coerced to (0, 1) or (0, 0)
+    assert (0, 1) not in d.data
+    assert (0, 0) not in d.data
+    assert (0, True) not in d.data
+    assert (0, False) not in d.data
+
+    assert True in d
+    assert False in d
+    assert d[True] == "bool_true"
+    assert d[False] == "bool_false"
+    assert d.get(True) == "bool_true"
+    assert d.get(False) == "bool_false"
+
+    # Integer lookups 1 and 0 must NOT match boolean keys
+    assert 1 not in d
+    assert 0 not in d
+    assert d.get(1) is None
+    assert d.get(0) is None
+
+    # Deleting boolean key True
+    del d[True]
+    assert True not in d
+    assert False in d
+    assert d[False] == "bool_false"
+
+    # setdefault with boolean key
+    assert d.setdefault(True, "new_true") == "new_true"
+    assert (0, 1) not in d.data
+    assert d.pop(True) == "new_true"
+    assert (0, 1) not in d.data
+
+
+def test_topic_queue_status_chat_id_field_and_population():
+    # Default is None
+    st = TopicQueueStatus(thread_id=1, is_active=False, queued_count=0)
+    assert st.chat_id is None
+
+    # Explicit chat_id
+    st2 = TopicQueueStatus(thread_id=1, is_active=False, queued_count=0, chat_id=123)
+    assert st2.chat_id == 123
+
+    # Frozen dataclass invariant
+    with pytest.raises(AttributeError):
+        st2.chat_id = 456
+
+    # TopicQueue.status populates chat_id
+    queue = TopicQueue(max_concurrent=1)
+    status_scoped = queue.status(thread_id=10, chat_id=999)
+    assert status_scoped.thread_id == 10
+    assert status_scoped.chat_id == 999
+
+    status_unscoped = queue.status(thread_id=10)
+    assert status_unscoped.thread_id == 10
+    assert status_unscoped.chat_id is None
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_safe_notify_drained_deduplication_and_suppression():
+    notifier = TestQueueNotifier()
+    queue = TopicQueue(max_concurrent=1, notifier=notifier)
+
+    prompt = IngestedPrompt(
+        chat_id=10, thread_id=20, user_message_id=1, prompt="p", files=(), status_msg_id=777
+    )
+    turn = QueuedTurn(prompt=prompt, enqueued_at=100.0, status_msg_id=777)
+    assert turn._drained is False
+
+    # First call: triggers notify_drained and sets turn._drained = True
+    await queue._safe_notify_drained(20, turn)
+    assert turn._drained is True
+    assert len(notifier.drained_events) == 1
+    t_id, p, s_id, _ = notifier.drained_events[0]
+    assert t_id == 20
+    assert p == prompt
+    assert s_id == 777
+
+    # Second and third calls: deduplicated, no additional notification
+    await queue._safe_notify_drained(20, turn)
+    await queue._safe_notify_drained(20, turn)
+    assert len(notifier.drained_events) == 1
+
+    # Exception suppression
+    class FailingNotifier(TestQueueNotifier):
+        async def notify_drained(self, thread_id, prompt, status_msg_id):
+            raise RuntimeError("Telegram API failure")
+
+    queue_failing = TopicQueue(max_concurrent=1, notifier=FailingNotifier())
+    turn2 = QueuedTurn(prompt=prompt, enqueued_at=100.0, status_msg_id=888)
+    # Must not raise
+    await queue_failing._safe_notify_drained(20, turn2)
+    assert turn2._drained is True
+
+    # Safe against objects without prompt
+    await queue._safe_notify_drained(20, object())
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_drain_and_cancel_notification_deduplication():
+    """Verify that when an actively executing turn is cancelled via drain(),
+    both _run_wrapped and _drain_single invoke _safe_notify_drained,
+    resulting in exactly one notify_drained event.
+    """
+    notifier = TestQueueNotifier()
+    active_started = asyncio.Event()
+
+    class BarrierRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            active_started.set()
+            await asyncio.Event().wait()
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=BarrierRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    prompt = IngestedPrompt(
+        chat_id=1, thread_id=99, user_message_id=1, prompt="test-dedup", files=(), status_msg_id=5555
+    )
+    await queue.dispatch(prompt)
+    await active_started.wait()
+
+    # Drain while executing
+    await queue.drain(99)
+
+    # notifier.drained_events must contain status_msg_id=5555 EXACTLY once
+    matching_events = [ev for ev in notifier.drained_events if ev[2] == 5555]
+    assert len(matching_events) == 1
+
+
+def test_topic_key_dict_boolean_composite_key_prevents_coercion():
+    d = _TopicKeyDict()
+
+    # Pre-populate with composite keys where the second element is boolean
+    d[(10, True)] = "composite_bool_true"
+    d[(20, False)] = "composite_bool_false"
+
+    # Integer lookups 1 and 0 must NOT match (10, True) or (20, False)
+    assert 1 not in d
+    assert 0 not in d
+    assert d.get(1) is None
+    assert d.get(0) is None
+    with pytest.raises(KeyError):
+        del d[1]
+    with pytest.raises(KeyError):
+        del d[0]
+    assert d.pop(1, "def_1") == "def_1"
+    assert d.pop(0, "def_0") == "def_0"
+
+    # Composite boolean access works directly
+    assert (10, True) in d
+    assert d[(10, True)] == "composite_bool_true"
+
+    # Now store legitimate integer composite key
+    d[(30, 1)] = "composite_int_one"
+    assert 1 in d
+    assert d[1] == "composite_int_one"
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_safe_notify_drained_fallback_to_prompt_status_id():
+    notifier = TestQueueNotifier()
+    queue = TopicQueue(max_concurrent=1, notifier=notifier)
+
+    prompt = IngestedPrompt(
+        chat_id=1, thread_id=2, user_message_id=3, prompt="fallback-test", files=(), status_msg_id=8888
+    )
+    # turn.status_msg_id is None, prompt.status_msg_id is 8888
+    turn = QueuedTurn(prompt=prompt, enqueued_at=100.0, status_msg_id=None)
+
+    await queue._safe_notify_drained(2, turn)
+    assert len(notifier.drained_events) == 1
+    assert notifier.drained_events[0][2] == 8888
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_drain_single_bare_int_and_teardown():
+    notifier = TestQueueNotifier()
+    queue = TopicQueue(max_concurrent=1, notifier=notifier)
+
+    # Calling _drain_single with bare int must not raise TypeError
+    drained = await queue._drain_single(777)
+    assert drained == 0
+
+
+def test_topic_queue_status_resolves_chat_id_from_active_topic_among_multiple():
+    queue = TopicQueue(max_concurrent=1)
+
+    # Simulate two topics sharing thread_id 50: (100, 50) idle and (200, 50) active
+    queue._queues[(100, 50)] = _TopicKeyDict()
+    queue._active_prompts[(200, 50)] = "active_work_in_chat_200"
+
+    # Status without chat_id should resolve to active topic (200) rather than idle (100)
+    status = queue.status(50)
+    assert status.thread_id == 50
+    assert status.chat_id == 200
+    assert status.active_prompt == "active_work_in_chat_200"
+
+
+@pytest.mark.asyncio
+async def test_consumer_cancellation_cancels_turn_task_and_propagates():
+    notifier = TestQueueNotifier()
+    turn_running = asyncio.Event()
+
+    class SleepRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            turn_running.set()
+            await asyncio.sleep(100.0)
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=SleepRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    prompt = IngestedPrompt(
+        chat_id=1, thread_id=55, user_message_id=1, prompt="worker-cancel", files=(), status_msg_id=123
+    )
+    await queue.dispatch(prompt)
+    await turn_running.wait()
+
+    worker_task = queue._workers[(1, 55)]
+    active_turn_task = queue._active_tasks[(1, 55)]
+
+    # Cancel worker directly
+    worker_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker_task
+
+    # Both worker and turn task must be done (not orphaned)
+    assert active_turn_task.done()
+    assert worker_task.done()
+
 

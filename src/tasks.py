@@ -8,7 +8,7 @@ import inspect
 import logging
 from pathlib import Path
 import time
-from typing import Any, Callable, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, MutableMapping, Optional, Protocol, runtime_checkable
 
 from . import presentation
 from .intake import IngestedPrompt
@@ -28,6 +28,7 @@ class TopicQueueStatus:
     is_active: bool
     queued_count: int
     active_prompt: Optional[str] = None
+    chat_id: Optional[int] = None
 
 
 @dataclass
@@ -210,37 +211,66 @@ class _TopicQueueBuffer:
         return list(self._pending)
 
 
-class _TopicKeyDict(dict):
-    """Dictionary keyed by composite (chat_id, thread_id) with fallback lookup for bare thread_id ints."""
+class _TopicKeyDict(collections.UserDict):
+    """Dictionary keyed by composite (chat_id, thread_id) with fallback lookup for bare thread_id ints.
+
+    Bare integer subscripting (dict[thread_id]) is reserved strictly for single-user
+    legacy test backward compatibility.
+    """
 
     def _resolve_int_key(self, thread_id: int) -> tuple[int, int]:
         default_key = (0, thread_id)
-        if super().__contains__(default_key):
-            return default_key
-        for k in super().keys():
-            if isinstance(k, tuple) and len(k) == 2 and k[1] == thread_id:
+        # Check for explicit legacy single-user default key (0, thread_id)
+        for k in self.data.keys():
+            if (
+                isinstance(k, tuple)
+                and len(k) == 2
+                and type(k[1]) is int
+                and k[1] == thread_id
+                and type(k[0]) is int
+                and k[0] == 0
+            ):
+                return k
+        # Fallback to any composite key matching thread_id where the topic id is int
+        for k in self.data.keys():
+            if (
+                isinstance(k, tuple)
+                and len(k) == 2
+                and type(k[1]) is int
+                and k[1] == thread_id
+            ):
                 return k
         return default_key
 
     def _norm(self, key: Any) -> Any:
-        if isinstance(key, int):
+        if type(key) is int:
             return self._resolve_int_key(key)
         return key
 
     def __getitem__(self, key: Any) -> Any:
-        return super().__getitem__(self._norm(key))
+        return self.data[self._norm(key)]
 
     def __setitem__(self, key: Any, value: Any) -> None:
-        super().__setitem__(self._norm(key), value)
+        self.data[self._norm(key)] = value
+
+    def __delitem__(self, key: Any) -> None:
+        del self.data[self._norm(key)]
 
     def __contains__(self, key: Any) -> bool:
-        return super().__contains__(self._norm(key))
+        return self._norm(key) in self.data
 
     def get(self, key: Any, default: Any = None) -> Any:
-        return super().get(self._norm(key), default)
+        return self.data.get(self._norm(key), default)
 
     def pop(self, key: Any, *args: Any) -> Any:
-        return super().pop(self._norm(key), *args)
+        return self.data.pop(self._norm(key), *args)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        return self.data.setdefault(self._norm(key), default)
+
+    def __ior__(self, other: Any) -> _TopicKeyDict:
+        self.update(other)
+        return self
 
 
 class TopicQueue:
@@ -260,12 +290,12 @@ class TopicQueue:
         self._turn_runner = turn_runner
         self._notifier: QueueNotifier = notifier or TelegramQueueNotifier()
         self._sink_factory = sink_factory
-        self._queues: dict[tuple[int, int], _TopicQueueBuffer] = _TopicKeyDict()
-        self._workers: dict[tuple[int, int], asyncio.Task[None]] = _TopicKeyDict()
-        self._active_tasks: dict[tuple[int, int], asyncio.Task[None]] = _TopicKeyDict()
-        self._active_turns: dict[tuple[int, int], QueuedTurn] = _TopicKeyDict()
-        self._active_prompts: dict[tuple[int, int], str] = _TopicKeyDict()
-        self._dispatching: dict[tuple[int, int], int] = _TopicKeyDict()
+        self._queues: MutableMapping[tuple[int, int], _TopicQueueBuffer] = _TopicKeyDict()
+        self._workers: MutableMapping[tuple[int, int], asyncio.Task[None]] = _TopicKeyDict()
+        self._active_tasks: MutableMapping[tuple[int, int], asyncio.Task[None]] = _TopicKeyDict()
+        self._active_turns: MutableMapping[tuple[int, int], QueuedTurn] = _TopicKeyDict()
+        self._active_prompts: MutableMapping[tuple[int, int], str] = _TopicKeyDict()
+        self._dispatching: MutableMapping[tuple[int, int], int] = _TopicKeyDict()
         self._is_shutting_down: bool = False
 
     def _normalize_key(
@@ -409,6 +439,21 @@ class TopicQueue:
 
         return position
 
+    async def _safe_notify_drained(self, thread_id: int, turn: QueuedTurn) -> None:
+        """Centralized helper to safely notify that a queued or active turn was drained/cancelled."""
+        if hasattr(turn, "prompt") and not getattr(turn, "_drained", False):
+            turn._drained = True
+            status_msg_id = getattr(turn, "status_msg_id", None)
+            if status_msg_id is None and hasattr(turn, "prompt"):
+                status_msg_id = getattr(turn.prompt, "status_msg_id", None)
+            effective_thread_id = (
+                thread_id if thread_id is not None else getattr(turn.prompt, "thread_id", 0)
+            )
+            with contextlib.suppress(Exception):
+                await self._notifier.notify_drained(
+                    effective_thread_id, turn.prompt, status_msg_id
+                )
+
     async def _consumer(self, key: tuple[int, int] | int) -> None:
         """Consumes the queue for a given (chat_id, thread_id) topic sequentially."""
         norm_key = self._normalize_key(key)
@@ -435,12 +480,7 @@ class TopicQueue:
                             else:
                                 await self._execute_turn(turn)
                     except asyncio.CancelledError:
-                        if not getattr(turn, "_drained", False):
-                            turn._drained = True
-                            with contextlib.suppress(Exception):
-                                await self._notifier.notify_drained(
-                                    thread_id, turn.prompt, turn.status_msg_id
-                                )
+                        await self._safe_notify_drained(thread_id, turn)
                         raise
 
                 turn_task = asyncio.create_task(_run_wrapped())
@@ -450,15 +490,20 @@ class TopicQueue:
                 try:
                     await turn_task
                 except asyncio.CancelledError:
+                    if not turn_task.done():
+                        turn_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await turn_task
                     logger.info(
                         "Thread %d (chat %d): turn execution cancelled", thread_id, chat_id
                     )
-                    if not getattr(turn, "_drained", False):
-                        turn._drained = True
-                        with contextlib.suppress(Exception):
-                            await self._notifier.notify_drained(
-                                thread_id, turn.prompt, turn.status_msg_id
-                            )
+                    await self._safe_notify_drained(thread_id, turn)
+                    curr = asyncio.current_task()
+                    cancelling = getattr(curr, "cancelling", None)
+                    if cancelling is not None and cancelling() > 0:
+                        raise
+                    elif curr is not None and curr.cancelled():
+                        raise
                 except Exception as e:
                     logger.exception(
                         "Thread %d (chat %d): turn execution failed: %s", thread_id, chat_id, e
@@ -590,10 +635,11 @@ class TopicQueue:
                 cancelled = True
         return cancelled
 
-    async def _drain_single(self, key: tuple[int, int]) -> int:
-        _, thread_id = key
-        active_task = self._active_tasks.get(key)
-        active_turn = self._active_turns.get(key)
+    async def _drain_single(self, key: tuple[int, int] | int) -> int:
+        norm_key = self._normalize_key(key)
+        chat_id, thread_id = norm_key
+        active_task = self._active_tasks.get(norm_key)
+        active_turn = self._active_turns.get(norm_key)
         drained_turns: list[QueuedTurn] = []
 
         was_active_running = bool(active_task and not active_task.done() and active_turn)
@@ -605,7 +651,7 @@ class TopicQueue:
             active_task.cancel()
 
         # Immediately purge all pending queued items from q so consumer cannot pick up new work
-        q = self._queues.get(key)
+        q = self._queues.get(norm_key)
         if q:
             while not q.empty():
                 try:
@@ -624,19 +670,14 @@ class TopicQueue:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await active_task
 
-        worker = self._workers.get(key)
+        worker = self._workers.get(norm_key)
         if worker and not worker.done():
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await worker
 
         # Notify drained items defensively (including cancelled active turn if not yet notified)
         for turn in drained_turns:
-            if hasattr(turn, "prompt") and not getattr(turn, "_drained", False):
-                turn._drained = True
-                with contextlib.suppress(Exception):
-                    await self._notifier.notify_drained(
-                        thread_id, turn.prompt, getattr(turn, "status_msg_id", None)
-                    )
+            await self._safe_notify_drained(thread_id, turn)
 
         return pending_drained_count
 
@@ -674,15 +715,22 @@ class TopicQueue:
 
     def status(self, thread_id: int, chat_id: Optional[int] = None) -> TopicQueueStatus:
         active_prompt: Optional[str] = None
-        for key in self._resolve_keys(thread_id, chat_id):
+        keys = self._resolve_keys(thread_id, chat_id)
+        resolved_chat_id = chat_id
+        for key in keys:
             if key in self._active_prompts:
                 active_prompt = self._active_prompts[key]
+                if resolved_chat_id is None and key[0] != 0:
+                    resolved_chat_id = key[0]
                 break
+        if resolved_chat_id is None and keys and keys[0][0] != 0:
+            resolved_chat_id = keys[0][0]
         return TopicQueueStatus(
             thread_id=thread_id,
             is_active=self.is_active(thread_id, chat_id=chat_id),
             queued_count=self.queue_size(thread_id, chat_id=chat_id),
             active_prompt=active_prompt,
+            chat_id=resolved_chat_id,
         )
 
     async def join(self, thread_id: int, chat_id: Optional[int] = None) -> None:
