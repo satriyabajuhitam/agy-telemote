@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
 
 from telegram import Update
 from telegram.ext import ContextTypes
@@ -18,8 +17,6 @@ __all__ = [
     "message_router",
     "send_long_message",
 ]
-
-_current_bot: Optional[Any] = None
 
 send_long_message = deliver_text
 _send_long_message = deliver_text
@@ -60,6 +57,4 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             last_synced_step_index=0,
         )
         config.logger.info("Auto-registered topic %d for project %s", thread_id, config.PROJECT_DIR.name)
-    global _current_bot
-    _current_bot = context.bot
     await get_intake().handle_message(msg, context.bot)

@@ -162,7 +162,10 @@ async def test_status_handler(tmp_db_path, monkeypatch):
     assert "Disk Free:" in reply_text
     assert "Active Agent Tasks:" in reply_text
     assert "Queued Tasks:" in reply_text
-    assert "Whisper STT:" in reply_text
+    assert "VPS & Voice Transcriber Status:" in reply_text
+    assert "Voice Transcriber:" in reply_text
+    assert "Whisper STT:" not in reply_text
+    assert "STT Status" not in reply_text
 
 
 @pytest.mark.asyncio
@@ -427,7 +430,8 @@ async def test_delete_handler_with_underscores(tmp_db_path, monkeypatch):
     assert saved is None
     context.bot.send_message.assert_called_once()
     msg_text = context.bot.send_message.call_args[1]["text"]
-    assert "`feat_payment_gateway`" in msg_text
+    assert "<code>feat_payment_gateway</code>" in msg_text
+    assert context.bot.send_message.call_args[1]["parse_mode"] == ParseMode.HTML
 
 
 @pytest.mark.asyncio
@@ -968,7 +972,7 @@ async def test_delete_handler_thread_zero_private_dm(monkeypatch):
     update.message.reply_text.assert_called_once()
     reply = update.message.reply_text.call_args[0][0]
     assert "Flat DM session cannot be deleted" in reply
-    assert "Use /clear to reset session history" in reply
+    assert "Use /clear to reset active Session trajectory" in reply
     assert "enable Threaded Mode in @BotFather" in reply
 
 
@@ -1208,6 +1212,184 @@ async def test_multi_user_flat_dm_commands_do_not_cross_cancel_or_drain(tmp_db_p
         await asyncio.wait_for(isolated_registry.join(0, chat_id=202), timeout=2.0)
     finally:
         await isolated_registry.cancel_all(timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_new_handler_utf16_surrogate_emoji_bounding(tmp_db_path, monkeypatch):
+    """Verifies that /new with 65+ surrogate-pair emojis truncates to 128 UTF-16 code units (64 emojis) without UnicodeDecodeError."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    emojis_65 = "🎉" * 65
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text=f"/new {emojis_65}", args=[emojis_65])
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 99
+    context.bot.create_forum_topic.return_value = mock_topic
+
+    await commands.new_handler(update, context)
+
+    context.bot.create_forum_topic.assert_called_once()
+    passed_name = context.bot.create_forum_topic.call_args[1]["name"]
+    assert passed_name == "🎉" * 64
+    assert len(passed_name.encode("utf-16-le")) <= 256
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_text", [
+    "Topic_title_too_long",
+    "Topic_name_invalid",
+    "name is empty",
+    "title is too long",
+    "Topic title too long",
+    "Topic title is invalid",
+    "Topic name invalid",
+    "Topic name is invalid",
+    "Invalid topic title",
+    "Invalid topic name",
+    "Title is invalid",
+    "Name is invalid",
+    "Name is too long",
+    "Title too long",
+    "Topic_title_empty",
+    "Topic name is empty",
+    "NAME_INVALID",
+    "NAME_EMPTY",
+    "TITLE_INVALID",
+    "TITLE_EMPTY",
+    "Name invalid",
+    "Name empty",
+    "Name too long",
+    "Title too long",
+])
+async def test_new_handler_badrequest_payload_error_preserves_session(tmp_db_path, monkeypatch, error_text):
+    """Verifies that BadRequest payload errors (title too long / invalid) preserve active Session in SQLite,
+    notify user, and do not drain tasks or delete conversation.
+    """
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    # Pre-populate active Session in thread 0
+    await db.save_topic(
+        chat_id=777,
+        thread_id=0,
+        topic_name="General",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-preserved-777",
+        model="flash",
+        last_synced_step_index=5,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new Bad Title", args=["Bad", "Title"])
+    context.bot.create_forum_topic.side_effect = BadRequest(error_text)
+
+    with patch("src.tasks.registry.drain", new=AsyncMock()) as mock_drain, \
+         patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del:
+        await commands.new_handler(update, context)
+
+        mock_drain.assert_not_called()
+        mock_del.assert_not_called()
+
+    # Verify user notified
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "⚠️ Invalid topic title. Active Session preserved; please retry with a valid title." in reply
+
+    # Verify active Session preserved in SQLite
+    topic_in_db = await db.get_topic(777, 0, db_path=tmp_db_path)
+    assert topic_in_db is not None
+    assert topic_in_db["conversation_id"] == "conv-preserved-777"
+    assert topic_in_db["last_synced_step_index"] == 5
+
+
+@pytest.mark.asyncio
+async def test_new_handler_badrequest_capability_error_falls_back_to_flat_dm(tmp_db_path, monkeypatch):
+    """Verifies that BadRequest capability errors ('chat is not a forum', 'forum_closed') trigger flat DM fallback."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=0,
+        topic_name="General",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-old-777",
+        model="flash",
+        last_synced_step_index=5,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new Fallback", args=["Fallback"])
+    context.bot.create_forum_topic.side_effect = BadRequest("Chat is not a forum")
+
+    with patch("src.tasks.registry.drain", new=AsyncMock(return_value=0)) as mock_drain, \
+         patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del:
+        await commands.new_handler(update, context)
+
+        mock_drain.assert_called_once()
+        mock_del.assert_called_once_with("conv-old-777")
+
+    # Verify flat session was reset (conversation_id cleared)
+    topic_in_db = await db.get_topic(777, 0, db_path=tmp_db_path)
+    assert topic_in_db is not None
+    assert topic_in_db["conversation_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_commands_canonical_terminology_in_replies(tmp_db_path, monkeypatch):
+    """Verifies user-facing replies strictly use 'Session' and 'Voice Transcriber', never 'conversation history'."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    # 1. /help
+    upd_help, ctx_help = make_mock_update(user_id=123, text="/help")
+    await commands.help_handler(upd_help, ctx_help)
+    help_text = upd_help.message.reply_text.call_args[0][0]
+    assert "All Sessions here operate directly" in help_text
+    assert "• `/clear` — Reset active Session trajectory in this topic (fresh start)" in help_text
+    assert "All conversations" not in help_text
+    assert "conversation history" not in help_text
+
+    # 2. /clear
+    upd_clear, ctx_clear = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/clear")
+    await commands.clear_handler(upd_clear, ctx_clear)
+    clear_text = upd_clear.message.reply_text.call_args[0][0]
+    assert "🧹 Cleared! Active Session trajectory in this topic has been reset. Ready for a fresh Session!" in clear_text
+    assert "conversation history" not in clear_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_delete_handler_delivers_confirmation_via_deliver_text(tmp_db_path, monkeypatch):
+    """Verifies that delete_handler delivers its confirmation message via deliver_text to thread_id=0."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=404,
+        chat_id=777,
+        topic_name="feat_cleanup",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id=None,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=404, text="/delete")
+    with patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver:
+        await commands.delete_handler(update, context)
+        mock_deliver.assert_awaited_once()
+        call_args = mock_deliver.call_args[0]
+        assert call_args[0] == context.bot
+        assert call_args[1] == 777
+        assert call_args[2] == 0
+        assert "feat_cleanup" in call_args[3]
+        assert "permanently deleted" in call_args[3]
+        assert "active Session trajectory" in call_args[3]
+
 
 
 

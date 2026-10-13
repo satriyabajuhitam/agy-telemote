@@ -11,6 +11,15 @@ from ..tasks import registry as task_registry
 logger = logging.getLogger("agy-telemote.topics")
 
 
+def truncate_topic_title(title: str, max_utf16_units: int = 128) -> str:
+    """Truncates a forum topic title to at most max_utf16_units UTF-16 code units
+    (where surrogate-pair astral emojis take 2 code units).
+    """
+    if not title:
+        return ""
+    return title.encode("utf-16-le")[: max_utf16_units * 2].decode("utf-16-le", errors="ignore")
+
+
 async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Handles native Telegram forum topic creation (user taps New Topic in Telegram).
@@ -26,7 +35,7 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or update.message.message_id
     created = update.message.forum_topic_created
-    raw_name = (created.name or "").strip()[:128] if created else ""
+    raw_name = truncate_topic_title((created.name or "").strip()) if created else ""
 
     logger.info("Native forum topic created in chat %d, thread %d: '%s'", chat_id, thread_id, raw_name)
 
@@ -37,11 +46,12 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     model = config.DEFAULT_MODEL
+    default_name = truncate_topic_title(f"{config.PROJECT_DIR.name} (New Session)")
     topic_name = (
-        raw_name[:128]
+        raw_name
         if raw_name.lower() not in ["/start", "start", "new topic", ""]
-        else f"{config.PROJECT_DIR.name} (New Session)"
-    )[:128]
+        else default_name
+    )
 
     await db.save_topic(
         chat_id=chat_id,
@@ -88,7 +98,7 @@ async def topic_edited_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id
     edited = update.message.forum_topic_edited
-    new_name = (edited.name or "").strip()[:128] if edited else ""
+    new_name = truncate_topic_title((edited.name or "").strip()) if edited else ""
 
     if not new_name or not thread_id:
         return

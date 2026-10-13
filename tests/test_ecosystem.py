@@ -310,3 +310,40 @@ def test_readme_threaded_mode_and_domain_terminology():
     assert "conversation history" not in bot_source.lower()
     assert "topics workspace" not in bot_source.lower()
 
+
+def test_commands_strict_canonical_domain_terminology():
+    """Asserts that src/handlers/commands.py strictly adheres to domain terminology:
+    zero occurrences of forbidden synonyms ('conversation history', 'All conversations',
+    'STT Status', 'Whisper STT'), strictly using 'Session' and 'Voice Transcriber'.
+    """
+    commands_source = (ROOT_DIR / "src" / "handlers" / "commands.py").read_text(encoding="utf-8")
+
+    assert "conversation history" not in commands_source.lower()
+    assert "all conversations" not in commands_source.lower()
+    assert "stt status" not in commands_source.lower()
+    assert "whisper stt" not in commands_source.lower()
+
+    assert "Session" in commands_source
+    assert "Voice Transcriber" in commands_source
+
+
+def test_messages_dead_current_bot_removed():
+    """Asserts that mutable module global _current_bot is completely removed from src/handlers/messages.py."""
+    messages_source = (ROOT_DIR / "src" / "handlers" / "messages.py").read_text(encoding="utf-8")
+    assert "_current_bot" not in messages_source
+
+
+def test_delete_handler_uses_deliver_text_no_raw_send_message():
+    """Asserts that delete_handler uses deliver_text for outbound messages and does not bypass presentation with raw send_message."""
+    import ast
+    commands_source = (ROOT_DIR / "src" / "handlers" / "commands.py").read_text(encoding="utf-8")
+    tree = ast.parse(commands_source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "delete_handler":
+            for subnode in ast.walk(node):
+                if isinstance(subnode, ast.Call) and isinstance(subnode.func, ast.Attribute):
+                    assert subnode.func.attr != "send_message", (
+                        "delete_handler must use deliver_text and not raw send_message"
+                    )
+
+

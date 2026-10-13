@@ -455,3 +455,93 @@ async def test_topic_edited_handler_long_name_truncated(tmp_db_path, monkeypatch
     assert len(record["topic_name"]) == 128
     assert record["topic_name"] == "B" * 128
 
+
+def test_truncate_topic_title_utf16_units():
+    """Verifies truncate_topic_title correctly bounds titles to 128 UTF-16 code units (<= 256 bytes in utf-16-le)."""
+    # 1. Short ASCII stays untouched
+    assert topics.truncate_topic_title("Hello World") == "Hello World"
+
+    # 2. 128 ASCII chars stays untouched
+    ascii_128 = "A" * 128
+    assert topics.truncate_topic_title(ascii_128) == ascii_128
+
+    # 3. 200 ASCII chars truncated to 128
+    assert topics.truncate_topic_title("A" * 200) == "A" * 128
+
+    # 4. 65 astral emojis (4 bytes each, 2 UTF-16 code units each = 130 code units)
+    # Must cleanly truncate to 64 emojis (128 code units = 256 bytes in utf-16-le)
+    emojis_65 = "🎉" * 65
+    truncated = topics.truncate_topic_title(emojis_65)
+    assert truncated == "🎉" * 64
+    assert len(truncated.encode("utf-16-le")) == 256
+
+    # 5. Odd boundary: 63 emojis (252 bytes) + 1 ASCII 'A' (2 bytes) + 1 emoji (4 bytes)
+    # High surrogate split would be at byte 254-256; must drop partial surrogate without UnicodeDecodeError
+    odd_str = ("🎉" * 63) + "A" + "🚀"
+    odd_truncated = topics.truncate_topic_title(odd_str)
+    assert odd_truncated == ("🎉" * 63) + "A"
+    assert len(odd_truncated.encode("utf-16-le")) <= 256
+
+    # 6. Falsy and None safety
+    assert topics.truncate_topic_title("") == ""
+    assert topics.truncate_topic_title(None) == ""
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_surrogate_emoji_bounding(tmp_db_path, monkeypatch):
+    """Verifies that native topic creation with 65+ surrogate-pair emojis truncates to <= 128 UTF-16 code units."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = 4567
+    thread_id = 111
+    emoji_title = "🎉" * 70
+
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name=emoji_title,
+    )
+
+    await topics.topic_created_handler(update, context)
+
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert record["topic_name"] == "🎉" * 64
+    assert len(record["topic_name"].encode("utf-16-le")) <= 256
+
+
+@pytest.mark.asyncio
+async def test_topic_edited_handler_surrogate_emoji_bounding(tmp_db_path, monkeypatch):
+    """Verifies that native topic rename with 65+ surrogate-pair emojis truncates to <= 128 UTF-16 code units."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = 5678
+    thread_id = 222
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name="Initial Name",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db_path,
+    )
+
+    emoji_title = "🚀" * 75
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        edited_name=emoji_title,
+    )
+
+    await topics.topic_edited_handler(update, context)
+
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert record["topic_name"] == "🚀" * 64
+    assert len(record["topic_name"].encode("utf-16-le")) <= 256
+

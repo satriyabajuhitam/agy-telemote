@@ -19,6 +19,7 @@ from ..auth import check_auth
 from ..identity import parse_agent_profile
 from ..presentation import deliver_text, safe_reply
 from ..tasks import registry as task_registry
+from .topics import truncate_topic_title
 
 
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -57,12 +58,12 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     msg = (
         "📖 *Assistant Usage Guide (Single-Project)*\n"
         "────────────────────────\n"
-        f"All conversations here operate directly on the Single-Project Target Project `{safe_ws_name}` (`{safe_ws_path}`).\n\n"
+        f"All Sessions here operate directly on the Single-Project Target Project `{safe_ws_name}` (`{safe_ws_path}`).\n\n"
         "🎯 *Key Commands:*\n"
         "• `/new [title]` — Start a new topic/session for a separate task\n"
         "• `/status` — View VPS resources, Gateway health, & active session\n"
         "• `/model` — Switch AI model (Flash Lite / Flash / Pro)\n"
-        "• `/clear` — Reset conversation history in this topic (fresh start)\n"
+        "• `/clear` — Reset active Session trajectory in this topic (fresh start)\n"
         "• `/stop` — Cancel active task or clear queue\n"
         "• `/delete` — Delete this topic and permanently purge session memory\n\n"
         "🎙️ *Practical Tips:*\n"
@@ -105,10 +106,10 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     custom_title = " ".join(args).strip() if args else ""
     raw_title = custom_title if custom_title else f"{config.PROJECT_DIR.name} (New Session)"
     clean_title = " ".join(raw_title.replace("\n", " ").split()).strip()
-    default_name = " ".join(
-        f"{config.PROJECT_DIR.name} (New Session)".replace("\n", " ").split()
-    )[:128]
-    topic_name = clean_title[:128] if clean_title else default_name
+    default_name = truncate_topic_title(
+        " ".join(f"{config.PROJECT_DIR.name} (New Session)".replace("\n", " ").split())
+    )
+    topic_name = (truncate_topic_title(clean_title).strip() if clean_title else "") or default_name
     target_workspace = str(config.PROJECT_DIR)
 
     created_topic = False
@@ -129,7 +130,55 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             s = 1
         await safe_reply(update.message, f"⏳ Telegram rate limit reached. Please retry in {s}s.")
         return
-    except (tg_error.BadRequest, Forbidden) as e:
+    except tg_error.BadRequest as e:
+        err_msg = str(e).lower()
+        clean_err = err_msg.replace("_", " ")
+        if any(
+            keyword in clean_err
+            for keyword in (
+                "topic title",
+                "topic name",
+                "name is empty",
+                "name empty",
+                "title is empty",
+                "title empty",
+                "name is too long",
+                "name too long",
+                "title is too long",
+                "title too long",
+                "name is invalid",
+                "name invalid",
+                "title is invalid",
+                "title invalid",
+                "invalid topic",
+            )
+        ) or any(
+            keyword in err_msg
+            for keyword in (
+                "topic_title",
+                "topic_name",
+                "name_invalid",
+                "title_invalid",
+                "name_empty",
+                "title_empty",
+                "name_too_long",
+                "title_too_long",
+            )
+        ):
+            config.logger.warning("Invalid forum topic title in chat %d: %s", chat_id, e)
+            await safe_reply(
+                update.message,
+                "⚠️ Invalid topic title. Active Session preserved; please retry with a valid title.",
+            )
+            return
+        config.logger.info(
+            "Terminal failure creating forum topic in chat %d (falling back to flat DM): %s",
+            chat_id,
+            e,
+        )
+        thread_id = origin_thread
+        created_topic = False
+    except Forbidden as e:
         config.logger.info(
             "Terminal failure creating forum topic in chat %d (falling back to flat DM): %s",
             chat_id,
@@ -386,7 +435,7 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await db.update_conversation_id(chat_id, thread_id, None)
     await safe_reply(
         update.message,
-        "🧹 Cleared! Conversation history in this topic has been reset. Ready for a fresh session!",
+        "🧹 Cleared! Active Session trajectory in this topic has been reset. Ready for a fresh Session!",
     )
 
 
@@ -401,7 +450,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if chat_id > 0:
             await safe_reply(
                 update.message,
-                "⚠️ Flat DM session cannot be deleted. Use /clear to reset session history, or enable Threaded Mode in @BotFather to use deletable topic tabs.",
+                "⚠️ Flat DM session cannot be deleted. Use /clear to reset active Session trajectory, or enable Threaded Mode in @BotFather to use deletable topic tabs.",
             )
         else:
             await safe_reply(
@@ -435,14 +484,8 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # Inform user in General
     safe_topic_name = topic_name.replace("`", "")
-    del_msg = f"🗑️ Topic `{safe_topic_name}` (ID: `{thread_id}`) and its session history have been permanently deleted."
-    try:
-        await context.bot.send_message(chat_id=chat_id, text=del_msg, parse_mode=ParseMode.MARKDOWN)
-    except Exception:
-        try:
-            await context.bot.send_message(chat_id=chat_id, text=del_msg.replace("`", ""))
-        except Exception:
-            pass
+    del_msg = f"🗑️ Topic `{safe_topic_name}` (ID: `{thread_id}`) and its active Session trajectory have been permanently deleted."
+    await deliver_text(context.bot, chat_id, 0, del_msg)
 
 
 async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -537,13 +580,13 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"• AI Model: `{topic_model}` (`{cli_model}`)\n"
         f"• Conversation ID: {conv_display}\n"
         f"• Completed Steps: `{last_step}`\n\n"
-        "🖥️ *VPS & STT Status:*\n"
+        "🖥️ *VPS & Voice Transcriber Status:*\n"
         f"• CPU Usage: `{cpu_pct}%`\n"
         f"• Memory: `{mem.percent}%` (Used: `{mem.used // (1024**2)}MB` / Free: `{mem.available // (1024**2)}MB`)\n"
         f"• Disk Free: `{disk_free_gb}GB` ({disk_percent}% used)\n"
         f"• Active Agent Tasks: `{active_tasks}` active\n"
         f"• Queued Tasks: `{queued_tasks}` waiting\n"
-        f"• Whisper STT: `{config.WHISPER_MODEL}` (`{config.WHISPER_DEVICE}`) — `{stt_status}`"
+        f"• Voice Transcriber: `{config.WHISPER_MODEL}` (`{config.WHISPER_DEVICE}`) — `{stt_status}`"
     )
 
     await safe_reply(update.message, msg)
