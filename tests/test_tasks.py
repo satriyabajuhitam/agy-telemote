@@ -1466,5 +1466,337 @@ async def test_topic_queue_consumer_1_based_position_recalculation():
     assert p3_positions == [2, 1, 0]
 
 
+@pytest.mark.asyncio
+async def test_topic_queue_multi_user_flat_dm_isolation():
+    """Verify TopicQueue isolates concurrent flat DM sessions (thread_id=0) across distinct chat_ids."""
+    notifier = TestQueueNotifier()
+    u1_active_started = asyncio.Event()
+    u1_active_release = asyncio.Event()
+    u2_active_started = asyncio.Event()
+    u2_active_release = asyncio.Event()
+    u2_queued_executed = asyncio.Event()
+    executed_turns: list[tuple[int, int, str]] = []
 
+    class MultiUserRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            if prompt == "u1-active":
+                u1_active_started.set()
+                await u1_active_release.wait()
+            elif prompt == "u2-active":
+                u2_active_started.set()
+                await u2_active_release.wait()
+            elif prompt == "u2-queued":
+                u2_queued_executed.set()
+            executed_turns.append((session.chat_id, session.thread_id, prompt))
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=2,
+        turn_runner=MultiUserRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p_u1_act = IngestedPrompt(
+        chat_id=101, thread_id=0, user_message_id=11, prompt="u1-active", files=(), status_msg_id=8001
+    )
+    p_u1_q = IngestedPrompt(
+        chat_id=101, thread_id=0, user_message_id=12, prompt="u1-queued", files=(), status_msg_id=8002
+    )
+    p_u2_act = IngestedPrompt(
+        chat_id=202, thread_id=0, user_message_id=21, prompt="u2-active", files=(), status_msg_id=9001
+    )
+    p_u2_q = IngestedPrompt(
+        chat_id=202, thread_id=0, user_message_id=22, prompt="u2-queued", files=(), status_msg_id=9002
+    )
+
+    try:
+        pos_u1_1 = await queue.dispatch(p_u1_act)
+        pos_u2_1 = await queue.dispatch(p_u2_act)
+        assert pos_u1_1 == 0
+        assert pos_u2_1 == 0
+
+        await asyncio.wait_for(u1_active_started.wait(), timeout=2.0)
+        await asyncio.wait_for(u2_active_started.wait(), timeout=2.0)
+
+        pos_u1_2 = await queue.dispatch(p_u1_q)
+        pos_u2_2 = await queue.dispatch(p_u2_q)
+        assert pos_u1_2 == 1
+        assert pos_u2_2 == 1
+
+        # Internal dictionaries are keyed by composite (chat_id, thread_id)
+        assert (101, 0) in queue._active_tasks
+        assert (202, 0) in queue._active_tasks
+        assert (101, 0) in queue._active_turns
+        assert (202, 0) in queue._active_turns
+        assert (101, 0) in queue._queues
+        assert (202, 0) in queue._queues
+
+        # Scoped inspection per (chat_id, thread_id)
+        assert queue.is_active(0, chat_id=101) is True
+        assert queue.is_active(0, chat_id=202) is True
+        assert queue.queue_size(0, chat_id=101) == 1
+        assert queue.queue_size(0, chat_id=202) == 1
+
+        st_u1 = queue.status(0, chat_id=101)
+        st_u2 = queue.status(0, chat_id=202)
+        assert st_u1.is_active is True
+        assert st_u1.queued_count == 1
+        assert st_u1.active_prompt == "u1-active"
+        assert st_u2.is_active is True
+        assert st_u2.queued_count == 1
+        assert st_u2.active_prompt == "u2-active"
+
+        # User 1 drains their flat DM queue (chat_id=101, thread_id=0)
+        drained_u1 = await queue.drain(0, chat_id=101)
+        assert drained_u1 == 1
+
+        # User 1 is completely stopped and drained
+        assert queue.is_active(0, chat_id=101) is False
+        assert queue.queue_size(0, chat_id=101) == 0
+
+        # User 2 is 100% unaffected!
+        assert queue.is_active(0, chat_id=202) is True
+        assert queue.queue_size(0, chat_id=202) == 1
+        assert queue.status(0, chat_id=202).active_prompt == "u2-active"
+
+        # Also test cancel scoped to User 1 when nothing is running does not cancel User 2
+        assert queue.cancel(0, chat_id=101) is False
+        assert queue.is_active(0, chat_id=202) is True
+
+        # Release User 2 and join User 2's queue
+        u2_active_release.set()
+        await asyncio.wait_for(queue.join(0, chat_id=202), timeout=2.0)
+        assert u2_queued_executed.is_set() is True
+
+        assert (202, 0, "u2-active") in executed_turns
+        assert (202, 0, "u2-queued") in executed_turns
+        assert not any(cid == 101 for cid, _, _ in executed_turns)
+    finally:
+        await queue.cancel_all(timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_multi_user_flat_dm_cancel_isolation():
+    """Verify calling cancel(0, chat_id=101) only cancels User 1's active turn, leaving User 2 running."""
+    notifier = TestQueueNotifier()
+    u1_started = asyncio.Event()
+    u2_started = asyncio.Event()
+    u2_release = asyncio.Event()
+
+    class CancelIsolationRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            if prompt == "u1":
+                u1_started.set()
+                await asyncio.Event().wait()
+            elif prompt == "u2":
+                u2_started.set()
+                await u2_release.wait()
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=2,
+        turn_runner=CancelIsolationRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p1 = IngestedPrompt(
+        chat_id=101, thread_id=0, user_message_id=1, prompt="u1", files=(), status_msg_id=7101
+    )
+    p2 = IngestedPrompt(
+        chat_id=202, thread_id=0, user_message_id=2, prompt="u2", files=(), status_msg_id=7202
+    )
+
+    try:
+        await queue.dispatch(p1)
+        await queue.dispatch(p2)
+        await asyncio.wait_for(u1_started.wait(), timeout=2.0)
+        await asyncio.wait_for(u2_started.wait(), timeout=2.0)
+
+        assert queue.cancel(0, chat_id=101) is True
+        await asyncio.wait_for(queue.join(0, chat_id=101), timeout=2.0)
+
+        assert queue.is_active(0, chat_id=101) is False
+        assert queue.is_active(0, chat_id=202) is True
+
+        # User 1's cancelled active turn had notify_drained invoked; User 2 did not
+        drained_ids = [msg_id for _, _, msg_id, _ in notifier.drained_events]
+        assert 7101 in drained_ids
+        assert 7202 not in drained_ids
+
+        u2_release.set()
+        await asyncio.wait_for(queue.join(0, chat_id=202), timeout=2.0)
+        assert queue.is_active(0, chat_id=202) is False
+    finally:
+        await queue.cancel_all(timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_active_turn_cancellation_status_bubble_teardown():
+    """Verify cancelling an actively executing turn (turn.is_executing == True) via drain()
+    invokes notify_drained alongside sink._safe_delete_status() without leaving orphaned status bubbles.
+    """
+    notifier = TestQueueNotifier()
+    active_started = asyncio.Event()
+    safe_delete_called = asyncio.Event()
+
+    class SpySink(InMemoryProgressSink):
+        async def _safe_delete_status(self) -> None:
+            safe_delete_called.set()
+
+    class ActiveCancelRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            await sink.on_status("⚙️ Running: `Analyzing code`...")
+            active_started.set()
+            await asyncio.Event().wait()
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=ActiveCancelRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: SpySink(),
+    )
+
+    p_active = IngestedPrompt(
+        chat_id=101,
+        thread_id=10,
+        user_message_id=55,
+        prompt="active-running",
+        files=(),
+        status_msg_id=7001,
+    )
+    try:
+        await queue.dispatch(p_active)
+        await asyncio.wait_for(active_started.wait(), timeout=2.0)
+
+        assert queue._active_turns[(101, 10)].is_executing is True
+
+        # Drain while turn is actively executing with 0 queued turns
+        drained = await queue.drain(10, chat_id=101)
+        assert drained == 0
+        assert safe_delete_called.is_set() is True
+
+        # notify_drained must have been called exactly once for status_msg_id=7001
+        drained_status_ids = [msg_id for _, _, msg_id, _ in notifier.drained_events]
+        assert drained_status_ids == [7001]
+    finally:
+        await queue.cancel_all(timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_default_chat_id_zero_when_falsy():
+    """Verify dispatch defaults chat_id to 0 in composite key when prompt.chat_id is 0."""
+    runner = DummyTurnRunner()
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+    p = IngestedPrompt(chat_id=0, thread_id=77, user_message_id=1, prompt="zero-chat", files=())
+    pos = await queue.dispatch(p)
+    assert pos == 0
+    await asyncio.wait_for(queue.join(77), timeout=2.0)
+    assert runner.calls == ["zero-chat"]
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_active_turn_dynamic_sink_status_id_synced_to_notify_drained():
+    """Verify that if a sink replaces status_msg_id during turn execution (e.g. after a milestone),
+    drain() passes the latest sink.status_msg_id to notify_drained.
+    """
+    notifier = TestQueueNotifier()
+    active_started = asyncio.Event()
+
+    class DynamicStatusSink(InMemoryProgressSink):
+        def __init__(self, initial_status_id: Optional[int]) -> None:
+            super().__init__()
+            self.status_msg_id = initial_status_id
+
+        async def on_status(self, text: str) -> None:
+            await super().on_status(text)
+            self.status_msg_id = 9999
+
+        async def _safe_delete_status(self) -> None:
+            self.status_msg_id = None
+
+    class DynamicStatusRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            await sink.on_status("⚙️ Running: `Executing step`...")
+            active_started.set()
+            await asyncio.Event().wait()
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=DynamicStatusRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: DynamicStatusSink(sm),
+    )
+
+    p = IngestedPrompt(
+        chat_id=303, thread_id=15, user_message_id=9, prompt="dyn", files=(), status_msg_id=1111
+    )
+    try:
+        await queue.dispatch(p)
+        await asyncio.wait_for(active_started.wait(), timeout=2.0)
+
+        drained = await queue.drain(15, chat_id=303)
+        assert drained == 0
+
+        drained_status_ids = [msg_id for _, _, msg_id, _ in notifier.drained_events]
+        assert drained_status_ids == [9999]
+    finally:
+        await queue.cancel_all(timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_single_arg_backward_compat_across_all_methods():
+    """Verify single-argument calls (is_active, queue_size, status, cancel, drain, join)
+    remain 100% backward compatible when prompts were dispatched with non-zero chat_id.
+    """
+    notifier = TestQueueNotifier()
+    started = asyncio.Event()
+
+    class BlockingRunner:
+        async def run_turn(self, prompt, session, sink, cwd, model):
+            started.set()
+            await asyncio.Event().wait()
+            return TurnResult("c1", "ok", [], 1, False)
+
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=BlockingRunner(),
+        notifier=notifier,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    p1 = IngestedPrompt(
+        chat_id=555, thread_id=88, user_message_id=1, prompt="compat-1", files=(), status_msg_id=6101
+    )
+    p2 = IngestedPrompt(
+        chat_id=555, thread_id=88, user_message_id=2, prompt="compat-2", files=(), status_msg_id=6102
+    )
+
+    try:
+        await queue.dispatch(p1)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await queue.dispatch(p2)
+
+        assert queue.is_active(88) is True
+        assert queue.queue_size(88) == 1
+        st = queue.status(88)
+        assert st.thread_id == 88
+        assert st.is_active is True
+        assert st.queued_count == 1
+        assert st.active_prompt == "compat-1"
+
+        drained = await queue.drain(88)
+        assert drained == 1
+        assert queue.is_active(88) is False
+        assert queue.queue_size(88) == 0
+        await asyncio.wait_for(queue.join(88), timeout=2.0)
+    finally:
+        await queue.cancel_all(timeout=1.0)
 

@@ -351,7 +351,7 @@ async def test_topic_closed_handler_cancels_task(monkeypatch):
 
     with patch.object(task_registry, "drain", new_callable=AsyncMock, return_value=1) as mock_drain:
         await topics.topic_closed_handler(update, context)
-        mock_drain.assert_awaited_once_with(thread_id)
+        mock_drain.assert_awaited_once_with(thread_id, chat_id=456)
 
 
 @pytest.mark.asyncio

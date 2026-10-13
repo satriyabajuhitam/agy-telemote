@@ -128,5 +128,5 @@ async def topic_closed_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id
     if thread_id:
-        drained = await task_registry.drain(thread_id)
+        drained = await task_registry.drain(thread_id, chat_id=chat_id)
         logger.info("Topic %d in chat %d closed by user. Active agent task cancelled and %d queued turns drained.", thread_id, chat_id, drained)

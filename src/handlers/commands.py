@@ -1,4 +1,3 @@
-import inspect
 import psutil
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
@@ -153,10 +152,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         created_topic = False
 
     if not created_topic:
-        cancel_res = task_registry.cancel(origin_thread)
-        if inspect.isawaitable(cancel_res):
-            await cancel_res
-        await task_registry.drain(origin_thread)
+        await task_registry.drain(origin_thread, chat_id=chat_id)
 
         if current_topic:
             old_conv_id = current_topic.get("conversation_id")
@@ -330,9 +326,10 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not check_auth(update) or not update.message:
         return
 
+    chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or 0
-    was_active = task_registry.is_active(thread_id)
-    drained = await task_registry.drain(thread_id)
+    was_active = task_registry.is_active(thread_id, chat_id=chat_id)
+    drained = await task_registry.drain(thread_id, chat_id=chat_id)
 
     if was_active and drained > 0:
         await safe_reply(
@@ -363,10 +360,7 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or 0
 
-    cancel_res = task_registry.cancel(thread_id)
-    if inspect.isawaitable(cancel_res):
-        await cancel_res
-    await task_registry.drain(thread_id)
+    await task_registry.drain(thread_id, chat_id=chat_id)
 
     topic = await db.get_topic(chat_id, thread_id)
     if not topic:
@@ -421,10 +415,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     conv_id = topic.get("conversation_id") if topic else None
 
     # Stop active agent task if any and drain pending turns
-    cancel_res = task_registry.cancel(thread_id)
-    if inspect.isawaitable(cancel_res):
-        await cancel_res
-    await task_registry.drain(thread_id)
+    await task_registry.drain(thread_id, chat_id=chat_id)
 
     # Delete conversation from disk if present
     if conv_id:
@@ -514,6 +505,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         disk_free_gb = 0
         disk_percent = 0
 
+    _topic_queue_status = task_registry.status(thread_id, chat_id=chat_id)
     active_tasks = task_registry.count()
     queued_tasks = task_registry.queued_count()
 
