@@ -391,8 +391,12 @@ def test_commands_turns_and_topic_session_domain_vocabulary():
     assert "Queued Tasks" not in commands_source
     assert "Start a new Topic Session" in commands_source
     assert "new session topic!" not in commands_source
-    assert "active task" not in commands_source
-    assert "queued task" not in commands_source
+    commands_lower = commands_source.lower()
+    assert "active task" not in commands_lower
+    assert "queued task" not in commands_lower
+    assert "target_workspace" not in commands_source
+    assert "Executing Turn" in commands_source
+    assert "Executing turn" not in commands_source
 
 
 def test_bot_canonical_menu_descriptions_and_logs():
@@ -402,9 +406,23 @@ def test_bot_canonical_menu_descriptions_and_logs():
     bot_source = (ROOT_DIR / "src" / "bot.py").read_text(encoding="utf-8")
     assert "Start a new Topic Session for this Target Project" in bot_source
     assert "Cancel active Turn or drain Topic Queue" in bot_source
+    assert "Delete this topic and permanently purge Session memory" in bot_source
     assert "Shutting down... cancelling active Turns." in bot_source
     assert "active agent tasks" not in bot_source.lower()
     assert "for this project" not in bot_source
+    assert "session memory" not in bot_source
+
+
+def test_topics_handler_canonical_domain_vocabulary_and_logs():
+    """Asserts that src/handlers/topics.py uses canonical 'Active Turn' and queued turns
+    logging with zero occurrences of 'active agent task' or 'queued tasks'.
+    """
+    topics_source = (ROOT_DIR / "src" / "handlers" / "topics.py").read_text(encoding="utf-8")
+    assert "Active Turn cancelled and %d queued turns drained." in topics_source
+    topics_lower = topics_source.lower()
+    assert "active agent task" not in topics_lower
+    assert "active task" not in topics_lower
+    assert "queued task" not in topics_lower
 
 
 def test_dead_code_pruned_in_tasks_and_topics_tests():

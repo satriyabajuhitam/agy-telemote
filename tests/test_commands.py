@@ -702,7 +702,7 @@ def test_no_redundant_badrequest_reply_wrappers_in_commands():
 
 @pytest.mark.asyncio
 async def test_stop_handler_active_and_drained(monkeypatch):
-    """Verifies stop_handler replies properly when both active task and queued tasks are cancelled."""
+    """Verifies stop_handler replies properly when both active Turn and queued Turn(s) are cancelled."""
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
 
@@ -719,7 +719,7 @@ async def test_stop_handler_active_and_drained(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_stop_handler_only_drained(monkeypatch):
-    """Verifies stop_handler replies properly when only queued tasks were drained."""
+    """Verifies stop_handler replies properly when only queued Turn(s) were drained."""
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
 
@@ -736,7 +736,7 @@ async def test_stop_handler_only_drained(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_stop_handler_only_active(monkeypatch):
-    """Verifies stop_handler replies properly when an active task was stopped and queue was empty."""
+    """Verifies stop_handler replies properly when an active Turn was stopped and queue was empty."""
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
 
@@ -753,7 +753,7 @@ async def test_stop_handler_only_active(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_stop_handler_idle(monkeypatch):
-    """Verifies stop_handler replies properly when no active or queued task is found."""
+    """Verifies stop_handler replies properly when no active or queued Turn is found."""
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/stop")
 
@@ -940,7 +940,7 @@ async def test_new_handler_empty_whitespace_title_fallback(tmp_db_path, monkeypa
 
 @pytest.mark.asyncio
 async def test_new_handler_flat_fallback_cancels_task_and_shows_botfather_tip(tmp_db_path, monkeypatch):
-    """Verifies that flat fallback drains active/queued tasks for (chat_id, origin_thread) and appends BotFather tip in private DM."""
+    """Verifies that flat fallback drains active/queued Turns for (chat_id, origin_thread) and appends BotFather tip in private DM."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -970,7 +970,7 @@ async def test_new_handler_flat_fallback_cancels_task_and_shows_botfather_tip(tm
 
 @pytest.mark.asyncio
 async def test_new_handler_flat_fallback_supergroup_omits_botfather_tip(tmp_db_path, monkeypatch):
-    """Verifies that flat fallback in supergroup (chat_id < 0) drains task with chat_id but omits BotFather tip."""
+    """Verifies that flat fallback in supergroup (chat_id < 0) drains Turn with chat_id but omits BotFather tip."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1094,7 +1094,7 @@ async def test_new_handler_flat_fallback_cleans_old_conversation_and_preserves_m
 
 @pytest.mark.asyncio
 async def test_delete_handler_cancels_and_drains_tasks(tmp_db_path, monkeypatch):
-    """Verifies /delete on thread_id > 0 drains active and pending tasks with chat_id."""
+    """Verifies /delete on thread_id > 0 drains active and pending Turns with chat_id."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1137,7 +1137,7 @@ async def test_new_handler_retry_after_zero_or_float_rounds_safely(tmp_db_path, 
 
 @pytest.mark.asyncio
 async def test_status_handler_queries_topic_queue_counts(tmp_db_path, monkeypatch):
-    """Verifies status_handler queries active and queued task counts from topic_queue."""
+    """Verifies status_handler queries active and queued Turn counts from topic_queue."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1298,7 +1298,7 @@ async def test_new_handler_utf16_surrogate_emoji_bounding(tmp_db_path, monkeypat
 ])
 async def test_new_handler_badrequest_payload_error_preserves_session(tmp_db_path, monkeypatch, error_text):
     """Verifies that BadRequest payload errors (title too long / invalid) preserve active Session in SQLite,
-    notify user, and do not drain tasks or delete conversation.
+    notify user, and do not drain Turns or delete conversation.
     """
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -1455,7 +1455,7 @@ async def test_status_handler_topic_queue_metrics_variations(tmp_db_path, monkey
         await commands.status_handler(update1, context1)
         mock_tq_status.assert_called_once_with(10, chat_id=777)
         reply = update1.message.reply_text.call_args[0][0]
-        assert "• Topic Queue: Executing turn" in reply
+        assert "• Topic Queue: Executing Turn" in reply
 
     # 2. Active with 3 queued
     update2, context2 = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/status")
@@ -1465,7 +1465,7 @@ async def test_status_handler_topic_queue_metrics_variations(tmp_db_path, monkey
     ):
         await commands.status_handler(update2, context2)
         reply = update2.message.reply_text.call_args[0][0]
-        assert "• Topic Queue: Executing turn (3 queued)" in reply
+        assert "• Topic Queue: Executing Turn (3 queued)" in reply
 
     # 3. Idle with 0 queued
     update3, context3 = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/status")

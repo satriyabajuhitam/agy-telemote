@@ -338,8 +338,8 @@ async def test_topic_edited_handler_whitespace_only_ignored(tmp_db_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_topic_closed_handler_cancels_task(monkeypatch):
-    """Verifies that native forum topic close event cancels any active agent task and drains queue in that thread when authorized."""
+async def test_topic_closed_handler_cancels_task(monkeypatch, caplog):
+    """Verifies that native forum topic close event cancels any active Turn and drains queue in that thread when authorized."""
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     thread_id = 99
     update, context = make_mock_topic_update(
@@ -350,8 +350,10 @@ async def test_topic_closed_handler_cancels_task(monkeypatch):
     )
 
     with patch.object(topic_queue, "drain", new_callable=AsyncMock, return_value=1) as mock_drain:
-        await topics.topic_closed_handler(update, context)
+        with caplog.at_level("INFO"):
+            await topics.topic_closed_handler(update, context)
         mock_drain.assert_awaited_once_with(thread_id, chat_id=456)
+        assert "Topic 99 in chat 456 closed by user. Active Turn cancelled and 1 queued turns drained." in caplog.text
 
 
 @pytest.mark.asyncio

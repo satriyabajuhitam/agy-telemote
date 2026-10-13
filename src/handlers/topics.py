@@ -117,7 +117,7 @@ async def topic_edited_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 async def topic_closed_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Handles native Telegram forum topic close event.
-    Cancels active turn and drains queued prompts in this thread.
+    Cancels active Turn and drains queued turns in this thread.
     """
     if not update.message or not update.message.forum_topic_closed:
         return
@@ -130,4 +130,4 @@ async def topic_closed_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     thread_id = update.message.message_thread_id
     if thread_id:
         drained = await topic_queue.drain(thread_id, chat_id=chat_id)
-        logger.info("Topic %d in chat %d closed by user. Active agent task cancelled and %d queued turns drained.", thread_id, chat_id, drained)
+        logger.info("Topic %d in chat %d closed by user. Active Turn cancelled and %d queued turns drained.", thread_id, chat_id, drained)

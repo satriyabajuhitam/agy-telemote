@@ -743,9 +743,14 @@ class TopicQueue:
                 break
         if resolved_chat_id is None and active_key is None:
             for key in keys:
-                if key[0] != 0:
+                if key[0] != 0 and self.queue_size(thread_id, chat_id=key[0]) > 0:
                     resolved_chat_id = key[0]
                     break
+            if resolved_chat_id is None:
+                for key in keys:
+                    if key[0] != 0:
+                        resolved_chat_id = key[0]
+                        break
         effective_chat_id = chat_id if chat_id is not None else resolved_chat_id
         return TopicQueueStatus(
             thread_id=thread_id,

@@ -2326,6 +2326,57 @@ async def test_topic_queue_status_deterministic_idle_chat_tie_breaking():
     assert status.queued_count == 1
 
 
+@pytest.mark.asyncio
+async def test_topic_queue_status_asymmetric_idle_occupancy_tie_breaking():
+    """Verifies that TopicQueue.status prioritizes non-zero chats with non-empty queues (queue_size > 0)
+    during idle tie-breaking on a shared thread when another non-zero chat with a lower ID has an empty queue,
+    deterministically breaks ties among multiple occupied queues, and falls back to lowest non-zero chat ID when all are empty.
+    """
+    queue = TopicQueue(max_concurrent=2)
+    q_100 = _TopicQueueBuffer()  # 0 queued items
+    q_200 = _TopicQueueBuffer()  # 3 queued items
+    for _ in range(3):
+        await q_200.put(MagicMock(spec=QueuedTurn))
 
+    queue._queues[(100, 42)] = q_100
+    queue._queues[(200, 42)] = q_200
 
+    # Ensure no active tasks or prompts are present
+    assert (100, 42) not in queue._active_tasks
+    assert (200, 42) not in queue._active_tasks
+
+    status = queue.status(42)
+    assert status.thread_id == 42
+    assert status.chat_id == 200
+    assert status.is_active is False
+    assert status.queued_count == 3
+
+    # Multi-chat: chat 100 (0 items), chat 200 (3 items), chat 300 (5 items) -> resolves to lowest occupied (200)
+    q_300 = _TopicQueueBuffer()
+    for _ in range(5):
+        await q_300.put(MagicMock(spec=QueuedTurn))
+    queue._queues[(300, 42)] = q_300
+    status_multi = queue.status(42)
+    assert status_multi.chat_id == 200
+    assert status_multi.queued_count == 3
+
+    # All empty: when all non-zero queues are empty, falls back deterministically to lowest non-zero chat ID (100)
+    queue_empty = TopicQueue(max_concurrent=2)
+    queue_empty._queues[(100, 42)] = _TopicQueueBuffer()
+    queue_empty._queues[(200, 42)] = _TopicQueueBuffer()
+    queue_empty._queues[(300, 42)] = _TopicQueueBuffer()
+    status_empty = queue_empty.status(42)
+    assert status_empty.chat_id == 100
+    assert status_empty.queued_count == 0
+
+    # Negative chat ID (supergroup) tie-breaking: negative chat ID sorts before positive DM chat ID
+    queue_sg = TopicQueue(max_concurrent=2)
+    q_sg = _TopicQueueBuffer()
+    for _ in range(2):
+        await q_sg.put(MagicMock(spec=QueuedTurn))
+    queue_sg._queues[(-1001234567890, 42)] = q_sg
+    queue_sg._queues[(200, 42)] = q_200
+    status_sg = queue_sg.status(42)
+    assert status_sg.chat_id == -1001234567890
+    assert status_sg.queued_count == 2
 

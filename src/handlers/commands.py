@@ -113,7 +113,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         " ".join(f"{config.PROJECT_DIR.name} (New Session)".replace("\n", " ").split())
     )
     topic_name = (truncate_topic_title(clean_title).strip() if clean_title else "") or default_name
-    target_workspace = str(config.PROJECT_DIR)
+    target_project_path = str(config.PROJECT_DIR)
 
     created_topic = False
     thread_id = origin_thread
@@ -205,7 +205,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         chat_id=chat_id,
         thread_id=thread_id,
         topic_name=topic_name,
-        workspace_path=target_workspace,
+        workspace_path=target_project_path,
         conversation_id=None,
         model=model,
         last_synced_step_index=0,
@@ -537,9 +537,9 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     tq_status = topic_queue.status(thread_id, chat_id=chat_id)
     if tq_status.is_active:
         tq_detail = (
-            f"Executing turn ({tq_status.queued_count} queued)"
+            f"Executing Turn ({tq_status.queued_count} queued)"
             if tq_status.queued_count > 0
-            else "Executing turn"
+            else "Executing Turn"
         )
     else:
         tq_detail = f"Idle ({tq_status.queued_count} queued)"

@@ -215,7 +215,7 @@ def test_build_application_registered_handlers():
 
 @pytest.mark.asyncio
 async def test_on_shutdown():
-    """Verifies that on_shutdown cancels active tasks in topic_queue, shuts down intake, and logs Turn vocabulary."""
+    """Verifies that on_shutdown cancels active Turns in topic_queue, shuts down intake, and logs Turn vocabulary."""
     with (
         patch("src.tasks.topic_queue.cancel_all", new=AsyncMock()) as mock_cancel,
         patch("src.bot.intake.shutdown", new=AsyncMock()) as mock_shutdown,
