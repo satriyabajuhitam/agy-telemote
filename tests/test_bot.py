@@ -76,6 +76,10 @@ async def test_post_init_successful(tmp_path, monkeypatch):
     ]
     assert registered_names == expected_retained
 
+    status_cmd = next(cmd for cmd in registered_cmds if cmd.command == "status")
+    assert "state" not in status_cmd.description.lower()
+    assert status_cmd.description == "Check system resources, active Session, and topic queue"
+
 
 @pytest.mark.asyncio
 async def test_post_init_mkdir_oserror(monkeypatch):

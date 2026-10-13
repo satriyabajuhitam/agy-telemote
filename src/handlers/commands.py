@@ -17,7 +17,7 @@ from .. import projects
 from .. import stt
 from ..auth import check_auth
 from ..identity import parse_agent_profile
-from ..presentation import deliver_text, safe_reply, truncate_topic_title
+from ..presentation import deliver_text, get_retry_delay, safe_reply, truncate_topic_title
 from ..tasks import topic_queue
 
 
@@ -122,11 +122,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         config.logger.warning(
             "Rate-limited creating forum topic in chat %d: retry in %ss", chat_id, e.retry_after
         )
-        raw_s = getattr(e, "retry_after", 1)
-        try:
-            s = max(1, int(float(raw_s)))
-        except (ValueError, TypeError):
-            s = 1
+        s = max(1, int(get_retry_delay(e)))
         await safe_reply(update.message, f"⏳ Telegram rate limit reached. Please retry in {s}s.")
         return
     except tg_error.BadRequest as e:

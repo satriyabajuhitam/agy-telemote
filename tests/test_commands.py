@@ -133,6 +133,34 @@ async def test_new_handler_fallback_on_create_failure(tmp_db_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_new_handler_retry_after(tmp_db_path, monkeypatch):
+    from datetime import timedelta
+    from telegram.error import RetryAfter
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=5, text="/new", args=[])
+    context.bot.create_forum_topic.side_effect = RetryAfter(7)
+
+    await commands.new_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "retry in 7s" in reply
+
+    # Test RetryAfter with timedelta object via presentation.get_retry_delay
+    update2, context2 = make_mock_update(user_id=123, chat_id=777, thread_id=5, text="/new", args=[])
+    context2.bot.create_forum_topic.side_effect = RetryAfter(timedelta(seconds=14))
+
+    await commands.new_handler(update2, context2)
+
+    update2.message.reply_text.assert_called_once()
+    reply2 = update2.message.reply_text.call_args[0][0]
+    assert "retry in 14s" in reply2
+
+
+@pytest.mark.asyncio
 async def test_status_handler(tmp_db_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})

@@ -15,6 +15,7 @@ from src.tasks import (
     TopicQueueStatus,
     QueuedTurn,
     _TopicKeyDict,
+    _TopicQueueBuffer,
 )
 from src.turn_runner import InMemoryProgressSink, TurnResult
 
@@ -2158,5 +2159,129 @@ async def test_consumer_cancellation_cancels_turn_task_and_propagates():
     # Both worker and turn task must be done (not orphaned)
     assert active_turn_task.done()
     assert worker_task.done()
+
+
+def test_topic_queue_resolve_keys_rejects_boolean_thread_ids():
+    queue = TopicQueue(max_concurrent=1)
+    queue._queues[(10, True)] = _TopicQueueBuffer()
+    queue._queues[(20, False)] = _TopicQueueBuffer()
+    queue._queues[(True, 1)] = _TopicQueueBuffer()
+    queue._queues[(False, 0)] = _TopicQueueBuffer()
+    queue._queues[(30, 1)] = _TopicQueueBuffer()
+    queue._queues[(30, 0)] = _TopicQueueBuffer()
+
+    # _resolve_keys(1) must only match (30, 1) and not (10, True) or (True, 1)
+    matched_1 = queue._resolve_keys(1)
+    assert matched_1 == [(30, 1)]
+
+    # _resolve_keys(0) must only match (30, 0) and not (20, False) or (False, 0)
+    matched_0 = queue._resolve_keys(0)
+    assert matched_0 == [(30, 0)]
+
+    # Calling _resolve_keys directly with booleans must return empty list
+    assert queue._resolve_keys(True) == []
+    assert queue._resolve_keys(False) == []
+    assert queue._resolve_keys(1, chat_id=True) == []
+    assert queue._resolve_keys(True, chat_id=10) == []
+
+    # is_active and queue_size with booleans must safely return False and 0
+    assert queue.is_active(True) is False
+    assert queue.is_active(False) is False
+    assert queue.queue_size(True) == 0
+    assert queue.queue_size(False) == 0
+
+
+def test_topic_key_dict_resolve_int_key_rejects_boolean_keys():
+    d = _TopicKeyDict()
+    d[(True, 1)] = "bool_chat"
+    d[(10, True)] = "bool_thread"
+    d[(30, 1)] = "int_one"
+
+    # Integer 1 matches (30, 1)
+    assert d._resolve_int_key(1) == (30, 1)
+
+    # Calling _resolve_int_key with booleans must NOT match integer thread IDs
+    assert d._resolve_int_key(True) == (0, True)
+    assert d._resolve_int_key(False) == (0, False)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_status_multi_user_flat_dm_scoped_metrics():
+    queue = TopicQueue(max_concurrent=1)
+    q1 = _TopicQueueBuffer()
+    dummy_turn1 = MagicMock(spec=QueuedTurn)
+    dummy_turn2 = MagicMock(spec=QueuedTurn)
+    await q1.put(dummy_turn1)
+    await q1.put(dummy_turn2)
+
+    q2 = _TopicQueueBuffer()
+    dummy_turn3 = MagicMock(spec=QueuedTurn)
+    dummy_turn4 = MagicMock(spec=QueuedTurn)
+    dummy_turn5 = MagicMock(spec=QueuedTurn)
+    await q2.put(dummy_turn3)
+    await q2.put(dummy_turn4)
+    await q2.put(dummy_turn5)
+
+    queue._queues[(100, 0)] = q1
+    queue._queues[(200, 0)] = q2
+    queue._active_prompts[(100, 0)] = "chat 100 active task"
+
+    mock_task = MagicMock(spec=asyncio.Task)
+    mock_task.done.return_value = False
+    queue._active_tasks[(100, 0)] = mock_task
+
+    # When chat_id is omitted in status(0), it resolves to chat 100 and scopes metrics
+    status = queue.status(0)
+    assert status.thread_id == 0
+    assert status.chat_id == 100
+    assert status.active_prompt == "chat 100 active task"
+    assert status.is_active is True
+    # queued_count must be 2 (chat 100 only), NOT 5 (global sum across all chats)
+    assert status.queued_count == 2
+
+    # When chat_id is explicitly passed as 200, queued_count is 3 and is_active is False
+    status_200 = queue.status(0, chat_id=200)
+    assert status_200.thread_id == 0
+    assert status_200.chat_id == 200
+    assert status_200.is_active is False
+    assert status_200.queued_count == 3
+
+    # Verification: active task in _active_tasks without _active_prompts resolves to that active chat
+    queue_no_prompt = TopicQueue(max_concurrent=1)
+    queue_no_prompt._queues[(100, 0)] = q1
+    queue_no_prompt._queues[(200, 0)] = q2
+    mock_task_200 = MagicMock(spec=asyncio.Task)
+    mock_task_200.done.return_value = False
+    queue_no_prompt._active_tasks[(200, 0)] = mock_task_200
+
+    status_active_task = queue_no_prompt.status(0)
+    assert status_active_task.chat_id == 200
+    assert status_active_task.is_active is True
+    assert status_active_task.queued_count == 3
+
+    # Verification: when (0, 0) legacy queue exists alongside (100, 0), non-zero chat_id resolves correctly
+    queue_with_legacy = TopicQueue(max_concurrent=1)
+    queue_with_legacy._queues[(0, 0)] = _TopicQueueBuffer()
+    queue_with_legacy._queues[(100, 0)] = q1
+    status_legacy = queue_with_legacy.status(0)
+    assert status_legacy.chat_id == 100
+    assert status_legacy.queued_count == 2
+
+    # Verification: when (0, 0) has an active prompt/task, it does not contaminate chat 100
+    queue_legacy_active = TopicQueue(max_concurrent=1)
+    queue_legacy_active._queues[(0, 0)] = _TopicQueueBuffer()
+    queue_legacy_active._queues[(100, 0)] = q1
+    queue_legacy_active._active_prompts[(0, 0)] = "legacy active prompt"
+    mock_legacy_task = MagicMock(spec=asyncio.Task)
+    mock_legacy_task.done.return_value = False
+    queue_legacy_active._active_tasks[(0, 0)] = mock_legacy_task
+
+    status_legacy_active = queue_legacy_active.status(0)
+    # The active prompt belongs to (0, 0), so chat_id remains None (legacy) and is_active is True
+    assert status_legacy_active.chat_id is None
+    assert status_legacy_active.is_active is True
+    assert status_legacy_active.active_prompt == "legacy active prompt"
+
+
 
 

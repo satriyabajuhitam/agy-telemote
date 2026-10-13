@@ -220,6 +220,8 @@ class _TopicKeyDict(collections.UserDict):
 
     def _resolve_int_key(self, thread_id: int) -> tuple[int, int]:
         default_key = (0, thread_id)
+        if type(thread_id) is not int:
+            return default_key
         # Check for explicit legacy single-user default key (0, thread_id)
         for k in self.data.keys():
             if (
@@ -236,6 +238,7 @@ class _TopicKeyDict(collections.UserDict):
             if (
                 isinstance(k, tuple)
                 and len(k) == 2
+                and type(k[0]) is int
                 and type(k[1]) is int
                 and k[1] == thread_id
             ):
@@ -306,12 +309,16 @@ class TopicQueue:
         if chat_id is not None:
             return (chat_id, key)
         resolved = self._resolve_keys(key, None)
-        return resolved[0]
+        return resolved[0] if resolved else (0, key)
 
     def _resolve_keys(
         self, thread_id: int, chat_id: Optional[int] = None
     ) -> list[tuple[int, int]]:
+        if type(thread_id) is not int:
+            return []
         if chat_id is not None:
+            if type(chat_id) is not int:
+                return []
             return [(chat_id, thread_id)]
         matched: list[tuple[int, int]] = []
         seen: set[tuple[int, int]] = set()
@@ -324,7 +331,14 @@ class TopicQueue:
             self._dispatching,
         ):
             for k in store.keys():
-                if isinstance(k, tuple) and len(k) == 2 and k[1] == thread_id and k not in seen:
+                if (
+                    isinstance(k, tuple)
+                    and len(k) == 2
+                    and type(k[0]) is int
+                    and type(k[1]) is int
+                    and k[1] == thread_id
+                    and k not in seen
+                ):
                     seen.add(k)
                     matched.append(k)
         return matched if matched else [(0, thread_id)]
@@ -717,18 +731,27 @@ class TopicQueue:
         active_prompt: Optional[str] = None
         keys = self._resolve_keys(thread_id, chat_id)
         resolved_chat_id = chat_id
-        for key in keys:
-            if key in self._active_prompts:
-                active_prompt = self._active_prompts[key]
+        active_key = None
+        for key in sorted(keys, key=lambda k: 0 if k[0] != 0 else 1):
+            task = self._active_tasks.get(key)
+            has_active_task = bool(task and not task.done())
+            if key in self._active_prompts or has_active_task:
+                active_key = key
+                if key in self._active_prompts:
+                    active_prompt = self._active_prompts[key]
                 if resolved_chat_id is None and key[0] != 0:
                     resolved_chat_id = key[0]
                 break
-        if resolved_chat_id is None and keys and keys[0][0] != 0:
-            resolved_chat_id = keys[0][0]
+        if resolved_chat_id is None and active_key is None:
+            for key in keys:
+                if key[0] != 0:
+                    resolved_chat_id = key[0]
+                    break
+        effective_chat_id = chat_id if chat_id is not None else resolved_chat_id
         return TopicQueueStatus(
             thread_id=thread_id,
-            is_active=self.is_active(thread_id, chat_id=chat_id),
-            queued_count=self.queue_size(thread_id, chat_id=chat_id),
+            is_active=self.is_active(thread_id, chat_id=effective_chat_id),
+            queued_count=self.queue_size(thread_id, chat_id=effective_chat_id),
             active_prompt=active_prompt,
             chat_id=resolved_chat_id,
         )
@@ -746,10 +769,7 @@ class TopicQueue:
         async def _invoke_drain(key: tuple[int, int] | int) -> int:
             if isinstance(key, tuple):
                 c_id, t_id = key
-                try:
-                    return await self.drain(t_id, chat_id=c_id)
-                except TypeError:
-                    return await self.drain(t_id)
+                return await self.drain(t_id, chat_id=c_id)
             return await self.drain(key)
 
         async def _teardown() -> None:

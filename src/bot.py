@@ -70,7 +70,7 @@ async def post_init(application: Application) -> None:
         BotCommand("model", "Select AI model (Flash Lite / Flash / Pro)"),
         BotCommand("clear", "Reset active Session trajectory in this topic"),
         BotCommand("stop", "Cancel active task or drain queue"),
-        BotCommand("status", "Check system resources, session state, and queue"),
+        BotCommand("status", "Check system resources, active Session, and topic queue"),
         BotCommand("delete", "Delete this topic and permanently purge session memory"),
 
         BotCommand("goal", "Autonomous focus mode to achieve target"),
