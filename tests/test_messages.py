@@ -1,5 +1,5 @@
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
@@ -36,8 +36,8 @@ def _create_mock_update(
     update.effective_user = MagicMock(spec=User, id=user_id)
     update.effective_chat = MagicMock(spec=Chat, id=chat_id)
     message = MagicMock(spec=Message)
-    message.chat_id = chat_id
     message.chat = update.effective_chat
+    type(message).chat_id = property(lambda self: self.chat.id)
     message.message_id = message_id
     message.message_thread_id = thread_id
     message.forum_topic_created = None
@@ -498,6 +498,7 @@ async def test_media_group_late_message_during_flush_not_orphaned(
     u2 = _create_mock_update(media_group_id="mg_late", photo_file_ids=["p2"], message_id=602)
 
     called = False
+
     async def delayed_dispatch(prompt):
         nonlocal called
         if not called:
@@ -689,7 +690,9 @@ async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkey
     prompt_ext = IngestedPrompt(
         chat_id=1, thread_id=1, user_message_id=None, prompt="hello", files=(), bot=mock_bot
     )
-    with patch("src.db.get_topic", new=AsyncMock(return_value={"workspace_path": str(external_dir)})):
+    with patch(
+        "src.db.get_topic", new=AsyncMock(return_value={"workspace_path": str(external_dir)})
+    ):
         await queue._execute_turn(QueuedTurn(prompt=prompt_ext, enqueued_at=0))
     assert recorded_cwds[-1] == str(default_dir)
 
@@ -697,7 +700,10 @@ async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkey
     prompt2 = IngestedPrompt(
         chat_id=1, thread_id=1, user_message_id=None, prompt="hello", files=(), bot=mock_bot
     )
-    with patch("src.db.get_topic", new=AsyncMock(return_value={"workspace_path": "/nonexistent/invalid/dir"})):
+    with patch(
+        "src.db.get_topic",
+        new=AsyncMock(return_value={"workspace_path": "/nonexistent/invalid/dir"}),
+    ):
         await queue._execute_turn(QueuedTurn(prompt=prompt2, enqueued_at=0))
     assert recorded_cwds[-1] == str(default_dir)
 
@@ -719,6 +725,7 @@ async def test_flush_media_group_empty_files_and_captions_noop():
     key = "999:mg_empty"
     debouncer = messages.intake.album_debouncer
     from src.intake import _MediaGroupBuffer
+
     debouncer.buffers[key] = _MediaGroupBuffer(
         chat_id=999, thread_id=1, user_message_id=10, bot=mock_bot
     )
@@ -1254,16 +1261,21 @@ async def test_process_agent_prompt_consumes_turn_result_and_logs(monkeypatch):
         bot=mock_bot,
     )
 
-    with patch("src.tasks.logger.info") as mock_info, \
-         patch("src.db.get_topic", new=AsyncMock(return_value={"conversation_id": "conv-xyz-123"})):
+    with (
+        patch("src.tasks.logger.info") as mock_info,
+        patch("src.db.get_topic", new=AsyncMock(return_value={"conversation_id": "conv-xyz-123"})),
+    ):
         await queue._execute_turn(QueuedTurn(prompt=prompt, enqueued_at=0))
 
         log_calls = [c.args for c in mock_info.call_args_list]
         completion_logged = any(
             (arg[0] % arg[1:] if len(arg) > 1 and "%" in arg[0] else str(arg))
-            and "Turn completed for thread 5" in (arg[0] % arg[1:] if len(arg) > 1 and "%" in arg[0] else str(arg))
-            and "conversation_id=conv-xyz-123" in (arg[0] % arg[1:] if len(arg) > 1 and "%" in arg[0] else str(arg))
-            and "last_synced_step_index=42" in (arg[0] % arg[1:] if len(arg) > 1 and "%" in arg[0] else str(arg))
+            and "Turn completed for thread 5"
+            in (arg[0] % arg[1:] if len(arg) > 1 and "%" in arg[0] else str(arg))
+            and "conversation_id=conv-xyz-123"
+            in (arg[0] % arg[1:] if len(arg) > 1 and "%" in arg[0] else str(arg))
+            and "last_synced_step_index=42"
+            in (arg[0] % arg[1:] if len(arg) > 1 and "%" in arg[0] else str(arg))
             for arg in log_calls
         )
         assert completion_logged, f"Expected completion log not found in {log_calls}"
@@ -1414,8 +1426,10 @@ async def test_message_router_voice_note_transcription(tmp_db_path, tmp_path, mo
     context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=703))
     context.bot.set_message_reaction = AsyncMock()
 
-    with patch("src.stt.transcribe_audio", return_value="Halo tolong bantu saya"), \
-         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+    with (
+        patch("src.stt.transcribe_audio", return_value="Halo tolong bantu saya"),
+        patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch,
+    ):
         await messages.message_router(u, context)
 
         mock_dispatch.assert_called_once()
@@ -1424,3 +1438,93 @@ async def test_message_router_voice_note_transcription(tmp_db_path, tmp_path, mo
         context.bot.set_message_reaction.assert_called_once()
         reaction_args = context.bot.set_message_reaction.call_args[1]
         assert reaction_args["reaction"][0].emoji == "⚡"
+
+
+@pytest.mark.asyncio
+async def test_message_router_real_telegram_message_success(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that message_router handles genuine, frozen telegram.Message instances without AttributeError."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "real_msg_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat = Chat(id=777, type="supergroup")
+    user = User(id=123, first_name="Developer", is_bot=False)
+    real_msg = Message(
+        message_id=42,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="Fix the telemetry pipeline",
+    )
+    update = Update(update_id=1, message=real_msg)
+
+    context = MagicMock()
+    context.bot.set_message_reaction = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update, context)
+
+        # Ensure reaction was sent
+        context.bot.set_message_reaction.assert_called_once()
+        reaction_args = context.bot.set_message_reaction.call_args[1]
+        assert reaction_args["reaction"][0].emoji == "⚡"
+
+        # Ensure topic auto-registered in DB
+        topic = await db.get_topic(777, 0)
+        assert topic is not None
+        assert topic["topic_name"] == "General"
+
+        # Ensure turn dispatched to topic queue
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        assert dispatched_prompt.prompt == "Fix the telemetry pipeline"
+        assert dispatched_prompt.chat_id == 777
+        assert dispatched_prompt.thread_id == 0
+
+
+@pytest.mark.asyncio
+async def test_message_router_real_telegram_message_forum_topic(tmp_db_path, tmp_path, monkeypatch):
+    """Verifies that message_router handles real telegram.Message in forum topics (thread_id > 0)."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "real_msg_topic_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat = Chat(id=888, type="supergroup")
+    user = User(id=123, first_name="Developer", is_bot=False)
+    real_msg = Message(
+        message_id=99,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="Check queue metrics",
+        message_thread_id=55,
+    )
+    update = Update(update_id=2, message=real_msg)
+
+    context = MagicMock()
+    context.bot.set_message_reaction = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update, context)
+
+        # Ensure topic auto-registered in DB with thread_id
+        topic = await db.get_topic(888, 55)
+        assert topic is not None
+        assert topic["topic_name"] == "Topic-55"
+
+        # Ensure turn dispatched with correct thread_id
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        assert dispatched_prompt.prompt == "Check queue metrics"
+        assert dispatched_prompt.chat_id == 888
+        assert dispatched_prompt.thread_id == 55
