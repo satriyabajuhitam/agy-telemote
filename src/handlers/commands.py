@@ -40,13 +40,13 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         else ""
     )
 
-    safe_ws_name, safe_ws_path = _get_project_display_info()
+    project_name, project_path = _get_project_display_info()
 
     msg = (
         f"👋 *Hello! I am {safe_agent_name}{safe_archetype}, your Antigravity assistant.*\n"
         "────────────────────────\n"
         "Currently connected directly to Target Project:\n"
-        f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
+        f"📁 `{project_name}` (`{project_path}`)\n\n"
         "You can send coding instructions, upload files/photos, or send voice notes.\n\n"
         "💡 Need command help? Type `/help`!"
     )
@@ -57,12 +57,12 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not check_auth(update) or not update.message:
         return
 
-    safe_ws_name, safe_ws_path = _get_project_display_info()
+    project_name, project_path = _get_project_display_info()
 
     msg = (
         "📖 *Assistant Usage Guide (Single-Project)*\n"
         "────────────────────────\n"
-        f"All Sessions here operate directly on the Single-Project Target Project `{safe_ws_name}` (`{safe_ws_path}`).\n\n"
+        f"All Sessions here operate directly on the Single-Project Target Project `{project_name}` (`{project_path}`).\n\n"
         "🎯 *Key Commands:*\n"
         "• `/new [title]` — Start a new Topic Session for a separate task\n"
         "• `/status` — View VPS resources, Gateway health, & active Session\n"
@@ -81,13 +81,13 @@ async def create_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not check_auth(update) or not update.message:
         return
 
-    safe_ws_name, safe_ws_path = _get_project_display_info()
+    project_name, project_path = _get_project_display_info()
 
     msg = (
         "ℹ️ *Single-Project Mode Active*\n"
         "────────────────────────\n"
         "Locked to Target Project:\n"
-        f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
+        f"📁 `{project_name}` (`{project_path}`)\n\n"
         "You do not need to `/create` Target Projects anymore. Simply use `/new [title]` to create a new Topic Session!"
     )
     await safe_reply(update.message, msg)
@@ -212,20 +212,19 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
     safe_topic_name = topic_name.replace("`", "")
-    safe_ws_name, safe_ws_path = _get_project_display_info()
-    safe_workspace = safe_ws_path
+    project_name, project_path = _get_project_display_info()
 
     if created_topic:
         welcome_msg = (
             f"🚀 *New Session Ready:* `{safe_topic_name}`\n"
             "────────────────────────\n"
-            f"• Target Project: `{safe_ws_name}`\n"
-            f"• Path: `{safe_workspace}`\n"
+            f"• Target Project: `{project_name}`\n"
+            f"• Path: `{project_path}`\n"
             f"• AI Model: `{model}`\n"
             f"• Topic ID: `{thread_id}`\n\n"
         )
         confirm_msg = (
-            f"✅ New Topic Session `{safe_topic_name}` created in the adjacent tab for Target Project `{safe_ws_name}`!\n"
+            f"✅ New Topic Session `{safe_topic_name}` created in the adjacent tab for Target Project `{project_name}`!\n"
             "Please open the topic to proceed."
         )
 
@@ -235,7 +234,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await safe_reply(update.message, confirm_msg)
     else:
         status_msg = (
-            f"✅ New Topic Session for Target Project `{safe_ws_name}` active in this thread!\n"
+            f"✅ New Topic Session for Target Project `{project_name}` active in this thread!\n"
             f"• Model: `{model}`\n\n"
             "Send text instructions or voice notes to start coding!"
         )
@@ -251,13 +250,13 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not check_auth(update) or not update.message:
         return
 
-    safe_ws_name, safe_ws_path = _get_project_display_info()
+    project_name, project_path = _get_project_display_info()
 
     msg = (
         "ℹ️ *Single-Project Mode Active*\n"
         "────────────────────────\n"
-        "All sessions are automatically bound to Target Project:\n"
-        f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
+        "All Sessions are automatically bound to Target Project:\n"
+        f"📁 `{project_name}` (`{project_path}`)\n\n"
         "`/bind` is disabled. Use `/new [title]` to start a new Topic Session!"
     )
     await safe_reply(update.message, msg)
@@ -369,22 +368,22 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if was_active and drained > 0:
         await safe_reply(
             update.message,
-            f"🛑 Active task and {drained} queued task(s) cancelled!",
+            f"🛑 Active Turn and {drained} queued Turn(s) cancelled!",
         )
     elif drained > 0:
         await safe_reply(
             update.message,
-            f"🛑 {drained} queued task(s) cancelled.",
+            f"🛑 {drained} queued Turn(s) cancelled.",
         )
     elif was_active:
         await safe_reply(
             update.message,
-            "🛑 Active task stopped!",
+            "🛑 Active Turn stopped!",
         )
     else:
         await safe_reply(
             update.message,
-            "ℹ️ No active task is currently running.",
+            "ℹ️ No active Turn is currently running.",
         )
 
 
@@ -436,7 +435,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if chat_id > 0:
             await safe_reply(
                 update.message,
-                "⚠️ Flat DM session cannot be deleted. Use /clear to reset active Session trajectory, or enable Threaded Mode in @BotFather to use deletable topic tabs.",
+                "⚠️ Flat DM Session cannot be deleted. Use /clear to reset active Session trajectory, or enable Threaded Mode in @BotFather to use deletable topic tabs.",
             )
         else:
             await safe_reply(
@@ -449,7 +448,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"
     conv_id = topic.get("conversation_id") if topic else None
 
-    # Stop active agent task if any and drain pending turns
+    # Cancel active Turn if any and drain pending turns
     await topic_queue.drain(thread_id, chat_id=chat_id)
 
     # Delete conversation from disk if present
@@ -478,12 +477,12 @@ async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not check_auth(update) or not update.message:
         return
 
-    safe_ws_name, _ = _get_project_display_info()
+    project_name, _ = _get_project_display_info()
 
     msg = (
         "ℹ️ *Single-Project Mode Active*\n"
         "────────────────────────\n"
-        f"All interactions are centered on Target Project `{safe_ws_name}`.\n\n"
+        f"All interactions are centered on Target Project `{project_name}`.\n\n"
         "Type `/status` to view active Session summary and Gateway health!"
     )
     await safe_reply(update.message, msg)
@@ -496,7 +495,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or 0
 
-    ws_name, ws_path = _get_project_display_info()
+    project_name, project_path = _get_project_display_info()
     try:
         project_id = str(projects.get_or_create_project_id(config.PROJECT_DIR)).replace("`", "")
     except Exception as e:
@@ -533,8 +532,8 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         disk_free_gb = 0
         disk_percent = 0
 
-    active_tasks = topic_queue.count()
-    queued_tasks = topic_queue.queued_count()
+    active_turns = topic_queue.count()
+    queued_turns = topic_queue.queued_count()
     tq_status = topic_queue.status(thread_id, chat_id=chat_id)
     if tq_status.is_active:
         tq_detail = (
@@ -565,8 +564,8 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"{profile_archetype_line}"
         f"• Identity Source: `{safe_profile_source}`\n\n"
         "📁 *Active Target Project:*\n"
-        f"• Target Project: `{ws_name}`\n"
-        f"• Path: `{ws_path}`\n"
+        f"• Target Project: `{project_name}`\n"
+        f"• Path: `{project_path}`\n"
         f"• Project ID: `{project_id}`\n\n"
         "💬 *Active Session:*\n"
         f"• Thread: {thread_label}\n"
@@ -578,8 +577,8 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"• CPU Usage: `{cpu_pct}%`\n"
         f"• Memory: `{mem.percent}%` (Used: `{mem.used // (1024**2)}MB` / Free: `{mem.available // (1024**2)}MB`)\n"
         f"• Disk Free: `{disk_free_gb}GB` ({disk_percent}% used)\n"
-        f"• Active Turns: `{active_tasks}` active\n"
-        f"• Queued Turns: `{queued_tasks}` waiting\n"
+        f"• Active Turns: `{active_turns}` active\n"
+        f"• Queued Turns: `{queued_turns}` waiting\n"
         f"• Voice Transcriber: `{config.WHISPER_MODEL}` (`{config.WHISPER_DEVICE}`) — `{stt_status}`"
     )
 

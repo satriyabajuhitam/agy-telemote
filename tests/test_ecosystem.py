@@ -391,6 +391,8 @@ def test_commands_turns_and_topic_session_domain_vocabulary():
     assert "Queued Tasks" not in commands_source
     assert "Start a new Topic Session" in commands_source
     assert "new session topic!" not in commands_source
+    assert "active task" not in commands_source
+    assert "queued task" not in commands_source
 
 
 def test_bot_canonical_menu_descriptions_and_logs():

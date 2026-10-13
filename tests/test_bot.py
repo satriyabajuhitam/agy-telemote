@@ -78,7 +78,7 @@ async def test_post_init_successful(tmp_path, monkeypatch):
 
     status_cmd = next(cmd for cmd in registered_cmds if cmd.command == "status")
     assert "state" not in status_cmd.description.lower()
-    assert status_cmd.description == "Check system resources, active Session, and topic queue"
+    assert status_cmd.description == "Check system resources, active Session, and Topic Queue"
 
     new_cmd = next(cmd for cmd in registered_cmds if cmd.command == "new")
     assert new_cmd.description == "Start a new Topic Session for this Target Project"

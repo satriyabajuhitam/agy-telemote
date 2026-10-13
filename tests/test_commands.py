@@ -714,7 +714,7 @@ async def test_stop_handler_active_and_drained(monkeypatch):
         mock_is_active.assert_called_once_with(10, chat_id=777)
         mock_drain.assert_awaited_once_with(10, chat_id=777)
         reply = update.message.reply_text.call_args[0][0]
-        assert "Active task and 2 queued task(s) cancelled!" in reply
+        assert "Active Turn and 2 queued Turn(s) cancelled!" in reply
 
 
 @pytest.mark.asyncio
@@ -731,7 +731,7 @@ async def test_stop_handler_only_drained(monkeypatch):
         mock_is_active.assert_called_once_with(10, chat_id=777)
         mock_drain.assert_awaited_once_with(10, chat_id=777)
         reply = update.message.reply_text.call_args[0][0]
-        assert "3 queued task(s) cancelled." in reply
+        assert "3 queued Turn(s) cancelled." in reply
 
 
 @pytest.mark.asyncio
@@ -748,7 +748,7 @@ async def test_stop_handler_only_active(monkeypatch):
         mock_is_active.assert_called_once_with(10, chat_id=777)
         mock_drain.assert_awaited_once_with(10, chat_id=777)
         reply = update.message.reply_text.call_args[0][0]
-        assert "Active task stopped!" in reply
+        assert "Active Turn stopped!" in reply
 
 
 @pytest.mark.asyncio
@@ -765,7 +765,7 @@ async def test_stop_handler_idle(monkeypatch):
         mock_is_active.assert_called_once_with(10, chat_id=777)
         mock_drain.assert_awaited_once_with(10, chat_id=777)
         reply = update.message.reply_text.call_args[0][0]
-        assert "No active task is currently running." in reply
+        assert "No active Turn is currently running." in reply
 
 
 @pytest.mark.asyncio
@@ -1001,7 +1001,7 @@ async def test_delete_handler_thread_zero_private_dm(monkeypatch):
 
     update.message.reply_text.assert_called_once()
     reply = update.message.reply_text.call_args[0][0]
-    assert "Flat DM session cannot be deleted" in reply
+    assert "Flat DM Session cannot be deleted" in reply
     assert "Use /clear to reset active Session trajectory" in reply
     assert "enable Threaded Mode in @BotFather" in reply
 

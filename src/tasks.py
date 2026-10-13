@@ -725,10 +725,13 @@ class TopicQueue:
 
     def status(self, thread_id: int, chat_id: Optional[int] = None) -> TopicQueueStatus:
         active_prompt: Optional[str] = None
-        keys = self._resolve_keys(thread_id, chat_id)
+        keys = sorted(
+            self._resolve_keys(thread_id, chat_id),
+            key=lambda k: (0 if k[0] != 0 else 1, k[0]),
+        )
         resolved_chat_id = chat_id
         active_key = None
-        for key in sorted(keys, key=lambda k: (0 if k[0] != 0 else 1, k[0])):
+        for key in keys:
             task = self._active_tasks.get(key)
             has_active_task = bool(task and not task.done())
             if key in self._active_prompts or has_active_task:

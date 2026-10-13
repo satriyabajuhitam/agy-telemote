@@ -2297,6 +2297,35 @@ def test_topic_queue_status_deterministic_chat_tie_breaking():
     assert status.is_active is True
 
 
+@pytest.mark.asyncio
+async def test_topic_queue_status_deterministic_idle_chat_tie_breaking():
+    """Verifies that TopicQueue.status resolves deterministically to the lowest non-zero chat ID
+    when multiple non-zero chats have queued turns on the same thread without active tasks (idle).
+    """
+    queue = TopicQueue(max_concurrent=2)
+    q_200 = _TopicQueueBuffer()
+    q_100 = _TopicQueueBuffer()
+    dummy_turn_200 = MagicMock(spec=QueuedTurn)
+    dummy_turn_100 = MagicMock(spec=QueuedTurn)
+    await q_200.put(dummy_turn_200)
+    await q_100.put(dummy_turn_100)
+
+    # Insert chat 200 before chat 100 in dict to ensure dict iteration order would be 200 first if unsorted
+    queue._queues[(200, 42)] = q_200
+    queue._queues[(100, 42)] = q_100
+
+    # Ensure no active tasks or prompts are present
+    assert (200, 42) not in queue._active_tasks
+    assert (100, 42) not in queue._active_tasks
+
+    # Query status for thread 42 without specifying chat_id
+    status = queue.status(42)
+    assert status.thread_id == 42
+    assert status.chat_id == 100
+    assert status.is_active is False
+    assert status.queued_count == 1
+
+
 
 
 
