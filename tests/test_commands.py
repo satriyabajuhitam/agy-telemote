@@ -187,9 +187,11 @@ async def test_status_handler(tmp_db_path, monkeypatch):
     assert "conv-abc-123" in reply_text
     assert "CPU Usage:" in reply_text
     assert "Memory:" in reply_text
-    assert "Disk Free:" in reply_text
-    assert "Active Agent Tasks:" in reply_text
-    assert "Queued Tasks:" in reply_text
+    assert "Active Turns:" in reply_text
+    assert "Queued Turns:" in reply_text
+    assert "Topic Queue:" in reply_text
+    assert "Active Agent Tasks:" not in reply_text
+    assert "Queued Tasks:" not in reply_text
     assert "VPS & Voice Transcriber Status:" in reply_text
     assert "Voice Transcriber:" in reply_text
     assert "Whisper STT:" not in reply_text
@@ -1149,8 +1151,8 @@ async def test_status_handler_queries_topic_queue_counts(tmp_db_path, monkeypatc
         mock_count.assert_called_once()
         mock_queued_count.assert_called_once()
         reply = update.message.reply_text.call_args[0][0]
-        assert "Active Agent Tasks: `3` active" in reply
-        assert "Queued Tasks: `5` waiting" in reply
+        assert "• Active Turns: `3` active" in reply
+        assert "• Queued Turns: `5` waiting" in reply
 
 
 def test_no_triplicated_isawaitable_cancel_boilerplate_in_commands():
@@ -1421,6 +1423,70 @@ async def test_delete_handler_delivers_confirmation_via_deliver_text(tmp_db_path
         assert "feat_cleanup" in call_args[3]
         assert "permanently deleted" in call_args[3]
         assert "active Session trajectory" in call_args[3]
+
+
+def test_get_project_display_info(monkeypatch, tmp_path):
+    """Verifies _get_project_display_info strips backticks from PROJECT_DIR name and path."""
+    mock_dir = tmp_path / "project`test`"
+    mock_dir.mkdir()
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_dir)
+    name, path_str = commands._get_project_display_info()
+    assert "`" not in name
+    assert "`" not in path_str
+    assert name == "projecttest"
+    assert path_str == str(mock_dir).replace("`", "")
+
+
+@pytest.mark.asyncio
+async def test_status_handler_topic_queue_metrics_variations(tmp_db_path, monkeypatch):
+    """Verifies status_handler surfaces topic queue metrics under Active Session across various states."""
+    from src.tasks import TopicQueueStatus
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    # 1. Active with 0 queued
+    update1, context1 = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/status")
+    with patch(
+        "src.tasks.topic_queue.status",
+        return_value=TopicQueueStatus(thread_id=10, is_active=True, queued_count=0),
+    ) as mock_tq_status:
+        await commands.status_handler(update1, context1)
+        mock_tq_status.assert_called_once_with(10, chat_id=777)
+        reply = update1.message.reply_text.call_args[0][0]
+        assert "• Topic Queue: Executing turn" in reply
+
+    # 2. Active with 3 queued
+    update2, context2 = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/status")
+    with patch(
+        "src.tasks.topic_queue.status",
+        return_value=TopicQueueStatus(thread_id=10, is_active=True, queued_count=3),
+    ):
+        await commands.status_handler(update2, context2)
+        reply = update2.message.reply_text.call_args[0][0]
+        assert "• Topic Queue: Executing turn (3 queued)" in reply
+
+    # 3. Idle with 0 queued
+    update3, context3 = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/status")
+    with patch(
+        "src.tasks.topic_queue.status",
+        return_value=TopicQueueStatus(thread_id=10, is_active=False, queued_count=0),
+    ):
+        await commands.status_handler(update3, context3)
+        reply = update3.message.reply_text.call_args[0][0]
+        assert "• Topic Queue: Idle (0 queued)" in reply
+
+    # 4. Idle with 2 queued
+    update4, context4 = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/status")
+    with patch(
+        "src.tasks.topic_queue.status",
+        return_value=TopicQueueStatus(thread_id=10, is_active=False, queued_count=2),
+    ):
+        await commands.status_handler(update4, context4)
+        reply = update4.message.reply_text.call_args[0][0]
+        assert "• Topic Queue: Idle (2 queued)" in reply
+
 
 
 

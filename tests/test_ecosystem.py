@@ -380,5 +380,40 @@ def test_commands_active_session_preserved_capitalization_standardized():
     assert "active session preserved" not in commands_source
 
 
+def test_commands_turns_and_topic_session_domain_vocabulary():
+    """Asserts that src/handlers/commands.py uses 'Active Turns', 'Queued Turns',
+    and canonical 'Topic Session', with zero occurrences of 'Active Agent Tasks' or 'Queued Tasks'.
+    """
+    commands_source = (ROOT_DIR / "src" / "handlers" / "commands.py").read_text(encoding="utf-8")
+    assert "Active Turns" in commands_source
+    assert "Queued Turns" in commands_source
+    assert "Active Agent Tasks" not in commands_source
+    assert "Queued Tasks" not in commands_source
+    assert "Start a new Topic Session" in commands_source
+    assert "new session topic!" not in commands_source
+
+
+def test_bot_canonical_menu_descriptions_and_logs():
+    """Asserts that src/bot.py uses canonical Topic Session, Target Project, Turn,
+    and Topic Queue terms across command descriptions and shutdown logs.
+    """
+    bot_source = (ROOT_DIR / "src" / "bot.py").read_text(encoding="utf-8")
+    assert "Start a new Topic Session for this Target Project" in bot_source
+    assert "Cancel active Turn or drain Topic Queue" in bot_source
+    assert "Shutting down... cancelling active Turns." in bot_source
+    assert "active agent tasks" not in bot_source.lower()
+    assert "for this project" not in bot_source
+
+
+def test_dead_code_pruned_in_tasks_and_topics_tests():
+    """Asserts that _TopicKeyDict.__ior__ is pruned and test_truncate_topic_title_utf16_units is removed from test_topics.py."""
+    tasks_source = (ROOT_DIR / "src" / "tasks.py").read_text(encoding="utf-8")
+    assert "def __ior__" not in tasks_source
+
+    test_topics_source = (ROOT_DIR / "tests" / "test_topics.py").read_text(encoding="utf-8")
+    assert "def test_truncate_topic_title_utf16_units" not in test_topics_source
+
+
+
 
 

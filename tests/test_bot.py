@@ -80,6 +80,12 @@ async def test_post_init_successful(tmp_path, monkeypatch):
     assert "state" not in status_cmd.description.lower()
     assert status_cmd.description == "Check system resources, active Session, and topic queue"
 
+    new_cmd = next(cmd for cmd in registered_cmds if cmd.command == "new")
+    assert new_cmd.description == "Start a new Topic Session for this Target Project"
+
+    stop_cmd = next(cmd for cmd in registered_cmds if cmd.command == "stop")
+    assert stop_cmd.description == "Cancel active Turn or drain Topic Queue"
+
 
 @pytest.mark.asyncio
 async def test_post_init_mkdir_oserror(monkeypatch):
@@ -209,14 +215,16 @@ def test_build_application_registered_handlers():
 
 @pytest.mark.asyncio
 async def test_on_shutdown():
-    """Verifies that on_shutdown cancels active tasks in topic_queue and shuts down intake."""
+    """Verifies that on_shutdown cancels active tasks in topic_queue, shuts down intake, and logs Turn vocabulary."""
     with (
         patch("src.tasks.topic_queue.cancel_all", new=AsyncMock()) as mock_cancel,
         patch("src.bot.intake.shutdown", new=AsyncMock()) as mock_shutdown,
+        patch("src.config.logger.info") as mock_log,
     ):
         await bot.on_shutdown(MagicMock())
         mock_cancel.assert_awaited_once()
         mock_shutdown.assert_awaited_once_with(timeout=2.0)
+        mock_log.assert_called_with("Shutting down... cancelling active Turns.")
 
 
 @pytest.mark.asyncio

@@ -271,10 +271,6 @@ class _TopicKeyDict(collections.UserDict):
     def setdefault(self, key: Any, default: Any = None) -> Any:
         return self.data.setdefault(self._norm(key), default)
 
-    def __ior__(self, other: Any) -> _TopicKeyDict:
-        self.update(other)
-        return self
-
 
 class TopicQueue:
     """Per-topic FIFO queue ensuring serial turn execution and bounded global concurrency."""
@@ -732,7 +728,7 @@ class TopicQueue:
         keys = self._resolve_keys(thread_id, chat_id)
         resolved_chat_id = chat_id
         active_key = None
-        for key in sorted(keys, key=lambda k: 0 if k[0] != 0 else 1):
+        for key in sorted(keys, key=lambda k: (0 if k[0] != 0 else 1, k[0])):
             task = self._active_tasks.get(key)
             has_active_task = bool(task and not task.done())
             if key in self._active_prompts or has_active_task:

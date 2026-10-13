@@ -21,6 +21,13 @@ from ..presentation import deliver_text, get_retry_delay, safe_reply, truncate_t
 from ..tasks import topic_queue
 
 
+def _get_project_display_info() -> tuple[str, str]:
+    return (
+        config.PROJECT_DIR.name.replace("`", ""),
+        str(config.PROJECT_DIR).replace("`", ""),
+    )
+
+
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
         return
@@ -33,8 +40,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         else ""
     )
 
-    safe_ws_name = config.PROJECT_DIR.name.replace("`", "")
-    safe_ws_path = str(config.PROJECT_DIR).replace("`", "")
+    safe_ws_name, safe_ws_path = _get_project_display_info()
 
     msg = (
         f"👋 *Hello! I am {safe_agent_name}{safe_archetype}, your Antigravity assistant.*\n"
@@ -51,20 +57,19 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not check_auth(update) or not update.message:
         return
 
-    safe_ws_name = config.PROJECT_DIR.name.replace("`", "")
-    safe_ws_path = str(config.PROJECT_DIR).replace("`", "")
+    safe_ws_name, safe_ws_path = _get_project_display_info()
 
     msg = (
         "📖 *Assistant Usage Guide (Single-Project)*\n"
         "────────────────────────\n"
         f"All Sessions here operate directly on the Single-Project Target Project `{safe_ws_name}` (`{safe_ws_path}`).\n\n"
         "🎯 *Key Commands:*\n"
-        "• `/new [title]` — Start a new topic/session for a separate task\n"
-        "• `/status` — View VPS resources, Gateway health, & active session\n"
+        "• `/new [title]` — Start a new Topic Session for a separate task\n"
+        "• `/status` — View VPS resources, Gateway health, & active Session\n"
         "• `/model` — Switch AI model (Flash Lite / Flash / Pro)\n"
         "• `/clear` — Reset active Session trajectory in this topic (fresh start)\n"
-        "• `/stop` — Cancel active task or clear queue\n"
-        "• `/delete` — Delete this topic and permanently purge session memory\n\n"
+        "• `/stop` — Cancel active Turn or drain Topic Queue\n"
+        "• `/delete` — Delete this Topic and permanently purge Session memory\n\n"
         "🎙️ *Practical Tips:*\n"
         "• Send voice notes for hands-free prompt transcription!\n"
         "• Upload images/documents directly into the project's `uploads/`."
@@ -76,15 +81,14 @@ async def create_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not check_auth(update) or not update.message:
         return
 
-    safe_ws_name = config.PROJECT_DIR.name.replace("`", "")
-    safe_ws_path = str(config.PROJECT_DIR).replace("`", "")
+    safe_ws_name, safe_ws_path = _get_project_display_info()
 
     msg = (
         "ℹ️ *Single-Project Mode Active*\n"
         "────────────────────────\n"
         "Locked to Target Project:\n"
         f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
-        "You do not need to `/create` Target Projects anymore. Simply use `/new [title]` to create a new session topic!"
+        "You do not need to `/create` Target Projects anymore. Simply use `/new [title]` to create a new Topic Session!"
     )
     await safe_reply(update.message, msg)
 
@@ -208,8 +212,8 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
     safe_topic_name = topic_name.replace("`", "")
-    safe_ws_name = config.PROJECT_DIR.name.replace("`", "")
-    safe_workspace = target_workspace.replace("`", "")
+    safe_ws_name, safe_ws_path = _get_project_display_info()
+    safe_workspace = safe_ws_path
 
     if created_topic:
         welcome_msg = (
@@ -221,7 +225,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"• Topic ID: `{thread_id}`\n\n"
         )
         confirm_msg = (
-            f"✅ New session `{safe_topic_name}` created in the adjacent tab for Target Project `{safe_ws_name}`!\n"
+            f"✅ New Topic Session `{safe_topic_name}` created in the adjacent tab for Target Project `{safe_ws_name}`!\n"
             "Please open the topic to proceed."
         )
 
@@ -231,7 +235,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await safe_reply(update.message, confirm_msg)
     else:
         status_msg = (
-            f"✅ New session for Target Project `{safe_ws_name}` active in this thread!\n"
+            f"✅ New Topic Session for Target Project `{safe_ws_name}` active in this thread!\n"
             f"• Model: `{model}`\n\n"
             "Send text instructions or voice notes to start coding!"
         )
@@ -247,15 +251,14 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not check_auth(update) or not update.message:
         return
 
-    safe_ws_name = config.PROJECT_DIR.name.replace("`", "")
-    safe_ws_path = str(config.PROJECT_DIR).replace("`", "")
+    safe_ws_name, safe_ws_path = _get_project_display_info()
 
     msg = (
         "ℹ️ *Single-Project Mode Active*\n"
         "────────────────────────\n"
         "All sessions are automatically bound to Target Project:\n"
         f"📁 `{safe_ws_name}` (`{safe_ws_path}`)\n\n"
-        "`/bind` is disabled. Use `/new [title]` to start a new session topic!"
+        "`/bind` is disabled. Use `/new [title]` to start a new Topic Session!"
     )
     await safe_reply(update.message, msg)
 
@@ -475,13 +478,13 @@ async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not check_auth(update) or not update.message:
         return
 
-    safe_ws_name = config.PROJECT_DIR.name.replace("`", "")
+    safe_ws_name, _ = _get_project_display_info()
 
     msg = (
         "ℹ️ *Single-Project Mode Active*\n"
         "────────────────────────\n"
         f"All interactions are centered on Target Project `{safe_ws_name}`.\n\n"
-        "Type `/status` to view active session summary and Gateway health!"
+        "Type `/status` to view active Session summary and Gateway health!"
     )
     await safe_reply(update.message, msg)
 
@@ -493,8 +496,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or 0
 
-    ws_name = config.PROJECT_DIR.name.replace("`", "")
-    ws_path = str(config.PROJECT_DIR).replace("`", "")
+    ws_name, ws_path = _get_project_display_info()
     try:
         project_id = str(projects.get_or_create_project_id(config.PROJECT_DIR)).replace("`", "")
     except Exception as e:
@@ -533,6 +535,15 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     active_tasks = topic_queue.count()
     queued_tasks = topic_queue.queued_count()
+    tq_status = topic_queue.status(thread_id, chat_id=chat_id)
+    if tq_status.is_active:
+        tq_detail = (
+            f"Executing turn ({tq_status.queued_count} queued)"
+            if tq_status.queued_count > 0
+            else "Executing turn"
+        )
+    else:
+        tq_detail = f"Idle ({tq_status.queued_count} queued)"
 
     stt_loaded = stt.is_model_loaded()
     stt_status = "Ready in RAM 🟢" if stt_loaded else "Idle / Standby 💤"
@@ -561,13 +572,14 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"• Thread: {thread_label}\n"
         f"• AI Model: `{topic_model}` (`{cli_model}`)\n"
         f"• Conversation ID: {conv_display}\n"
-        f"• Completed Steps: `{last_step}`\n\n"
+        f"• Completed Steps: `{last_step}`\n"
+        f"• Topic Queue: {tq_detail}\n\n"
         "🖥️ *VPS & Voice Transcriber Status:*\n"
         f"• CPU Usage: `{cpu_pct}%`\n"
         f"• Memory: `{mem.percent}%` (Used: `{mem.used // (1024**2)}MB` / Free: `{mem.available // (1024**2)}MB`)\n"
         f"• Disk Free: `{disk_free_gb}GB` ({disk_percent}% used)\n"
-        f"• Active Agent Tasks: `{active_tasks}` active\n"
-        f"• Queued Tasks: `{queued_tasks}` waiting\n"
+        f"• Active Turns: `{active_tasks}` active\n"
+        f"• Queued Turns: `{queued_tasks}` waiting\n"
         f"• Voice Transcriber: `{config.WHISPER_MODEL}` (`{config.WHISPER_DEVICE}`) — `{stt_status}`"
     )
 

@@ -1870,15 +1870,10 @@ def test_topic_key_dict_userdict_inheritance_and_mapping_contracts():
     assert (0, 30) in d.data
     assert d[30] == "val_30"
 
-    # 6. |= operator normalizes keys
-    d |= {40: "val_40"}
-    assert (0, 40) in d.data
-    assert d[40] == "val_40"
-
-    # 7. popitem and clear
+    # 6. popitem and clear
     k, v = d.popitem()
     assert isinstance(k, tuple)
-    assert len(d) == 3
+    assert len(d) == 2
     d.clear()
     assert len(d) == 0
 
@@ -2281,6 +2276,26 @@ async def test_topic_queue_status_multi_user_flat_dm_scoped_metrics():
     assert status_legacy_active.chat_id is None
     assert status_legacy_active.is_active is True
     assert status_legacy_active.active_prompt == "legacy active prompt"
+
+
+def test_topic_queue_status_deterministic_chat_tie_breaking():
+    """Verifies that TopicQueue.status applies deterministic chat_id sorting across multiple non-zero chats."""
+    queue = TopicQueue(max_concurrent=2)
+    # Add active tasks for both chat 200 and chat 100 on thread 42
+    mock_task_100 = MagicMock(spec=asyncio.Task)
+    mock_task_100.done.return_value = False
+    mock_task_200 = MagicMock(spec=asyncio.Task)
+    mock_task_200.done.return_value = False
+
+    queue._active_tasks[(200, 42)] = mock_task_200
+    queue._active_tasks[(100, 42)] = mock_task_100
+
+    # Query status for thread 42 with chat_id=None
+    # Sorting key (0 if k[0] != 0 else 1, k[0]) guarantees (100, 42) is evaluated before (200, 42)
+    status = queue.status(42)
+    assert status.chat_id == 100
+    assert status.is_active is True
+
 
 
 

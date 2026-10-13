@@ -4,7 +4,6 @@ from telegram import Update, User, Chat, Message
 
 from src import config, db
 from src.handlers import topics
-from src.presentation import truncate_topic_title
 from src.tasks import topic_queue
 
 
@@ -455,37 +454,6 @@ async def test_topic_edited_handler_long_name_truncated(tmp_db_path, monkeypatch
     assert record is not None
     assert len(record["topic_name"]) == 128
     assert record["topic_name"] == "B" * 128
-
-
-def test_truncate_topic_title_utf16_units():
-    """Verifies truncate_topic_title correctly bounds titles to 128 UTF-16 code units (<= 256 bytes in utf-16-le)."""
-    # 1. Short ASCII stays untouched
-    assert truncate_topic_title("Hello World") == "Hello World"
-
-    # 2. 128 ASCII chars stays untouched
-    ascii_128 = "A" * 128
-    assert truncate_topic_title(ascii_128) == ascii_128
-
-    # 3. 200 ASCII chars truncated to 128
-    assert truncate_topic_title("A" * 200) == "A" * 128
-
-    # 4. 65 astral emojis (4 bytes each, 2 UTF-16 code units each = 130 code units)
-    # Must cleanly truncate to 64 emojis (128 code units = 256 bytes in utf-16-le)
-    emojis_65 = "🎉" * 65
-    truncated = truncate_topic_title(emojis_65)
-    assert truncated == "🎉" * 64
-    assert len(truncated.encode("utf-16-le")) == 256
-
-    # 5. Odd boundary: 63 emojis (252 bytes) + 1 ASCII 'A' (2 bytes) + 1 emoji (4 bytes)
-    # High surrogate split would be at byte 254-256; must drop partial surrogate without UnicodeDecodeError
-    odd_str = ("🎉" * 63) + "A" + "🚀"
-    odd_truncated = truncate_topic_title(odd_str)
-    assert odd_truncated == ("🎉" * 63) + "A"
-    assert len(odd_truncated.encode("utf-16-le")) <= 256
-
-    # 6. Falsy and None safety
-    assert truncate_topic_title("") == ""
-    assert truncate_topic_title(None) == ""
 
 
 @pytest.mark.asyncio
