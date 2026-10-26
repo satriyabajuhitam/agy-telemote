@@ -563,15 +563,19 @@ To completely remove `agy-telemote` and all associated system artifacts from you
 | `PROJECT_DIR` | `~/agy-workspaces/default` | Target Project directory locked for all agent tasks and sessions. |
 | `DEFAULT_MODEL` | `flash` | Default model tier (`flash_lite`, `flash`, `pro`). |
 | `MAX_CONCURRENT_AGENTS` | `2` | Maximum concurrent agent execution turns across all topics. |
+| `AGY_AGENT` | *None* | Active agent instance slug/name used in multi-agent fleet deployments and systemd service names (`agy-telemote@<slug>`). |
+| `AGY_ENV_FILE` | *None* | Explicit path to an environment configuration file, overriding default resolution order. |
+| `AGY_BIN` | `~/.local/bin/agy` | Custom path to Google Antigravity CLI executable. |
+| `BRAIN_DIR` | `~/.gemini/antigravity-cli/brain` | Custom path to Antigravity CLI brain cache directory. |
+| `ANTIGRAVITY_LS_ADDRESS` | *Auto-detected* | Explicit Language Server address (`host:port`) for Antigravity daemon process communication. |
+| `ANTIGRAVITY_CSRF_TOKEN` | *Auto-detected* | CSRF authentication token for communicating with the Antigravity daemon RPC service. |
 | `ENABLE_VOICE` | `True` | Toggle Voice Transcriber on (`True`) or off (`False`). |
 | `WHISPER_MODEL` | `base` | Voice Transcriber model size (`tiny`, `base`, `small`, `medium`, `large-v3`). |
 | `WHISPER_DEVICE` | `cpu` | Whisper inference device (`cpu`, `cuda`). |
 | `WHISPER_COMPUTE_TYPE` | `int8` | Whisper quantization computation type (`int8`, `float16`, `float32`). |
-| `STT_IDLE_TTL` | `300` | Voice Transcriber idle timeout (watchdog) in seconds before unloading from RAM (defaults to 300s). |
+| `STT_IDLE_TTL` | `300` | Voice Transcriber idle timeout (watchdog) in seconds before unloading model weights from RAM. |
 | `DB_PATH` | `${PROJECT_DIR}/.gateway/state.db` | Custom path to agent SQLite state database. |
 | `LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
-| `AGY_BIN` | `~/.local/bin/agy` | Custom path to Google Antigravity CLI executable. |
-| `BRAIN_DIR` | `~/.gemini/antigravity-cli/brain` | Custom path to Antigravity CLI brain cache directory. |
 
 ---
 
@@ -603,13 +607,13 @@ To completely remove `agy-telemote` and all associated system artifacts from you
   AGY_BIN="/home/youruser/.local/bin/agy"
   ```
 
-#### 4. Background service stops when disconnecting from SSH
+#### 4. Background service stops when disconnecting from SSH (systemd session lingering)
 - **Cause:** Linux systemd terminates user processes upon SSH logout when lingering is disabled.
-- **Fix:** Enable user lingering for your account:
+- **Fix:** Enable user session lingering for your account so background systemd services continue running after disconnect:
   ```bash
   loginctl enable-linger $USER
   ```
-  Verify status with `loginctl show-user $USER --property=Linger`.
+  Verify lingering status with `loginctl show-user $USER --property=Linger`.
 
 #### 5. Telegram `409 Conflict: Terminated by other getUpdates request`
 - **Cause:** Multiple Gateway processes are polling Telegram using the same Bot Token concurrently (e.g., executing `python -m src.bot` or `python3 manage.py run researcher` while a systemd background service is already active).
@@ -626,6 +630,34 @@ To completely remove `agy-telemote` and all associated system artifacts from you
   python3 manage.py stop researcher
   ```
   Or pass `--force` to `python3 manage.py run researcher` if you intentionally want to bypass the guard.
+
+#### 6. Telegram `409 Conflict: can't use getUpdates method while webhook is active`
+- **Cause:** The bot token was previously configured with a Telegram webhook (e.g., in a serverless deployment or another bot framework). Telegram's Bot API strictly forbids long-polling (`getUpdates`) while a webhook registration is active.
+- **Fix:** Delete the active webhook from Telegram servers using `curl`:
+  ```bash
+  curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/deleteWebhook?drop_pending_updates=true"
+  ```
+  Once the webhook is deleted, restart `agy-telemote` or launch `manage.py run <slug>`.
+
+#### 7. Network timeouts and retry connection tuning
+- **Cause:** Transient network latency, packet loss, or firewall restrictions between your host VPS and Telegram's servers (`api.telegram.org:443`) causing `httpx.ConnectTimeout` or `httpx.ReadTimeout`.
+- **Fix:** The gateway configures `HTTPXRequest` with automated connection pooling and resilient 3x retry handling with backoff. If your host VPS suffers from DNS resolution latency, verify DNS servers in `/etc/resolv.conf` (e.g., using Google `8.8.8.8` or Cloudflare `1.1.1.1`) and test outbound connectivity:
+  ```bash
+  curl -Iv https://api.telegram.org
+  ```
+
+#### 8. File permission sanitization and credential exposure security
+- **Cause:** On multi-user systems or shared VPS environments, default umask may leave `.env` configuration files or SQLite databases readable by other unprivileged users.
+- **Fix:** Sanitize file permissions so sensitive bot tokens and session state are restricted strictly to your user account:
+  ```bash
+  # Restrict permissions on environment files containing secrets
+  chmod 600 .env environments/*.env 2>/dev/null || true
+  chmod 700 ~/.config/agy-telemote 2>/dev/null || true
+
+  # Restrict state database and user uploads directory
+  chmod 700 /path/to/project/.gateway
+  chmod 600 /path/to/project/.gateway/state.db* 2>/dev/null || true
+  ```
 
 ---
 

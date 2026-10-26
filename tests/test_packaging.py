@@ -961,3 +961,51 @@ def test_readme_commands_doc_02():
 
     assert validated_commands > 0, "At least one manage.py CLI example must be validated from README.md"
 
+
+def test_readme_config_doc_03():
+    """Assert README.md contains exhaustive configuration reference and troubleshooting recipes [DOC-03]."""
+    readme_path = REPO_ROOT / "README.md"
+    assert readme_path.exists(), "README.md must exist at repository root"
+    content = readme_path.read_text(encoding="utf-8")
+
+    assert "### Configuration Reference" in content, "README.md must contain 'Configuration Reference' subsection"
+
+    required_env_vars = [
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_USERS",
+        "PROJECT_DIR",
+        "DEFAULT_MODEL",
+        "MAX_CONCURRENT_AGENTS",
+        "STT_IDLE_TTL",
+        "AGY_AGENT",
+        "AGY_ENV_FILE",
+        "AGY_BIN",
+        "BRAIN_DIR",
+        "ANTIGRAVITY_LS_ADDRESS",
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "WHISPER_MODEL",
+        "WHISPER_DEVICE",
+        "WHISPER_COMPUTE_TYPE",
+        "ENABLE_VOICE",
+        "DB_PATH",
+        "LOG_LEVEL",
+    ]
+
+    config_section = content.split("### Configuration Reference", 1)[1].split("### Troubleshooting", 1)[0]
+    for var in required_env_vars:
+        assert f"`{var}`" in config_section, f"Configuration reference table must document: {var}"
+
+    troubleshooting_section = content.split("### Troubleshooting", 1)[1].split("## 🧪 Testing", 1)[0]
+    assert "loginctl enable-linger" in troubleshooting_section, (
+        "Troubleshooting must include systemd user session lingering recipe"
+    )
+    assert "webhook" in troubleshooting_section.lower(), (
+        "Troubleshooting must include Telegram webhook vs long-polling conflict recipe"
+    )
+    assert "chmod 600" in troubleshooting_section or "permission" in troubleshooting_section.lower(), (
+        "Troubleshooting must include file permission sanitization recipe"
+    )
+    assert "retry" in troubleshooting_section.lower() or "timeout" in troubleshooting_section.lower(), (
+        "Troubleshooting must include network retry/timeout tuning recipe"
+    )
+
