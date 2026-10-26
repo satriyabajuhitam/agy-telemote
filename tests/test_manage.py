@@ -1424,7 +1424,8 @@ def test_new_interactive_create_project_dir_flag_skips_prompt(mock_ensure, mock_
     mock_input.assert_not_called()
 
 
-def test_new_interactive_empty_project_dir_input_rejected(tmp_path, monkeypatch, capsys):
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_new_interactive_empty_project_dir_input_rejected(mock_token, tmp_path, monkeypatch, capsys):
     (tmp_path / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
@@ -2755,20 +2756,17 @@ def test_cmd_teardown_life_02_clean_teardown_without_orphan_services(mock_system
 
     slug = "agent-alpha"
 
-    # Setup target project with plugin directory and gateway
     target_project = tmp_path / "my_project"
     target_project.mkdir()
     plugin_dir = target_project / ".agents" / "plugins" / "agy-telemote"
     plugin_dir.mkdir(parents=True)
     (plugin_dir / "plugin.json").write_text('{"name": "agy-telemote"}')
 
-    # Setup systemd user unit file
     systemd_user_dir = user_home / ".config" / "systemd" / "user"
     systemd_user_dir.mkdir(parents=True)
     unit_file = systemd_user_dir / "agy-telemote@.service"
     unit_file.write_text("[Unit]\nDescription=Template\n")
 
-    # Setup environment config
     env_dir = repo_dir / "environments"
     env_dir.mkdir()
     env_file = env_dir / f"{slug}.env"
@@ -2783,20 +2781,58 @@ def test_cmd_teardown_life_02_clean_teardown_without_orphan_services(mock_system
     ret = manage.cmd_teardown(args)
     assert ret == 0
 
-    # 1. Systemd service stopped and disabled
     assert mock_systemctl.call_count >= 2
     mock_systemctl.assert_any_call("stop", slug, check=False)
     mock_systemctl.assert_any_call("disable", slug, check=False)
-
-    # 2. Systemd unit file removed from ~/.config/systemd/user/
     assert not unit_file.exists()
-
-    # 3. Plugin directory removed from target project
     assert not plugin_dir.exists()
+    assert not env_file.exists()
 
-    # 4. Verified no child runner processes remain running
     captured = capsys.readouterr()
     assert f"Verified no child runner processes remain running for '{slug}'." in captured.out
+
+
+@patch("manage.run_systemctl")
+def test_cmd_teardown_preserves_template_unit_when_other_agents_exist(mock_systemctl, tmp_path, monkeypatch):
+    """Template unit agy-telemote@.service is preserved if another configured agent remains."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+
+    systemd_user_dir = user_home / ".config" / "systemd" / "user"
+    systemd_user_dir.mkdir(parents=True)
+    template_unit = systemd_user_dir / "agy-telemote@.service"
+    template_unit.write_text("[Unit]\nDescription=Template\n")
+
+    env_dir = repo_dir / "environments"
+    env_dir.mkdir()
+    (env_dir / "agent-one.env").write_text("PROJECT_DIR=/tmp/one\n")
+    (env_dir / "agent-two.env").write_text("PROJECT_DIR=/tmp/two\n")
+
+    args = MagicMock()
+    args.slug = "agent-one"
+    args.non_interactive = True
+    args.purge_data = False
+    args.project_dir = str(tmp_path / "one")
+
+    ret1 = manage.cmd_teardown(args)
+    assert ret1 == 0
+    assert not (env_dir / "agent-one.env").exists()
+    assert (env_dir / "agent-two.env").exists()
+    assert template_unit.exists()
+
+    args.slug = "agent-two"
+    args.project_dir = str(tmp_path / "two")
+    ret2 = manage.cmd_teardown(args)
+    assert ret2 == 0
+    assert not (env_dir / "agent-two.env").exists()
+    assert not template_unit.exists()
 
 
 @patch("manage.run_systemctl")
@@ -2881,13 +2917,49 @@ def test_cmd_teardown_life_03_purge_data_flag(mock_systemctl, tmp_path, monkeypa
     ret = manage.cmd_teardown(args)
     assert ret == 0
 
-    # Verify db and uploads permanently removed
     assert not db_file.exists()
     assert not wal_file.exists()
     assert not shm_file.exists()
     assert not uploads_dir.exists()
     assert not artifact_file.exists()
     assert not plugin_dir.exists()
+
+
+@patch("manage.run_systemctl")
+def test_cmd_teardown_purges_uploads_symlink(mock_systemctl, tmp_path, monkeypatch):
+    """--purge-data removes uploads symlink without deleting external target contents."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+
+    target_project = tmp_path / "symlink_uploads_proj"
+    target_project.mkdir()
+    gw_dir = target_project / ".gateway"
+    gw_dir.mkdir()
+
+    real_uploads = tmp_path / "external_uploads"
+    real_uploads.mkdir()
+    (real_uploads / "external_file.txt").write_text("external")
+
+    symlink_uploads = gw_dir / "uploads"
+    symlink_uploads.symlink_to(real_uploads, target_is_directory=True)
+
+    args = MagicMock()
+    args.slug = "uploads-slug"
+    args.non_interactive = True
+    args.purge_data = True
+    args.project_dir = str(target_project)
+
+    ret = manage.cmd_teardown(args)
+    assert ret == 0
+    assert not symlink_uploads.exists()
+    assert (real_uploads / "external_file.txt").exists()
 
 
 @patch("manage.run_systemctl")
@@ -2925,7 +2997,6 @@ def test_cmd_teardown_without_purge_data_preserves_state(mock_systemctl, tmp_pat
     ret = manage.cmd_teardown(args)
     assert ret == 0
 
-    # Data must be preserved
     assert db_file.exists()
     assert uploaded_file.exists()
 
@@ -2967,8 +3038,21 @@ def test_cmd_teardown_removes_plugin_symlink(mock_systemctl, tmp_path, monkeypat
     assert ret == 0
 
     assert not symlink_target.exists()
-    # Source must remain intact
     assert (shared_plugin_source / "plugin.json").exists()
+
+
+def test_cmd_teardown_dangerous_project_path_rejected(capsys):
+    """Teardown rejects protected system paths without mutating system directories."""
+    args = MagicMock()
+    args.slug = "safe-slug"
+    args.non_interactive = True
+    args.purge_data = False
+    args.project_dir = "/etc"
+
+    ret = manage.cmd_teardown(args)
+    assert ret == 1
+    captured = capsys.readouterr()
+    assert "protected system directory" in captured.out
 
 
 def test_cmd_teardown_invalid_slug(capsys):
@@ -2999,10 +3083,8 @@ def test_cmd_teardown_interactive_abort(monkeypatch, capsys):
 
 
 @patch("manage.run_systemctl")
-@patch("manage.verify_no_runner_processes")
-def test_cmd_teardown_runner_process_verification(mock_verify, mock_systemctl, tmp_path, monkeypatch):
-    """cmd_teardown invokes verify_no_runner_processes to ensure no orphan runners remain."""
-    mock_verify.return_value = True
+def test_cmd_teardown_runner_process_verification_clean(mock_systemctl, tmp_path, monkeypatch):
+    """cmd_teardown completes cleanly when no orphan runners remain."""
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
@@ -3019,9 +3101,86 @@ def test_cmd_teardown_runner_process_verification(mock_verify, mock_systemctl, t
     args.purge_data = False
     args.project_dir = str(tmp_path / "runner_proj")
 
-    ret = manage.cmd_teardown(args)
+    with patch("psutil.process_iter", return_value=[]):
+        ret = manage.cmd_teardown(args)
     assert ret == 0
-    mock_verify.assert_called_once()
+
+
+@patch("manage.run_systemctl")
+def test_cmd_teardown_runner_process_failure_returns_nonzero(mock_systemctl, tmp_path, monkeypatch, capsys):
+    """cmd_teardown returns 1 and preserves env config when child runners fail to terminate."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+
+    target_project = tmp_path / "stuck_project"
+    target_project.mkdir()
+
+    env_dir = repo_dir / "environments"
+    env_dir.mkdir()
+    env_file = env_dir / "stuck-agent.env"
+    env_file.write_text(f"PROJECT_DIR={target_project}\n")
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 8888
+    mock_proc.is_running.return_value = True
+    mock_proc.status.return_value = "running"
+    mock_proc.cmdline.return_value = ["python", "-m", "src.bot", "stuck-agent"]
+    mock_proc.children.return_value = []
+
+    with patch("psutil.process_iter", return_value=[mock_proc]):
+        with patch("psutil.wait_procs", return_value=([], [mock_proc])):
+            args = MagicMock()
+            args.slug = "stuck-agent"
+            args.non_interactive = True
+            args.purge_data = False
+            args.project_dir = str(target_project)
+
+            ret = manage.cmd_teardown(args)
+
+    assert ret == 1
+    assert env_file.exists()
+    captured = capsys.readouterr()
+    assert "Child runner process(es) still running" in captured.out
+
+
+def test_verify_no_runner_processes_terminates_and_waits():
+    """verify_no_runner_processes signals runner processes and child trees to exit."""
+    mock_child = MagicMock()
+    mock_child.pid = 1002
+    mock_child.is_running.return_value = True
+    mock_child.status.return_value = "running"
+    mock_child.cmdline.return_value = ["agy", "subtask"]
+    mock_child.children.return_value = []
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 1001
+    mock_proc.is_running.return_value = True
+    mock_proc.status.return_value = "running"
+    mock_proc.cmdline.return_value = ["python", "-m", "src.bot", "active-agent"]
+    mock_proc.children.return_value = [mock_child]
+
+    calls = {"iter_count": 0}
+
+    def fake_process_iter(attrs=None):
+        calls["iter_count"] += 1
+        if calls["iter_count"] == 1:
+            return [mock_proc]
+        return []
+
+    with patch("psutil.process_iter", side_effect=fake_process_iter):
+        with patch("psutil.wait_procs", return_value=([mock_child, mock_proc], [])):
+            result = manage.verify_no_runner_processes("active-agent")
+
+    assert result is True
+    mock_proc.terminate.assert_called_once()
+    mock_child.terminate.assert_called_once()
 
 
 def test_cmd_teardown_main_cli_dispatch(tmp_path, monkeypatch):
@@ -3272,6 +3431,353 @@ def test_cmd_update_main_argparse(monkeypatch):
     assert called_args.slug == "cli-bot"
 
 
+def test_cmd_update_nonexistent_slug_aborts_without_migration_or_restart(tmp_path, monkeypatch, capsys):
+    """Update with unknown slug aborts with exit code 1 before migration or service restart."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "requirements.txt").touch()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    executed_cmds = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        executed_cmds.append(cmd)
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+    mock_apply_migrations = MagicMock()
+    monkeypatch.setattr(manage, "apply_migrations", mock_apply_migrations)
+
+    args = MagicMock()
+    args.slug = "ghost-bot"
+
+    ret = manage.cmd_update(args)
+    assert ret == 1
+    mock_apply_migrations.assert_not_called()
+    assert not any("systemctl" in cmd for cmd in executed_cmds)
+    captured = capsys.readouterr()
+    assert "Error: Configuration for agent 'ghost-bot' not found." in captured.out
+
+
+def test_cmd_update_migration_failure_halts_pipeline(tmp_path, monkeypatch, capsys):
+    """Migration failure during update halts execution with exit code 1 before service restart."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "requirements.txt").touch()
+
+    env_dir = tmp_path / "home" / ".config" / "agy-telemote"
+    env_dir.mkdir(parents=True)
+    proj_dir = tmp_path / "workspace"
+    proj_dir.mkdir()
+    (env_dir / "broken-bot.env").write_text(f"PROJECT_DIR={proj_dir}\n")
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    executed_cmds = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        executed_cmds.append(cmd)
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    async def failing_migrations(db_path=None):
+        raise RuntimeError("Disk I/O failure or corrupt migration")
+
+    monkeypatch.setattr(manage, "apply_migrations", failing_migrations)
+
+    args = MagicMock()
+    args.slug = "broken-bot"
+
+    ret = manage.cmd_update(args)
+    assert ret == 1
+    assert not any("systemctl" in cmd for cmd in executed_cmds)
+    captured = capsys.readouterr()
+    assert "Error applying migrations for agent 'broken-bot'" in captured.out
+
+
+def test_cmd_update_systemctl_failure_returns_exit_code(tmp_path, monkeypatch, capsys):
+    """Non-zero systemctl restart exit code propagated cleanly."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "requirements.txt").touch()
+
+    env_dir = tmp_path / "home" / ".config" / "agy-telemote"
+    env_dir.mkdir(parents=True)
+    proj_dir = tmp_path / "workspace"
+    proj_dir.mkdir()
+    (env_dir / "failing-svc.env").write_text(f"PROJECT_DIR={proj_dir}\n")
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        mock_proc = MagicMock()
+        if "systemctl" in cmd:
+            mock_proc.returncode = 5
+        else:
+            mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    args = MagicMock()
+    args.slug = "failing-svc"
+
+    ret = manage.cmd_update(args)
+    assert ret == 5
+    captured = capsys.readouterr()
+    assert "Error: systemctl restart failed with exit code 5" in captured.out
+
+
+def test_cmd_update_systemctl_missing_returns_1(tmp_path, monkeypatch, capsys):
+    """Missing systemctl binary returns exit code 1 with actionable message."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "requirements.txt").touch()
+
+    env_dir = tmp_path / "home" / ".config" / "agy-telemote"
+    env_dir.mkdir(parents=True)
+    proj_dir = tmp_path / "workspace"
+    proj_dir.mkdir()
+    (env_dir / "bot.env").write_text(f"PROJECT_DIR={proj_dir}\n")
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        if "systemctl" in cmd:
+            raise FileNotFoundError("systemctl binary missing")
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    args = MagicMock()
+    args.slug = "bot"
+
+    ret = manage.cmd_update(args)
+    assert ret == 1
+    captured = capsys.readouterr()
+    assert "Error: systemctl not found." in captured.out
+
+
+def test_cmd_update_systemctl_oserror_returns_1(tmp_path, monkeypatch, capsys):
+    """Unexpected OSError during systemctl restart returns exit code 1 without unhandled crash."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "requirements.txt").touch()
+
+    env_dir = tmp_path / "home" / ".config" / "agy-telemote"
+    env_dir.mkdir(parents=True)
+    proj_dir = tmp_path / "workspace"
+    proj_dir.mkdir()
+    (env_dir / "bot.env").write_text(f"PROJECT_DIR={proj_dir}\n")
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        if "systemctl" in cmd:
+            raise PermissionError("Access denied to user systemd bus")
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    args = MagicMock()
+    args.slug = "bot"
+
+    ret = manage.cmd_update(args)
+    assert ret == 1
+    captured = capsys.readouterr()
+    assert "Error executing systemctl restart" in captured.out
+
+
+def test_cmd_update_multi_agent_systemctl_failure_returns_exit_code(tmp_path, monkeypatch, capsys):
+    """Multi-agent update propagates failing service return code and reports service name."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "requirements.txt").touch()
+
+    env_dir = tmp_path / "home" / ".config" / "agy-telemote"
+    env_dir.mkdir(parents=True)
+    proj_dir = tmp_path / "workspace"
+    proj_dir.mkdir()
+    (env_dir / "bot-a.env").write_text(f"PROJECT_DIR={proj_dir}\n")
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "active")
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        mock_proc = MagicMock()
+        if "systemctl" in cmd:
+            mock_proc.returncode = 2
+        else:
+            mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    args = MagicMock()
+    args.slug = None
+
+    ret = manage.cmd_update(args)
+    assert ret == 2
+    captured = capsys.readouterr()
+    assert "Error: systemctl restart failed for 'agy-telemote@bot-a' with exit code 2" in captured.out
+
+
+def test_cmd_update_without_slug_deduplicates_overridden_configs(tmp_path, monkeypatch):
+    """Multi-agent update deduplicates agent configurations according to directory precedence."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "requirements.txt").touch()
+
+    user_home = tmp_path / "home"
+    user_env_dir = user_home / ".config" / "agy-telemote"
+    user_env_dir.mkdir(parents=True)
+    user_proj = tmp_path / "user_proj"
+    user_proj.mkdir()
+    (user_env_dir / "shared-bot.env").write_text(f"PROJECT_DIR={user_proj}\n")
+
+    repo_env_dir = repo_dir / "environments"
+    repo_env_dir.mkdir(parents=True)
+    stale_proj = tmp_path / "stale_proj"
+    stale_proj.mkdir()
+    (repo_env_dir / "shared-bot.env").write_text(f"PROJECT_DIR={stale_proj}\n")
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "active")
+
+    migrated_dbs = []
+
+    async def fake_apply_migrations(db_path=None):
+        migrated_dbs.append(db_path)
+
+    monkeypatch.setattr(manage, "apply_migrations", fake_apply_migrations)
+
+    executed_cmds = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        executed_cmds.append(cmd)
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    args = MagicMock()
+    args.slug = None
+
+    ret = manage.cmd_update(args)
+    assert ret == 0
+    assert len(migrated_dbs) == 1
+    assert migrated_dbs[0] == user_proj / ".gateway" / "state.db"
+    restart_cmds = [cmd for cmd in executed_cmds if "systemctl" in cmd]
+    assert len(restart_cmds) == 1
+    assert restart_cmds[0] == ["systemctl", "--user", "restart", "agy-telemote@shared-bot"]
+
+
+def test_cmd_update_explicit_db_path(tmp_path, monkeypatch):
+    """Update correctly resolves explicit DB_PATH without PROJECT_DIR."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "requirements.txt").touch()
+
+    env_dir = tmp_path / "home" / ".config" / "agy-telemote"
+    env_dir.mkdir(parents=True)
+    custom_db = tmp_path / "custom" / "my_custom.db"
+    (env_dir / "custom-bot.env").write_text(f"DB_PATH={custom_db}\n")
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    migrated_dbs = []
+
+    async def fake_apply_migrations(db_path=None):
+        migrated_dbs.append(db_path)
+
+    monkeypatch.setattr(manage, "apply_migrations", fake_apply_migrations)
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    args = MagicMock()
+    args.slug = "custom-bot"
+
+    ret = manage.cmd_update(args)
+    assert ret == 0
+    assert len(migrated_dbs) == 1
+    assert migrated_dbs[0] == custom_db
+
+
+def test_cmd_update_git_binary_not_found_returns_1(tmp_path, monkeypatch, capsys):
+    """Missing git binary cleanly halts with exit code 1."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / ".git").mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        if cmd == ["git", "pull"]:
+            raise FileNotFoundError("git binary not found")
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    args = MagicMock()
+    args.slug = "any-bot"
+
+    ret = manage.cmd_update(args)
+    assert ret == 1
+    captured = capsys.readouterr()
+    assert "Error: git binary not found." in captured.out
+
+
+def test_cmd_update_pip_binary_not_found_returns_1(tmp_path, monkeypatch, capsys):
+    """Missing pip binary cleanly halts with exit code 1."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        if "pip" in cmd:
+            raise FileNotFoundError("pip binary not found")
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    args = MagicMock()
+    args.slug = "any-bot"
+
+    ret = manage.cmd_update(args)
+    assert ret == 1
+    captured = capsys.readouterr()
+    assert "Error: pip binary not found." in captured.out
+
+
 # --- Ticket 05: Interactive Setup Wizard and Headless Execution Tests ---
 
 @patch("manage.run_systemctl")
@@ -3516,3 +4022,134 @@ def test_wizard_headless_main_cli_dispatch(mock_ensure_gw, mock_systemctl, tmp_p
     assert "TELEGRAM_BOT_TOKEN=888999:CLI_TOKEN" in content
     assert "TELEGRAM_ALLOWED_USERS=12345,67890" in content
     assert f"PROJECT_DIR={proj_dir.resolve()}" in content
+
+
+def test_wizard_prompting_cli_token_invalid_fails_early_in_interactive_mode(tmp_path, monkeypatch, capsys):
+    """[WIZ-01] CLI-provided token in interactive mode validates immediately before downstream prompts."""
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+
+    def forbid_input(prompt=""):
+        raise AssertionError(f"Prompt '{prompt}' should not have been displayed after invalid CLI token")
+
+    monkeypatch.setattr("builtins.input", forbid_input)
+
+    mock_token_res = manage.TokenValidationResult(
+        is_valid=False,
+        error="Telegram rejected token: Unauthorized",
+    )
+    monkeypatch.setattr(manage, "validate_token", MagicMock(return_value=mock_token_res))
+
+    args = MagicMock()
+    args.slug = "cli-token-agent"
+    args.token = "bad_token"
+    args.project_dir = None
+    args.allowed_users = None
+    args.model = None
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Telegram rejected token: Unauthorized" in captured.out
+    assert not (manage.get_default_env_dir() / "cli-token-agent.env").exists()
+
+
+def test_wizard_prompting_cli_users_invalid_fails_early_in_interactive_mode(tmp_path, monkeypatch, capsys):
+    """[WIZ-01] CLI-provided user IDs in interactive mode validate immediately before downstream prompts."""
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+
+    def forbid_input(prompt=""):
+        raise AssertionError(f"Prompt '{prompt}' should not have been displayed after invalid CLI allowed_users")
+
+    monkeypatch.setattr("builtins.input", forbid_input)
+
+    mock_token_res = manage.TokenValidationResult(
+        is_valid=True,
+        bot_username="WizardBot",
+        is_verified_online=True,
+    )
+    monkeypatch.setattr(manage, "validate_token", MagicMock(return_value=mock_token_res))
+
+    args = MagicMock()
+    args.slug = "cli-users-agent"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "@not_a_numeric_id"
+    args.project_dir = None
+    args.model = None
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "not a valid numeric Telegram ID" in captured.out
+    assert not (manage.get_default_env_dir() / "cli-users-agent.env").exists()
+
+
+def test_wizard_rejects_dangerous_system_path(tmp_path, monkeypatch, capsys):
+    """[WIZ-01][WIZ-02] Target project directory in protected system path is rejected."""
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    mock_token_res = manage.TokenValidationResult(
+        is_valid=True,
+        bot_username="SafeBot",
+        is_verified_online=True,
+    )
+    monkeypatch.setattr(manage, "validate_token", MagicMock(return_value=mock_token_res))
+
+    args = MagicMock()
+    args.slug = "root-agent"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "123456"
+    args.project_dir = "/etc"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "is a protected system directory" in captured.out
+    assert not (manage.get_default_env_dir() / "root-agent.env").exists()
+
+
+def test_wizard_whitespace_project_dir_rejected(tmp_path, monkeypatch, capsys):
+    """[WIZ-02] Whitespace-only project directory is rejected in non-interactive execution."""
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    args = MagicMock()
+    args.slug = "whitespace-agent"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "123456"
+    args.project_dir = "   "
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Missing required argument '--project-dir'" in captured.out
+

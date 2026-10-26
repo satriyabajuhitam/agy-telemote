@@ -42,6 +42,8 @@ __all__ = [
     "cmd_list",
     "cmd_lifecycle",
     "cmd_update",
+    "cmd_teardown",
+    "verify_no_runner_processes",
     "main",
 ]
 
@@ -569,7 +571,6 @@ def write_secure_env_file(target_file: Path, content: str) -> None:
 
 
 def cmd_new(args):
-    # Detect interactive vs non-interactive environment
     is_interactive = hasattr(sys.stdin, "isatty") and sys.stdin.isatty()
 
     slug = getattr(args, "slug", None)
@@ -587,12 +588,10 @@ def cmd_new(args):
         print(f"Error: Invalid slug '{slug}'. Must match ^[a-zA-Z0-9_-]+$")
         sys.exit(1)
 
-    # Check if target agent service is currently running
     if get_service_status(slug) == "active":
         print(f"Error: Cannot overwrite active agent '{slug}'. Stop the service first.")
         sys.exit(1)
 
-    # Check if configuration already exists
     env_dir = get_default_env_dir()
     target_env_file = env_dir / f"{slug}.env"
     existing_config = find_agent_config(slug)
@@ -607,16 +606,22 @@ def cmd_new(args):
         env_dir = target_env_file.parent
 
     token = getattr(args, "token", None)
+    if isinstance(token, str):
+        token = token.strip() or None
+
     project_dir = getattr(args, "project_dir", None)
+    if isinstance(project_dir, str):
+        project_dir = project_dir.strip() or None
+
     allowed_users = getattr(args, "allowed_users", None)
+    if isinstance(allowed_users, str):
+        allowed_users = allowed_users.strip() or None
+
     model = getattr(args, "model", None)
+    if isinstance(model, str):
+        model = model.strip() or None
 
-    token_validated = False
-    users_validated = False
     parsed_ids: List[int] = []
-
-    if token and project_dir and allowed_users and not model:
-        model = "flash"
 
     if not is_interactive:
         if not token:
@@ -630,35 +635,41 @@ def cmd_new(args):
             sys.exit(1)
         if not model:
             model = "flash"
+
+        token_res = validate_token(token)
+        if not token_res.is_valid:
+            print(f"Error: {token_res.error}")
+            sys.exit(1)
+        if token_res.warning:
+            print(f"Warning: {token_res.warning}")
+        if token_res.bot_username:
+            print(f"Validated bot token for @{token_res.bot_username}")
+
+        ok, parsed_ids, err = validate_allowed_users(allowed_users)
+        if not ok:
+            print(err)
+            sys.exit(1)
     else:
-        prompted_token = False
-        prompted_users = False
         try:
             if not token:
                 token = input("Telegram Bot Token: ").strip()
-                prompted_token = True
 
-            if prompted_token:
-                token_res = validate_token(token)
-                token_validated = True
-                if not token_res.is_valid:
-                    print(f"Error: {token_res.error}")
-                    sys.exit(1)
-                if token_res.warning:
-                    print(f"Warning: {token_res.warning}")
-                if token_res.bot_username:
-                    print(f"Validated bot token for @{token_res.bot_username}")
+            token_res = validate_token(token)
+            if not token_res.is_valid:
+                print(f"Error: {token_res.error}")
+                sys.exit(1)
+            if token_res.warning:
+                print(f"Warning: {token_res.warning}")
+            if token_res.bot_username:
+                print(f"Validated bot token for @{token_res.bot_username}")
 
             if not allowed_users:
                 allowed_users = input("Allowed Users (comma separated IDs): ").strip()
-                prompted_users = True
 
-            if prompted_users:
-                ok, parsed_ids, err = validate_allowed_users(allowed_users)
-                users_validated = True
-                if not ok:
-                    print(err)
-                    sys.exit(1)
+            ok, parsed_ids, err = validate_allowed_users(allowed_users)
+            if not ok:
+                print(err)
+                sys.exit(1)
 
             if not project_dir:
                 project_dir = input("Target Project Directory (absolute path): ").strip()
@@ -673,31 +684,15 @@ def cmd_new(args):
             print("\nAborted.")
             sys.exit(1)
 
-    # Pre-flight token validation for non-prompted / CLI token
-    if not token_validated:
-        token_res = validate_token(token)
-        if not token_res.is_valid:
-            print(f"Error: {token_res.error}")
-            sys.exit(1)
-        if token_res.warning:
-            print(f"Warning: {token_res.warning}")
-        if token_res.bot_username:
-            print(f"Validated bot token for @{token_res.bot_username}")
-
-    # Pre-flight allowed users validation for non-prompted / CLI users
-    if not users_validated:
-        ok, parsed_ids, err = validate_allowed_users(allowed_users)
-        if not ok:
-            print(err)
-            sys.exit(1)
-
-    # Pre-flight agy binary verification
     agy_ok, agy_msg = verify_agy_binary()
     if not agy_ok:
         print(f"Warning: {agy_msg}")
 
-    # Target project directory validation & permissions
     proj_path = Path(project_dir).expanduser().resolve()
+    if is_dangerous_system_path(proj_path):
+        print(f"Error: Target Project directory '{proj_path}' is a protected system directory.")
+        sys.exit(1)
+
     create_project_dir = bool(getattr(args, "create_project_dir", False))
     if not proj_path.exists():
         if create_project_dir:
@@ -733,7 +728,6 @@ def cmd_new(args):
         print(f"Error: Target Project directory '{proj_path}' is not writable.")
         sys.exit(1)
 
-    # Initialize gateway directory BEFORE writing .env
     try:
         ensure_gateway_directory(proj_path)
         print(f"Initialized gateway directory at {proj_path / '.gateway'}")
@@ -741,7 +735,6 @@ def cmd_new(args):
         print(f"Error: Failed to initialize gateway directory at '{proj_path}': {e}")
         sys.exit(1)
 
-    # Save configuration to .env with secure permissions (0600)
     env_content = (
         f"TELEGRAM_BOT_TOKEN={token}\n"
         f"PROJECT_DIR={proj_path}\n"
@@ -754,7 +747,6 @@ def cmd_new(args):
 
     print(f"Created config at {target_env_file}")
 
-    # Register systemd unit
     ensure_systemd_template(BASE_DIR)
     if is_systemd_available():
         try:
@@ -1036,6 +1028,42 @@ def cmd_lifecycle(args) -> int:
         sys.exit(1)
 
 
+def _discover_agents() -> dict[str, Path]:
+    agents: dict[str, Path] = {}
+    env_dirs = [
+        USER_HOME_DIR / ".config" / "agy-telemote",
+        BASE_DIR / "environments",
+    ]
+    seen_dirs = set()
+    for d in env_dirs:
+        try:
+            resolved = d.resolve() if d.exists() else d
+        except Exception:
+            resolved = d
+        if resolved not in seen_dirs and d.is_dir():
+            seen_dirs.add(resolved)
+            for p in sorted(d.glob("*.env")):
+                if p.stem not in agents and validate_slug(p.stem):
+                    agents[p.stem] = p
+    return agents
+
+
+def _get_agent_db_path(env_file: Path) -> Optional[Path]:
+    env_vars = dotenv.dotenv_values(env_file)
+    custom_db = env_vars.get("DB_PATH")
+    if custom_db:
+        db_path = Path(custom_db)
+        if db_path.parent:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        return db_path
+    project_dir_str = env_vars.get("PROJECT_DIR")
+    if project_dir_str:
+        project_dir = Path(project_dir_str)
+        ensure_gateway_directory(project_dir)
+        return project_dir / ".gateway" / "state.db"
+    return None
+
+
 def cmd_update(args) -> int:
     slug = getattr(args, "slug", None)
     if slug is not None and not validate_slug(slug):
@@ -1078,42 +1106,25 @@ def cmd_update(args) -> int:
     print("Applying pending SQLite migrations...")
     if slug:
         env_file = find_agent_config(slug)
-        db_path = None
-        if env_file:
-            env_vars = dotenv.dotenv_values(env_file)
-            project_dir_str = env_vars.get("PROJECT_DIR")
-            if project_dir_str:
-                project_dir = Path(project_dir_str)
-                ensure_gateway_directory(project_dir)
-                db_path = Path(env_vars.get("DB_PATH", project_dir / ".gateway" / "state.db"))
+        if not env_file:
+            print(f"Error: Configuration for agent '{slug}' not found.")
+            return 1
+        db_path = _get_agent_db_path(env_file)
+        if not db_path:
+            print(f"Error: Agent '{slug}' configuration lacks PROJECT_DIR or DB_PATH.")
+            return 1
         try:
             asyncio.run(apply_migrations(db_path))
         except Exception as e:
             print(f"Error applying migrations for agent '{slug}': {e}")
             return 1
     else:
-        discovered_db_paths = []
-        env_dirs = [
-            USER_HOME_DIR / ".config" / "agy-telemote",
-            BASE_DIR / "environments",
-        ]
-        seen_dirs = set()
-        for d in env_dirs:
-            try:
-                resolved = d.resolve() if d.exists() else d
-            except Exception:
-                resolved = d
-            if resolved not in seen_dirs and d.is_dir():
-                seen_dirs.add(resolved)
-                for p in d.glob("*.env"):
-                    env_vars = dotenv.dotenv_values(p)
-                    project_dir_str = env_vars.get("PROJECT_DIR")
-                    if project_dir_str:
-                        project_dir = Path(project_dir_str)
-                        ensure_gateway_directory(project_dir)
-                        db_p = Path(env_vars.get("DB_PATH", project_dir / ".gateway" / "state.db"))
-                        if db_p not in discovered_db_paths:
-                            discovered_db_paths.append(db_p)
+        agents = _discover_agents()
+        discovered_db_paths: List[Path] = []
+        for env_file in agents.values():
+            db_p = _get_agent_db_path(env_file)
+            if db_p and db_p not in discovered_db_paths:
+                discovered_db_paths.append(db_p)
 
         try:
             if discovered_db_paths:
@@ -1135,24 +1146,10 @@ def cmd_update(args) -> int:
         except FileNotFoundError:
             print("Error: systemctl not found.")
             return 1
+        except Exception as e:
+            print(f"Error executing systemctl restart: {e}")
+            return 1
     else:
-        agents = {}
-        env_dirs = [
-            USER_HOME_DIR / ".config" / "agy-telemote",
-            BASE_DIR / "environments",
-        ]
-        seen_dirs = set()
-        for d in env_dirs:
-            try:
-                resolved = d.resolve() if d.exists() else d
-            except Exception:
-                resolved = d
-            if resolved not in seen_dirs and d.is_dir():
-                seen_dirs.add(resolved)
-                for p in d.glob("*.env"):
-                    if p.stem not in agents:
-                        agents[p.stem] = p
-
         restarted_any = False
         for s in sorted(agents.keys()):
             if get_service_status(s) == "active":
@@ -1160,10 +1157,14 @@ def cmd_update(args) -> int:
                 try:
                     res = subprocess.run(["systemctl", "--user", "restart", f"agy-telemote@{s}"])
                     if res.returncode != 0:
+                        print(f"Error: systemctl restart failed for 'agy-telemote@{s}' with exit code {res.returncode}")
                         return res.returncode
                     restarted_any = True
                 except FileNotFoundError:
                     print("Error: systemctl not found.")
+                    return 1
+                except Exception as e:
+                    print(f"Error executing systemctl restart for 'agy-telemote@{s}': {e}")
                     return 1
 
         if not restarted_any:
@@ -1173,21 +1174,43 @@ def cmd_update(args) -> int:
 
 
 def _has_other_agent_configs(exclude_slug: str) -> bool:
-    env_dirs = [
-        USER_HOME_DIR / ".config" / "agy-telemote",
-        BASE_DIR / "environments",
-    ]
-    seen_dirs = set()
-    for d in env_dirs:
+    agents = _discover_agents()
+    return any(slug != exclude_slug for slug in agents.keys())
+
+
+def _is_matching_runner_process(
+    proc,
+    slug: str,
+    project_dir: Optional[Path],
+    current_pid: int,
+) -> bool:
+    try:
+        pid = getattr(proc, "pid", None)
+        if pid == current_pid:
+            return False
+        if callable(getattr(proc, "is_running", None)) and not proc.is_running():
+            return False
+        if callable(getattr(proc, "status", None)) and proc.status() == "zombie":
+            return False
+
+        cmdline = proc.cmdline() if callable(getattr(proc, "cmdline", None)) else (getattr(proc, "info", {}).get("cmdline") or [])
+        cmd_str = " ".join(cmdline)
+
+        if f"{slug}.env" in cmd_str or f"agy-telemote@{slug}" in cmd_str:
+            return True
+        if "src.bot" in cmd_str and (slug in cmdline or f"AGY_AGENT={slug}" in cmd_str):
+            return True
+        if project_dir and str(project_dir) in cmd_str and ("agy" in cmd_str or "src.bot" in cmd_str or "manage.py" in cmd_str):
+            return True
+
         try:
-            resolved = d.resolve() if d.exists() else d
+            environ = proc.environ() if callable(getattr(proc, "environ", None)) else getattr(proc, "info", {}).get("environ") or {}
+            if environ.get("AGY_AGENT") == slug:
+                return True
         except Exception:
-            resolved = d
-        if resolved not in seen_dirs and d.is_dir():
-            seen_dirs.add(resolved)
-            for p in d.glob("*.env"):
-                if p.stem != exclude_slug:
-                    return True
+            pass
+    except Exception:
+        return False
     return False
 
 
@@ -1202,44 +1225,32 @@ def verify_no_runner_processes(
         return True
 
     current_pid = os.getpid()
-    matching_procs: List[psutil.Process] = []
+    matching_procs: List[object] = []
 
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
-            if proc.pid == current_pid:
-                continue
-            cmdline = proc.info.get("cmdline") or []
-            cmd_str = " ".join(cmdline)
-
-            is_match = False
-            if f"{slug}.env" in cmd_str or f"agy-telemote@{slug}" in cmd_str:
-                is_match = True
-            elif "src.bot" in cmd_str and (slug in cmdline or f"AGY_AGENT={slug}" in cmd_str):
-                is_match = True
-            elif project_dir and str(project_dir) in cmd_str and ("agy" in cmd_str or "src.bot" in cmd_str):
-                is_match = True
-            else:
-                try:
-                    env = proc.environ()
-                    if env.get("AGY_AGENT") == slug:
-                        is_match = True
-                except (psutil.AccessDenied, psutil.NoSuchProcess, Exception):
-                    pass
-
-            if is_match:
+            if _is_matching_runner_process(proc, slug, project_dir, current_pid):
                 matching_procs.append(proc)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
     if matching_procs:
-        all_to_terminate: List[psutil.Process] = []
+        seen_pids = set()
+        all_to_terminate = []
         for p in matching_procs:
             try:
                 children = p.children(recursive=True)
-                all_to_terminate.extend(children)
+                for child in children:
+                    c_pid = getattr(child, "pid", None)
+                    if c_pid not in seen_pids and c_pid != current_pid:
+                        seen_pids.add(c_pid)
+                        all_to_terminate.append(child)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
-            all_to_terminate.append(p)
+            p_pid = getattr(p, "pid", None)
+            if p_pid not in seen_pids and p_pid != current_pid:
+                seen_pids.add(p_pid)
+                all_to_terminate.append(p)
 
         for p in all_to_terminate:
             try:
@@ -1257,26 +1268,12 @@ def verify_no_runner_processes(
             psutil.wait_procs(alive, timeout=1.0)
 
     remaining: List[int] = []
-    for proc in psutil.process_iter(["pid", "cmdline"]):
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
-            if proc.pid == current_pid:
-                continue
-            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
-                continue
-            cmdline = proc.info.get("cmdline") or []
-            cmd_str = " ".join(cmdline)
-            if (
-                f"{slug}.env" in cmd_str
-                or f"agy-telemote@{slug}" in cmd_str
-                or ("src.bot" in cmd_str and slug in cmdline)
-            ):
-                remaining.append(proc.pid)
-            else:
-                try:
-                    if proc.environ().get("AGY_AGENT") == slug:
-                        remaining.append(proc.pid)
-                except Exception:
-                    pass
+            if _is_matching_runner_process(proc, slug, project_dir, current_pid):
+                proc_pid = getattr(proc, "pid", None)
+                if proc_pid is not None:
+                    remaining.append(proc_pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
@@ -1288,7 +1285,7 @@ def verify_no_runner_processes(
     return True
 
 
-def cmd_teardown(args) -> int:
+def cmd_teardown(args: argparse.Namespace) -> int:
     slug = getattr(args, "slug", None)
     if not validate_slug(slug):
         print(f"Error: Invalid slug '{slug}'. Must match ^[a-zA-Z0-9_-]+$")
@@ -1330,7 +1327,7 @@ def cmd_teardown(args) -> int:
 
     template_unit = systemd_user_dir / "agy-telemote@.service"
     if template_unit.exists() or template_unit.is_symlink():
-        if not _has_other_agent_configs(exclude_slug=slug) or not (systemd_user_dir / f"agy-telemote@{slug}.service").exists():
+        if not _has_other_agent_configs(exclude_slug=slug):
             try:
                 template_unit.unlink()
                 print(f"Removed systemd unit template {template_unit}")
@@ -1359,6 +1356,10 @@ def cmd_teardown(args) -> int:
         if (cwd_candidate / ".agents" / "plugins" / "agy-telemote").exists():
             project_path = cwd_candidate
 
+    if project_path is not None and is_dangerous_system_path(project_path):
+        print(f"Error: Target path '{project_path}' is a protected system directory.")
+        return 1
+
     if project_path and project_path.is_dir():
         plugin_target = project_path / ".agents" / "plugins" / "agy-telemote"
         if plugin_target.is_symlink() or plugin_target.is_file():
@@ -1386,14 +1387,22 @@ def cmd_teardown(args) -> int:
                     print(f"Warning: Failed to purge database file '{db_file}': {e}")
 
             uploads_dir = gw_dir / "uploads"
-            if uploads_dir.is_dir():
+            if uploads_dir.is_symlink():
+                try:
+                    uploads_dir.unlink()
+                    print(f"Purged uploaded artifacts symlink at {uploads_dir}")
+                except OSError as e:
+                    print(f"Warning: Failed to purge uploads symlink '{uploads_dir}': {e}")
+            elif uploads_dir.is_dir():
                 try:
                     shutil.rmtree(uploads_dir)
                     print(f"Purged uploaded artifacts at {uploads_dir}")
                 except OSError as e:
                     print(f"Warning: Failed to purge uploads directory '{uploads_dir}': {e}")
 
-    verify_no_runner_processes(slug, project_path)
+    if not verify_no_runner_processes(slug, project_path):
+        print(f"Error: Runner process verification failed for '{slug}'. Processes may still be running.")
+        return 1
 
     env_candidates = [
         USER_HOME_DIR / ".config" / "agy-telemote" / f"{slug}.env",
