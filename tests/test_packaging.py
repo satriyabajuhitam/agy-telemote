@@ -11,6 +11,7 @@ Verifies:
 from __future__ import annotations
 
 import importlib
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -387,5 +388,59 @@ def test_sdist_distribution_bundles_src_migrations_systemd():
         shutil.rmtree(REPO_ROOT / "build", ignore_errors=True)
         shutil.rmtree(REPO_ROOT / "agy_telemote.egg-info", ignore_errors=True)
         shutil.rmtree(REPO_ROOT / "src" / "agy_telemote.egg-info", ignore_errors=True)
+
+
+def test_plugin_manifest_structure():
+    """[PLUG-01] Assert assets/plugin-template/plugin.json is valid JSON with required metadata."""
+    manifest_path = REPO_ROOT / "assets" / "plugin-template" / "plugin.json"
+    assert manifest_path.is_file(), f"plugin.json missing at {manifest_path}"
+
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    assert manifest.get("name") == "agy-telemote"
+    assert isinstance(manifest.get("description"), str) and len(manifest["description"].strip()) > 0
+
+    prompts = manifest.get("suggestedPrompts")
+    assert isinstance(prompts, list), "suggestedPrompts must be a list"
+    assert len(prompts) == 3, f"Expected exactly 3 suggestedPrompts, found {len(prompts)}"
+
+    prompts_lower = [p.lower() for p in prompts]
+    assert any("status" in p for p in prompts_lower), "Missing suggestedPrompt for status check"
+    assert any("restart" in p for p in prompts_lower), "Missing suggestedPrompt for service restart"
+    assert any(
+        "log" in p and ("tail" in p or "logs" in p) for p in prompts_lower
+    ), "Missing suggestedPrompt for log tailing"
+
+
+def test_plugin_rules_definition():
+    """[PLUG-02] Assert assets/plugin-template/rules/AGENTS.md defines operational invariants."""
+    rules_path = REPO_ROOT / "assets" / "plugin-template" / "rules" / "AGENTS.md"
+    assert rules_path.is_file(), f"rules/AGENTS.md missing at {rules_path}"
+
+    content = rules_path.read_text(encoding="utf-8")
+    assert len(content.strip()) > 0, "rules/AGENTS.md must not be empty"
+
+    content_lower = content.lower()
+    # 1. Single-Project Mode
+    assert "single-project mode" in content_lower or "single project mode" in content_lower, (
+        "rules/AGENTS.md must define Single-Project Mode rules"
+    )
+    # 2. Topic thread boundary awareness
+    assert (
+        "topic thread" in content_lower
+        or "thread boundary" in content_lower
+        or ("topic" in content_lower and "thread" in content_lower)
+    ), "rules/AGENTS.md must define topic thread boundary awareness"
+    # 3. Fail-closed allowed user checking
+    assert (
+        ("fail-closed" in content_lower or "fail closed" in content_lower)
+        and "allowed user" in content_lower
+    ), "rules/AGENTS.md must define fail-closed allowed user checking"
+    # 4. Background turn timeout handling
+    assert (
+        "timeout" in content_lower and ("turn" in content_lower or "background" in content_lower)
+    ), "rules/AGENTS.md must define background turn timeout handling"
+
 
 

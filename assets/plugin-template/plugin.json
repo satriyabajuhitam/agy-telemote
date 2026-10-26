@@ -1,0 +1,13 @@
+{
+  "name": "agy-telemote",
+  "description": "Telegram gateway workspace integration for Antigravity agent operations, bot monitoring, and lifecycle management.",
+  "version": "0.1.0",
+  "skills": [
+    "./skills/telemote-ops"
+  ],
+  "suggestedPrompts": [
+    "Check Telegram gateway service status and connection health",
+    "Restart the Telegram gateway daemon",
+    "Tail the latest Telegram gateway service logs"
+  ]
+}
