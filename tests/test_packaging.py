@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -474,3 +476,345 @@ def test_plugin_ops_skill_discovery():
     assert ("service status" in body or "status" in body) and (
         "systemctl" in body or "manage.py" in body or "service" in body
     ), "SKILL.md must provide instructions to query service status"
+
+
+def _create_stub_python(directory: Path, version_str: str = "3.9") -> Path:
+    stub = directory / "python3"
+    parts = version_str.split(".")
+    major = int(parts[0])
+    minor = int("".join(c for c in parts[1] if c.isdigit()))
+    is_ok = 1 if (major, minor) >= (3, 10) else 0
+    script = (
+        "#!/bin/sh\n"
+        'if [ "$1" = "-c" ]; then\n'
+        '    case "$2" in\n'
+        f'        *"version_info.major"*) echo "{version_str}" ; exit 0 ;;\n'
+        f'        *"version_info >= (3, 10)"*) echo "{is_ok}" ; exit 0 ;;\n'
+        "        *) exit 1 ;;\n"
+        "    esac\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    stub.write_text(script)
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    return stub
+
+
+def _create_stub_agy(directory: Path) -> Path:
+    stub = directory / "agy"
+    stub.write_text("#!/bin/sh\necho 'Google Antigravity CLI 1.0.0'\nexit 0\n")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    return stub
+
+
+def test_preflight_dependencies_python_version_guard(tmp_path):
+    """[WIZ-03] Fail with actionable instructions when python3 < 3.10 is detected."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _create_stub_python(fake_bin, "3.9")
+    _create_stub_agy(fake_bin)
+
+    install_script = REPO_ROOT / "install.sh"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["AGY_BIN"] = str(fake_bin / "agy")
+
+    res = subprocess.run(
+        ["bash", str(install_script)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert res.returncode != 0, f"Expected non-zero exit code, got {res.returncode}"
+    output = f"{res.stdout}\n{res.stderr}".lower()
+    assert "3.10" in output
+    assert "ubuntu" in output or "debian" in output or "apt" in output
+    assert "macos" in output or "brew" in output
+
+
+def test_preflight_dependencies_python_missing_guard(tmp_path):
+    """[WIZ-03] Fail with actionable instructions when python3 binary is missing entirely."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for tool in ["bash", "cat", "dirname", "uname", "sed", "grep"]:
+        tool_path = shutil.which(tool)
+        if tool_path:
+            (fake_bin / tool).symlink_to(tool_path)
+
+    agy_stub = _create_stub_agy(tmp_path)
+    install_script = REPO_ROOT / "install.sh"
+    env = os.environ.copy()
+    env["PATH"] = str(fake_bin)
+    env["AGY_BIN"] = str(agy_stub)
+
+    res = subprocess.run(
+        ["bash", str(install_script)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert res.returncode != 0, f"Expected non-zero exit code, got {res.returncode}"
+    output = f"{res.stdout}\n{res.stderr}".lower()
+    assert "python" in output
+    assert "ubuntu" in output or "debian" in output or "apt" in output
+    assert "macos" in output or "brew" in output
+
+
+def test_preflight_dependencies_agy_binary_missing_guard(tmp_path):
+    """[WIZ-03] Fail with actionable instructions when agy binary is missing."""
+    install_script = REPO_ROOT / "install.sh"
+    env = os.environ.copy()
+    env["AGY_BIN"] = str(tmp_path / "nonexistent-agy")
+    clean_path_dirs = [
+        p for p in env.get("PATH", "").split(os.pathsep) if not (Path(p) / "agy").exists()
+    ]
+    env["PATH"] = os.pathsep.join(clean_path_dirs)
+
+    res = subprocess.run(
+        ["bash", str(install_script)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert res.returncode != 0, f"Expected non-zero exit code, got {res.returncode}"
+    output = f"{res.stdout}\n{res.stderr}".lower()
+    assert "agy" in output or "antigravity" in output
+    assert "ubuntu" in output or "debian" in output or "linux" in output
+    assert "macos" in output or "brew" in output or "curl" in output
+
+
+def test_preflight_dependencies_check_prerequisites_seam(tmp_path):
+    """Verify install.sh defines check_prerequisites as an invocable seam."""
+    install_script = REPO_ROOT / "install.sh"
+
+    check_type = subprocess.run(
+        ["bash", "-c", f". {install_script} && type -t check_prerequisites"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert check_type.returncode == 0
+    assert "function" in check_type.stdout.strip()
+
+    env = os.environ.copy()
+    env["AGY_BIN"] = str(tmp_path / "nonexistent-agy")
+    clean_path_dirs = [
+        p for p in env.get("PATH", "").split(os.pathsep) if not (Path(p) / "agy").exists()
+    ]
+    env["PATH"] = os.pathsep.join(clean_path_dirs)
+
+    check_call = subprocess.run(
+        ["bash", "-c", f". {install_script} && check_prerequisites"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert check_call.returncode != 0
+
+
+def test_preflight_dependencies_ffmpeg_actionable_instructions_when_missing(tmp_path):
+    """Verify check_prerequisites outputs actionable installation instructions for ffmpeg."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _create_stub_python(fake_bin, "3.12")
+    _create_stub_agy(fake_bin)
+
+    install_script = REPO_ROOT / "install.sh"
+    bash_path = shutil.which("bash") or "/bin/bash"
+    env = os.environ.copy()
+    env["PATH"] = str(fake_bin)
+    env["AGY_BIN"] = str(fake_bin / "agy")
+
+    res = subprocess.run(
+        [bash_path, "-c", f". {install_script} && check_prerequisites"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    output = f"{res.stdout}\n{res.stderr}".lower()
+    assert "ffmpeg" in output
+    assert "ubuntu" in output or "debian" in output or "apt" in output
+    assert "macos" in output or "brew" in output
+
+
+def test_preflight_dependencies_all_valid_passes(tmp_path):
+    """Verify check_prerequisites succeeds when all required dependencies are satisfied."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _create_stub_python(fake_bin, "3.12")
+    _create_stub_agy(fake_bin)
+
+    stub_ffmpeg = fake_bin / "ffmpeg"
+    stub_ffmpeg.write_text("#!/bin/sh\nexit 0\n")
+    stub_ffmpeg.chmod(stub_ffmpeg.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+
+    install_script = REPO_ROOT / "install.sh"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["AGY_BIN"] = str(fake_bin / "agy")
+
+    res = subprocess.run(
+        ["bash", "-c", f". {install_script} && check_prerequisites"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert res.returncode == 0
+    output = res.stdout
+    assert "Terdeteksi Python" in output
+    assert "Antigravity CLI terdeteksi" in output
+    assert "ffmpeg terdeteksi" in output
+
+
+def test_preflight_dependencies_both_python_and_agy_missing(tmp_path):
+    """[WIZ-03] Fail and report actionable guidance for both missing python and agy."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for tool in ["bash", "cat", "dirname", "uname", "sed", "grep"]:
+        tool_path = shutil.which(tool)
+        if tool_path:
+            (fake_bin / tool).symlink_to(tool_path)
+
+    install_script = REPO_ROOT / "install.sh"
+    env = os.environ.copy()
+    env["PATH"] = str(fake_bin)
+    env["AGY_BIN"] = str(tmp_path / "nonexistent-agy")
+
+    res = subprocess.run(
+        ["bash", str(install_script)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert res.returncode != 0
+    output = f"{res.stdout}\n{res.stderr}".lower()
+    assert "python" in output
+    assert "agy" in output or "antigravity" in output
+
+
+def test_preflight_dependencies_explicit_invalid_agy_bin_fails_even_if_in_path(tmp_path):
+    """[WIZ-03] Fail when AGY_BIN is explicitly configured to an invalid path, even if agy is in PATH."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _create_stub_python(fake_bin, "3.12")
+    _create_stub_agy(fake_bin)
+
+    install_script = REPO_ROOT / "install.sh"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["AGY_BIN"] = str(tmp_path / "custom" / "missing-agy")
+
+    res = subprocess.run(
+        ["bash", "-c", f". {install_script} && check_prerequisites"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert res.returncode != 0
+    output = f"{res.stdout}\n{res.stderr}".lower()
+    assert "missing-agy" in output or "antigravity" in output
+
+
+def test_preflight_dependencies_agy_bin_with_spaces_in_path(tmp_path):
+    """Verify AGY_BIN path containing spaces resolves and executes cleanly."""
+    space_dir = tmp_path / "dir with spaces"
+    space_dir.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _create_stub_python(fake_bin, "3.12")
+    agy_stub = _create_stub_agy(space_dir)
+
+    stub_ffmpeg = fake_bin / "ffmpeg"
+    stub_ffmpeg.write_text("#!/bin/sh\nexit 0\n")
+    stub_ffmpeg.chmod(stub_ffmpeg.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+
+    install_script = REPO_ROOT / "install.sh"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["AGY_BIN"] = str(agy_stub)
+
+    res = subprocess.run(
+        ["bash", "-c", f". {install_script} && check_prerequisites"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert res.returncode == 0
+    assert "Antigravity CLI terdeteksi" in res.stdout
+
+
+def test_preflight_dependencies_tilde_expansion_in_agy_bin(tmp_path):
+    """Verify quoted AGY_BIN starting with ~/ expands properly against HOME."""
+    fake_home = tmp_path / "fakehome"
+    fake_home_bin = fake_home / ".local" / "bin"
+    fake_home_bin.mkdir(parents=True)
+    _create_stub_agy(fake_home_bin)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _create_stub_python(fake_bin, "3.12")
+
+    stub_ffmpeg = fake_bin / "ffmpeg"
+    stub_ffmpeg.write_text("#!/bin/sh\nexit 0\n")
+    stub_ffmpeg.chmod(stub_ffmpeg.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+
+    install_script = REPO_ROOT / "install.sh"
+    env = os.environ.copy()
+    env["HOME"] = str(fake_home)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["AGY_BIN"] = "~/.local/bin/agy"
+
+    res = subprocess.run(
+        ["bash", "-c", f". {install_script} && check_prerequisites"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert res.returncode == 0
+    assert "Antigravity CLI terdeteksi" in res.stdout
+
+
+def test_preflight_dependencies_semver_patch_versions(tmp_path):
+    """Verify version parsing handles standard 3-part semver strings like 3.10.12 or 3.9.18."""
+    fake_bin_ok = tmp_path / "bin_ok"
+    fake_bin_ok.mkdir()
+    _create_stub_python(fake_bin_ok, "3.10.12")
+    _create_stub_agy(fake_bin_ok)
+
+    stub_ffmpeg = fake_bin_ok / "ffmpeg"
+    stub_ffmpeg.write_text("#!/bin/sh\nexit 0\n")
+    stub_ffmpeg.chmod(stub_ffmpeg.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+
+    install_script = REPO_ROOT / "install.sh"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin_ok}:{env.get('PATH', '')}"
+    env["AGY_BIN"] = str(fake_bin_ok / "agy")
+
+    res = subprocess.run(
+        ["bash", "-c", f". {install_script} && check_prerequisites"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    assert "Terdeteksi Python" in res.stdout
