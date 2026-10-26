@@ -131,3 +131,10 @@ else
     echo "   (Atau gunakan Docker: docker compose up -d)"
 fi
 echo "=========================================================="
+
+if [ -t 0 ]; then
+    echo "🧙 Memulai interactive setup wizard..."
+    ./.venv/bin/python manage.py new "$@"
+elif [ "$#" -gt 0 ]; then
+    ./.venv/bin/python manage.py new "$@"
+fi
