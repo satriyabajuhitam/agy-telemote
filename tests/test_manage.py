@@ -1930,6 +1930,518 @@ def test_write_secure_env_file_preserves_preexisting_file_on_replace_error(tmp_p
 
 
 
+# --- Ticket 03: Workspace Plugin Attach Engine Core ([ATCH-01], [ATCH-02]) ---
 
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="AttachBot"))
+def test_attach_fresh_workspace_directory(mock_token, tmp_path, monkeypatch):
+    """[ATCH-01] Fresh workspace attach provisions plugin assets, .gateway/, and secured env."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    template_dir = repo_dir / "assets" / "plugin-template"
+    template_dir.mkdir(parents=True)
+    (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
+    (template_dir / "rules").mkdir()
+    (template_dir / "rules" / "AGENTS.md").write_text("# Operational Rules\n")
+    (template_dir / "skills" / "telemote-ops").mkdir(parents=True)
+    (template_dir / "skills" / "telemote-ops" / "SKILL.md").write_text("---\nname: telemote-ops\n---\n")
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "my_project"
+    target_dir.mkdir()
+
+    args = MagicMock()
+    args.target_dir = str(target_dir)
+    args.slug = "my-bot"
+    args.token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+    args.allowed_users = "12345678,98765432"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    ret = manage.cmd_attach(args)
+    assert ret == 0
+
+    plugin_dir = target_dir / ".agents" / "plugins" / "agy-telemote"
+    assert (plugin_dir / "plugin.json").is_file()
+    assert (plugin_dir / "rules" / "AGENTS.md").is_file()
+    assert (plugin_dir / "skills" / "telemote-ops" / "SKILL.md").is_file()
+
+    gateway_dir = target_dir / ".gateway"
+    assert gateway_dir.is_dir()
+    if os.name != "nt":
+        assert stat.S_IMODE(gateway_dir.stat().st_mode) == 0o700
+
+    gateway_gitignore = gateway_dir / ".gitignore"
+    assert gateway_gitignore.is_file()
+    gitignore_text = gateway_gitignore.read_text()
+    assert "*.db" in gitignore_text
+    assert "uploads" in gitignore_text
+
+    project_gitignore = target_dir / ".gitignore"
+    assert project_gitignore.is_file()
+    assert ".gateway/" in project_gitignore.read_text()
+
+    project_env = target_dir / ".env"
+    assert project_env.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(project_env.stat().st_mode) == 0o600
+
+    env_content = project_env.read_text()
+    assert "TELEGRAM_BOT_TOKEN=123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11" in env_content
+    assert f"PROJECT_DIR={target_dir.resolve()}" in env_content
+    assert "TELEGRAM_ALLOWED_USERS=12345678,98765432" in env_content
+    assert "DEFAULT_MODEL=flash" in env_content
+
+
+def test_attach_idempotent_existing_workspace(tmp_path, monkeypatch, capsys):
+    """[ATCH-02] Existing plugin bundle preserves current .env and exits cleanly with 0."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "existing_project"
+    target_dir.mkdir()
+
+    plugin_dir = target_dir / ".agents" / "plugins" / "agy-telemote"
+    plugin_dir.mkdir(parents=True)
+    custom_plugin = plugin_dir / "plugin.json"
+    custom_plugin.write_text('{"name": "custom-existing"}\n')
+
+    existing_env = target_dir / ".env"
+    original_env_content = (
+        "TELEGRAM_BOT_TOKEN=original_token\n"
+        f"PROJECT_DIR={target_dir.resolve()}\n"
+        "TELEGRAM_ALLOWED_USERS=111,222\n"
+        "CUSTOM_VAR=keep_me\n"
+    )
+    existing_env.write_text(original_env_content)
+
+    args = MagicMock()
+    args.target_dir = str(target_dir)
+    args.slug = None
+    args.token = None
+    args.allowed_users = None
+    args.model = None
+    args.overwrite = False
+    args.create_project_dir = False
+
+    ret = manage.cmd_attach(args)
+    assert ret == 0
+
+    assert custom_plugin.read_text() == '{"name": "custom-existing"}\n'
+    assert existing_env.read_text() == original_env_content
+
+    host_env = manage.get_default_env_dir() / "existing_project.env"
+    assert host_env.is_file()
+    assert host_env.read_text() == original_env_content
+    if os.name != "nt":
+        assert stat.S_IMODE(existing_env.stat().st_mode) == 0o600
+        assert stat.S_IMODE(host_env.stat().st_mode) == 0o600
+
+    captured = capsys.readouterr()
+    assert "already exist" in captured.out or "existing" in captured.out.lower()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="AttachBot"))
+def test_attach_fresh_cli_argv(mock_token, tmp_path, monkeypatch):
+    """[ATCH-01] Integration: attach invocation via main() argv parser."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    template_dir = repo_dir / "assets" / "plugin-template"
+    template_dir.mkdir(parents=True)
+    (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "cli_project"
+    target_dir.mkdir()
+
+    cli_argv = [
+        "manage.py",
+        "attach",
+        str(target_dir),
+        "--slug",
+        "cli-bot",
+        "--token",
+        "555:DEF",
+        "--allowed-users",
+        "12345",
+    ]
+    with patch("sys.argv", cli_argv):
+        manage.main()
+
+    plugin_dir = target_dir / ".agents" / "plugins" / "agy-telemote"
+    assert (plugin_dir / "plugin.json").is_file()
+    assert (target_dir / ".env").is_file()
+    assert "TELEGRAM_BOT_TOKEN=555:DEF" in (target_dir / ".env").read_text()
+
+
+def test_attach_idempotent_cli_argv(tmp_path, monkeypatch):
+    """[ATCH-02] Integration: idempotent attach via main() argv parser."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "existing_cli_project"
+    target_dir.mkdir()
+    plugin_dir = target_dir / ".agents" / "plugins" / "agy-telemote"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.json").write_text('{"name": "already-present"}\n')
+
+    cli_argv = ["manage.py", "attach", str(target_dir)]
+    with patch("sys.argv", cli_argv):
+        manage.main()
+
+    assert (plugin_dir / "plugin.json").read_text() == '{"name": "already-present"}\n'
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="AttachBot"))
+def test_attach_overwrite_replaces_assets_and_env(mock_token, tmp_path, monkeypatch):
+    """[ATCH-02] Attaching with --overwrite updates assets and env file."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    template_dir = repo_dir / "assets" / "plugin-template"
+    template_dir.mkdir(parents=True)
+    (template_dir / "plugin.json").write_text('{"name": "updated-version"}\n')
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "target_overwrite"
+    target_dir.mkdir()
+    plugin_dir = target_dir / ".agents" / "plugins" / "agy-telemote"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.json").write_text('{"name": "old-version"}\n')
+    (target_dir / ".env").write_text("TELEGRAM_BOT_TOKEN=old_token\n")
+
+    args = MagicMock()
+    args.target_dir = str(target_dir)
+    args.slug = "overwrite-bot"
+    args.token = "new_token:123"
+    args.allowed_users = "999"
+    args.model = "pro"
+    args.overwrite = True
+    args.create_project_dir = False
+
+    ret = manage.cmd_attach(args)
+    assert ret == 0
+
+    assert (plugin_dir / "plugin.json").read_text() == '{"name": "updated-version"}\n'
+    assert "TELEGRAM_BOT_TOKEN=new_token:123" in (target_dir / ".env").read_text()
+    assert "DEFAULT_MODEL=pro" in (target_dir / ".env").read_text()
+
+
+def test_attach_missing_token_fails(tmp_path, monkeypatch, capsys):
+    """Fresh attach without token exits with error code 1."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "no_token_project"
+    target_dir.mkdir()
+
+    args = MagicMock()
+    args.target_dir = str(target_dir)
+    args.slug = "no-token-bot"
+    args.token = None
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_attach(args)
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Missing required argument '--token'" in captured.out
+    assert not (target_dir / ".agents").exists()
+    assert not (target_dir / ".gateway").exists()
+    assert not (target_dir / ".env").exists()
+
+
+def test_attach_nonexistent_directory_without_create_fails(tmp_path, monkeypatch, capsys):
+    """Target directory that does not exist fails without --create-project-dir."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    nonexistent = tmp_path / "does_not_exist"
+
+    args = MagicMock()
+    args.target_dir = str(nonexistent)
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_attach(args)
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "does not exist" in captured.out
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="AttachBot"))
+def test_attach_creates_directory_when_flag_passed(mock_token, tmp_path, monkeypatch):
+    """Target directory is created when --create-project-dir is specified."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    template_dir = repo_dir / "assets" / "plugin-template"
+    template_dir.mkdir(parents=True)
+    (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    new_dir = tmp_path / "new_created_dir"
+    assert not new_dir.exists()
+
+    args = MagicMock()
+    args.target_dir = str(new_dir)
+    args.slug = "created-bot"
+    args.token = "123:ABC"
+    args.allowed_users = "12345"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    ret = manage.cmd_attach(args)
+    assert ret == 0
+    assert new_dir.is_dir()
+    assert (new_dir / ".agents" / "plugins" / "agy-telemote" / "plugin.json").is_file()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=False, error="Invalid bot token"))
+def test_attach_invalid_token_does_not_mutate_filesystem(mock_token, tmp_path, monkeypatch, capsys):
+    """Validation failure on invalid bot token aborts without writing any assets."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    template_dir = repo_dir / "assets" / "plugin-template"
+    template_dir.mkdir(parents=True)
+    (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "invalid_token_project"
+    target_dir.mkdir()
+
+    args = MagicMock()
+    args.target_dir = str(target_dir)
+    args.slug = "fail-bot"
+    args.token = "bad:token"
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_attach(args)
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Invalid bot token" in captured.out
+
+    assert not (target_dir / ".agents").exists()
+    assert not (target_dir / ".gateway").exists()
+    assert not (target_dir / ".env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="AttachBot"))
+def test_attach_invalid_allowed_users_does_not_mutate_filesystem(mock_token, tmp_path, monkeypatch, capsys):
+    """Non-numeric allowed-users rejection aborts before filesystem mutations."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    template_dir = repo_dir / "assets" / "plugin-template"
+    template_dir.mkdir(parents=True)
+    (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "invalid_users_project"
+    target_dir.mkdir()
+
+    args = MagicMock()
+    args.target_dir = str(target_dir)
+    args.slug = "users-bot"
+    args.token = "123:ABC"
+    args.allowed_users = "not-a-number"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_attach(args)
+    assert exc.value.code == 1
+
+    assert not (target_dir / ".agents").exists()
+    assert not (target_dir / ".gateway").exists()
+    assert not (target_dir / ".env").exists()
+
+
+def test_attach_invalid_slug_does_not_mutate_filesystem(tmp_path, monkeypatch, capsys):
+    """Invalid slug pattern aborts before copying plugin assets."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "invalid_slug_project"
+    target_dir.mkdir()
+
+    args = MagicMock()
+    args.target_dir = str(target_dir)
+    args.slug = "invalid slug with spaces!"
+    args.token = "123:ABC"
+    args.allowed_users = "12345"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_attach(args)
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Invalid slug" in captured.out
+
+    assert not (target_dir / ".agents").exists()
+    assert not (target_dir / ".gateway").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="AttachBot"))
+def test_attach_existing_gateway_gitignore_appends_all_missing_patterns(mock_token, tmp_path, monkeypatch):
+    """Existing .gateway/.gitignore is preserved and updated with missing sqlite and uploads patterns."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    template_dir = repo_dir / "assets" / "plugin-template"
+    template_dir.mkdir(parents=True)
+    (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "existing_gw_project"
+    target_dir.mkdir()
+    gw_dir = target_dir / ".gateway"
+    gw_dir.mkdir()
+    gw_gi = gw_dir / ".gitignore"
+    gw_gi.write_text("custom_secret.key\n*.db\n")
+
+    args = MagicMock()
+    args.target_dir = str(target_dir)
+    args.slug = "gw-bot"
+    args.token = "123:ABC"
+    args.allowed_users = "12345"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    ret = manage.cmd_attach(args)
+    assert ret == 0
+
+    gi_text = gw_gi.read_text()
+    assert "custom_secret.key" in gi_text
+    assert "*.db" in gi_text
+    assert "*.db-wal" in gi_text
+    assert "*.db-shm" in gi_text
+    assert "uploads/" in gi_text
+
+    if os.name != "nt":
+        assert stat.S_IMODE(gw_dir.stat().st_mode) == 0o700
+        uploads_dir = gw_dir / "uploads"
+        assert uploads_dir.is_dir()
+        assert stat.S_IMODE(uploads_dir.stat().st_mode) == 0o700
+
+
+def test_attach_secures_existing_env_permissions(tmp_path, monkeypatch):
+    """Attaching to existing workspace ensures .env file mode is restricted to 0600."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "unsecured_project"
+    target_dir.mkdir()
+    plugin_dir = target_dir / ".agents" / "plugins" / "agy-telemote"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
+
+    env_file = target_dir / ".env"
+    env_file.write_text("TELEGRAM_BOT_TOKEN=token123\nPROJECT_DIR=" + str(target_dir) + "\nTELEGRAM_ALLOWED_USERS=123\n")
+    if os.name != "nt":
+        os.chmod(env_file, 0o644)
+
+    args = MagicMock()
+    args.target_dir = str(target_dir)
+    args.slug = "secure-bot"
+    args.token = None
+    args.allowed_users = None
+    args.model = None
+    args.overwrite = False
+    args.create_project_dir = False
+
+    ret = manage.cmd_attach(args)
+    assert ret == 0
+
+    if os.name != "nt":
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="AttachBot"))
+def test_attach_existing_plugin_assets_without_env_provisions_env(mock_token, tmp_path, monkeypatch):
+    """Workspace with pre-existing plugin bundle gets .env configured when credentials supplied."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    template_dir = repo_dir / "assets" / "plugin-template"
+    template_dir.mkdir(parents=True)
+    (template_dir / "plugin.json").write_text('{"name": "bundled"}\n')
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "prebundled_project"
+    target_dir.mkdir()
+    plugin_dir = target_dir / ".agents" / "plugins" / "agy-telemote"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.json").write_text('{"name": "already-committed"}\n')
+
+    args = MagicMock()
+    args.target_dir = str(target_dir)
+    args.slug = "prebundled-bot"
+    args.token = "123:TOKEN"
+    args.allowed_users = "999"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    ret = manage.cmd_attach(args)
+    assert ret == 0
+
+    assert (plugin_dir / "plugin.json").read_text() == '{"name": "already-committed"}\n'
+    assert (target_dir / ".env").is_file()
+    assert "TELEGRAM_BOT_TOKEN=123:TOKEN" in (target_dir / ".env").read_text()
+    host_env = manage.get_default_env_dir() / "prebundled-bot.env"
+    assert host_env.is_file()
 
 

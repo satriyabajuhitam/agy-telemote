@@ -33,6 +33,7 @@ __all__ = [
     "mask_token",
     "write_secure_env_file",
     "cmd_new",
+    "cmd_attach",
     "cmd_run",
     "cmd_list",
     "cmd_lifecycle",
@@ -658,6 +659,179 @@ def cmd_new(args):
 
     return 0
 
+
+def _init_gateway_assets(project_dir: Path) -> None:
+    gateway_dir = project_dir / ".gateway"
+    gateway_dir.mkdir(parents=True, exist_ok=True)
+    uploads_dir = gateway_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+
+    if os.name != "nt":
+        for secure_dir in (gateway_dir, uploads_dir):
+            try:
+                os.chmod(secure_dir, 0o700)
+            except OSError:
+                pass
+
+    required_patterns = ["*.db", "*.db-wal", "*.db-shm", "uploads/"]
+    gateway_gitignore = gateway_dir / ".gitignore"
+    if not gateway_gitignore.exists():
+        gateway_gitignore.write_text("\n".join(required_patterns) + "\n", encoding="utf-8")
+    else:
+        content = gateway_gitignore.read_text(encoding="utf-8")
+        lines = [line.strip() for line in content.splitlines()]
+        added = False
+        for pattern in required_patterns:
+            if pattern not in lines and (pattern != "uploads/" or "uploads" not in lines):
+                lines.append(pattern)
+                added = True
+        if added:
+            gateway_gitignore.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def cmd_attach(args) -> int:
+    raw_target_dir = getattr(args, "target_dir", None)
+    if not raw_target_dir:
+        print("Error: Missing required argument 'target_dir'.")
+        sys.exit(1)
+
+    target_path = Path(raw_target_dir).expanduser().resolve()
+    create_project_dir = bool(getattr(args, "create_project_dir", False))
+
+    if not target_path.exists():
+        if create_project_dir:
+            try:
+                target_path.mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                print(f"Error: Failed to create project directory '{target_path}': {e}")
+                sys.exit(1)
+        else:
+            print(f"Error: Target Project directory '{target_path}' does not exist. Use --create-project-dir to create it.")
+            sys.exit(1)
+
+    if not target_path.is_dir():
+        print(f"Error: Target Project directory '{target_path}' is not a directory.")
+        sys.exit(1)
+
+    if not os.access(target_path, os.W_OK):
+        print(f"Error: Target Project directory '{target_path}' is not writable.")
+        sys.exit(1)
+
+    target_env_file = target_path / ".env"
+    existing_env = dotenv.dotenv_values(target_env_file) if target_env_file.is_file() else {}
+
+    slug = getattr(args, "slug", None)
+    if not slug:
+        slug = existing_env.get("AGY_AGENT") or target_path.name
+
+    if not validate_slug(slug):
+        print(f"Error: Invalid slug '{slug}'. Must match ^[a-zA-Z0-9_-]+$")
+        sys.exit(1)
+
+    template_dir = BASE_DIR / "assets" / "plugin-template"
+    if not template_dir.is_dir():
+        candidate = Path(__file__).resolve().parent / "assets" / "plugin-template"
+        if candidate.is_dir():
+            template_dir = candidate
+
+    if not template_dir.is_dir():
+        print(f"Error: Plugin template assets not found at '{template_dir}'.")
+        sys.exit(1)
+
+    plugin_dir = target_path / ".agents" / "plugins" / "agy-telemote"
+    overwrite = bool(getattr(args, "overwrite", False))
+    has_existing_assets = plugin_dir.exists() and not overwrite
+
+    # Preserve established workspace assets without requiring live API token re-verification.
+    if has_existing_assets and not getattr(args, "token", None) and not overwrite:
+        print(f"Plugin bundle assets already exist at '{plugin_dir}'. Preserving existing assets and configuration.")
+        ensure_gateway_directory(target_path)
+        _init_gateway_assets(target_path)
+
+        if target_env_file.is_file() and os.name != "nt":
+            try:
+                os.chmod(target_env_file, 0o600)
+            except OSError:
+                pass
+
+        if target_env_file.is_file():
+            host_env_dir = get_default_env_dir()
+            host_env_file = host_env_dir / f"{slug}.env"
+            if not host_env_file.exists():
+                write_secure_env_file(host_env_file, target_env_file.read_text(encoding="utf-8"))
+
+        return 0
+
+    token = getattr(args, "token", None) or existing_env.get("TELEGRAM_BOT_TOKEN")
+    allowed_users = getattr(args, "allowed_users", None) or existing_env.get("TELEGRAM_ALLOWED_USERS")
+    model = getattr(args, "model", None) or existing_env.get("DEFAULT_MODEL") or "flash"
+
+    # Validate all parameters before executing filesystem mutations to prevent dirty partial states.
+    if not token:
+        print("Error: Missing required argument '--token'.")
+        sys.exit(1)
+
+    token_res = validate_token(token)
+    if not token_res.is_valid:
+        print(f"Error: {token_res.error}")
+        sys.exit(1)
+    if token_res.warning:
+        print(f"Warning: {token_res.warning}")
+    if token_res.bot_username:
+        print(f"Validated bot token for @{token_res.bot_username}")
+
+    if not allowed_users:
+        print("Error: Missing required argument '--allowed-users'.")
+        sys.exit(1)
+
+    ok, parsed_ids, err = validate_allowed_users(allowed_users)
+    if not ok:
+        print(err)
+        sys.exit(1)
+
+    if has_existing_assets:
+        print(f"Plugin bundle assets already exist at '{plugin_dir}'. Preserving existing assets and configuration.")
+    else:
+        plugin_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(template_dir, plugin_dir, dirs_exist_ok=True)
+        print(f"Provisioned plugin bundle assets to {plugin_dir}")
+
+    ensure_gateway_directory(target_path)
+    _init_gateway_assets(target_path)
+
+    env_content = (
+        f"TELEGRAM_BOT_TOKEN={token}\n"
+        f"PROJECT_DIR={target_path}\n"
+        f"TELEGRAM_ALLOWED_USERS={','.join(str(u) for u in parsed_ids)}\n"
+        f"DEFAULT_MODEL={model}\n"
+        "ENABLE_VOICE=false\n"
+        "LOG_LEVEL=INFO\n"
+    )
+
+    if not target_env_file.exists() or overwrite:
+        write_secure_env_file(target_env_file, env_content)
+        print(f"Created secure environment file at {target_env_file}")
+    elif os.name != "nt":
+        try:
+            os.chmod(target_env_file, 0o600)
+        except OSError:
+            pass
+
+    host_env_dir = get_default_env_dir()
+    host_env_file = host_env_dir / f"{slug}.env"
+    if not host_env_file.exists() or overwrite:
+        host_content = env_content if (not target_env_file.exists() or overwrite) else target_env_file.read_text(encoding="utf-8")
+        write_secure_env_file(host_env_file, host_content)
+        print(f"Created host agent config at {host_env_file}")
+    elif os.name != "nt":
+        try:
+            os.chmod(host_env_file, 0o600)
+        except OSError:
+            pass
+
+    return 0
+
+
 def cmd_list(args):
     agents = {}
 
@@ -750,6 +924,16 @@ def main():
     p_new.add_argument("--overwrite", action="store_true", help="Overwrite existing configuration")
     p_new.add_argument("--create-project-dir", action="store_true", help="Create project directory if it does not exist")
     p_new.set_defaults(func=cmd_new)
+
+    p_attach = subparsers.add_parser("attach", help="Attach a target workspace directory to the host gateway engine")
+    p_attach.add_argument("target_dir", help="Target Project Directory")
+    p_attach.add_argument("--slug", help="Agent slug (defaults to directory name if omitted)", default=None)
+    p_attach.add_argument("--token", help="Telegram Bot Token", default=None)
+    p_attach.add_argument("--allowed-users", help="Allowed Users (comma separated)", default=None)
+    p_attach.add_argument("--model", help="Default Model", default=None)
+    p_attach.add_argument("--overwrite", action="store_true", help="Overwrite existing configuration and assets")
+    p_attach.add_argument("--create-project-dir", action="store_true", help="Create project directory if it does not exist")
+    p_attach.set_defaults(func=cmd_attach)
 
     p_run = subparsers.add_parser("run", help="Run an agent in the foreground")
     p_run.add_argument("slug", help="Agent slug")
