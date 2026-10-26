@@ -109,6 +109,7 @@ if DEFAULT_MODEL not in ALLOWED_MODELS:
 AGY_BIN = Path(os.getenv("AGY_BIN", str(USER_HOME_DIR / ".local/bin/agy")))
 AGENTAPI_BIN = AGY_BIN
 BRAIN_DIR = Path(os.getenv("BRAIN_DIR", str(USER_HOME_DIR / ".gemini/antigravity-cli/brain")))
+MAX_CONCURRENT_AGENTS = int(os.getenv("MAX_CONCURRENT_AGENTS", "2"))
 
 # Antigravity Auth / Daemon Environment
 ANTIGRAVITY_LS_ADDRESS = os.getenv("ANTIGRAVITY_LS_ADDRESS", "").strip()

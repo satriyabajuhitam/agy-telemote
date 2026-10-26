@@ -11,13 +11,11 @@ import time
 from typing import Any, Callable, MutableMapping, Optional, Protocol, runtime_checkable
 
 from . import presentation
+from .config import MAX_CONCURRENT_AGENTS
 from .intake import IngestedPrompt
 from .turn_runner import ProgressSink, TurnRunner, TurnSession
 
 logger = logging.getLogger("agy-telemote.tasks")
-
-# Maximum concurrent agent executions across all topics
-MAX_CONCURRENT_AGENTS = 2
 
 
 @dataclass(frozen=True)

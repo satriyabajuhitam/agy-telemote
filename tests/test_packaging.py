@@ -818,3 +818,146 @@ def test_preflight_dependencies_semver_patch_versions(tmp_path):
     )
     assert res.returncode == 0
     assert "Terdeteksi Python" in res.stdout
+
+
+def test_readme_structure_doc_01():
+    """Assert README.md contains the required user-first section hierarchy [DOC-01]."""
+    readme_path = REPO_ROOT / "README.md"
+    assert readme_path.exists(), "README.md must exist at repository root"
+    content = readme_path.read_text(encoding="utf-8")
+
+    required_headings = [
+        "3-Minute Quickstart",
+        "Antigravity Workspace Plugin Integration",
+        "Telegram User Guide",
+        "Updating & Maintenance",
+        "Uninstall & Teardown",
+        "Configuration & Troubleshooting",
+    ]
+
+    for heading in required_headings:
+        assert (
+            f"## {heading}" in content
+            or f"## ⚡ {heading}" in content
+            or f"## 🧩 {heading}" in content
+            or f"## 📱 {heading}" in content
+            or f"## 🔄 {heading}" in content
+            or f"## 🛑 {heading}" in content
+            or f"## 🔧 {heading}" in content
+            or heading in content
+        ), f"README.md must contain section heading: {heading}"
+
+    # Verify Antigravity Workspace Plugin Integration contents
+    assert ".agents/plugins/agy-telemote" in content, (
+        "README.md must reference .agents/plugins/agy-telemote"
+    )
+
+    # Verify Telegram User Guide topics
+    assert "/new" in content, "README.md Telegram User Guide must document /new"
+    assert "voice note" in content.lower(), "README.md must document voice notes"
+    assert "milestone" in content.lower(), "README.md must document milestone updates"
+
+    # Verify Configuration & Troubleshooting documents all required env vars [DOC-03]
+    required_env_vars = [
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_USERS",
+        "PROJECT_DIR",
+        "DEFAULT_MODEL",
+        "MAX_CONCURRENT_AGENTS",
+        "STT_IDLE_TTL",
+    ]
+    for var in required_env_vars:
+        assert f"`{var}`" in content, f"README.md must document environment variable: {var}"
+
+
+def test_readme_commands_doc_02():
+    """Assert all CLI command examples in README.md strictly match install.sh and manage.py [DOC-02]."""
+    import shlex
+    import manage
+
+    readme_path = REPO_ROOT / "README.md"
+    content = readme_path.read_text(encoding="utf-8")
+
+    # Verify required subcommands and scripts are documented
+    assert "./install.sh" in content or "install.sh" in content, "README.md must document install.sh"
+    assert "manage.py attach" in content, "README.md must document manage.py attach"
+    assert "manage.py update" in content, "README.md must document manage.py update"
+    assert "manage.py teardown" in content, "README.md must document manage.py teardown"
+    assert "--purge-data" in content, "README.md must document --purge-data flag for teardown"
+
+    # Extract shell code blocks and validate all manage.py commands
+    lines = content.splitlines()
+    in_code_block = False
+    code_blocks = []
+    current_block = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if not in_code_block:
+                lang = stripped.lstrip("`").strip().lower()
+                if lang in ("bash", "sh", "shell"):
+                    in_code_block = True
+                    current_block = []
+            else:
+                in_code_block = False
+                code_blocks.append("\n".join(current_block))
+                current_block = []
+        elif in_code_block:
+            current_block.append(line)
+
+    manage_parser = manage.build_parser() if hasattr(manage, "build_parser") else None
+    if manage_parser is None:
+        manage_parser = manage.main.__globals__.get("build_parser", None)
+
+    validated_commands = 0
+    for block in code_blocks:
+        clean_lines = []
+        continuation = ""
+        for rline in block.splitlines():
+            line = rline.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.endswith("\\"):
+                continuation += line[:-1].strip() + " "
+            else:
+                full_line = continuation + line
+                continuation = ""
+                clean_lines.append(full_line)
+
+        for line in clean_lines:
+            if "manage.py" in line:
+                tokens = shlex.split(line)
+                manage_idx = -1
+                for i, tok in enumerate(tokens):
+                    if tok.endswith("manage.py"):
+                        manage_idx = i
+                        break
+                if manage_idx != -1 and manage_parser is not None:
+                    cli_args = tokens[manage_idx + 1:]
+                    filtered_args = []
+                    for arg in cli_args:
+                        if arg.startswith("<") and arg.endswith(">"):
+                            if "slug" in arg or "name" in arg:
+                                filtered_args.append("test-agent")
+                            elif "dir" in arg or "path" in arg:
+                                filtered_args.append("/tmp/test-project")
+                            else:
+                                filtered_args.append("dummy-val")
+                        elif arg == "[--purge-data]":
+                            filtered_args.append("--purge-data")
+                        elif arg.startswith("[") and arg.endswith("]"):
+                            continue
+                        else:
+                            filtered_args.append(arg)
+                    if filtered_args:
+                        try:
+                            parsed = manage_parser.parse_args(filtered_args)
+                            assert parsed.command is not None
+                            validated_commands += 1
+                        except SystemExit as exc:
+                            raise AssertionError(
+                                f"Command syntax in README failed validation: '{line}' -> args {filtered_args}"
+                            ) from exc
+
+    assert validated_commands > 0, "At least one manage.py CLI example must be validated from README.md"
+

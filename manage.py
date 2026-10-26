@@ -1419,7 +1419,7 @@ def cmd_teardown(args: argparse.Namespace) -> int:
     return 0
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Multi-Agent Gateway CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -1443,8 +1443,14 @@ def main():
     p_attach.add_argument("--create-project-dir", action="store_true", help="Create project directory if it does not exist")
     p_attach.set_defaults(func=cmd_attach)
 
+    class _SlugAction(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            if values is not None:
+                setattr(namespace, "slug", values)
+
     p_update = subparsers.add_parser("update", help="Update repository, dependencies, migrations, and restart service")
-    p_update.add_argument("--slug", default=None, help="Agent slug to restart (optional)")
+    p_update.add_argument("slug", nargs="?", default=None, action=_SlugAction, help="Agent slug to restart (optional)")
+    p_update.add_argument("--slug", dest="slug", default=None, action=_SlugAction, help="Agent slug to restart (optional)")
     p_update.set_defaults(func=cmd_update)
 
     p_teardown = subparsers.add_parser("teardown", help="Decommission an agent instance and clean up resources")
@@ -1467,6 +1473,11 @@ def main():
         p_act.add_argument("slug", help="Agent slug")
         p_act.set_defaults(func=cmd_lifecycle)
 
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     ret = args.func(args)
     if isinstance(ret, int) and ret != 0:
