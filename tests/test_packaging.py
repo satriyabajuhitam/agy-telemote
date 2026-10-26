@@ -22,6 +22,7 @@ import warnings
 import zipfile
 
 from setuptools import build_meta
+
 try:
     from setuptools.warnings import SetuptoolsDeprecationWarning
 except ImportError:
@@ -189,9 +190,7 @@ def test_docker_compose_volume_mounts():
 
     # Must mount PROJECT_DIR canonically
     has_project_dir_mount = any("${PROJECT_DIR" in str(v) for v in volumes)
-    assert has_project_dir_mount, (
-        "docker-compose.yml must mount ${PROJECT_DIR}:${PROJECT_DIR}"
-    )
+    assert has_project_dir_mount, "docker-compose.yml must mount ${PROJECT_DIR}:${PROJECT_DIR}"
 
 
 def test_env_example_stt_idle_ttl():
@@ -294,9 +293,7 @@ def test_wheel_distribution_bundles_src_migrations_systemd():
 
                 # 5. Assert entry_points.txt registers the CLI commands
                 entry_points_files = [n for n in namelist if n.endswith("entry_points.txt")]
-                assert len(entry_points_files) == 1, (
-                    "entry_points.txt missing from wheel dist-info"
-                )
+                assert len(entry_points_files) == 1, "entry_points.txt missing from wheel dist-info"
                 ep_content = zf.read(entry_points_files[0]).decode("utf-8")
                 assert "agy-telemote = src.bot:main" in ep_content
                 assert "agy-telemote-manage = manage:main" in ep_content
@@ -315,7 +312,9 @@ def test_wheel_distribution_bundles_src_migrations_systemd():
                 license_files = [
                     n for n in namelist if ".dist-info/" in n and Path(n).name.startswith("LICENSE")
                 ]
-                assert len(license_files) >= 1, f"LICENSE file missing from wheel dist-info: {namelist}"
+                assert len(license_files) >= 1, (
+                    f"LICENSE file missing from wheel dist-info: {namelist}"
+                )
     finally:
         # Clean up any build artifacts generated in repo root
         shutil.rmtree(REPO_ROOT / "build", ignore_errors=True)
@@ -325,10 +324,7 @@ def test_wheel_distribution_bundles_src_migrations_systemd():
 
 def _build_sdist_isolated(dest_dir: Path) -> Path:
     """Build sdist in an isolated subprocess to prevent distutils state pollution."""
-    code = (
-        "import sys, setuptools.build_meta as bm\n"
-        "print(bm.build_sdist(sys.argv[1]))\n"
-    )
+    code = "import sys, setuptools.build_meta as bm\nprint(bm.build_sdist(sys.argv[1]))\n"
     result = subprocess.run(
         [sys.executable, "-c", code, str(dest_dir)],
         cwd=REPO_ROOT,
@@ -408,9 +404,9 @@ def test_plugin_manifest_structure():
     prompts_lower = [p.lower() for p in prompts]
     assert any("status" in p for p in prompts_lower), "Missing suggestedPrompt for status check"
     assert any("restart" in p for p in prompts_lower), "Missing suggestedPrompt for service restart"
-    assert any(
-        "log" in p and ("tail" in p or "logs" in p) for p in prompts_lower
-    ), "Missing suggestedPrompt for log tailing"
+    assert any("log" in p and ("tail" in p or "logs" in p) for p in prompts_lower), (
+        "Missing suggestedPrompt for log tailing"
+    )
 
 
 def test_plugin_rules_definition():
@@ -434,13 +430,47 @@ def test_plugin_rules_definition():
     ), "rules/AGENTS.md must define topic thread boundary awareness"
     # 3. Fail-closed allowed user checking
     assert (
-        ("fail-closed" in content_lower or "fail closed" in content_lower)
-        and "allowed user" in content_lower
-    ), "rules/AGENTS.md must define fail-closed allowed user checking"
+        "fail-closed" in content_lower or "fail closed" in content_lower
+    ) and "allowed user" in content_lower, (
+        "rules/AGENTS.md must define fail-closed allowed user checking"
+    )
     # 4. Background turn timeout handling
-    assert (
-        "timeout" in content_lower and ("turn" in content_lower or "background" in content_lower)
+    assert "timeout" in content_lower and (
+        "turn" in content_lower or "background" in content_lower
     ), "rules/AGENTS.md must define background turn timeout handling"
 
 
+def test_plugin_ops_skill_discovery():
+    """[PLUG-03] Assert assets/plugin-template/skills/telemote-ops/SKILL.md defines frontmatter and runbook."""
+    skill_path = REPO_ROOT / "assets" / "plugin-template" / "skills" / "telemote-ops" / "SKILL.md"
+    assert skill_path.is_file(), f"SKILL.md missing at {skill_path}"
 
+    content = skill_path.read_text(encoding="utf-8")
+    assert content.startswith("---"), "SKILL.md must begin with YAML frontmatter delimiter ('---')"
+
+    parts = content.split("---", 2)
+    assert len(parts) >= 3, "SKILL.md must contain opening and closing '---' frontmatter delimiters"
+
+    frontmatter = yaml.safe_load(parts[1])
+    assert isinstance(frontmatter, dict), "Frontmatter must parse into a YAML mapping"
+    assert frontmatter.get("name") == "telemote-ops", (
+        f"Frontmatter name must be 'telemote-ops', got: {frontmatter.get('name')}"
+    )
+    assert (
+        isinstance(frontmatter.get("description"), str)
+        and len(frontmatter["description"].strip()) > 0
+    ), "Frontmatter must contain a non-empty description"
+
+    body = parts[2].lower()
+    # 1. Inspect gateway health
+    assert "health" in body and ("gateway" in body or "inspect" in body), (
+        "SKILL.md must provide instructions to inspect gateway health"
+    )
+    # 2. Tail bot.log
+    assert "bot.log" in body and ("tail" in body or "log" in body), (
+        "SKILL.md must provide instructions to tail bot.log"
+    )
+    # 3. Query service status
+    assert ("service status" in body or "status" in body) and (
+        "systemctl" in body or "manage.py" in body or "service" in body
+    ), "SKILL.md must provide instructions to query service status"
