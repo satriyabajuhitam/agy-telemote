@@ -1,46 +1,90 @@
 #!/bin/bash
 set -e
 
-echo "🚀 Memulai Instalasi Antigravity Telemote..."
+check_prerequisites() {
+    local has_errors=0
 
-# 0. Verifikasi direktori & dependensi dasar
-if [ ! -f "requirements.txt" ]; then
-    echo "❌ Error: Harap jalankan script ini dari dalam direktori root project agy-telemote."
-    exit 1
-fi
+    if [ ! -f "requirements.txt" ]; then
+        echo "❌ Error: Harap jalankan script ini dari dalam direktori root project agy-telemote."
+        has_errors=1
+    fi
 
-# Cek versi python
-if ! command -v python3 &>/dev/null; then
-    echo "❌ Error: python3 tidak ditemukan. Harap install Python 3.10 atau lebih baru."
-    exit 1
-fi
+    # Portable redirection (POSIX sh & bash compatible): avoid &> backgrounding in dash
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "❌ Error: python3 tidak ditemukan."
+        echo "   Harap pasang Python 3.10 atau lebih baru:"
+        echo "   - Ubuntu / Debian: sudo apt update && sudo apt install -y python3 python3-venv python3-pip"
+        echo "   - macOS:          brew install python@3.12"
+        has_errors=1
+    else
+        local py_ver
+        local py_ok
+        py_ver=$(python3 -c 'import sys; print("%d.%d" % (sys.version_info.major, sys.version_info.minor))' 2>/dev/null || echo "0.0")
+        py_ok=$(python3 -c 'import sys; print(int(sys.version_info >= (3, 10)))' 2>/dev/null || echo "0")
+        # String comparison: shields against non-integer startup banners if python wrapper is instrumented
+        if [ "$py_ok" != "1" ]; then
+            echo "❌ Error: Python versi 3.10+ diperlukan (terdeteksi versi $py_ver)."
+            echo "   Harap pasang / upgrade Python ke versi 3.10 atau lebih baru:"
+            echo "   - Ubuntu / Debian: sudo apt update && sudo apt install -y python3 python3-venv python3-pip"
+            echo "   - macOS:          brew install python@3.12"
+            has_errors=1
+        else
+            echo "✅ Terdeteksi Python $py_ver (memenuhi syarat >= 3.10)."
+        fi
+    fi
 
-PY_VER=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
-PY_OK=$(python3 -c 'import sys; print(int(sys.version_info >= (3, 10)))')
-if [ "$PY_OK" -ne 1 ]; then
-    echo "❌ Error: Python versi 3.10+ diperlukan (terdeteksi versi $PY_VER)."
-    exit 1
-fi
-echo "✅ Terdeteksi Python $PY_VER (memenuhi syarat >= 3.10)."
+    local agy_ok=0
+    local agy_display=""
+    if [ -n "${AGY_BIN:-}" ]; then
+        # Expand tilde portably when callers provide unexpanded paths like AGY_BIN="~/bin/agy"
+        local agy_expanded="$AGY_BIN"
+        case "$AGY_BIN" in
+            \~/*) agy_expanded="${HOME:-}${AGY_BIN#\~}" ;;
+        esac
+        agy_display="$AGY_BIN"
+        if [ -x "$agy_expanded" ] || command -v "$AGY_BIN" >/dev/null 2>&1; then
+            agy_ok=1
+        fi
+    else
+        agy_display="${HOME:-~}/.local/bin/agy"
+        if [ -x "${HOME:-}/.local/bin/agy" ] || command -v agy >/dev/null 2>&1; then
+            agy_ok=1
+        fi
+    fi
 
-# Cek ffmpeg opsional (untuk voice notes)
-if ! command -v ffmpeg &>/dev/null; then
-    echo "⚠️  Peringatan: ffmpeg tidak ditemukan. Transkripsi voice-note membutuhkan ffmpeg."
-    echo "   (Anda bisa menginstallnya nanti: sudo apt install -y ffmpeg)"
-else
-    echo "✅ ffmpeg terdeteksi."
-fi
+    if [ "$agy_ok" -ne 1 ]; then
+        echo "❌ Error: Antigravity CLI ('agy') tidak ditemukan di $agy_display atau \$PATH."
+        echo "   Google Antigravity CLI wajib terpasang sebelum memulai bot."
+        echo "   Instruksi instalasi Google Antigravity CLI:"
+        echo "   - Ubuntu / Debian / Linux: curl -fsSL https://antigravity.google/install.sh | bash"
+        echo "   - macOS:                   brew install antigravity || curl -fsSL https://antigravity.google/install.sh | bash"
+        echo "   - Custom path:             export AGY_BIN=\"/path/to/agy\""
+        has_errors=1
+    else
+        echo "✅ Antigravity CLI terdeteksi."
+    fi
 
-# Cek Google Antigravity CLI binary
-AGY_BIN_PATH="${AGY_BIN:-$HOME/.local/bin/agy}"
-if [ ! -x "$AGY_BIN_PATH" ] && ! command -v agy &>/dev/null; then
-    echo "⚠️  Peringatan: Antigravity CLI ('agy') tidak ditemukan di $AGY_BIN_PATH atau \$PATH."
-    echo "   Pastikan Google Antigravity CLI telah terpasang sebelum memulai bot."
-else
-    echo "✅ Antigravity CLI terdeteksi."
-fi
+    if ! command -v ffmpeg >/dev/null 2>&1; then
+        echo "⚠️  Peringatan: ffmpeg tidak ditemukan. Transkripsi voice-note membutuhkan ffmpeg."
+        echo "   Instruksi instalasi ffmpeg (opsional):"
+        echo "   - Ubuntu / Debian: sudo apt update && sudo apt install -y ffmpeg"
+        echo "   - macOS:          brew install ffmpeg"
+    else
+        echo "✅ ffmpeg terdeteksi."
+    fi
 
-# 1. Setup Virtual Environment
+    if [ "$has_errors" -ne 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Sourcing guard: allow check_prerequisites to be imported without executing install steps
+if [ -z "${BASH_SOURCE:-}" ] || [ "${BASH_SOURCE:-}" = "${0}" ]; then
+    echo "🚀 Memulai Instalasi Antigravity Telemote..."
+    check_prerequisites "$@" || exit 1
+
+    # 1. Setup Virtual Environment
 if [ ! -d ".venv" ]; then
     echo "📦 Membuat virtual environment (.venv)..."
     python3 -m venv .venv
@@ -92,7 +136,7 @@ PYTHON_BIN="$(pwd)/.venv/bin/python"
 
 # 5. Pasang Systemd User Service (jika didukung)
 SYSTEMD_AVAILABLE=false
-if command -v systemctl &>/dev/null && systemctl --user status &>/dev/null; then
+if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
     SYSTEMD_AVAILABLE=true
 fi
 
@@ -103,7 +147,7 @@ if [ "$SYSTEMD_AVAILABLE" = true ]; then
     sed -e "s|@REPO_DIR@|${REPO_DIR}|g" -e "s|@PYTHON_BIN@|${PYTHON_BIN}|g" systemd/agy-telemote@.service > ~/.config/systemd/user/agy-telemote@.service
     systemctl --user daemon-reload
     systemctl --user enable agy-telemote.service
-    if command -v loginctl &>/dev/null; then
+    if command -v loginctl >/dev/null 2>&1; then
         loginctl enable-linger "$USER" 2>/dev/null || true
     fi
     echo "✅ Service systemd berhasil dipasang."
@@ -131,3 +175,12 @@ else
     echo "   (Atau gunakan Docker: docker compose up -d)"
 fi
 echo "=========================================================="
+
+if [ -t 0 ]; then
+    echo "🧙 Memulai interactive setup wizard..."
+    ./.venv/bin/python manage.py new "$@"
+elif [ "$#" -gt 0 ]; then
+    ./.venv/bin/python manage.py new "$@"
+fi
+fi
+

@@ -1,6 +1,5 @@
 # Antigravity Telemote (`agy-telemote`)
 
-[![CI](https://github.com/satriyabajuhitam/agy-telemote/actions/workflows/ci.yml/badge.svg)](https://github.com/satriyabajuhitam/agy-telemote/actions/workflows/ci.yml)
 [![Python Version](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -11,18 +10,33 @@ Native Telegram Remote Gateway bridging Google Antigravity AI Agent to Telegram 
 ## 📑 Table of Contents
 
 - [⚡ Key Highlights](#-key-highlights)
-- [🚀 Quick Start & Installation](#-quick-start--installation)
+- [⚡ 3-Minute Quickstart](#-3-minute-quickstart)
   - [Step 0: Prerequisites & Credentials](#step-0-prerequisites--credentials)
+  - [3-Minute Interactive Installer](#3-minute-interactive-installer)
   - [Tier 1 (Beginner): Direct Run](#tier-1-beginner-direct-run)
   - [Tier 2 (VPS Standalone): Automated Linux Background Service](#tier-2-vps-standalone-automated-linux-background-service)
   - [Tier 3 (Advanced): Multi-Agent Fleet Coordinator](#tier-3-advanced-multi-agent-fleet-coordinator)
   - [Docker Compose (Container Deployment)](#docker-compose-container-deployment)
-- [🧵 Dual-Interface Paradigm: 1-on-1 DM vs. Supergroup Topics](#-dual-interface-paradigm-1-on-1-dm-vs-supergroup-topics)
-- [⚙️ Configuration Reference (`.env`)](#️-configuration-reference-env)
-- [📜 Available Telegram Commands](#-available-telegram-commands)
-- [🧵 How Forum Topics Function in Single-Project Mode](#-how-forum-topics-function-in-single-project-mode)
-- [🛑 Stopping, Disabling & Uninstalling (Teardown)](#-stopping-disabling--uninstalling-teardown)
-- [🔧 Troubleshooting & FAQ](#-troubleshooting--faq)
+- [🧩 Antigravity Workspace Plugin Integration](#-antigravity-workspace-plugin-integration)
+  - [Architecture & Data Flow](#architecture--data-flow)
+  - [Workspace Plugin Bundle (`.agents/plugins/agy-telemote`)](#workspace-plugin-bundle-agentspluginsagy-telemote)
+  - [Attaching an Existing Workspace](#attaching-an-existing-workspace)
+- [📱 Telegram User Guide](#-telegram-user-guide)
+  - [Dual-Interface Paradigm: 1-on-1 DM vs. Supergroup Topics](#dual-interface-paradigm-1-on-1-dm-vs-supergroup-topics)
+  - [How Forum Topics Function in Single-Project Mode](#how-forum-topics-function-in-single-project-mode)
+  - [Available Telegram Commands](#available-telegram-commands)
+  - [Voice Notes & Audio Transcription](#voice-notes--audio-transcription)
+  - [Milestone Bubbles & Action Streaming](#milestone-bubbles--action-streaming)
+- [🔄 Updating & Maintenance](#-updating--maintenance)
+  - [Automated Repository & Dependency Updates](#automated-repository--dependency-updates)
+  - [Fleet Management & Service Control](#fleet-management--service-control)
+- [🛑 Uninstall & Teardown](#-uninstall--teardown)
+  - [Decommissioning an Agent Instance](#decommissioning-an-agent-instance)
+  - [Resetting State Database & Uploads](#resetting-state-database--uploads)
+  - [Complete Host Uninstallation](#complete-host-uninstallation)
+- [🔧 Configuration & Troubleshooting](#-configuration--troubleshooting)
+  - [Configuration Reference (`.env`)](#configuration-reference-env)
+  - [Troubleshooting & FAQ](#troubleshooting--faq)
 - [🧪 Testing & Contributing](#-testing--contributing)
 - [📄 License](#-license)
 
@@ -37,7 +51,7 @@ Native Telegram Remote Gateway bridging Google Antigravity AI Agent to Telegram 
 
 2. **Dual-Interface Forum Topics (Threaded Project Sessions)**
    - Supports Threaded 1-on-1 Private DMs (native topics via `@BotFather`), Flat 1-on-1 DMs (single continuous Session fallback), and Supergroups with Topics (multi-topic parallel Sessions).
-   - Each Topic represents an independent task thread for the Target Project with isolated Session context and trajectory history.
+   - Each Topic represents an independent task thread for the Target Project with isolated Session context and trajectory.
    - Built-in session lifecycle: start fresh Sessions or create new Topics via `/new [title]`; deleting a Topic permanently purges Session memory from the State Database.
 
 3. **Headless Turn Runner Engine & Live Action Streaming**
@@ -60,14 +74,14 @@ Native Telegram Remote Gateway bridging Google Antigravity AI Agent to Telegram 
    - Per-topic FIFO Topic Queue prevents overlapping agent prompts.
    - Global concurrency semaphore (`MAX_CONCURRENT_AGENTS = 2`) shields host CPU/RAM from starvation.
    - Hardened Telegram HTTP transport via `HTTPXRequest` with automated connection pooling, 20s timeouts, and 3x retries against network jitter.
-   - Integrated `faster-whisper` Voice Transcriber with automatic memory watchdog that releases model weights after 300 seconds (5 minutes) of idle time.
+   - Integrated `faster-whisper` Voice Transcriber with automatic memory watchdog that releases model weights after 300 seconds (`STT_IDLE_TTL = 300`) of idle time.
 
 7. **Flexible Deployment**
    - Direct Run (`python -m src.bot`), automated Linux background service (`install.sh`), multi-agent fleet coordinator (`manage.py`), or Docker Compose.
 
 ---
 
-## 🚀 Quick Start & Installation
+## ⚡ 3-Minute Quickstart
 
 ### Step 0: Prerequisites & Credentials
 
@@ -97,6 +111,24 @@ Before launching the Gateway, obtain your credentials and verify host requiremen
      - Ubuntu / Debian: `sudo apt update && sudo apt install -y ffmpeg`
      - macOS: `brew install ffmpeg`
      - Install optional voice dependencies: `pip install -e ".[voice]"`
+
+---
+
+### 3-Minute Interactive Installer
+
+The fastest way to deploy on Linux VPS. The automated installer checks preflight dependencies, creates a virtual environment, installs packages, sets up systemd user services, and launches the interactive agent setup wizard:
+
+```bash
+git clone https://github.com/satriyabajuhitam/agy-telemote.git agy-telemote
+cd agy-telemote
+./install.sh
+```
+
+The interactive wizard will guide you through:
+1. Entering your Telegram Bot Token.
+2. Entering your Telegram Numeric User ID.
+3. Specifying your Target Project Directory (`PROJECT_DIR`).
+4. Choosing the default model tier (`flash_lite`, `flash`, or `pro`).
 
 ---
 
@@ -178,13 +210,13 @@ Antigravity Telemote supports coordinating a fleet of multiple isolated agents o
 
 1. **Provision a new agent using `manage.py`:**
    ```bash
-   ./manage.py new researcher \
+   python3 manage.py new researcher \
      --token "123456789:ABCdefGHIjklMNOpqrsTUVwxyz" \
      --project-dir "/srv/workspaces/deep-research" \
      --allowed-users "123456789" \
      --model "pro"
    ```
-   *(Or run `./manage.py new researcher` interactively to input values step-by-step)*
+   *(Or run `python3 manage.py new researcher` interactively to input values step-by-step)*
 
    This command performs full pre-flight provisioning:
    - Validates the bot token format and checks it against Telegram's `getMe` API.
@@ -231,7 +263,83 @@ An automatic `.gitignore` is generated inside `.gateway/` to prevent committing 
 
 ---
 
-## 🧵 Dual-Interface Paradigm: 1-on-1 DM vs. Supergroup Topics
+## 🧩 Antigravity Workspace Plugin Integration
+
+Antigravity Telemote integrates natively with Google Antigravity by provisioning a workspace plugin into your target project directory. This enables bi-directional awareness: while Telemote drives the agent via the Antigravity CLI, the Antigravity agent itself possesses built-in tools and context to manage and inspect the Telegram gateway daemon.
+
+### Architecture & Data Flow
+
+```text
++-------------------------------------------------------------+
+|                      Host VPS Environment                   |
+|                                                             |
+|  +--------------------+         +------------------------+  |
+|  | Telegram Bot API   | <=====> | agy-telemote Gateway   |  |
+|  | (DMs, Forum Topics)|         | (TurnRunner, FastSTT)  |  |
+|  +--------------------+         +-----------+------------+  |
+|                                             |               |
+|                                  PR_SET_PDEATHSIG stream    |
+|                                             |               |
+|                                             v               |
+|                             +----------------------------+  |
+|                             | Google Antigravity CLI     |  |
+|                             | (`agy` stream-json engine) |  |
+|                             +---------------+------------+  |
+|                                             |               |
++---------------------------------------------|---------------+
+                                              |
+       Directly mounted to Target Project     v
++-------------------------------------------------------------+
+| TARGET PROJECT DIRECTORY (`PROJECT_DIR`)                    |
+|                                                             |
+|  ├── .agents/plugins/agy-telemote/                          |
+|  │   ├── plugin.json       <-- Auto-discovered by agent     |
+|  │   ├── skills/           <-- telemote-ops lifecycle tool  |
+|  │   └── rules/            <-- Gateway operational rules    |
+|  │                                                          |
+|  ├── .gateway/                                              |
+|  │   ├── state.db          <-- Isolated SQLite session store|
+|  │   ├── uploads/          <-- User media & document files  |
+|  │   └── .gitignore        <-- Protects state from git      |
+|  │                                                          |
+|  └── <Application Codebase Files & Tests>                   |
++-------------------------------------------------------------+
+```
+
+### Workspace Plugin Bundle (`.agents/plugins/agy-telemote`)
+
+When an agent is provisioned or attached, `agy-telemote` installs the workspace plugin into `.agents/plugins/agy-telemote/` inside `PROJECT_DIR`. 
+
+The plugin bundle contains:
+- **`plugin.json`**: Manifest declaring the `agy-telemote` plugin and its capabilities. Antigravity automatically discovers plugins located at `.agents/plugins/*/plugin.json`.
+- **`skills/telemote-ops/`**: Specialized Antigravity skill giving the agent capabilities to:
+  - Check gateway daemon status and connection health.
+  - Inspect journalctl service logs.
+  - Trigger graceful background service restarts.
+- **`rules/`**: Operational guidelines instructing the agent on gateway communication conventions, payload sizes, and formatting.
+
+### Attaching an Existing Workspace
+
+To connect an existing workspace directory to the host gateway engine and provision the workspace plugin, use the `attach` command:
+
+```bash
+python3 manage.py attach /srv/workspaces/my-app \
+  --slug my-agent \
+  --token "123456789:ABCdefGHIjklMNOpqrsTUVwxyz" \
+  --allowed-users "123456789"
+```
+
+The `attach` command:
+1. Validates write permissions and creates the target directory if needed (`--create-project-dir`).
+2. Copies the workspace plugin template into `.agents/plugins/agy-telemote/` without overwriting existing customizations (use `--overwrite` to force refresh).
+3. Initializes the encapsulated `.gateway/` directory with SQLite state database and upload storage.
+4. Generates an environment configuration file and registers the systemd unit (`agy-telemote@my-agent`).
+
+---
+
+## 📱 Telegram User Guide
+
+### Dual-Interface Paradigm: 1-on-1 DM vs. Supergroup Topics
 
 `agy-telemote` adaptively supports three interaction environments across private DMs and groups:
 
@@ -245,7 +353,7 @@ An automatic `.gitignore` is generated inside `.gateway/` to prevent committing 
 | **Context Isolation** | Independent Session per Topic | One active context at a time | Independent Session per Topic |
 | **Target Project** | Bound to `PROJECT_DIR` | Bound to `PROJECT_DIR` | Bound to `PROJECT_DIR` |
 
-### 1. Threaded 1-on-1 DM (Recommended)
+#### 1. Threaded 1-on-1 DM (Recommended)
 With **Telegram Bot API 9.3 & 9.4**, Telegram introduced native forum topic tabs directly inside 1-on-1 private direct messages when **Threaded Mode** is enabled for the bot.
 
 - **Enabling Threaded Mode in [@BotFather](https://t.me/BotFather):**
@@ -257,14 +365,14 @@ With **Telegram Bot API 9.3 & 9.4**, Telegram introduced native forum topic tabs
 - **Independent Task Threads:** Each Topic maintains isolated Session trajectory, model configuration, and turn queues while operating on the shared `PROJECT_DIR`.
 - **Topic Deletion:** Use `/delete` inside any topic to delete the thread from Telegram and permanently purge its session state from SQLite.
 
-### 2. Flat 1-on-1 DM (Single Continuous Session Fallback)
+#### 2. Flat 1-on-1 DM (Single Continuous Session Fallback)
 If Threaded Mode is disabled in `@BotFather`, the Gateway gracefully falls back to flat DM mode:
 - Interaction operates as a **single continuous Session** within your Target Project.
 - The `/new [title]` command cleanly resets the active Session context in-place (clearing active trajectory while preserving all Target Project files).
 - Commands like `/clear` reset session context, and `/model` switches the active model tier.
 - Running `/delete` in flat DM mode provides friendly guidance directing to `/clear`, as flat chats cannot be deleted via Bot API.
 
-### 3. Supergroup with Topics (Multi-Topic Parallel Sessions)
+#### 3. Supergroup with Topics (Multi-Topic Parallel Sessions)
 For collaborative teams or shared group environments:
 - Create a **Private Supergroup** in Telegram.
 - Enable **Topics** in Group Settings (*Group Info → Edit → Topics → Toggle On*).
@@ -275,25 +383,19 @@ For collaborative teams or shared group environments:
 
 ---
 
-## ⚙️ Configuration Reference (`.env`)
+### How Forum Topics Function in Single-Project Mode
 
-| Variable | Default | Description |
-|---|---|---|
-| `TELEGRAM_BOT_TOKEN` | *Required* | Telegram Bot API token from `@BotFather`. |
-| `TELEGRAM_ALLOWED_USERS` | *Required* | Comma-separated allowed numeric Telegram user IDs and negative Supergroup IDs (fail-closed security). |
-| `PROJECT_DIR` | `~/agy-workspaces/default` | Target Project directory locked for all agent tasks and sessions. |
-| `DEFAULT_MODEL` | `flash` | Default model tier (`flash_lite`, `flash`, `pro`). |
-| `ENABLE_VOICE` | `True` | Toggle Voice Transcriber on (`True`) or off (`False`). |
-| `WHISPER_MODEL` | `base` | Voice Transcriber model size (`tiny`, `base`, `small`, `medium`). |
-| `STT_IDLE_TTL` | `300` | Voice Transcriber idle timeout (watchdog) in seconds before unloading from RAM (defaults to 300s). |
-| `LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
-| `AGY_BIN` | `~/.local/bin/agy` | Optional custom path to Google Antigravity CLI executable. |
+Under 100% Single-Project Mode, the Gateway anchors entirely to `PROJECT_DIR`. Telegram forum topics provide thread-level separation for tasks and discussions within that single codebase:
+- **Zero Configuration per Topic:** Every topic created (via `/new [title]` or Telegram's native "New Topic" button in Threaded DMs or Supergroups) is immediately bound to `PROJECT_DIR`.
+- **Isolated Session History:** Each Topic maintains its own Antigravity turn trajectory, Session context, and model settings.
+- **Unified Target Project Files:** All Topics operate on the exact same Target Project directory, ensuring changes made in one session are directly visible to other threads.
+- **Centralized Uploads:** Documents and photos sent in any Topic are placed in `PROJECT_DIR/.gateway/uploads/`, safely shielded by an auto-generated `.gitignore`.
 
 ---
 
-## 📜 Available Telegram Commands
+### Available Telegram Commands
 
-### ⚙️ Gateway & Session Management
+#### ⚙️ Gateway & Session Management
 - `/start`: Display bot welcome status, active Target Project details, and quick links.
 - `/help`: Detailed operational guide and command reference.
 - `/new [title]`: Start a new Topic session for this Target Project (or reset active Session in 1-on-1 DM).
@@ -306,7 +408,7 @@ For collaborative teams or shared group environments:
   - **Host Resources & Voice Transcriber**: CPU usage (%), RAM usage (MB / %), free disk space (GB), active & queued background tasks, and Voice Transcriber memory state (`Loaded (active in RAM)` / `Idle (unloaded)`).
 - `/delete`: Delete the current Topic and permanently purge Session memory from the State Database.
 
-### 🧠 Antigravity Slash Commands
+#### 🧠 Antigravity Slash Commands
 - `/goal`: Autonomous long-running execution mode.
 - `/schedule`: Schedule reminders or recurring cron jobs.
 - `/plan`: Plan implementation strategy and generate Markdown plan before coding.
@@ -318,77 +420,103 @@ For collaborative teams or shared group environments:
 
 ---
 
-## 🧵 How Forum Topics Function in Single-Project Mode
+### Voice Notes & Audio Transcription
 
-Under 100% Single-Project Mode, the Gateway anchors entirely to `PROJECT_DIR`. Telegram forum topics provide thread-level separation for tasks and discussions within that single codebase:
-- **Zero Configuration per Topic:** Every topic created (via `/new [title]` or Telegram's native "New Topic" button in Threaded DMs or Supergroups) is immediately bound to `PROJECT_DIR`.
-- **Isolated Session History:** Each Topic maintains its own Antigravity turn trajectory, Session context, and model settings.
-- **Unified Target Project Files:** All Topics operate on the exact same Target Project directory, ensuring changes made in one session are directly visible to other threads.
-- **Centralized Uploads:** Documents and photos sent in any Topic are placed in `PROJECT_DIR/.gateway/uploads/`, safely shielded by an auto-generated `.gitignore`.
-
----
-
-## 🛑 Stopping, Disabling & Uninstalling (Teardown)
-
-### 1. Graceful Shutdown & Stopping Services
-Halt active Gateway instances cleanly according to your deployment tier:
-
-- **Tier 1 (Direct Run):** Press `Ctrl+C` in the running terminal. The Gateway traps `SIGINT`/`SIGTERM`, safely completes or terminates active Subprocess Runner turns, flushes pending state, and exits.
-- **Tier 2 (Linux Background Service):**
-  ```bash
-  systemctl --user stop agy-telemote
-  ```
-- **Tier 3 (Multi-Agent Fleet):**
-  ```bash
-  ./manage.py stop <slug>
-  ```
-- **Docker Compose:**
-  ```bash
-  docker compose down
-  ```
+You can interact with your Antigravity agent hands-free using Telegram voice notes:
+- **Voice Message Processing:** Send a voice note in any Topic or DM. The Gateway downloads the audio and streams it through the local `faster-whisper` transcriber.
+- **Seamless Prompting:** The transcribed text is automatically dispatched as a prompt to your agent with the transcription echoed in Telegram for confirmation.
+- **Resource Watchdog (`STT_IDLE_TTL = 300`):** To avoid holding system memory continuously on VPS hosts, the Whisper model is automatically unloaded from RAM after 300 seconds (5 minutes) of inactivity, re-initializing transparently on the next voice message.
 
 ---
 
-### 2. Disabling Autostart
-Prevent the Gateway service from starting automatically upon system boot:
+### Milestone Bubbles & Action Streaming
+
+During long-running agent tasks, `agy-telemote` provides continuous real-time visual progress:
+- **Immediate Reaction:** Incoming prompts are marked with a `⚡` reaction immediately upon receipt, switching to `✅` when execution finishes.
+- **Typing Heartbeat:** Sends a typing action every 4.0s to keep the Telegram chat active during complex reasoning turns.
+- **Live Action Status Bubble:** Shows debounced live updates (`⚙️ Running: run_command...`) without exceeding Telegram rate limits.
+- **Sub-Goal Milestone Streaming:** Discrete goal completions and progress checkpoints are streamed as intermediate milestone bubbles in real-time.
+- **Document & Artifact Auto-Delivery:** Generated plans, code files, patches, and diffs are automatically detected and delivered as downloadable Telegram document attachments.
+
+---
+
+## 🔄 Updating & Maintenance
+
+### Automated Repository & Dependency Updates
+
+Keep `agy-telemote` and its dependencies current using the deterministic `update` command:
 
 ```bash
-# Disable standalone background service:
-systemctl --user disable agy-telemote
+# Update repository git checkout, upgrade pip packages, apply SQLite migrations, and restart active services
+python3 manage.py update
 
-# Disable specific fleet agent service:
-systemctl --user disable agy-telemote@<slug>
+# Update repository and restart a specific agent instance
+python3 manage.py update --slug researcher
+```
 
-# (Optional) Disable user lingering if the host no longer runs background services:
-loginctl disable-linger $USER
+The update pipeline:
+1. Performs `git pull` on the host repository (if running from a git checkout).
+2. Upgrades dependencies according to `requirements.txt`.
+3. Discovers all agent state databases and applies pending SQLite schema migrations safely.
+4. Restarts affected background systemd user services.
+
+---
+
+### Fleet Management & Service Control
+
+Manage all configured agent instances cleanly via `manage.py`:
+
+```bash
+# List all provisioned agent instances and service states
+python3 manage.py list
+
+# Inspect service status
+python3 manage.py status researcher
+
+# Stream live service logs
+python3 manage.py logs researcher
+
+# Start, stop, or restart an agent background service
+python3 manage.py start researcher
+python3 manage.py stop researcher
+python3 manage.py restart researcher
+
+# Run in foreground for debugging
+python3 manage.py run researcher
 ```
 
 ---
 
-### 3. De-provisioning a Fleet Agent (`manage.py`)
-To decommission an individual agent instance from your fleet:
+## 🛑 Uninstall & Teardown
+
+### Decommissioning an Agent Instance
+
+To decommission an individual agent cleanly without affecting other agents or repository files:
 
 ```bash
-# 1. Stop and disable the agent's systemd user service
-systemctl --user disable --now agy-telemote@<slug>
+# Decommission agent instance with interactive confirmation
+python3 manage.py teardown researcher
 
-# 2. Remove the agent's environment configuration file
-rm environments/<slug>.env
-# Or if stored in the global configuration path:
-# rm ~/.config/agy-telemote/<slug>.env
-
-# 3. Reload systemd daemon to unregister the instance
-systemctl --user daemon-reload
+# Decommission non-interactively and permanently purge .gateway/state.db and uploaded files
+python3 manage.py teardown researcher --purge-data --non-interactive
 ```
+
+The `teardown` subcommand:
+- Gracefully stops and disables the agent's systemd user service (`agy-telemote@<slug>`).
+- Removes the instance configuration file (`environments/<slug>.env`).
+- When `--purge-data` is specified, permanently removes `.gateway/state.db` and uploaded artifacts from `PROJECT_DIR`.
+- Unlinks or removes the `.agents/plugins/agy-telemote` plugin assets from `PROJECT_DIR`.
+- Verifies that all runner subprocesses terminate cleanly.
 
 ---
 
-### 4. Resetting State Database & Uploads
-To purge Session history and uploaded media for a fresh start:
+### Resetting State Database & Uploads
 
-- **Via Telegram (Session Purge):** Send `/delete` inside any Topic to purge that specific Topic and Session trajectory permanently from the State Database.
+To reset an agent's memory or uploads without removing the service configuration:
+
+- **Via Telegram (Topic Session Purge):** Send `/delete` inside any Topic to purge that specific Topic and Session trajectory permanently from SQLite.
 - **Via Filesystem (Hard Reset):**
-  Remove the `.gateway/` runtime files inside your Target Project directory:
+  Remove runtime files inside your Target Project's `.gateway` folder:
   ```bash
   # Remove SQLite State Database
   rm -f /path/to/target/project/.gateway/state.db*
@@ -399,7 +527,8 @@ To purge Session history and uploaded media for a fresh start:
 
 ---
 
-### 5. Complete Uninstallation (Total Teardown)
+### Complete Host Uninstallation
+
 To completely remove `agy-telemote` and all associated system artifacts from your machine:
 
 1. **Stop and remove all systemd service units:**
@@ -423,13 +552,40 @@ To completely remove `agy-telemote` and all associated system artifacts from you
 
 ---
 
-## 🔧 Troubleshooting & FAQ
+## 🔧 Configuration & Troubleshooting
 
-### 1. Bot is silent or non-responsive after sending messages
+### Configuration Reference (`.env`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | *Required* | Telegram Bot API token from `@BotFather`. |
+| `TELEGRAM_ALLOWED_USERS` | *Required* | Comma-separated allowed numeric Telegram user IDs and negative Supergroup IDs (fail-closed security). |
+| `PROJECT_DIR` | `~/agy-workspaces/default` | Target Project directory locked for all agent tasks and sessions. |
+| `DEFAULT_MODEL` | `flash` | Default model tier (`flash_lite`, `flash`, `pro`). |
+| `MAX_CONCURRENT_AGENTS` | `2` | Maximum concurrent agent execution turns across all topics. |
+| `AGY_AGENT` | *None* | Active agent instance slug/name used in multi-agent fleet deployments and systemd service names (`agy-telemote@<slug>`). |
+| `AGY_ENV_FILE` | *None* | Explicit path to an environment configuration file, overriding default resolution order. |
+| `AGY_BIN` | `~/.local/bin/agy` | Custom path to Google Antigravity CLI executable. |
+| `BRAIN_DIR` | `~/.gemini/antigravity-cli/brain` | Custom path to Antigravity CLI brain cache directory. |
+| `ANTIGRAVITY_LS_ADDRESS` | *Auto-detected* | Explicit Language Server address (`host:port`) for Antigravity daemon process communication. |
+| `ANTIGRAVITY_CSRF_TOKEN` | *Auto-detected* | CSRF authentication token for communicating with the Antigravity daemon RPC service. |
+| `ENABLE_VOICE` | `True` | Toggle Voice Transcriber on (`True`) or off (`False`). |
+| `WHISPER_MODEL` | `base` | Voice Transcriber model size (`tiny`, `base`, `small`, `medium`, `large-v3`). |
+| `WHISPER_DEVICE` | `cpu` | Whisper inference device (`cpu`, `cuda`). |
+| `WHISPER_COMPUTE_TYPE` | `int8` | Whisper quantization computation type (`int8`, `float16`, `float32`). |
+| `STT_IDLE_TTL` | `300` | Voice Transcriber idle timeout (watchdog) in seconds before unloading model weights from RAM. |
+| `DB_PATH` | `${PROJECT_DIR}/.gateway/state.db` | Custom path to agent SQLite state database. |
+| `LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+
+---
+
+### Troubleshooting & FAQ
+
+#### 1. Bot is silent or non-responsive after sending messages
 - **Cause:** Non-numeric Telegram User ID in `TELEGRAM_ALLOWED_USERS`. The Gateway enforces strict fail-closed security. If you entered your `@username` (e.g. `@johndoe`) instead of your numeric ID, the Gateway filters it out and silently ignores all messages.
 - **Fix:** Message [@userinfobot](https://t.me/userinfobot) on Telegram to get your numeric ID (e.g. `123456789`). Update `TELEGRAM_ALLOWED_USERS="123456789"` in `.env` (or `environments/<slug>.env`) and restart the Gateway. For Supergroups, add both your numeric user ID and the negative Supergroup ID (e.g. `123456789, -1001234567890`).
 
-### 2. Voice notes fail to transcribe
+#### 2. Voice notes fail to transcribe
 - **Cause:** Missing system `ffmpeg` binary or missing voice extra package.
 - **Fix:** Install `ffmpeg` on your host system:
   ```bash
@@ -442,38 +598,66 @@ To completely remove `agy-telemote` and all associated system artifacts from you
   ```bash
   pip install -e ".[voice]"
   ```
-  Ensure `ENABLE_VOICE="True"` in `.env`. Note that the Voice Transcriber automatically unloads after 300 seconds of inactivity to conserve RAM.
+  Ensure `ENABLE_VOICE="True"` in `.env`. Note that the Voice Transcriber automatically unloads after 300 seconds of inactivity (`STT_IDLE_TTL = 300`) to conserve RAM.
 
-### 3. Subprocess Runner fails with `FileNotFoundError: agy`
+#### 3. Subprocess Runner fails with `FileNotFoundError: agy`
 - **Cause:** Google Antigravity CLI binary (`agy`) is not installed or not in the system `$PATH`.
 - **Fix:** Verify the Antigravity CLI installation by running `agy --version`. If installed in a custom location (e.g. `~/.local/bin/agy`), set the explicit path in `.env`:
   ```bash
   AGY_BIN="/home/youruser/.local/bin/agy"
   ```
 
-### 4. Background service stops when disconnecting from SSH
+#### 4. Background service stops when disconnecting from SSH (systemd session lingering)
 - **Cause:** Linux systemd terminates user processes upon SSH logout when lingering is disabled.
-- **Fix:** Enable user lingering for your account:
+- **Fix:** Enable user session lingering for your account so background systemd services continue running after disconnect:
   ```bash
   loginctl enable-linger $USER
   ```
-  Verify status with `loginctl show-user $USER --property=Linger`.
+  Verify lingering status with `loginctl show-user $USER --property=Linger`.
 
-### 5. Telegram `409 Conflict: Terminated by other getUpdates request`
-- **Cause:** Multiple Gateway processes are polling Telegram using the same Bot Token concurrently (e.g., executing `python -m src.bot` or `./manage.py run <slug>` while a systemd background service is already active).
+#### 5. Telegram `409 Conflict: Terminated by other getUpdates request`
+- **Cause:** Multiple Gateway processes are polling Telegram using the same Bot Token concurrently (e.g., executing `python -m src.bot` or `python3 manage.py run researcher` while a systemd background service is already active).
 - **Fix:** Check if a background service is active:
   ```bash
   systemctl --user status agy-telemote
   # or for multi-agent:
-  ./manage.py status <slug>
+  python3 manage.py status researcher
   ```
   Stop the background service before running in the foreground:
   ```bash
   systemctl --user stop agy-telemote
   # or
-  ./manage.py stop <slug>
+  python3 manage.py stop researcher
   ```
-  Or pass `--force` to `./manage.py run <slug>` if you intentionally want to bypass the guard.
+  Or pass `--force` to `python3 manage.py run researcher` if you intentionally want to bypass the guard.
+
+#### 6. Telegram `409 Conflict: can't use getUpdates method while webhook is active`
+- **Cause:** The bot token was previously configured with a Telegram webhook (e.g., in a serverless deployment or another bot framework). Telegram's Bot API strictly forbids long-polling (`getUpdates`) while a webhook registration is active.
+- **Fix:** Delete the active webhook from Telegram servers using `curl`:
+  ```bash
+  curl -s "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/deleteWebhook?drop_pending_updates=true"
+  ```
+  Once the webhook is deleted, restart `agy-telemote` or launch `manage.py run <slug>`.
+
+#### 7. Network timeouts and retry connection tuning
+- **Cause:** Transient network latency, packet loss, or firewall restrictions between your host VPS and Telegram's servers (`api.telegram.org:443`) causing `httpx.ConnectTimeout` or `httpx.ReadTimeout`.
+- **Fix:** The gateway configures `HTTPXRequest` with automated connection pooling and resilient 3x retry handling with backoff. If your host VPS suffers from DNS resolution latency, verify DNS servers in `/etc/resolv.conf` (e.g., using Google `8.8.8.8` or Cloudflare `1.1.1.1`) and test outbound connectivity:
+  ```bash
+  curl -Iv https://api.telegram.org
+  ```
+
+#### 8. File permission sanitization and credential exposure security
+- **Cause:** On multi-user systems or shared VPS environments, default umask may leave `.env` configuration files or SQLite databases readable by other unprivileged users.
+- **Fix:** Sanitize file permissions so sensitive bot tokens and session state are restricted strictly to your user account:
+  ```bash
+  # Restrict permissions on environment files containing secrets
+  chmod 600 .env environments/*.env 2>/dev/null || true
+  chmod 700 ~/.config/agy-telemote 2>/dev/null || true
+
+  # Restrict state database and user uploads directory
+  chmod 700 /path/to/project/.gateway
+  chmod 600 /path/to/project/.gateway/state.db* 2>/dev/null || true
+  ```
 
 ---
 
@@ -485,7 +669,7 @@ Run the automated test suite and linter:
 .venv/bin/ruff check src tests
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for full developer onboarding guidelines and [DECISIONS.md](DECISIONS.md) for architectural records.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for full developer onboarding guidelines, [DECISIONS.md](DECISIONS.md) for architectural records, and [docs/ROADMAP.md](docs/ROADMAP.md) for planned feature evolutions and references.
 
 ---
 

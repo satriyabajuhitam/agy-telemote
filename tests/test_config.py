@@ -1,4 +1,5 @@
 from pathlib import Path
+import pytest
 from src import config
 
 def test_is_user_allowed_with_configured_users(monkeypatch):
@@ -326,5 +327,30 @@ def test_install_script_rendering_output(tmp_path):
     )
     assert "@REPO_DIR@" not in content
     assert "@PYTHON_BIN@" not in content
+
+
+@pytest.mark.parametrize(
+    "env_val,expected",
+    [
+        ("unlimited", 2),
+        ("not_a_number", 2),
+        ("", 2),
+        ("   ", 2),
+        ("0", 2),
+        ("-1", 2),
+        ("-100", 2),
+        ("5", 5),
+        (" 10 ", 10),
+    ],
+)
+def test_max_concurrent_agents_parsing(env_val, expected, monkeypatch):
+    import importlib
+    monkeypatch.setenv("MAX_CONCURRENT_AGENTS", env_val)
+    try:
+        importlib.reload(config)
+        assert config.MAX_CONCURRENT_AGENTS == expected
+    finally:
+        monkeypatch.delenv("MAX_CONCURRENT_AGENTS", raising=False)
+        importlib.reload(config)
 
 
