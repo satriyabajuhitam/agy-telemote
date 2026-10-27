@@ -470,8 +470,12 @@ async def test_message_intake_voice_success_lifecycle(tmp_path: Path, monkeypatc
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     assert prompt.chat_id == 500
     assert prompt.thread_id == 24
-    assert prompt.user_message_id == 902
-    assert prompt.prompt == "Tolong jalankan unit test sekarang"
+    expected_envelope = (
+        '<context source="telegram" sender="unknown" chat_type="private" '
+        'topic="General" message_id="902" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt == f"{expected_envelope}\nTolong jalankan unit test sekarang"
     assert prompt.files == ()
 
     # 6. Temporary .oga audio file unlinked from disk
@@ -626,7 +630,12 @@ async def test_message_intake_voice_safe_presentation_decoupling(tmp_path: Path,
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
-    assert prompt.prompt == "Headless audio text"
+    expected_envelope = (
+        '<context source="telegram" sender="unknown" chat_type="private" '
+        'topic="General" message_id="904" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt == f"{expected_envelope}\nHeadless audio text"
 
 
 @pytest.mark.asyncio
@@ -2074,6 +2083,321 @@ async def test_message_intake_handle_message_cfg_02_opt_out_single_media(tmp_pat
     expected_path = (uploads_dir / "test.txt").resolve()
     assert "<context" not in prompt.prompt
     assert prompt.prompt == f"User uploaded document to '{expected_path}'. Caption: No metadata upload"
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_env_03_voice_transcription_envelope_synthesis(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+
+    async def fake_transcriber(audio_path: Path) -> str:
+        return "deploy to staging now"
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        transcriber=fake_transcriber,
+    )
+
+    voice = MagicMock()
+    voice.file_id = "voice_carol_309"
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 0
+    msg.message_id = 309
+    msg.from_user.username = "carol"
+    msg.from_user.first_name = "Carol"
+    msg.topic = None
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = voice
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"ogg_voice_bytes")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="@carol" chat_type="supergroup" '
+        'topic="General" message_id="309" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt == f"{expected_envelope}\ndeploy to staging now"
+    assert prompt.files == ()
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_env_04_media_group_envelope_synthesis(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "photo_p1"
+    msg1 = MagicMock()
+    msg1.chat.type = "supergroup"
+    msg1.chat.id = -100112233
+    msg1.chat_id = -100112233
+    msg1.message_thread_id = 0
+    msg1.message_id = 401
+    msg1.from_user.username = "dave"
+    msg1.from_user.first_name = "Dave"
+    msg1.media_group_id = "album_99"
+    msg1.text = None
+    msg1.caption = "Review docs"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    doc2 = MagicMock()
+    doc2.file_id = "doc_d2"
+    doc2.file_name = "notes.txt"
+    msg2 = MagicMock()
+    msg2.chat.type = "supergroup"
+    msg2.chat.id = -100112233
+    msg2.chat_id = -100112233
+    msg2.message_thread_id = 0
+    msg2.message_id = 402
+    msg2.from_user.username = "other_user"
+    msg2.media_group_id = "album_99"
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = doc2
+    msg2.photo = None
+    msg2.voice = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"content")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+
+    await asyncio.sleep(0.06)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="@dave" chat_type="supergroup" '
+        'topic="General" message_id="401" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    p1_path = (uploads_dir / "photo_photo_p1.jpg").resolve()
+    d2_path = (uploads_dir / "notes.txt").resolve()
+    assert prompt.files == (p1_path, d2_path)
+    expected_inventory = (
+        "Pengguna mengunggah 2 file ke workspace:\n"
+        f"- `{p1_path.name}`\n"
+        f"- `{d2_path.name}`\n\n"
+        "Pesan/Instruksi Pengguna: Review docs"
+    )
+    assert prompt.prompt == f"{expected_envelope}\n{expected_inventory}"
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_err_03_partial_failure_with_authoritative_leading_envelope(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "p_err_1"
+    msg1 = MagicMock()
+    msg1.chat.type = "supergroup"
+    msg1.chat.id = -10099
+    msg1.chat_id = -10099
+    msg1.message_thread_id = 0
+    msg1.message_id = 601
+    msg1.from_user.username = "leading_dave"
+    msg1.from_user.first_name = "Dave"
+    msg1.media_group_id = "album_err_test"
+    msg1.text = None
+    msg1.caption = "Leading caption"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    doc2 = MagicMock()
+    doc2.file_id = "doc_err_2"
+    doc2.file_name = "ok.txt"
+    msg2 = MagicMock()
+    msg2.chat.type = "supergroup"
+    msg2.chat.id = -10099
+    msg2.chat_id = -10099
+    msg2.message_thread_id = 0
+    msg2.message_id = 602
+    msg2.from_user.username = "second_user"
+    msg2.media_group_id = "album_err_test"
+    msg2.text = None
+    msg2.caption = "Second caption"
+    msg2.document = doc2
+    msg2.photo = None
+    msg2.voice = None
+
+    photo3 = MagicMock()
+    photo3.file_id = "p_fail_3"
+    msg3 = MagicMock()
+    msg3.chat.type = "supergroup"
+    msg3.chat.id = -10099
+    msg3.chat_id = -10099
+    msg3.message_thread_id = 0
+    msg3.message_id = 603
+    msg3.from_user.username = "third_user"
+    msg3.media_group_id = "album_err_test"
+    msg3.text = None
+    msg3.caption = None
+    msg3.document = None
+    msg3.photo = [photo3]
+    msg3.voice = None
+
+    async def fake_get_file(file_id: str):
+        mf = MagicMock()
+        if file_id == "p_fail_3":
+            async def failing_dl(custom_path: Path):
+                raise RuntimeError("Network timeout simulation")
+            mf.download_to_drive = AsyncMock(side_effect=failing_dl)
+        else:
+            async def ok_dl(custom_path: Path):
+                custom_path.write_bytes(b"data")
+            mf.download_to_drive = AsyncMock(side_effect=ok_dl)
+        return mf
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=fake_get_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+    await intake.handle_message(msg3, bot=bot)
+
+    await asyncio.sleep(0.08)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="@leading_dave" chat_type="supergroup" '
+        'topic="General" message_id="601" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert "[Catatan: Gagal mengunduh 1 lampiran]" in prompt.prompt
+    assert "- `photo_p_err_1.jpg`" in prompt.prompt
+    assert "- `ok.txt`" in prompt.prompt
+    assert "Pesan/Instruksi Pengguna: Leading caption Second caption" in prompt.prompt
+    assert prompt.prompt.count("<context") == 1
+
+
+@pytest.mark.asyncio
+async def test_message_intake_voice_cfg_03_opt_out(tmp_path: Path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "INJECT_ORIGIN_METADATA", False)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+
+    async def fake_transcriber(audio_path: Path) -> str:
+        return "transcribed without metadata"
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        transcriber=fake_transcriber,
+    )
+
+    voice = MagicMock()
+    voice.file_id = "v_opt_out"
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123
+    msg.message_thread_id = 0
+    msg.message_id = 777
+    msg.from_user.username = "carol"
+    msg.voice = voice
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(
+        side_effect=lambda custom_path: custom_path.write_bytes(b"audio")
+    )
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert "<context" not in prompt.prompt
+    assert prompt.prompt == "transcribed without metadata"
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_cfg_04_opt_out(tmp_path: Path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "INJECT_ORIGIN_METADATA", False)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "photo_opt_1"
+    msg1 = MagicMock()
+    msg1.chat.type = "supergroup"
+    msg1.chat.id = -10044
+    msg1.chat_id = -10044
+    msg1.message_thread_id = 0
+    msg1.message_id = 888
+    msg1.from_user.username = "dave"
+    msg1.media_group_id = "album_opt_out"
+    msg1.text = None
+    msg1.caption = "Opt-out album"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(
+        side_effect=lambda custom_path: custom_path.write_bytes(b"photo")
+    )
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await asyncio.sleep(0.06)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert "<context" not in prompt.prompt
+    assert "Pengguna mengunggah 1 file ke workspace:" in prompt.prompt
+    assert "Pesan/Instruksi Pengguna: Opt-out album" in prompt.prompt
+
+
 
 
 

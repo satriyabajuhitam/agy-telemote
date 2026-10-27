@@ -21,28 +21,19 @@ flowchart TD
     subgraph Phase1["Fase 1: Quick Wins & Context Enrichment"]
         P1_A["Reply-to-Message Context<br/>(Kutipan pesan di prompt)"]
         P1_B["Directives Shortcut<br/>(/plan, /boost, /goal, /grill-me)"]
-        P1_C["Git Codebase Inspector<br/>(/diff & git status)"]
     end
 
     subgraph Phase2["Fase 2: Native PTY & Parameter Controls"]
-        P2_A["Native Python PTY Runner<br/>(/usage, /credits, /context)"]
+        P2_A["Native Python PTY Runner<br/>(/usage, /credits)"]
         P2_B["Granular Topic Parameters<br/>(/effort, /mode, /sandbox)"]
-        P2_C["Visual Progress Bar Token"]
     end
 
-    subgraph Phase3["Fase 3: Two-Way Audio (TTS)"]
-        P3_A["Edge-TTS Voice Responses<br/>(Neural Voice ID & EN)"]
-        P3_B["Audio Idle Watchdog Extension<br/>(TTS & STT Resource Cleanup)"]
-    end
-
-    subgraph Phase4["Fase 4: Session Continuity & Advanced Security"]
-        P4_A["Session Browser & Resume<br/>(/resume dari AGY DB)"]
-        P4_B["Two-Step Confirmation Gate<br/>(/confirm untuk aksi berisiko)"]
+    subgraph Phase3["Fase 3: Keamanan & Proteksi Eksekusi"]
+        P3_A["Two-Step Confirmation Gate<br/>(/confirm untuk aksi berisiko)"]
     end
 
     Phase1 --> Phase2
     Phase2 --> Phase3
-    Phase3 --> Phase4
 ```
 
 ---
@@ -82,38 +73,23 @@ flowchart TD
 * **Referensi Sumber:**  
   * File Sumber: `src/router/commands.ts` (penanganan switch directive pada `handleCommand`).
 
-#### 1.3. Git Status & Unified Diff Inspector (`/diff`)
-* **Deskripsi:**  
-  Menyediakan perintah `/diff` untuk menampilkan ringkasan `git status -s` dan potongan perubahan kode `git diff` di `PROJECT_DIR` secara langsung di Telegram. Memudahkan pengguna meninjau pekerjaan agen sebelum melakukan commit atau merge.
-* **Komponen Terdampak:**  
-  * `src/handlers/commands.py`
-  * `src/presentation.py` (chunking dan formatting output markdown/code block).
-* **Referensi Sumber:**  
-  * File Sumber: `src/usecases/diff-command.ts`.
-
 ---
 
 ### Fase 2: Telemetri Realtime & Kontrol Parameter Agen
 
-#### 2.1. Native Python PTY Runner (`/usage`, `/credits`, `/context`)
+#### 2.1. Native Python PTY Runner (`/usage`, `/credits`)
 * **Deskripsi:**  
-  Google Antigravity CLI menyediakan perintah TUI interaktif untuk mengecek kuota model harian, saldo kredit, dan rincian token konteks.  
+  Google Antigravity CLI menyediakan perintah TUI interaktif untuk mengecek kuota model harian dan saldo kredit akun.  
   Di `agy-telemote`, kita memanfaatkan modul standar bawaan Python: `pty`, `os.fork()`, `select.select`, dan `termios` untuk menjalankan pseudo-terminal, membersihkan ANSI escape codes, dan mengekstrak metrik kuota.
 * **Fitur Telegram:**
   * `/usage` / `/quota`: Menampilkan status kuota model aktif dan waktu reset.
   * `/credits`: Menampilkan saldo kredit akun Google Antigravity.
-  * `/context`: Menampilkan diagram progress bar kapasitas context window token:
-    ```text
-    📊 Active Context Usage:
-    [████████░░░░░░░░] 42% (84.000 / 200.000 tokens)
-    Model: Gemini 3.1 Pro (Limit: 200K)
-    ```
 * **Komponen Terdampak:**  
   * Modul baru: `src/pty_runner.py` (Native Python PTY subprocess)
-  * `src/handlers/commands.py` (`usage_handler`, `credits_handler`, `context_handler`)
+  * `src/handlers/commands.py` (`usage_handler`, `credits_handler`)
 * **Referensi Sumber:**  
   * File Sumber: `src/pty-runner.ts`
-  * Domain Parsers: `src/domain/quota-report.ts`, `src/domain/credits-report.ts`, `src/domain/context-report.ts`, `src/domain/report-text.ts` (regex pembersih ANSI dan parser durasi).
+  * Domain Parsers: `src/domain/quota-report.ts`, `src/domain/credits-report.ts`, `src/domain/report-text.ts` (regex pembersih ANSI dan parser durasi).
 
 #### 2.2. Kontrol Parameter Model per Topik (`/effort`, `/mode`, `/sandbox`)
 * **Deskripsi:**  
@@ -132,41 +108,11 @@ flowchart TD
 
 ---
 
-### Fase 3: Audio Dua Arah (Text-to-Speech via `edge-tts`)
+### Fase 3: Keamanan & Proteksi Eksekusi
 
-#### 3.1. Voice Responses via Microsoft Edge Neural TTS
+#### 3.1. Konfirmasi Ganda untuk Aksi Berisiko (*Two-Step Confirmation*)
 * **Deskripsi:**  
-  Menambahkan kemampuan membalas prompt berupa audio voice note Telegram menggunakan `edge-tts` (gratis, tanpa API key, dengan pilihan suara jernih Bahasa Indonesia seperti `id-ID-ArdiNeural` dan `id-ID-GadisNeural`, serta Bahasa Inggris).
-* **Mode Pemutaran (`/tts`):**
-  * `off`: Respons teks saja (default).
-  * `auto`: Membalas audio hanya jika prompt yang masuk berupa voice note.
-  * `voice-only`: Membalas hanya dengan audio voice note.
-  * `voice-and-text`: Mengirim pesan teks sekaligus file audio.
-* **Watchdog Lifecycle:**  
-  Mengintegrasikan cleanup file audio sementara ke dalam siklus idle watchdog yang sudah ada di `src/stt.py`.
-* **Komponen Terdampak:**  
-  * `pyproject.toml` (tambahkan dependensi opsional: `voice = ["faster-whisper>=1.0.0", "edge-tts>=6.1.0"]`)
-  * Modul baru: `src/tts.py`
-  * `src/handlers/messages.py` & `src/presentation.py`
-* **Referensi Sumber:**  
-  * File Sumber: `src/tts/tts-service.ts`, `src/domain/tts.ts`.
-
----
-
-### Fase 4: Kontinuitas Sesi & Keamanan Lanjutan
-
-#### 4.1. Browser & Resume Sesi Antigravity (`/resume`)
-* **Deskripsi:**  
-  Menginspeksi database sesi lokal Google Antigravity di `~/.gemini/antigravity/` untuk menampilkan riwayat percakapan lama dan mengaitkannya (*attach*) ke Forum Topic yang sedang aktif menggunakan flag `--conversation <id>`.
-* **Komponen Terdampak:**  
-  * `src/agentapi.py`
-  * `src/handlers/commands.py`
-* **Referensi Sumber:**  
-  * File Sumber: `src/db.ts` (query riwayat percakapan AGY SQLite) dan `src/router/commands.ts` (`/resume` & `/sessions`).
-
-#### 4.2. Konfirmasi Ganda untuk Aksi Berisiko (*Two-Step Confirmation*)
-* **Deskripsi:**  
-  Perintah atau aksi yang berpotensi merusak atau mengubah konfigurasi kritis (seperti menghapus database topik, mematikan sandbox, atau menginstal ekstensi luar) memerlukan konfirmasi tombol inline (`Apakah Anda yakin? [Ya] / [Batal]`).
+  Perintah atau aksi yang berpotensi merusak atau mengubah konfigurasi kritis (seperti menghapus database topik, mematikan sandbox, atau perintah berisiko lainnya) memerlukan konfirmasi tombol inline (`Apakah Anda yakin? [Ya] / [Batal]`).
 * **Komponen Terdampak:**  
   * `src/handlers/commands.py`
   * `src/handlers/callbacks.py`
@@ -181,10 +127,6 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Quoted Message Context** | `src/intake.py`, `src/handlers/messages.py` | `src/router/updates.ts` (Commit `72167a2`) | 🟢 Fase 1 |
 | **Directives Shortcut** | `src/handlers/commands.py` | `src/router/commands.ts` | 🟢 Fase 1 |
-| **Git /diff Inspector** | `src/handlers/commands.py` | `src/usecases/diff-command.ts` | 🟢 Fase 1 |
 | **Native PTY Runner (/usage, /credits)** | `src/pty_runner.py` (baru) | `src/pty-runner.ts`, `src/domain/*-report.ts` | 🟡 Fase 2 |
 | **Topic Parameter Controls (/effort, /mode)** | `src/db.py`, `src/turn_runner.py` | `src/router/commands.ts`, `src/domain/settings.ts` | 🟡 Fase 2 |
-| **Context Window Bar Representation** | `src/presentation.py`, `src/handlers/commands.py` | `src/domain/context-report.ts`, `src/domain/usage-math.ts` | 🟡 Fase 2 |
-| **Edge-TTS Voice Responses** | `src/tts.py` (baru), `pyproject.toml` | `src/tts/tts-service.ts`, `src/domain/tts.ts` | 🔵 Fase 3 |
-| **AGY History Resume (/resume)** | `src/agentapi.py`, `src/handlers/commands.py` | `src/db.ts`, `src/router/commands.ts` | 🟣 Fase 4 |
-| **Two-Step Action Confirmation** | `src/handlers/commands.py` | `src/router/commands.ts`, `src/usecases/custom-agy.ts` | 🟣 Fase 4 |
+| **Two-Step Action Confirmation** | `src/handlers/commands.py` | `src/router/commands.ts`, `src/usecases/custom-agy.ts` | 🔵 Fase 3 |

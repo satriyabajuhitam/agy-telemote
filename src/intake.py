@@ -230,6 +230,66 @@ def format_context_envelope(
     )
 
 
+async def resolve_context_envelope(
+    message: Any,
+    chat_id: int,
+    thread_id: int,
+    user_message_id: Optional[int],
+) -> Optional[str]:
+    if not getattr(config, "INJECT_ORIGIN_METADATA", True):
+        return None
+
+    chat_type = "private"
+    if hasattr(message, "chat") and message.chat:
+        ct = getattr(message.chat, "type", None)
+        if isinstance(ct, str) and ct.strip():
+            chat_type = ct.strip()
+    elif hasattr(message, "chat_type") and isinstance(message.chat_type, str):
+        chat_type = message.chat_type.strip()
+
+    topic_val: Optional[str] = None
+    for attr in ("topic", "topic_name", "forum_topic_name"):
+        raw = getattr(message, attr, None)
+        if isinstance(raw, str) and raw.strip():
+            topic_val = raw.strip()
+            break
+
+    if not topic_val:
+        reply_to = getattr(message, "reply_to_message", None)
+        if reply_to:
+            ftc = getattr(reply_to, "forum_topic_created", None)
+            if ftc and isinstance(getattr(ftc, "name", None), str):
+                name_str = ftc.name.strip()
+                if name_str:
+                    topic_val = name_str
+
+    if not topic_val:
+        ftc = getattr(message, "forum_topic_created", None)
+        if ftc and isinstance(getattr(ftc, "name", None), str):
+            name_str = ftc.name.strip()
+            if name_str:
+                topic_val = name_str
+
+    if not topic_val and chat_id and thread_id:
+        try:
+            from . import db
+            topic_record = await db.get_topic(chat_id, thread_id)
+            if topic_record and isinstance(topic_record.get("topic_name"), str):
+                rec_name = topic_record["topic_name"].strip()
+                if rec_name:
+                    topic_val = rec_name
+        except Exception:
+            pass
+
+    sender_val = getattr(message, "from_user", None) or getattr(message, "sender", None)
+    return format_context_envelope(
+        source="telegram",
+        chat_type=chat_type,
+        topic=topic_val if isinstance(topic_val, str) else None,
+        message_id=user_message_id if user_message_id is not None else 0,
+        from_user=sender_val,
+    )
+
 
 @dataclass
 class _MediaGroupBuffer:
@@ -250,6 +310,7 @@ class _MediaGroupBuffer:
     ordered_target_paths: list[Path] = field(default_factory=list)
     successful_paths: set[Path] = field(default_factory=set)
     cancelled: bool = False
+    leading_message: Any = None
 
 
 class AlbumDebouncer:
@@ -387,6 +448,15 @@ class AlbumDebouncer:
             else:
                 prompt = note
 
+        envelope = await resolve_context_envelope(
+            message=buf.leading_message,
+            chat_id=buf.chat_id,
+            thread_id=buf.thread_id,
+            user_message_id=buf.user_message_id,
+        )
+        if envelope:
+            prompt = f"{envelope}\n{prompt}"
+
         ingested = IngestedPrompt(
             chat_id=buf.chat_id,
             thread_id=buf.thread_id,
@@ -425,8 +495,11 @@ class AlbumDebouncer:
                 user_message_id=user_message_id,
                 bot=tg_bot,
                 created_at=self.clock_fn(),
+                leading_message=message,
             )
         buf = self._buffers[key]
+        if buf.leading_message is None and message is not None:
+            buf.leading_message = message
 
         # 2. Maximum 10-item cap boundary
         if buf.item_count >= 10:
@@ -641,58 +714,11 @@ class MessageIntake:
         thread_id: int,
         user_message_id: Optional[int],
     ) -> Optional[str]:
-        if not getattr(config, "INJECT_ORIGIN_METADATA", True):
-            return None
-
-        chat_type = "private"
-        if hasattr(message, "chat") and message.chat:
-            ct = getattr(message.chat, "type", None)
-            if isinstance(ct, str) and ct.strip():
-                chat_type = ct.strip()
-        elif hasattr(message, "chat_type") and isinstance(message.chat_type, str):
-            chat_type = message.chat_type.strip()
-
-        topic_val: Optional[str] = None
-        for attr in ("topic", "topic_name", "forum_topic_name"):
-            raw = getattr(message, attr, None)
-            if isinstance(raw, str) and raw.strip():
-                topic_val = raw.strip()
-                break
-
-        if not topic_val:
-            reply_to = getattr(message, "reply_to_message", None)
-            if reply_to:
-                ftc = getattr(reply_to, "forum_topic_created", None)
-                if ftc and isinstance(getattr(ftc, "name", None), str):
-                    name_str = ftc.name.strip()
-                    if name_str:
-                        topic_val = name_str
-
-        if not topic_val:
-            ftc = getattr(message, "forum_topic_created", None)
-            if ftc and isinstance(getattr(ftc, "name", None), str):
-                name_str = ftc.name.strip()
-                if name_str:
-                    topic_val = name_str
-
-        if not topic_val and chat_id and thread_id:
-            try:
-                from . import db
-                topic_record = await db.get_topic(chat_id, thread_id)
-                if topic_record and isinstance(topic_record.get("topic_name"), str):
-                    rec_name = topic_record["topic_name"].strip()
-                    if rec_name:
-                        topic_val = rec_name
-            except Exception:
-                pass
-
-        sender_val = getattr(message, "from_user", None) or getattr(message, "sender", None)
-        return format_context_envelope(
-            source="telegram",
-            chat_type=chat_type,
-            topic=topic_val if isinstance(topic_val, str) else None,
-            message_id=user_message_id if user_message_id is not None else 0,
-            from_user=sender_val,
+        return await resolve_context_envelope(
+            message=message,
+            chat_id=chat_id,
+            thread_id=thread_id,
+            user_message_id=user_message_id,
         )
 
     async def _download_and_dispatch_single(
@@ -827,11 +853,23 @@ class MessageIntake:
 
                 await self._safe_edit_text(status_msg, f'🗣️ "{transcribed_text}"')
 
+                envelope = await self._resolve_context_envelope(
+                    message=message,
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    user_message_id=user_message_id,
+                )
+                prompt = (
+                    f"{envelope}\n{transcribed_text}"
+                    if envelope
+                    else transcribed_text
+                )
+
                 ingested = IngestedPrompt(
                     chat_id=chat_id,
                     thread_id=thread_id,
                     user_message_id=user_message_id,
-                    prompt=transcribed_text,
+                    prompt=prompt,
                     files=(),
                     bot=tg_bot,
                 )

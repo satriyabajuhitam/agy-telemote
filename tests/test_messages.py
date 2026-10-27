@@ -1434,7 +1434,11 @@ async def test_message_router_voice_note_transcription(tmp_db_path, tmp_path, mo
 
         mock_dispatch.assert_called_once()
         (dispatched_prompt,) = mock_dispatch.call_args[0]
-        assert dispatched_prompt.prompt == "Halo tolong bantu saya"
+        assert dispatched_prompt.prompt.endswith("Halo tolong bantu saya")
+        assert (
+            '<context source="telegram" sender="unknown" chat_type="private" '
+            'topic="Topic-10" message_id="701" />'
+        ) in dispatched_prompt.prompt
         context.bot.set_message_reaction.assert_called_once()
         reaction_args = context.bot.set_message_reaction.call_args[1]
         assert reaction_args["reaction"][0].emoji == "⚡"

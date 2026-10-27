@@ -101,3 +101,19 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
 - **Lifecycle Teardown**:
   The deterministic decommissioning procedure purging systemd user units, stopping active runners, and removing workspace plugin registrations without orphan processes.
   _Avoid_: Manual kill, dirty uninstall.
+
+---
+
+### Context & Origin Domain (ADR-0011)
+
+- **Context Envelope**:
+  The structured XML metadata block prepended to an Ingested Prompt conveying client runtime coordinates (`source`, `sender`, `chat_type`, `topic`, `message_id`) across agent turns.
+  _Avoid_: Prompt prefix, metadata header, telegram header.
+
+- **Client Origin Awareness**:
+  The capability of the Subprocess Runner and underlying agent to distinguish remote Telegram gateway turns from local CLI executions via the Context Envelope.
+  _Avoid_: Platform detection, source tracking.
+
+- **Echo Sanitizer**:
+  The defensive filter within the Formatting and Presentation pipeline stripping echoed Context Envelopes and untrusted metadata tags before outbound transmission to Telegram topics.
+  _Avoid_: Output cleaner, text scrubber.
