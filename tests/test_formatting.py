@@ -335,6 +335,323 @@ def test_clean_agent_response():
     assert clean_agent_response(raw5) == "Wait..."
 
 
+def test_clean_agent_response_ECHO_01_self_closing():
+    raw = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    expected = "Here is the implementation plan you requested:\n- Step 1: Initialize database"
+    assert clean_agent_response(raw) == expected
+
+    multiline_raw = (
+        '<context\n'
+        '    source="telegram"\n'
+        '    sender="@carol"\n'
+        '    chat_type="private"\n'
+        '    message_id="500"\n'
+        '/>\n'
+        "All tests passed."
+    )
+    assert clean_agent_response(multiline_raw) == "All tests passed."
+
+
+def test_clean_agent_response_ECHO_02_paired_block():
+    raw = (
+        '<context source="telegram">\n'
+        "sender=@bob chat_type=supergroup\n"
+        "</context>\n"
+        "The deployment completed successfully."
+    )
+    expected = "The deployment completed successfully."
+    assert clean_agent_response(raw) == expected
+
+    stray_closing = "Task completed.</context>"
+    assert clean_agent_response(stray_closing) == "Task completed."
+
+
+def test_clean_agent_response_ECHO_03_multiline_whitespace():
+    multiline_self_closing = (
+        "<context\n"
+        '    source="telegram"\n'
+        '    sender="@carol"\n'
+        '    chat_type="private"\n'
+        '    message_id="500"\n'
+        "/>\n"
+        "All tests passed."
+    )
+    assert clean_agent_response(multiline_self_closing) == "All tests passed."
+
+    multiline_spaced_closing = (
+        "<context\n"
+        '    source = "telegram"\n'
+        '    sender = "@carol"\n'
+        '    chat_type = "private"\n'
+        '    message_id = "500"\n'
+        "/ >\n"
+        "All tests passed."
+    )
+    assert clean_agent_response(multiline_spaced_closing) == "All tests passed."
+
+    multiline_paired = (
+        "<context\n"
+        '    source="telegram"\n'
+        '    sender="@bob"\n'
+        ">\n"
+        "sender=@bob chat_type=supergroup\n"
+        "</context>\n"
+        "The deployment completed successfully."
+    )
+    assert clean_agent_response(multiline_paired) == "The deployment completed successfully."
+
+
+def test_clean_agent_response_ERR_02_stray_and_malformed_boundaries():
+    middle_stray = "Previous message was delivered. </context> Here is the next update."
+    assert clean_agent_response(middle_stray) == "Previous message was delivered. Here is the next update."
+
+    whitespace_stray = "Error log processed. </ context > System running."
+    assert clean_agent_response(whitespace_stray) == "Error log processed. System running."
+
+    leading_and_trailing_stray = "</context> Starting task now. </context>\nAll done."
+    assert clean_agent_response(leading_and_trailing_stray) == "Starting task now.\nAll done."
+
+    unclosed_paired_tag = (
+        '<context source="telegram" sender="@alice">\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    expected_unclosed = "Here is the implementation plan you requested:\n- Step 1: Initialize database"
+    assert clean_agent_response(unclosed_paired_tag) == expected_unclosed
+
+    unclosed_fragment = (
+        '<context source="telegram"\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    assert clean_agent_response(unclosed_fragment) == expected_unclosed
+
+    multiline_unclosed_fragment = (
+        "<context\n"
+        '    source="telegram"\n'
+        '    sender="@carol"\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    assert clean_agent_response(multiline_unclosed_fragment) == expected_unclosed
+
+    newline_surrounded_stray = "Paragraph one.\n\n</context>\n\nParagraph two."
+    assert clean_agent_response(newline_surrounded_stray) == "Paragraph one.\n\nParagraph two."
+
+    sentence_stray = "Task completed.</context> Next task."
+    assert clean_agent_response(sentence_stray) == "Task completed. Next task."
+
+    consecutive_stray = "Hello </context> </context> world"
+    assert clean_agent_response(consecutive_stray) == "Hello world"
+
+    glued_stray = "Word1</context>Word2"
+    assert clean_agent_response(glued_stray) == "Word1 Word2"
+
+    multiline_unclosed_complex = (
+        "<context\n"
+        '    source="telegram"\n'
+        '    metadata={"foo": "bar"}\n'
+        '    extra="test"\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    assert clean_agent_response(multiline_unclosed_complex) == expected_unclosed
+
+    multiline_unclosed_colon_boolean = (
+        "<context\n"
+        '    source="telegram"\n'
+        "    topic: general\n"
+        "    is_admin\n"
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    assert clean_agent_response(multiline_unclosed_colon_boolean) == expected_unclosed
+
+
+def test_clean_agent_response_EDGE_04_code_block_disambiguation():
+    raw_with_fenced_code = (
+        "To inspect metadata, observe the incoming header format:\n"
+        "```xml\n"
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "```\n"
+        "That header is injected on every turn."
+    )
+    expected = (
+        "To inspect metadata, observe the incoming header format:\n"
+        "```xml\n"
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "```\n"
+        "That header is injected on every turn."
+    )
+    assert clean_agent_response(raw_with_fenced_code) == expected
+
+    raw_with_top_level_and_code = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "To inspect metadata, observe the incoming header format:\n"
+        "```xml\n"
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "```\n"
+        "That header is injected on every turn."
+    )
+    assert clean_agent_response(raw_with_top_level_and_code) == expected
+
+    raw_without_lang = (
+        "Example:\n"
+        "```\n"
+        '<context source="telegram" />\n'
+        "```"
+    )
+    expected_without_lang = (
+        "Example:\n"
+        "```\n"
+        '<context source="telegram" />\n'
+        "```"
+    )
+    assert clean_agent_response(raw_without_lang) == expected_without_lang
+
+
+def test_clean_agent_response_EDGE_07_pure_envelope_echo():
+    raw_self_closing = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />'
+    )
+    assert clean_agent_response(raw_self_closing) == ""
+
+    raw_multiline = (
+        "<context\n"
+        '    source="telegram"\n'
+        '    sender="@alice"\n'
+        '    chat_type="supergroup"\n'
+        '    topic="General"\n'
+        '    message_id="101"\n'
+        "/>"
+    )
+    assert clean_agent_response(raw_multiline) == ""
+
+    raw_paired = (
+        '<context source="telegram" sender="@alice">\n'
+        "</context>"
+    )
+    assert clean_agent_response(raw_paired) == ""
+
+    raw_with_whitespace = (
+        "   \n\n"
+        '<context source="telegram" sender="@alice" />\n\n  '
+    )
+    assert clean_agent_response(raw_with_whitespace) == ""
+
+
+def test_clean_agent_response_ERR_06_idempotency_and_repeated_passes():
+    # Scenario: [ERR-06] Idempotency Under Repeated Sanitization Passes
+    # Agent response with echoed envelopes, thinking tags, markdown, and code blocks
+    raw_response = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "<thinking>\n"
+        "1. Understand user request\n"
+        "2. Formulate code solution\n"
+        "</thinking>\n"
+        "# Project Status & Guidelines\n\n"
+        "Here is the solution with **bold text**, *italic text*, and `inline_code()`.\n\n"
+        "> Important note regarding service configuration\n\n"
+        "```python\n"
+        "# The following context envelope is inside a code block and must be preserved:\n"
+        '<context source="telegram" sender="@alice" />\n'
+        "def run_job() -> bool:\n"
+        '    """Returns True when job finishes."""\n'
+        "    return True\n"
+        "```\n\n"
+        "~~~bash\n"
+        "# Secondary code block with tildes\n"
+        "systemctl restart telemote\n"
+        "~~~\n\n"
+        "- Item 1: Complete setup\n"
+        "- Item 2: Verify idempotency\n\n"
+        "<thought>\n"
+        "Ensure no internal metadata is leaked\n"
+        "</thought>\n\n"
+        '<context source="telegram" sender="@bot" topic="General" />\n'
+        "Closing remarks and summary."
+    )
+
+    expected_sanitized = (
+        "# Project Status & Guidelines\n\n"
+        "Here is the solution with **bold text**, *italic text*, and `inline_code()`.\n\n"
+        "> Important note regarding service configuration\n\n"
+        "```python\n"
+        "# The following context envelope is inside a code block and must be preserved:\n"
+        '<context source="telegram" sender="@alice" />\n'
+        "def run_job() -> bool:\n"
+        '    """Returns True when job finishes."""\n'
+        "    return True\n"
+        "```\n\n"
+        "~~~bash\n"
+        "# Secondary code block with tildes\n"
+        "systemctl restart telemote\n"
+        "~~~\n\n"
+        "- Item 1: Complete setup\n"
+        "- Item 2: Verify idempotency\n\n"
+        "Closing remarks and summary."
+    )
+
+    # First pass strips envelopes & thinking tags
+    pass1 = clean_agent_response(raw_response)
+    assert pass1 == expected_sanitized
+
+    # Second pass must produce identical string without degradation
+    pass2 = clean_agent_response(pass1)
+    assert pass2 == pass1
+
+    # Third pass must remain strictly identical
+    pass3 = clean_agent_response(pass2)
+    assert pass3 == pass1
+
+    # Multi-pass loop (5 consecutive passes)
+    current = raw_response
+    for _ in range(5):
+        current = clean_agent_response(current)
+    assert current == expected_sanitized
+
+    # Resilience on pure envelope echo across repeated passes
+    pure_envelope = '<context source="telegram" sender="@alice" />'
+    assert clean_agent_response(clean_agent_response(pure_envelope)) == ""
+
+    # Resilience on text containing stray context tags across repeated passes
+    stray_text = "Before tag.</context>\nAfter tag."
+    first_stray = clean_agent_response(stray_text)
+    assert clean_agent_response(first_stray) == first_stray
+
+    # Resilience on code block containing internal blank lines across repeated passes
+    code_with_blank_lines = (
+        "```python\n"
+        "def func_a():\n"
+        "    return 1\n\n\n"
+        "def func_b():\n"
+        "    return 2\n"
+        "```"
+    )
+    first_code = clean_agent_response(code_with_blank_lines)
+    assert clean_agent_response(first_code) == first_code
+    assert clean_agent_response(first_code) == code_with_blank_lines
+
+    # Resilience on standalone thinking process across repeated passes
+    standalone_thinking = (
+        "Thinking Process:\n"
+        "1. Step A\n"
+        "2. Step B\n\n"
+        "Final operational response."
+    )
+    first_standalone = clean_agent_response(standalone_thinking)
+    assert first_standalone == "Final operational response."
+    assert clean_agent_response(first_standalone) == "Final operational response."
+
+    # Resilience on empty and whitespace inputs
+    assert clean_agent_response(clean_agent_response("")) == ""
+    assert clean_agent_response(clean_agent_response("   \n\n  \t")) == ""
+
+
 def test_repair_telegram_html():
     # 1. Overlapping mismatched tags (e.g. <b><i></b></i>)
     bad_nesting = "<b>bold <i>italic</b> still italic</i>"

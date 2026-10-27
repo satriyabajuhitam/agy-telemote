@@ -29,6 +29,7 @@ RE_SEPARATOR_CELL = re.compile(r"^:?-+:?$")
 RE_TABLE_LINE = re.compile(r"^\s*\|.*\|\s*$")
 RE_EXPANDABLE_MARKER = re.compile(r"^\[!EXPANDABLE\](?::\s*|\s*)", re.IGNORECASE)
 RE_FENCED_CODE = re.compile(r"```(?:[a-zA-Z0-9_\-\+\.]+)?\n?([\s\S]*?)```")
+RE_FENCED_CODE_BLOCK = re.compile(r"(?P<fence>`{3,}+|~{3,}+)[^\n]*\n?[\s\S]*?(?P=fence)")
 RE_INLINE_CODE = re.compile(r"`([^`\n]+)`")
 RE_BLOCKQUOTE = re.compile(r"(?:^&gt;[^\n]*(?:\n|$))+", flags=re.MULTILINE)
 RE_HEADER = re.compile(r"^(#{1,6})\s+(.+)$", flags=re.MULTILINE)
@@ -44,12 +45,20 @@ RE_INTERNAL_TAGS = [
     re.compile(r"<thinking(?:\s+[^>]*)?>[\s\S]*?(?:</thinking>|$)", re.IGNORECASE),
     re.compile(r"<thought(?:\s+[^>]*)?>[\s\S]*?(?:</thought>|$)", re.IGNORECASE),
     re.compile(r"<think(?:\s+[^>]*)?>[\s\S]*?(?:</think>|$)", re.IGNORECASE),
+    re.compile(r"<context(?:\s+[^>]*)?>[\s\S]*?</\s*context\s*>", re.IGNORECASE),
+    re.compile(r"<context(?=[\s/>]|$)[^>]*>", re.IGNORECASE),
+    re.compile(
+        r"<context(?=[\s/>]|$)[^\n>]*?(?:\n[ \t]+[a-zA-Z0-9_\-]+(?:\s*[:=][^\n>]*)?)*[^\n>]*?(?:\n|$)",
+        re.IGNORECASE,
+    ),
     re.compile(r"</(?:WAITING_FOR_MESSAGES|thinking|thought|think)>", re.IGNORECASE),
     re.compile(
         r"^\s*Thinking Process:\s*\n(?:\s*(?:\d+[\.\)]|[-*•])\s+[^\n]+(?:\n|$))+",
         re.IGNORECASE | re.MULTILINE,
     ),
 ]
+
+RE_CONTEXT_STRAY_CLOSING = re.compile(r"([ \t]*</\s*context\s*>[ \t]*)+", re.IGNORECASE)
 
 RE_WAITING_BLOCK = re.compile(
     r"<WAITING_FOR_MESSAGES(?:\s+[^>]*)?>([\s\S]*?)(?:</WAITING_FOR_MESSAGES>|$)", re.IGNORECASE
@@ -248,17 +257,47 @@ def extract_transient_status(text: str) -> Optional[str]:
     return None
 
 
+def _clean_stray_closing_context(text: str) -> str:
+    def repl(m: re.Match[str]) -> str:
+        start, end = m.span()
+        at_start = start == 0 or text[start - 1] in ("\r", "\n")
+        at_end = end == len(text) or text[end] in ("\r", "\n")
+        if at_start or at_end:
+            return ""
+        return " "
+
+    return RE_CONTEXT_STRAY_CLOSING.sub(repl, text)
+
+
 def clean_agent_response(text: str) -> str:
     """
-    Strips internal assistant tags (e.g. <WAITING_FOR_MESSAGES>, <thinking>, <thought>, <think>)
-    and thinking process blocks so internal assistant reasoning or reactive waiting blocks
-    never leak to Telegram chat.
+    Strips internal assistant tags (e.g. <WAITING_FOR_MESSAGES>, <thinking>, <thought>, <think>),
+    context envelopes (<context ... />), and thinking process blocks so internal assistant
+    reasoning, reactive waiting blocks, or internal envelopes never leak to Telegram chat.
+    Markdown fenced code blocks are protected during sanitization so envelope syntax
+    in code examples remains intact.
     """
     if not text:
         return ""
+
+    nonce = uuid.uuid4().hex
+    code_blocks: list[str] = []
+
+    def mask_code_block(m: re.Match[str]) -> str:
+        idx = len(code_blocks)
+        code_blocks.append(m.group(0))
+        return f"\x00CB_{nonce}_{idx}\x00"
+
+    text = RE_FENCED_CODE_BLOCK.sub(mask_code_block, text)
+
     for pat in RE_INTERNAL_TAGS:
         text = pat.sub("", text)
+    text = _clean_stray_closing_context(text)
     text = re.sub(r"\n{3,}", "\n\n", text)
+
+    for idx, block in enumerate(code_blocks):
+        text = text.replace(f"\x00CB_{nonce}_{idx}\x00", block)
+
     return text.strip()
 
 

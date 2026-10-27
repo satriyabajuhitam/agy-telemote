@@ -354,3 +354,92 @@ def test_max_concurrent_agents_parsing(env_val, expected, monkeypatch):
         importlib.reload(config)
 
 
+def test_inject_origin_metadata_default_cfg_01(monkeypatch):
+    import importlib
+    monkeypatch.delenv("INJECT_ORIGIN_METADATA", raising=False)
+    importlib.reload(config)
+    try:
+        assert hasattr(config, "INJECT_ORIGIN_METADATA")
+        assert config.INJECT_ORIGIN_METADATA is True
+    finally:
+        monkeypatch.delenv("INJECT_ORIGIN_METADATA", raising=False)
+        importlib.reload(config)
+
+
+@pytest.mark.parametrize(
+    "truthy_val",
+    ["true", "True", " TRUE ", "1", " 1 ", "yes", "YES", " Yes "],
+)
+def test_inject_origin_metadata_truthy_edge_03(truthy_val, monkeypatch):
+    import importlib
+    monkeypatch.setenv("INJECT_ORIGIN_METADATA", truthy_val)
+    try:
+        importlib.reload(config)
+        assert config.INJECT_ORIGIN_METADATA is True
+    finally:
+        monkeypatch.delenv("INJECT_ORIGIN_METADATA", raising=False)
+        importlib.reload(config)
+
+
+@pytest.mark.parametrize(
+    "falsy_val",
+    ["false", "False", " FALSE ", "0", " 0 ", "no", "NO", " No "],
+)
+def test_inject_origin_metadata_falsy_edge_03(falsy_val, monkeypatch):
+    import importlib
+    monkeypatch.setenv("INJECT_ORIGIN_METADATA", falsy_val)
+    try:
+        importlib.reload(config)
+        assert config.INJECT_ORIGIN_METADATA is False
+    finally:
+        monkeypatch.delenv("INJECT_ORIGIN_METADATA", raising=False)
+        importlib.reload(config)
+
+
+@pytest.mark.parametrize(
+    "invalid_val",
+    ["invalid_state", "disabled", "2", "none", "!@#$"],
+)
+def test_inject_origin_metadata_invalid_failsafe_err_04(invalid_val, monkeypatch, caplog):
+    import importlib
+    import logging
+    monkeypatch.setenv("INJECT_ORIGIN_METADATA", invalid_val)
+    try:
+        with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+            importlib.reload(config)
+            assert config.INJECT_ORIGIN_METADATA is True
+            assert any("INJECT_ORIGIN_METADATA" in r.message for r in caplog.records)
+            from src import intake
+            assert intake.config.INJECT_ORIGIN_METADATA is True
+    finally:
+        monkeypatch.delenv("INJECT_ORIGIN_METADATA", raising=False)
+        importlib.reload(config)
+
+
+def test_parse_bool_env_non_string_err_04(caplog):
+    import logging
+    with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+        result = config._parse_bool_env(12345, default=True, var_name="TEST_VAR")
+        assert result is True
+        assert any("TEST_VAR" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "opt_out_val",
+    ["false", "False", " FALSE ", "0", " 0 ", "no", "NO", " No "],
+)
+def test_inject_origin_metadata_opt_out_cfg_02(opt_out_val, monkeypatch):
+    import importlib
+    monkeypatch.setenv("INJECT_ORIGIN_METADATA", opt_out_val)
+    try:
+        importlib.reload(config)
+        assert config.INJECT_ORIGIN_METADATA is False
+
+        from src import intake
+        assert intake.config.INJECT_ORIGIN_METADATA is False
+    finally:
+        monkeypatch.delenv("INJECT_ORIGIN_METADATA", raising=False)
+        importlib.reload(config)
+
+
+

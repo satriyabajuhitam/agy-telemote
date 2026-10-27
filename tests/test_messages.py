@@ -1434,7 +1434,11 @@ async def test_message_router_voice_note_transcription(tmp_db_path, tmp_path, mo
 
         mock_dispatch.assert_called_once()
         (dispatched_prompt,) = mock_dispatch.call_args[0]
-        assert dispatched_prompt.prompt == "Halo tolong bantu saya"
+        assert dispatched_prompt.prompt.endswith("Halo tolong bantu saya")
+        assert (
+            '<context source="telegram" sender="unknown" chat_type="private" '
+            'topic="Topic-10" message_id="701" />'
+        ) in dispatched_prompt.prompt
         context.bot.set_message_reaction.assert_called_once()
         reaction_args = context.bot.set_message_reaction.call_args[1]
         assert reaction_args["reaction"][0].emoji == "⚡"
@@ -1482,7 +1486,8 @@ async def test_message_router_real_telegram_message_success(tmp_db_path, tmp_pat
         # Ensure turn dispatched to topic queue
         mock_dispatch.assert_called_once()
         (dispatched_prompt,) = mock_dispatch.call_args[0]
-        assert dispatched_prompt.prompt == "Fix the telemetry pipeline"
+        assert dispatched_prompt.prompt.endswith("Fix the telemetry pipeline")
+        assert '<context source="telegram" sender="Developer" chat_type="supergroup" topic="General" message_id="42" />' in dispatched_prompt.prompt
         assert dispatched_prompt.chat_id == 777
         assert dispatched_prompt.thread_id == 0
 
@@ -1525,6 +1530,7 @@ async def test_message_router_real_telegram_message_forum_topic(tmp_db_path, tmp
         # Ensure turn dispatched with correct thread_id
         mock_dispatch.assert_called_once()
         (dispatched_prompt,) = mock_dispatch.call_args[0]
-        assert dispatched_prompt.prompt == "Check queue metrics"
+        assert dispatched_prompt.prompt.endswith("Check queue metrics")
+        assert '<context source="telegram" sender="Developer" chat_type="supergroup" topic="Topic-55" message_id="99" />' in dispatched_prompt.prompt
         assert dispatched_prompt.chat_id == 888
         assert dispatched_prompt.thread_id == 55

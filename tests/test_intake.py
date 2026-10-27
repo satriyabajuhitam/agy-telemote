@@ -1,6 +1,7 @@
 import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
+import xml.etree.ElementTree as ET
 import pytest
 
 from src.intake import (
@@ -10,6 +11,7 @@ from src.intake import (
     PathTraversalError,
     UploadStorage,
     _MediaGroupBuffer,
+    format_context_envelope,
     normalize_command,
 )
 
@@ -152,7 +154,11 @@ async def test_message_intake_text_message(tmp_path: Path):
     assert prompt.chat_id == 100
     assert prompt.thread_id == 42
     assert prompt.user_message_id == 555
-    assert prompt.prompt == "Hello Antigravity!"
+    expected_envelope = (
+        '<context source="telegram" sender="unknown" chat_type="private" '
+        'topic="General" message_id="555" />'
+    )
+    assert prompt.prompt == f"{expected_envelope}\nHello Antigravity!"
     assert prompt.files == ()
 
 
@@ -177,7 +183,7 @@ async def test_message_intake_normalizes_slash_commands(tmp_path: Path):
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
-    assert prompt.prompt == "/grill-me review architecture"
+    assert prompt.prompt.endswith("/grill-me review architecture")
 
 
 @pytest.mark.asyncio
@@ -218,9 +224,13 @@ async def test_message_intake_single_document(tmp_path: Path):
     assert prompt.chat_id == 200
     assert prompt.thread_id == 88
     assert prompt.user_message_id == 777
+    expected_doc_envelope = (
+        '<context source="telegram" sender="unknown" chat_type="private" '
+        'topic="General" message_id="777" />'
+    )
     assert (
         prompt.prompt
-        == f"User uploaded document to '{expected_path}'. Caption: Review this arch doc"
+        == f"{expected_doc_envelope}\nUser uploaded document to '{expected_path}'. Caption: Review this arch doc"
     )
     assert prompt.files == (expected_path,)
     assert expected_path.exists()
@@ -261,7 +271,14 @@ async def test_message_intake_single_photo(tmp_path: Path):
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     expected_path = (uploads_dir / "photo_p_large_99.jpg").resolve()
-    assert prompt.prompt == f"User uploaded photo to '{expected_path}'. Caption: Bug screenshot"
+    expected_photo_envelope = (
+        '<context source="telegram" sender="unknown" chat_type="private" '
+        'topic="General" message_id="888" />'
+    )
+    assert (
+        prompt.prompt
+        == f"{expected_photo_envelope}\nUser uploaded photo to '{expected_path}'. Caption: Bug screenshot"
+    )
     assert prompt.files == (expected_path,)
     assert expected_path.exists()
 
@@ -453,8 +470,12 @@ async def test_message_intake_voice_success_lifecycle(tmp_path: Path, monkeypatc
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     assert prompt.chat_id == 500
     assert prompt.thread_id == 24
-    assert prompt.user_message_id == 902
-    assert prompt.prompt == "Tolong jalankan unit test sekarang"
+    expected_envelope = (
+        '<context source="telegram" sender="unknown" chat_type="private" '
+        'topic="General" message_id="902" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt == f"{expected_envelope}\nTolong jalankan unit test sekarang"
     assert prompt.files == ()
 
     # 6. Temporary .oga audio file unlinked from disk
@@ -609,7 +630,12 @@ async def test_message_intake_voice_safe_presentation_decoupling(tmp_path: Path,
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
-    assert prompt.prompt == "Headless audio text"
+    expected_envelope = (
+        '<context source="telegram" sender="unknown" chat_type="private" '
+        'topic="General" message_id="904" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt == f"{expected_envelope}\nHeadless audio text"
 
 
 @pytest.mark.asyncio
@@ -1583,6 +1609,905 @@ async def test_album_debouncer_shutdown_direct_lifecycle(tmp_path: Path):
     on_ingested.assert_awaited_once()
     assert debouncer.buffers == {}
     assert (uploads_dir / "photo_direct_p1.jpg").exists()
+
+
+def test_format_context_envelope_sec_01_xml_attribute_escaping():
+    envelope = format_context_envelope(
+        source="telegram",
+        sender='Eve\'s "payload" <tag> & foo',
+        chat_type="supergroup",
+        topic='Topic "Alpha" & <Beta>',
+        message_id="101",
+    )
+    assert 'sender="Eve&#x27;s &quot;payload&quot; &lt;tag&gt; &amp; foo"' in envelope
+    assert 'topic="Topic &quot;Alpha&quot; &amp; &lt;Beta&gt;"' in envelope
+    assert envelope.startswith('<context source="telegram" ')
+    assert envelope.endswith('message_id="101" />')
+
+    root = ET.fromstring(envelope)
+    assert root.tag == "context"
+    assert root.attrib["source"] == "telegram"
+    assert root.attrib["sender"] == 'Eve\'s "payload" <tag> & foo'
+    assert root.attrib["chat_type"] == "supergroup"
+    assert root.attrib["topic"] == 'Topic "Alpha" & <Beta>'
+    assert root.attrib["message_id"] == "101"
+
+
+def test_format_context_envelope_sec_02_control_character_and_newline_sanitization():
+    envelope = format_context_envelope(
+        source="telegram",
+        sender="Alice\r\n\tBob\n",
+        chat_type="supergroup",
+        topic="Feature\n\tDevelopment\r",
+        message_id=202,
+    )
+    assert "\n" not in envelope
+    assert "\r" not in envelope
+    assert "\t" not in envelope
+    assert 'sender="Alice Bob"' in envelope
+    assert 'topic="Feature Development"' in envelope
+    assert envelope == '<context source="telegram" sender="Alice Bob" chat_type="supergroup" topic="Feature Development" message_id="202" />'
+
+    root = ET.fromstring(envelope)
+    assert root.attrib["sender"] == "Alice Bob"
+    assert root.attrib["topic"] == "Feature Development"
+    assert root.attrib["message_id"] == "202"
+
+
+def test_format_context_envelope_err_01_null_byte_containment():
+    envelope = format_context_envelope(
+        source="telegram",
+        sender="Eve\x00Hacker",
+        chat_type="supergroup",
+        topic="Security\x00Topic",
+        message_id="303",
+    )
+    assert "\x00" not in envelope
+    assert 'sender="EveHacker"' in envelope
+    assert 'topic="SecurityTopic"' in envelope
+
+    root = ET.fromstring(envelope)
+    assert root.tag == "context"
+    assert root.attrib["sender"] == "EveHacker"
+    assert root.attrib["topic"] == "SecurityTopic"
+
+
+def test_format_context_envelope_edge_02_anonymous_or_missing_sender_fallback():
+    env1 = format_context_envelope(
+        source="telegram",
+        sender=None,
+        chat_type="private",
+        topic="General",
+        message_id=401,
+    )
+    assert 'sender="unknown"' in env1
+    root1 = ET.fromstring(env1)
+    assert root1.attrib["sender"] == "unknown"
+
+    env2 = format_context_envelope(
+        source="telegram",
+        sender="   ",
+        chat_type="private",
+        topic="General",
+        message_id=402,
+    )
+    assert 'sender="unknown"' in env2
+    root2 = ET.fromstring(env2)
+    assert root2.attrib["sender"] == "unknown"
+
+    class MockUser:
+        username = ""
+        first_name = ""
+
+    env3 = format_context_envelope(
+        source="telegram",
+        sender=MockUser(),
+        chat_type="supergroup",
+        topic="General",
+        message_id=403,
+    )
+    assert 'sender="unknown"' in env3
+    root3 = ET.fromstring(env3)
+    assert root3.attrib["sender"] == "unknown"
+
+    env4 = format_context_envelope(
+        source="telegram",
+        chat_type="supergroup",
+        topic="General",
+        message_id=404,
+        from_user=None,
+    )
+    assert 'sender="unknown"' in env4
+    root4 = ET.fromstring(env4)
+    assert root4.attrib["sender"] == "unknown"
+
+
+def test_format_context_envelope_edge_06_topic_whitespace_fallback():
+    # Empty string fallback
+    env_empty = format_context_envelope(
+        source="telegram",
+        sender="Alice",
+        chat_type="supergroup",
+        topic="",
+        message_id=501,
+    )
+    assert 'topic="General"' in env_empty
+    assert 'topic=""' not in env_empty
+    root_empty = ET.fromstring(env_empty)
+    assert root_empty.attrib["topic"] == "General"
+
+    # Whitespace-only fallback
+    env_whitespace = format_context_envelope(
+        source="telegram",
+        sender="Alice",
+        chat_type="supergroup",
+        topic="   \t\n  ",
+        message_id=502,
+    )
+    assert 'topic="General"' in env_whitespace
+    assert 'topic="   "' not in env_whitespace
+    root_ws = ET.fromstring(env_whitespace)
+    assert root_ws.attrib["topic"] == "General"
+
+    # Null byte with whitespace fallback
+    env_null = format_context_envelope(
+        source="telegram",
+        sender="Alice",
+        chat_type="supergroup",
+        topic="\x00   \x00",
+        message_id=503,
+    )
+    assert 'topic="General"' in env_null
+    root_null = ET.fromstring(env_null)
+    assert root_null.attrib["topic"] == "General"
+
+    # None topic fallback
+    env_none = format_context_envelope(
+        source="telegram",
+        sender="Alice",
+        chat_type="supergroup",
+        topic=None,  # type: ignore[arg-type]
+        message_id=504,
+    )
+    assert 'topic="General"' in env_none
+    root_none = ET.fromstring(env_none)
+    assert root_none.attrib["topic"] == "General"
+
+
+def test_format_context_envelope_err_05_attribute_length_overflow_truncation():
+    oversized_sender = "User" + "x" * 1000
+    oversized_topic = "Topic" + "y" * 1000
+
+    env = format_context_envelope(
+        source="telegram",
+        sender=oversized_sender,
+        chat_type="supergroup",
+        topic=oversized_topic,
+        message_id=601,
+    )
+
+    root = ET.fromstring(env)
+    assert len(root.attrib["sender"]) == 256
+    assert root.attrib["sender"] == oversized_sender[:256]
+    assert len(root.attrib["topic"]) == 256
+    assert root.attrib["topic"] == oversized_topic[:256]
+
+    # Test truncation occurs before XML entity escaping
+    special_oversized_sender = ("<test>&" * 50)[:300]
+    env_special = format_context_envelope(
+        source="telegram",
+        sender=special_oversized_sender,
+        chat_type="supergroup",
+        topic="General",
+        message_id=602,
+    )
+    root_special = ET.fromstring(env_special)
+    assert len(root_special.attrib["sender"]) == 256
+    assert root_special.attrib["sender"] == special_oversized_sender[:256]
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_env_01_supergroup_forum_topic(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 42
+    msg.message_id = 101
+    msg.from_user.username = "alice"
+    msg.from_user.first_name = "Alice"
+    msg.topic = "Feature Development"
+    msg.text = "Please build the auth module"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" '
+        'topic="Feature Development" message_id="101" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt == f"{expected_envelope}\nPlease build the auth module"
+    assert prompt.chat_id == -100123456789
+    assert prompt.thread_id == 42
+    assert prompt.user_message_id == 101
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_edge_01_flat_dm_fallback(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "private"
+    msg.chat.id = 98765
+    msg.message_thread_id = 0
+    msg.message_id = 102
+    msg.from_user.username = None
+    msg.from_user.first_name = "Eve"
+    msg.topic = None
+    msg.text = "Hello from flat DM"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="Eve" chat_type="private" '
+        'topic="General" message_id="102" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt == f"{expected_envelope}\nHello from flat DM"
+    assert prompt.chat_id == 98765
+    assert prompt.thread_id == 0
+    assert prompt.user_message_id == 102
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_cfg_02_opt_out(tmp_path: Path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "INJECT_ORIGIN_METADATA", False)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = 100
+    msg.message_thread_id = 42
+    msg.message_id = 557
+    msg.from_user.username = "alice"
+    msg.topic = "Feature Development"
+    msg.text = "Build without metadata"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert "<context" not in prompt.prompt
+    assert prompt.prompt == "Build without metadata"
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_edge_05_empty_text_dropped(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg_empty = MagicMock()
+    msg_empty.chat.type = "supergroup"
+    msg_empty.chat.id = -100123456789
+    msg_empty.message_thread_id = 42
+    msg_empty.message_id = 101
+    msg_empty.from_user.username = "alice"
+    msg_empty.topic = "General"
+    msg_empty.text = ""
+    msg_empty.caption = None
+    msg_empty.document = None
+    msg_empty.photo = None
+    msg_empty.voice = None
+    msg_empty.media_group_id = None
+
+    await intake.handle_message(msg_empty, bot=MagicMock())
+    on_ingested.assert_not_called()
+
+    msg_whitespace = MagicMock()
+    msg_whitespace.chat.type = "supergroup"
+    msg_whitespace.chat.id = -100123456789
+    msg_whitespace.message_thread_id = 42
+    msg_whitespace.message_id = 102
+    msg_whitespace.from_user.username = "alice"
+    msg_whitespace.topic = "General"
+    msg_whitespace.text = "   \t\n  "
+    msg_whitespace.caption = None
+    msg_whitespace.document = None
+    msg_whitespace.photo = None
+    msg_whitespace.voice = None
+    msg_whitespace.media_group_id = None
+
+    await intake.handle_message(msg_whitespace, bot=MagicMock())
+    on_ingested.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_env_02_single_document_envelope_synthesis(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    doc = MagicMock()
+    doc.file_id = "doc_schema_205"
+    doc.file_name = "schema.sql"
+
+    msg = MagicMock()
+    msg.chat.type = "group"
+    msg.chat.id = -100987654
+    msg.message_thread_id = 0
+    msg.message_id = 205
+    msg.from_user.username = "bob"
+    msg.from_user.first_name = "Bob"
+    msg.topic = None
+    msg.text = None
+    msg.caption = "Review schema changes"
+    msg.document = doc
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_text("CREATE TABLE users (id INT);", encoding="utf-8")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_path = (uploads_dir / "schema.sql").resolve()
+    expected_envelope = (
+        '<context source="telegram" sender="@bob" chat_type="group" '
+        'topic="General" message_id="205" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    expected_payload = f"User uploaded document to '{expected_path}'. Caption: Review schema changes"
+    assert prompt.prompt == f"{expected_envelope}\n{expected_payload}"
+    assert prompt.files == (expected_path,)
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_env_02_single_photo_envelope_synthesis(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    photo = MagicMock()
+    photo.file_id = "photo_mock_205"
+
+    msg = MagicMock()
+    msg.chat.type = "group"
+    msg.chat.id = -100987654
+    msg.message_thread_id = 0
+    msg.message_id = 205
+    msg.from_user.username = "bob"
+    msg.from_user.first_name = "Bob"
+    msg.topic = None
+    msg.text = None
+    msg.caption = "Review schema changes"
+    msg.document = None
+    msg.photo = [photo]
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_path = (uploads_dir / "photo_photo_mock_205.jpg").resolve()
+    expected_envelope = (
+        '<context source="telegram" sender="@bob" chat_type="group" '
+        'topic="General" message_id="205" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    expected_payload = f"User uploaded photo to '{expected_path}'. Caption: Review schema changes"
+    assert prompt.prompt == f"{expected_envelope}\n{expected_payload}"
+    assert prompt.files == (expected_path,)
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_cfg_02_opt_out_single_media(tmp_path: Path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "INJECT_ORIGIN_METADATA", False)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    doc = MagicMock()
+    doc.file_id = "doc_cfg_02"
+    doc.file_name = "test.txt"
+
+    msg = MagicMock()
+    msg.chat.type = "group"
+    msg.chat.id = -100987654
+    msg.message_thread_id = 0
+    msg.message_id = 206
+    msg.from_user.username = "bob"
+    msg.caption = "No metadata upload"
+    msg.document = doc
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_text("content", encoding="utf-8")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_path = (uploads_dir / "test.txt").resolve()
+    assert "<context" not in prompt.prompt
+    assert prompt.prompt == f"User uploaded document to '{expected_path}'. Caption: No metadata upload"
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_env_03_voice_transcription_envelope_synthesis(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+
+    async def fake_transcriber(audio_path: Path) -> str:
+        return "deploy to staging now"
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        transcriber=fake_transcriber,
+    )
+
+    voice = MagicMock()
+    voice.file_id = "voice_carol_309"
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 0
+    msg.message_id = 309
+    msg.from_user.username = "carol"
+    msg.from_user.first_name = "Carol"
+    msg.topic = None
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = voice
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"ogg_voice_bytes")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="@carol" chat_type="supergroup" '
+        'topic="General" message_id="309" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt == f"{expected_envelope}\ndeploy to staging now"
+    assert prompt.files == ()
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_env_04_media_group_envelope_synthesis(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "photo_p1"
+    msg1 = MagicMock()
+    msg1.chat.type = "supergroup"
+    msg1.chat.id = -100112233
+    msg1.chat_id = -100112233
+    msg1.message_thread_id = 0
+    msg1.message_id = 401
+    msg1.from_user.username = "dave"
+    msg1.from_user.first_name = "Dave"
+    msg1.media_group_id = "album_99"
+    msg1.text = None
+    msg1.caption = "Review docs"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    doc2 = MagicMock()
+    doc2.file_id = "doc_d2"
+    doc2.file_name = "notes.txt"
+    msg2 = MagicMock()
+    msg2.chat.type = "supergroup"
+    msg2.chat.id = -100112233
+    msg2.chat_id = -100112233
+    msg2.message_thread_id = 0
+    msg2.message_id = 402
+    msg2.from_user.username = "other_user"
+    msg2.media_group_id = "album_99"
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = doc2
+    msg2.photo = None
+    msg2.voice = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"content")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+
+    await asyncio.sleep(0.06)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="@dave" chat_type="supergroup" '
+        'topic="General" message_id="401" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    p1_path = (uploads_dir / "photo_photo_p1.jpg").resolve()
+    d2_path = (uploads_dir / "notes.txt").resolve()
+    assert prompt.files == (p1_path, d2_path)
+    expected_inventory = (
+        "Pengguna mengunggah 2 file ke workspace:\n"
+        f"- `{p1_path.name}`\n"
+        f"- `{d2_path.name}`\n\n"
+        "Pesan/Instruksi Pengguna: Review docs"
+    )
+    assert prompt.prompt == f"{expected_envelope}\n{expected_inventory}"
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_err_03_partial_failure_with_authoritative_leading_envelope(tmp_path: Path):
+    """Scenario: [ERR-03] Media Album Partial Download Failure and Debouncer Concurrency.
+
+    GIVEN an incoming Telegram media group with 3 items where 1 item fails to download due to a network timeout
+    AND the items have differing captions or sender fields across the batch
+    WHEN AlbumDebouncer._flush_buffer triggers after the debounce window
+    THEN the synthesized prompt MUST prepend the single authoritative <context ... /> envelope using the leading message metadata
+    AND the prompt body MUST contain the successful file list and the download failure warning note [Catatan: Gagal mengunduh 1 lampiran]
+    AND no duplicate or partial context envelopes MUST be generated.
+    """
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "p_err_1"
+    msg1 = MagicMock()
+    msg1.chat.type = "supergroup"
+    msg1.chat.id = -10099
+    msg1.chat_id = -10099
+    msg1.message_thread_id = 0
+    msg1.message_id = 601
+    msg1.from_user.username = "leading_dave"
+    msg1.from_user.first_name = "Dave"
+    msg1.media_group_id = "album_err_test"
+    msg1.text = None
+    msg1.caption = "Leading caption"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    doc2 = MagicMock()
+    doc2.file_id = "doc_err_2"
+    doc2.file_name = "ok.txt"
+    msg2 = MagicMock()
+    msg2.chat.type = "supergroup"
+    msg2.chat.id = -10099
+    msg2.chat_id = -10099
+    msg2.message_thread_id = 0
+    msg2.message_id = 602
+    msg2.from_user.username = "second_user"
+    msg2.media_group_id = "album_err_test"
+    msg2.text = None
+    msg2.caption = "Second caption"
+    msg2.document = doc2
+    msg2.photo = None
+    msg2.voice = None
+
+    photo3 = MagicMock()
+    photo3.file_id = "p_fail_3"
+    msg3 = MagicMock()
+    msg3.chat.type = "supergroup"
+    msg3.chat.id = -10099
+    msg3.chat_id = -10099
+    msg3.message_thread_id = 0
+    msg3.message_id = 603
+    msg3.from_user.username = "third_user"
+    msg3.media_group_id = "album_err_test"
+    msg3.text = None
+    msg3.caption = None
+    msg3.document = None
+    msg3.photo = [photo3]
+    msg3.voice = None
+
+    async def fake_get_file(file_id: str):
+        mf = MagicMock()
+        if file_id == "p_fail_3":
+            async def failing_dl(custom_path: Path):
+                raise TimeoutError("Network timeout simulation")
+            mf.download_to_drive = AsyncMock(side_effect=failing_dl)
+        else:
+            async def ok_dl(custom_path: Path):
+                custom_path.write_bytes(b"data")
+            mf.download_to_drive = AsyncMock(side_effect=ok_dl)
+        return mf
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=fake_get_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await intake.handle_message(msg2, bot=bot)
+    await intake.handle_message(msg3, bot=bot)
+
+    await asyncio.sleep(0.08)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="@leading_dave" chat_type="supergroup" '
+        'topic="General" message_id="601" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert "[Catatan: Gagal mengunduh 1 lampiran]" in prompt.prompt
+    assert "- `photo_p_err_1.jpg`" in prompt.prompt
+    assert "- `ok.txt`" in prompt.prompt
+    assert "Pesan/Instruksi Pengguna: Leading caption Second caption" in prompt.prompt
+    assert prompt.prompt.count("<context") == 1
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_err_03_direct_flush_concurrency_partial_failure(tmp_path: Path):
+    """Direct seam test on AlbumDebouncer._flush_buffer with concurrent arrival and partial failure."""
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    storage = UploadStorage(uploads_dir)
+    on_ingested = AsyncMock()
+    debouncer = AlbumDebouncer(
+        storage=storage,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "p_direct_1"
+    msg1 = MagicMock()
+    msg1.chat.type = "supergroup"
+    msg1.chat.id = -10055
+    msg1.chat_id = -10055
+    msg1.message_thread_id = 0
+    msg1.message_id = 801
+    msg1.from_user.username = "direct_lead"
+    msg1.media_group_id = "direct_album"
+    msg1.caption = "Direct batch caption"
+    msg1.document = None
+    msg1.photo = [photo1]
+
+    doc2 = MagicMock()
+    doc2.file_id = "d_direct_2"
+    doc2.file_name = "data.csv"
+    msg2 = MagicMock()
+    msg2.chat.type = "supergroup"
+    msg2.chat.id = -10055
+    msg2.chat_id = -10055
+    msg2.message_thread_id = 0
+    msg2.message_id = 802
+    msg2.from_user.username = "direct_second"
+    msg2.media_group_id = "direct_album"
+    msg2.caption = "Direct batch caption"  # duplicate caption
+    msg2.document = doc2
+    msg2.photo = None
+
+    photo3 = MagicMock()
+    photo3.file_id = "p_direct_fail_3"
+    msg3 = MagicMock()
+    msg3.chat.type = "supergroup"
+    msg3.chat.id = -10055
+    msg3.chat_id = -10055
+    msg3.message_thread_id = 0
+    msg3.message_id = 803
+    msg3.from_user.username = "direct_third"
+    msg3.media_group_id = "direct_album"
+    msg3.caption = None
+    msg3.document = None
+    msg3.photo = [photo3]
+
+    async def fake_get_file(file_id: str):
+        mf = MagicMock()
+        if file_id == "p_direct_fail_3":
+            async def failing_dl(custom_path: Path):
+                raise asyncio.TimeoutError("Download timed out")
+            mf.download_to_drive = AsyncMock(side_effect=failing_dl)
+        else:
+            async def ok_dl(custom_path: Path):
+                custom_path.write_bytes(b"csv,data\n1,2\n")
+            mf.download_to_drive = AsyncMock(side_effect=ok_dl)
+        return mf
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=fake_get_file)
+
+    # Register all three messages concurrently into debouncer
+    await asyncio.gather(
+        debouncer.add_message(msg1, bot=bot),
+        debouncer.add_message(msg2, bot=bot),
+        debouncer.add_message(msg3, bot=bot),
+    )
+
+    await asyncio.sleep(0.08)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="@direct_lead" chat_type="supergroup" '
+        'topic="General" message_id="801" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt.count("<context") == 1
+    assert "[Catatan: Gagal mengunduh 1 lampiran]" in prompt.prompt
+    assert "- `photo_p_direct_1.jpg`" in prompt.prompt
+    assert "- `data.csv`" in prompt.prompt
+    assert "Pesan/Instruksi Pengguna: Direct batch caption" in prompt.prompt
+    assert len(prompt.files) == 2
+
+
+@pytest.mark.asyncio
+async def test_message_intake_voice_cfg_03_opt_out(tmp_path: Path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "INJECT_ORIGIN_METADATA", False)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+
+    async def fake_transcriber(audio_path: Path) -> str:
+        return "transcribed without metadata"
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        transcriber=fake_transcriber,
+    )
+
+    voice = MagicMock()
+    voice.file_id = "v_opt_out"
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123
+    msg.message_thread_id = 0
+    msg.message_id = 777
+    msg.from_user.username = "carol"
+    msg.voice = voice
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(
+        side_effect=lambda custom_path: custom_path.write_bytes(b"audio")
+    )
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert "<context" not in prompt.prompt
+    assert prompt.prompt == "transcribed without metadata"
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_cfg_04_opt_out(tmp_path: Path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "INJECT_ORIGIN_METADATA", False)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "photo_opt_1"
+    msg1 = MagicMock()
+    msg1.chat.type = "supergroup"
+    msg1.chat.id = -10044
+    msg1.chat_id = -10044
+    msg1.message_thread_id = 0
+    msg1.message_id = 888
+    msg1.from_user.username = "dave"
+    msg1.media_group_id = "album_opt_out"
+    msg1.text = None
+    msg1.caption = "Opt-out album"
+    msg1.document = None
+    msg1.photo = [photo1]
+    msg1.voice = None
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(
+        side_effect=lambda custom_path: custom_path.write_bytes(b"photo")
+    )
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg1, bot=bot)
+    await asyncio.sleep(0.06)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert "<context" not in prompt.prompt
+    assert "Pengguna mengunggah 1 file ke workspace:" in prompt.prompt
+    assert "Pesan/Instruksi Pengguna: Opt-out album" in prompt.prompt
+
+
+
+
+
+
+
+
+
 
 
 
