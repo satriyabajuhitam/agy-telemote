@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import html
 import logging
 from pathlib import Path
+import re
 import time
 from typing import Any, Awaitable, Callable, Optional, Set
 
@@ -156,6 +158,38 @@ def normalize_command(text: str) -> str:
     ):
         return "/teamwork-preview" + stripped[len("/teamwork") :]
     return stripped
+
+
+def _sanitize_envelope_attribute(value: object) -> str:
+    s = str(value)
+    s = re.sub(r"[\r\n\t]+", " ", s)
+    s = re.sub(r" +", " ", s).strip()
+    return html.escape(s, quote=True)
+
+
+def format_context_envelope(
+    source: str,
+    sender: str,
+    chat_type: str,
+    topic: str,
+    message_id: int | str,
+) -> str:
+    """Formats an XML execution context envelope prepended to incoming prompts.
+
+    Neutralizes attribute breakouts via XML entity escaping and collapses internal whitespace
+    so the resulting tag remains well-formed on a single line.
+    """
+    safe_source = _sanitize_envelope_attribute(source)
+    safe_sender = _sanitize_envelope_attribute(sender)
+    safe_chat_type = _sanitize_envelope_attribute(chat_type)
+    safe_topic = _sanitize_envelope_attribute(topic)
+    safe_message_id = _sanitize_envelope_attribute(message_id)
+
+    return (
+        f'<context source="{safe_source}" sender="{safe_sender}" '
+        f'chat_type="{safe_chat_type}" topic="{safe_topic}" '
+        f'message_id="{safe_message_id}" />'
+    )
 
 
 @dataclass

@@ -1,6 +1,7 @@
 import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
+import xml.etree.ElementTree as ET
 import pytest
 
 from src.intake import (
@@ -10,6 +11,7 @@ from src.intake import (
     PathTraversalError,
     UploadStorage,
     _MediaGroupBuffer,
+    format_context_envelope,
     normalize_command,
 )
 
@@ -1583,6 +1585,50 @@ async def test_album_debouncer_shutdown_direct_lifecycle(tmp_path: Path):
     on_ingested.assert_awaited_once()
     assert debouncer.buffers == {}
     assert (uploads_dir / "photo_direct_p1.jpg").exists()
+
+
+def test_format_context_envelope_sec_01_xml_attribute_escaping():
+    envelope = format_context_envelope(
+        source="telegram",
+        sender='Eve\'s "payload" <tag> & foo',
+        chat_type="supergroup",
+        topic='Topic "Alpha" & <Beta>',
+        message_id="101",
+    )
+    assert 'sender="Eve&#x27;s &quot;payload&quot; &lt;tag&gt; &amp; foo"' in envelope
+    assert 'topic="Topic &quot;Alpha&quot; &amp; &lt;Beta&gt;"' in envelope
+    assert envelope.startswith('<context source="telegram" ')
+    assert envelope.endswith('message_id="101" />')
+
+    root = ET.fromstring(envelope)
+    assert root.tag == "context"
+    assert root.attrib["source"] == "telegram"
+    assert root.attrib["sender"] == 'Eve\'s "payload" <tag> & foo'
+    assert root.attrib["chat_type"] == "supergroup"
+    assert root.attrib["topic"] == 'Topic "Alpha" & <Beta>'
+    assert root.attrib["message_id"] == "101"
+
+
+def test_format_context_envelope_sec_02_control_character_and_newline_sanitization():
+    envelope = format_context_envelope(
+        source="telegram",
+        sender="Alice\r\n\tBob\n",
+        chat_type="supergroup",
+        topic="Feature\n\tDevelopment\r",
+        message_id=202,
+    )
+    assert "\n" not in envelope
+    assert "\r" not in envelope
+    assert "\t" not in envelope
+    assert 'sender="Alice Bob"' in envelope
+    assert 'topic="Feature Development"' in envelope
+    assert envelope == '<context source="telegram" sender="Alice Bob" chat_type="supergroup" topic="Feature Development" message_id="202" />'
+
+    root = ET.fromstring(envelope)
+    assert root.attrib["sender"] == "Alice Bob"
+    assert root.attrib["topic"] == "Feature Development"
+    assert root.attrib["message_id"] == "202"
+
 
 
 
