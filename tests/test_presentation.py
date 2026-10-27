@@ -300,10 +300,10 @@ async def test_telegram_progress_sink_on_complete_suppresses_redundant_when_mile
     await sink.on_complete("", artifacts=[])
     bot.send_message.assert_not_called()
     mock_delivery.assert_not_called()
-    # Still sets checkmark reaction
+    # Still sets completion reaction
     bot.set_message_reaction.assert_called_once()
     reaction = bot.set_message_reaction.call_args.kwargs["reaction"]
-    assert len(reaction) == 1 and reaction[0].emoji == "✅"
+    assert len(reaction) == 1 and reaction[0].emoji == "👍"
 
 
 @pytest.mark.asyncio
@@ -458,7 +458,7 @@ async def test_telegram_progress_sink_on_complete_and_reaction():
     assert bot.set_message_reaction.call_count == 1
     reaction = bot.set_message_reaction.call_args.kwargs["reaction"]
     assert len(reaction) == 1
-    assert reaction[0].emoji == "✅"
+    assert reaction[0].emoji == "👍"
     mock_delivery.assert_called_once_with(bot, 10, 20, "Turn complete response")
 
 

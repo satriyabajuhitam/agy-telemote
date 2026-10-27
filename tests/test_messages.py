@@ -951,7 +951,7 @@ async def test_streaming_status_edit_retry_after_and_sleep(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_complete_flow_reactions_initial_and_completion(tmp_db_path, tmp_path, monkeypatch):
-    """Verifies full flow: incoming message immediately triggers ⚡, agent completion triggers ✅."""
+    """Verifies full flow: incoming message immediately triggers ⚡, agent completion triggers 👍."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     mock_proj = tmp_path / "flow_proj"
@@ -1003,12 +1003,12 @@ async def test_complete_flow_reactions_initial_and_completion(tmp_db_path, tmp_p
         queue = TopicQueue(max_concurrent=1)
         await queue._execute_turn(QueuedTurn(prompt=dispatched_prompt, enqueued_at=0))
 
-        # 3. Final completion triggers ✅ reaction
+        # 3. Final completion triggers 👍 reaction
         mock_bot.set_message_reaction.assert_called_once()
         second_call = mock_bot.set_message_reaction.call_args[1]
         assert second_call["chat_id"] == 777
         assert second_call["message_id"] == 555
-        assert second_call["reaction"][0].emoji == "✅"
+        assert second_call["reaction"][0].emoji == "👍"
 
 
 @pytest.mark.asyncio
@@ -1121,7 +1121,7 @@ async def test_process_agent_prompt_delivers_milestones_and_deduplicates(monkeyp
     assert sent_long_messages[2] == "All changes verified."
     # 3. Successful completion reaction set
     mock_bot.set_message_reaction.assert_called_once_with(
-        chat_id=100, message_id=777, reaction=[ReactionTypeEmoji("✅")]
+        chat_id=100, message_id=777, reaction=[ReactionTypeEmoji("👍")]
     )
 
 
@@ -1171,7 +1171,7 @@ async def test_process_agent_prompt_milestones_fully_delivered_no_duplicate_fini
     # No duplicate message sent
     mock_bot.send_message.assert_not_called()
     mock_bot.set_message_reaction.assert_called_once_with(
-        chat_id=100, message_id=777, reaction=[ReactionTypeEmoji("✅")]
+        chat_id=100, message_id=777, reaction=[ReactionTypeEmoji("👍")]
     )
 
 
@@ -1225,7 +1225,7 @@ async def test_process_agent_prompt_milestone_network_error_resilience(monkeypat
     assert len(delivered_texts) == 1
     assert delivered_texts[0] == "Flaky milestone\n\nFinal wrap up"
     mock_bot.set_message_reaction.assert_called_once_with(
-        chat_id=100, message_id=777, reaction=[ReactionTypeEmoji("✅")]
+        chat_id=100, message_id=777, reaction=[ReactionTypeEmoji("👍")]
     )
 
 
@@ -1281,7 +1281,7 @@ async def test_process_agent_prompt_consumes_turn_result_and_logs(monkeypatch):
         assert completion_logged, f"Expected completion log not found in {log_calls}"
 
     mock_bot.set_message_reaction.assert_called_once_with(
-        chat_id=100, message_id=999, reaction=[ReactionTypeEmoji("✅")]
+        chat_id=100, message_id=999, reaction=[ReactionTypeEmoji("👍")]
     )
 
 

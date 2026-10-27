@@ -314,7 +314,7 @@ async def set_reaction(
     bot: Any,
     chat_id: int,
     message_id: Optional[int],
-    emoji: Optional[str] = "✅",
+    emoji: Optional[str] = "👍",
 ) -> bool:
     """Safely sets or clears emoji reactions on a message.
     Inspects bot capabilities, handles both direct bot and wrapped Application contexts,
@@ -390,7 +390,7 @@ class TelegramProgressSink(ProgressSink):
             logger.warning("Gagal mengirim milestone Telegram: %s", e)
             return False
 
-    async def _safe_set_reaction(self, emoji: Optional[str] = "✅") -> None:
+    async def _safe_set_reaction(self, emoji: Optional[str] = "👍") -> None:
         """Safely set or clear emoji reactions on the user's prompt message."""
         if self.user_message_id:
             await set_reaction(self.bot, self.chat_id, self.user_message_id, emoji)
@@ -560,7 +560,7 @@ class TelegramProgressSink(ProgressSink):
     async def on_complete(self, text: str, artifacts: list[str]) -> None:
         """Clean up status bubble, set completion reaction, and deliver final response."""
         await self._safe_delete_status()
-        await self._safe_set_reaction("✅")
+        await self._safe_set_reaction("👍")
 
         if text and text.strip():
             await self.delivery_fn(self.bot, self.chat_id, self.thread_id, text)
