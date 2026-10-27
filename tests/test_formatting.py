@@ -544,6 +544,114 @@ def test_clean_agent_response_EDGE_07_pure_envelope_echo():
     assert clean_agent_response(raw_with_whitespace) == ""
 
 
+def test_clean_agent_response_ERR_06_idempotency_and_repeated_passes():
+    # Scenario: [ERR-06] Idempotency Under Repeated Sanitization Passes
+    # Agent response with echoed envelopes, thinking tags, markdown, and code blocks
+    raw_response = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "<thinking>\n"
+        "1. Understand user request\n"
+        "2. Formulate code solution\n"
+        "</thinking>\n"
+        "# Project Status & Guidelines\n\n"
+        "Here is the solution with **bold text**, *italic text*, and `inline_code()`.\n\n"
+        "> Important note regarding service configuration\n\n"
+        "```python\n"
+        "# The following context envelope is inside a code block and must be preserved:\n"
+        '<context source="telegram" sender="@alice" />\n'
+        "def run_job() -> bool:\n"
+        '    """Returns True when job finishes."""\n'
+        "    return True\n"
+        "```\n\n"
+        "~~~bash\n"
+        "# Secondary code block with tildes\n"
+        "systemctl restart telemote\n"
+        "~~~\n\n"
+        "- Item 1: Complete setup\n"
+        "- Item 2: Verify idempotency\n\n"
+        "<thought>\n"
+        "Ensure no internal metadata is leaked\n"
+        "</thought>\n\n"
+        '<context source="telegram" sender="@bot" topic="General" />\n'
+        "Closing remarks and summary."
+    )
+
+    expected_sanitized = (
+        "# Project Status & Guidelines\n\n"
+        "Here is the solution with **bold text**, *italic text*, and `inline_code()`.\n\n"
+        "> Important note regarding service configuration\n\n"
+        "```python\n"
+        "# The following context envelope is inside a code block and must be preserved:\n"
+        '<context source="telegram" sender="@alice" />\n'
+        "def run_job() -> bool:\n"
+        '    """Returns True when job finishes."""\n'
+        "    return True\n"
+        "```\n\n"
+        "~~~bash\n"
+        "# Secondary code block with tildes\n"
+        "systemctl restart telemote\n"
+        "~~~\n\n"
+        "- Item 1: Complete setup\n"
+        "- Item 2: Verify idempotency\n\n"
+        "Closing remarks and summary."
+    )
+
+    # First pass strips envelopes & thinking tags
+    pass1 = clean_agent_response(raw_response)
+    assert pass1 == expected_sanitized
+
+    # Second pass must produce identical string without degradation
+    pass2 = clean_agent_response(pass1)
+    assert pass2 == pass1
+
+    # Third pass must remain strictly identical
+    pass3 = clean_agent_response(pass2)
+    assert pass3 == pass1
+
+    # Multi-pass loop (5 consecutive passes)
+    current = raw_response
+    for _ in range(5):
+        current = clean_agent_response(current)
+    assert current == expected_sanitized
+
+    # Resilience on pure envelope echo across repeated passes
+    pure_envelope = '<context source="telegram" sender="@alice" />'
+    assert clean_agent_response(clean_agent_response(pure_envelope)) == ""
+
+    # Resilience on text containing stray context tags across repeated passes
+    stray_text = "Before tag.</context>\nAfter tag."
+    first_stray = clean_agent_response(stray_text)
+    assert clean_agent_response(first_stray) == first_stray
+
+    # Resilience on code block containing internal blank lines across repeated passes
+    code_with_blank_lines = (
+        "```python\n"
+        "def func_a():\n"
+        "    return 1\n\n\n"
+        "def func_b():\n"
+        "    return 2\n"
+        "```"
+    )
+    first_code = clean_agent_response(code_with_blank_lines)
+    assert clean_agent_response(first_code) == first_code
+    assert clean_agent_response(first_code) == code_with_blank_lines
+
+    # Resilience on standalone thinking process across repeated passes
+    standalone_thinking = (
+        "Thinking Process:\n"
+        "1. Step A\n"
+        "2. Step B\n\n"
+        "Final operational response."
+    )
+    first_standalone = clean_agent_response(standalone_thinking)
+    assert first_standalone == "Final operational response."
+    assert clean_agent_response(first_standalone) == "Final operational response."
+
+    # Resilience on empty and whitespace inputs
+    assert clean_agent_response(clean_agent_response("")) == ""
+    assert clean_agent_response(clean_agent_response("   \n\n  \t")) == ""
+
+
 def test_repair_telegram_html():
     # 1. Overlapping mismatched tags (e.g. <b><i></b></i>)
     bad_nesting = "<b>bold <i>italic</b> still italic</i>"
