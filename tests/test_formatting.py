@@ -370,6 +370,108 @@ def test_clean_agent_response_ECHO_02_paired_block():
     assert clean_agent_response(stray_closing) == "Task completed."
 
 
+def test_clean_agent_response_ECHO_03_multiline_whitespace():
+    multiline_self_closing = (
+        "<context\n"
+        '    source="telegram"\n'
+        '    sender="@carol"\n'
+        '    chat_type="private"\n'
+        '    message_id="500"\n'
+        "/>\n"
+        "All tests passed."
+    )
+    assert clean_agent_response(multiline_self_closing) == "All tests passed."
+
+    multiline_spaced_closing = (
+        "<context\n"
+        '    source = "telegram"\n'
+        '    sender = "@carol"\n'
+        '    chat_type = "private"\n'
+        '    message_id = "500"\n'
+        "/ >\n"
+        "All tests passed."
+    )
+    assert clean_agent_response(multiline_spaced_closing) == "All tests passed."
+
+    multiline_paired = (
+        "<context\n"
+        '    source="telegram"\n'
+        '    sender="@bob"\n'
+        ">\n"
+        "sender=@bob chat_type=supergroup\n"
+        "</context>\n"
+        "The deployment completed successfully."
+    )
+    assert clean_agent_response(multiline_paired) == "The deployment completed successfully."
+
+
+def test_clean_agent_response_ERR_02_stray_and_malformed_boundaries():
+    middle_stray = "Previous message was delivered. </context> Here is the next update."
+    assert clean_agent_response(middle_stray) == "Previous message was delivered. Here is the next update."
+
+    whitespace_stray = "Error log processed. </ context > System running."
+    assert clean_agent_response(whitespace_stray) == "Error log processed. System running."
+
+    leading_and_trailing_stray = "</context> Starting task now. </context>\nAll done."
+    assert clean_agent_response(leading_and_trailing_stray) == "Starting task now.\nAll done."
+
+    unclosed_paired_tag = (
+        '<context source="telegram" sender="@alice">\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    expected_unclosed = "Here is the implementation plan you requested:\n- Step 1: Initialize database"
+    assert clean_agent_response(unclosed_paired_tag) == expected_unclosed
+
+    unclosed_fragment = (
+        '<context source="telegram"\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    assert clean_agent_response(unclosed_fragment) == expected_unclosed
+
+    multiline_unclosed_fragment = (
+        "<context\n"
+        '    source="telegram"\n'
+        '    sender="@carol"\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    assert clean_agent_response(multiline_unclosed_fragment) == expected_unclosed
+
+    newline_surrounded_stray = "Paragraph one.\n\n</context>\n\nParagraph two."
+    assert clean_agent_response(newline_surrounded_stray) == "Paragraph one.\n\nParagraph two."
+
+    sentence_stray = "Task completed.</context> Next task."
+    assert clean_agent_response(sentence_stray) == "Task completed. Next task."
+
+    consecutive_stray = "Hello </context> </context> world"
+    assert clean_agent_response(consecutive_stray) == "Hello world"
+
+    glued_stray = "Word1</context>Word2"
+    assert clean_agent_response(glued_stray) == "Word1 Word2"
+
+    multiline_unclosed_complex = (
+        "<context\n"
+        '    source="telegram"\n'
+        '    metadata={"foo": "bar"}\n'
+        '    extra="test"\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    assert clean_agent_response(multiline_unclosed_complex) == expected_unclosed
+
+    multiline_unclosed_colon_boolean = (
+        "<context\n"
+        '    source="telegram"\n'
+        "    topic: general\n"
+        "    is_admin\n"
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    assert clean_agent_response(multiline_unclosed_colon_boolean) == expected_unclosed
+
+
 def test_repair_telegram_html():
     # 1. Overlapping mismatched tags (e.g. <b><i></b></i>)
     bad_nesting = "<b>bold <i>italic</b> still italic</i>"

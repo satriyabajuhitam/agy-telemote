@@ -44,14 +44,21 @@ RE_INTERNAL_TAGS = [
     re.compile(r"<thinking(?:\s+[^>]*)?>[\s\S]*?(?:</thinking>|$)", re.IGNORECASE),
     re.compile(r"<thought(?:\s+[^>]*)?>[\s\S]*?(?:</thought>|$)", re.IGNORECASE),
     re.compile(r"<think(?:\s+[^>]*)?>[\s\S]*?(?:</think>|$)", re.IGNORECASE),
+    re.compile(r"<context(?:\s+[^>]*)?>[\s\S]*?</\s*context\s*>", re.IGNORECASE),
     re.compile(r"<context\b[^>]*?/\s*>", re.IGNORECASE),
-    re.compile(r"<context(?:\s+[^>]*)?>[\s\S]*?(?:</context>|$)", re.IGNORECASE),
-    re.compile(r"</(?:WAITING_FOR_MESSAGES|thinking|thought|think|context)>", re.IGNORECASE),
+    re.compile(r"<context\b[^>]*>", re.IGNORECASE),
+    re.compile(
+        r"<context\b[^\n>]*?(?:\n[ \t]+[a-zA-Z0-9_\-]+(?:\s*[:=][^\n>]*)?)*[^\n>]*?(?:\n|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"</(?:WAITING_FOR_MESSAGES|thinking|thought|think)>", re.IGNORECASE),
     re.compile(
         r"^\s*Thinking Process:\s*\n(?:\s*(?:\d+[\.\)]|[-*•])\s+[^\n]+(?:\n|$))+",
         re.IGNORECASE | re.MULTILINE,
     ),
 ]
+
+RE_CONTEXT_STRAY_CLOSING = re.compile(r"([ \t]*</\s*context\s*>[ \t]*)+", re.IGNORECASE)
 
 RE_WAITING_BLOCK = re.compile(
     r"<WAITING_FOR_MESSAGES(?:\s+[^>]*)?>([\s\S]*?)(?:</WAITING_FOR_MESSAGES>|$)", re.IGNORECASE
@@ -250,6 +257,18 @@ def extract_transient_status(text: str) -> Optional[str]:
     return None
 
 
+def _clean_stray_closing_context(text: str) -> str:
+    def repl(m: re.Match[str]) -> str:
+        start, end = m.span()
+        at_start = start == 0 or text[start - 1] in ("\r", "\n")
+        at_end = end == len(text) or text[end] in ("\r", "\n")
+        if at_start or at_end:
+            return ""
+        return " "
+
+    return RE_CONTEXT_STRAY_CLOSING.sub(repl, text)
+
+
 def clean_agent_response(text: str) -> str:
     """
     Strips internal assistant tags (e.g. <WAITING_FOR_MESSAGES>, <thinking>, <thought>, <think>),
@@ -260,6 +279,7 @@ def clean_agent_response(text: str) -> str:
         return ""
     for pat in RE_INTERNAL_TAGS:
         text = pat.sub("", text)
+    text = _clean_stray_closing_context(text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
