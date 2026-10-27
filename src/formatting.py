@@ -29,7 +29,7 @@ RE_SEPARATOR_CELL = re.compile(r"^:?-+:?$")
 RE_TABLE_LINE = re.compile(r"^\s*\|.*\|\s*$")
 RE_EXPANDABLE_MARKER = re.compile(r"^\[!EXPANDABLE\](?::\s*|\s*)", re.IGNORECASE)
 RE_FENCED_CODE = re.compile(r"```(?:[a-zA-Z0-9_\-\+\.]+)?\n?([\s\S]*?)```")
-RE_FENCED_CODE_BLOCK = re.compile(r"(?P<fence>`{3,}|~{3,})[^\n]*\n?[\s\S]*?(?P=fence)")
+RE_FENCED_CODE_BLOCK = re.compile(r"(?P<fence>`{3,}+|~{3,}+)[^\n]*\n?[\s\S]*?(?P=fence)")
 RE_INLINE_CODE = re.compile(r"`([^`\n]+)`")
 RE_BLOCKQUOTE = re.compile(r"(?:^&gt;[^\n]*(?:\n|$))+", flags=re.MULTILINE)
 RE_HEADER = re.compile(r"^(#{1,6})\s+(.+)$", flags=re.MULTILINE)
@@ -46,9 +46,9 @@ RE_INTERNAL_TAGS = [
     re.compile(r"<thought(?:\s+[^>]*)?>[\s\S]*?(?:</thought>|$)", re.IGNORECASE),
     re.compile(r"<think(?:\s+[^>]*)?>[\s\S]*?(?:</think>|$)", re.IGNORECASE),
     re.compile(r"<context(?:\s+[^>]*)?>[\s\S]*?</\s*context\s*>", re.IGNORECASE),
-    re.compile(r"<context\b[^>]*>", re.IGNORECASE),
+    re.compile(r"<context(?=[\s/>]|$)[^>]*>", re.IGNORECASE),
     re.compile(
-        r"<context\b[^\n>]*?(?:\n[ \t]+[a-zA-Z0-9_\-]+(?:\s*[:=][^\n>]*)?)*[^\n>]*?(?:\n|$)",
+        r"<context(?=[\s/>]|$)[^\n>]*?(?:\n[ \t]+[a-zA-Z0-9_\-]+(?:\s*[:=][^\n>]*)?)*[^\n>]*?(?:\n|$)",
         re.IGNORECASE,
     ),
     re.compile(r"</(?:WAITING_FOR_MESSAGES|thinking|thought|think)>", re.IGNORECASE),
