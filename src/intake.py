@@ -161,26 +161,55 @@ def normalize_command(text: str) -> str:
 
 
 def _sanitize_envelope_attribute(value: object) -> str:
-    s = str(value)
+    s = str(value).replace("\x00", "")
     s = re.sub(r"[\r\n\t]+", " ", s)
     s = re.sub(r" +", " ", s).strip()
     return html.escape(s, quote=True)
 
 
+def resolve_sender(sender: Optional[object] = None, *, from_user: Optional[object] = None) -> str:
+    user = from_user if from_user is not None else sender
+    if user is None:
+        return "unknown"
+    if isinstance(user, str):
+        cleaned = user.replace("\x00", "").strip()
+        return cleaned if cleaned else "unknown"
+
+    username = getattr(user, "username", None)
+    first_name = getattr(user, "first_name", None)
+    if isinstance(user, dict):
+        username = username or user.get("username")
+        first_name = first_name or user.get("first_name")
+
+    if username and str(username).strip():
+        u = str(username).strip().replace("\x00", "")
+        if u:
+            return f"@{u.lstrip('@')}"
+    if first_name and str(first_name).strip():
+        f = str(first_name).strip().replace("\x00", "")
+        if f:
+            return f
+    return "unknown"
+
+
 def format_context_envelope(
-    source: str,
-    sender: str,
-    chat_type: str,
-    topic: str,
-    message_id: int | str,
+    source: str = "telegram",
+    sender: Optional[object] = None,
+    chat_type: str = "private",
+    topic: str = "General",
+    message_id: int | str = 0,
+    *,
+    from_user: Optional[object] = None,
 ) -> str:
     """Formats an XML execution context envelope prepended to incoming prompts.
 
-    Neutralizes attribute breakouts via XML entity escaping and collapses internal whitespace
-    so the resulting tag remains well-formed on a single line.
+    Neutralizes attribute breakouts via XML entity escaping, strips binary null bytes,
+    collapses internal whitespace so the resulting tag remains well-formed on a single line,
+    and falls back to 'unknown' for missing or empty senders.
     """
+    resolved_sender = resolve_sender(sender=sender, from_user=from_user)
     safe_source = _sanitize_envelope_attribute(source)
-    safe_sender = _sanitize_envelope_attribute(sender)
+    safe_sender = _sanitize_envelope_attribute(resolved_sender)
     safe_chat_type = _sanitize_envelope_attribute(chat_type)
     safe_topic = _sanitize_envelope_attribute(topic)
     safe_message_id = _sanitize_envelope_attribute(message_id)
@@ -190,6 +219,7 @@ def format_context_envelope(
         f'chat_type="{safe_chat_type}" topic="{safe_topic}" '
         f'message_id="{safe_message_id}" />'
     )
+
 
 
 @dataclass

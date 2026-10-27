@@ -1630,5 +1630,74 @@ def test_format_context_envelope_sec_02_control_character_and_newline_sanitizati
     assert root.attrib["message_id"] == "202"
 
 
+def test_format_context_envelope_err_01_null_byte_containment():
+    envelope = format_context_envelope(
+        source="telegram",
+        sender="Eve\x00Hacker",
+        chat_type="supergroup",
+        topic="Security\x00Topic",
+        message_id="303",
+    )
+    assert "\x00" not in envelope
+    assert 'sender="EveHacker"' in envelope
+    assert 'topic="SecurityTopic"' in envelope
+
+    root = ET.fromstring(envelope)
+    assert root.tag == "context"
+    assert root.attrib["sender"] == "EveHacker"
+    assert root.attrib["topic"] == "SecurityTopic"
+
+
+def test_format_context_envelope_edge_02_anonymous_or_missing_sender_fallback():
+    env1 = format_context_envelope(
+        source="telegram",
+        sender=None,
+        chat_type="private",
+        topic="General",
+        message_id=401,
+    )
+    assert 'sender="unknown"' in env1
+    root1 = ET.fromstring(env1)
+    assert root1.attrib["sender"] == "unknown"
+
+    env2 = format_context_envelope(
+        source="telegram",
+        sender="   ",
+        chat_type="private",
+        topic="General",
+        message_id=402,
+    )
+    assert 'sender="unknown"' in env2
+    root2 = ET.fromstring(env2)
+    assert root2.attrib["sender"] == "unknown"
+
+    class MockUser:
+        username = ""
+        first_name = ""
+
+    env3 = format_context_envelope(
+        source="telegram",
+        sender=MockUser(),
+        chat_type="supergroup",
+        topic="General",
+        message_id=403,
+    )
+    assert 'sender="unknown"' in env3
+    root3 = ET.fromstring(env3)
+    assert root3.attrib["sender"] == "unknown"
+
+    env4 = format_context_envelope(
+        source="telegram",
+        chat_type="supergroup",
+        topic="General",
+        message_id=404,
+        from_user=None,
+    )
+    assert 'sender="unknown"' in env4
+    root4 = ET.fromstring(env4)
+    assert root4.attrib["sender"] == "unknown"
+
+
+
 
 
