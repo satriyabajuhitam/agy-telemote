@@ -4248,3 +4248,175 @@ def test_wizard_whitespace_project_dir_rejected(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "Missing required argument '--project-dir'" in captured.out
 
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_cmd_new_rejects_invalid_model_non_interactive(mock_token, tmp_path, monkeypatch, capsys):
+    """[SEC-01] cmd_new rejects invalid model with exit code 1 in non-interactive mode."""
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+
+    for invalid_model in ["invalid_model", "flash\nBAD=1", "pro\r\nINJECT=true"]:
+        args = MagicMock()
+        args.slug = "invalid-model-bot"
+        args.token = "123:ABC"
+        args.project_dir = str(proj_dir)
+        args.allowed_users = "123"
+        args.model = invalid_model
+        args.overwrite = False
+        args.create_project_dir = False
+
+        with pytest.raises(SystemExit) as exc:
+            manage.cmd_new(args)
+
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert f"Error: Invalid model '{invalid_model.strip().lower()}'." in captured.out
+        assert "Allowed models: flash, flash_lite, pro" in captured.out
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_cmd_new_rejects_invalid_model_interactive(mock_token, tmp_path, monkeypatch, capsys):
+    """[SEC-01] cmd_new rejects invalid model with exit code 1 in interactive mode."""
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+
+    args = MagicMock()
+    args.slug = "interactive-model-bot"
+    args.token = "123:ABC"
+    args.project_dir = str(proj_dir)
+    args.allowed_users = "123"
+    args.model = None
+    args.overwrite = False
+    args.create_project_dir = False
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": "bad_model")
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Invalid model 'bad_model'." in captured.out
+    assert "Allowed models: flash, flash_lite, pro" in captured.out
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+def test_cmd_attach_rejects_invalid_model(mock_token, tmp_path, monkeypatch, capsys):
+    """[SEC-01] cmd_attach rejects invalid model with exit code 1."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    target_dir = tmp_path / "attach_model_project"
+    target_dir.mkdir()
+
+    for invalid_model in ["invalid_model", "flash\nBAD=1", "unknown"]:
+        args = MagicMock()
+        args.target_dir = str(target_dir)
+        args.slug = "attach-model-bot"
+        args.token = "123:ABC"
+        args.allowed_users = "123"
+        args.model = invalid_model
+        args.overwrite = False
+        args.create_project_dir = False
+
+        with pytest.raises(SystemExit) as exc:
+            manage.cmd_attach(args)
+
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert f"Error: Invalid model '{invalid_model.strip().lower()}'." in captured.out
+        assert "Allowed models: flash, flash_lite, pro" in captured.out
+
+
+def test_init_gateway_assets_ignores_symlink_chmod(tmp_path, monkeypatch):
+    """[SEC-02] _init_gateway_assets ignores symlinks when applying chmod."""
+    monkeypatch.setattr(manage.os, "name", "posix")
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+
+    external_dir = tmp_path / "external"
+    external_dir.mkdir()
+
+    gw_dir = project_dir / ".gateway"
+    gw_dir.mkdir()
+    uploads_dir = gw_dir / "uploads"
+    uploads_dir.symlink_to(external_dir, target_is_directory=True)
+
+    chmod_calls = []
+
+    def fake_chmod(path, mode):
+        chmod_calls.append(Path(path))
+
+    monkeypatch.setattr(manage.os, "chmod", fake_chmod)
+
+    manage._init_gateway_assets(project_dir)
+
+    assert Path(uploads_dir) not in chmod_calls
+    assert Path(gw_dir) in chmod_calls
+
+
+@patch("manage.run_systemctl")
+def test_cmd_teardown_purges_gateway_symlink(mock_systemctl, tmp_path, monkeypatch):
+    """[SEC-02] --purge-data unlinks a .gateway symlink without deleting target contents."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+
+    target_project = tmp_path / "symlink_gw_proj"
+    target_project.mkdir()
+
+    real_gateway = tmp_path / "external_gateway"
+    real_gateway.mkdir()
+    (real_gateway / "state.db").write_text("sqlite dummy data")
+    real_uploads = real_gateway / "uploads"
+    real_uploads.mkdir()
+    (real_uploads / "important.png").write_bytes(b"data")
+
+    symlink_gw = target_project / ".gateway"
+    symlink_gw.symlink_to(real_gateway, target_is_directory=True)
+
+    args = MagicMock()
+    args.slug = "gateway-symlink-slug"
+    args.non_interactive = True
+    args.purge_data = True
+    args.project_dir = str(target_project)
+
+    ret = manage.cmd_teardown(args)
+    assert ret == 0
+    assert not symlink_gw.is_symlink()
+    assert not symlink_gw.exists()
+    assert (real_gateway / "state.db").exists()
+    assert (real_uploads / "important.png").exists()
+
+
+def test_get_agent_db_path_rejects_dangerous_system_path(tmp_path):
+    """[SEC-04] _get_agent_db_path returns None when DB_PATH or PROJECT_DIR points to a dangerous system path."""
+    env_file = tmp_path / "agent.env"
+
+    env_file.write_text("DB_PATH=/etc/state.db\n")
+    assert manage._get_agent_db_path(env_file) is None
+
+    env_file.write_text("PROJECT_DIR=/etc\n")
+    assert manage._get_agent_db_path(env_file) is None
+

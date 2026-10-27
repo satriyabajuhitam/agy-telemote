@@ -618,7 +618,13 @@ def cmd_new(args):
 
     model = getattr(args, "model", None)
     if isinstance(model, str):
-        model = model.strip() or None
+        model = model.strip().lower() or None
+    else:
+        model = None
+
+    if model and model not in config.ALLOWED_MODELS:
+        print(f"Error: Invalid model '{model}'. Allowed models: {', '.join(sorted(config.ALLOWED_MODELS))}")
+        sys.exit(1)
 
     parsed_ids: list[int] = []
 
@@ -678,7 +684,11 @@ def cmd_new(args):
                 sys.exit(1)
 
             if not model:
-                model = input("Default Model (flash/pro/flash_lite) [flash]: ").strip() or "flash"
+                model_input = input("Default Model (flash/pro/flash_lite) [flash]: ").strip().lower()
+                model = model_input or "flash"
+            if model not in config.ALLOWED_MODELS:
+                print(f"Error: Invalid model '{model}'. Allowed models: {', '.join(sorted(config.ALLOWED_MODELS))}")
+                sys.exit(1)
         except (EOFError, KeyboardInterrupt):
             print("\nAborted.")
             sys.exit(1)
@@ -771,6 +781,8 @@ def _init_gateway_assets(project_dir: Path) -> None:
 
     if os.name != "nt":
         for secure_dir in (gateway_dir, uploads_dir):
+            if secure_dir.is_symlink():
+                continue
             try:
                 os.chmod(secure_dir, 0o700)
             except OSError:
@@ -879,7 +891,16 @@ def cmd_attach(args) -> int:
 
     token = getattr(args, "token", None) or existing_env.get("TELEGRAM_BOT_TOKEN")
     allowed_users = getattr(args, "allowed_users", None) or existing_env.get("TELEGRAM_ALLOWED_USERS")
-    model = getattr(args, "model", None) or existing_env.get("DEFAULT_MODEL") or "flash"
+    raw_model = getattr(args, "model", None)
+    if isinstance(raw_model, str) and raw_model.strip():
+        model = raw_model.strip().lower()
+    else:
+        existing_model = existing_env.get("DEFAULT_MODEL")
+        model = existing_model.strip().lower() if isinstance(existing_model, str) and existing_model.strip() else "flash"
+
+    if model not in config.ALLOWED_MODELS:
+        print(f"Error: Invalid model '{model}'. Allowed models: {', '.join(sorted(config.ALLOWED_MODELS))}")
+        sys.exit(1)
 
     # Validate all parameters before executing filesystem mutations to prevent dirty partial states.
     if not token:
@@ -1052,12 +1073,16 @@ def _get_agent_db_path(env_file: Path) -> Path | None:
     custom_db = env_vars.get("DB_PATH")
     if custom_db:
         db_path = Path(custom_db)
+        if is_dangerous_system_path(db_path):
+            return None
         if db_path.parent:
             db_path.parent.mkdir(parents=True, exist_ok=True)
         return db_path
     project_dir_str = env_vars.get("PROJECT_DIR")
     if project_dir_str:
         project_dir = Path(project_dir_str)
+        if is_dangerous_system_path(project_dir):
+            return None
         ensure_gateway_directory(project_dir)
         return project_dir / ".gateway" / "state.db"
     return None
@@ -1377,7 +1402,13 @@ def cmd_teardown(args: argparse.Namespace) -> int:
     purge_data = bool(getattr(args, "purge_data", False))
     if purge_data and project_path and project_path.is_dir():
         gw_dir = project_path / ".gateway"
-        if gw_dir.is_dir():
+        if gw_dir.is_symlink():
+            try:
+                gw_dir.unlink()
+                print(f"Purged gateway symlink at {gw_dir}")
+            except OSError as e:
+                print(f"Warning: Failed to purge gateway symlink '{gw_dir}': {e}")
+        elif gw_dir.is_dir():
             for db_file in gw_dir.glob("state.db*"):
                 try:
                     db_file.unlink()
