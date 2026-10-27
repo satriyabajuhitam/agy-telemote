@@ -160,10 +160,12 @@ def normalize_command(text: str) -> str:
     return stripped
 
 
-def _sanitize_envelope_attribute(value: object) -> str:
+def _sanitize_envelope_attribute(value: object, max_length: int = 256) -> str:
     s = str(value).replace("\x00", "")
     s = re.sub(r"[\r\n\t]+", " ", s)
     s = re.sub(r" +", " ", s).strip()
+    if len(s) > max_length:
+        s = s[:max_length]
     return html.escape(s, quote=True)
 
 
@@ -196,7 +198,7 @@ def format_context_envelope(
     source: str = "telegram",
     sender: Optional[object] = None,
     chat_type: str = "private",
-    topic: str = "General",
+    topic: Optional[str] = "General",
     message_id: int | str = 0,
     *,
     from_user: Optional[object] = None,
@@ -205,13 +207,20 @@ def format_context_envelope(
 
     Neutralizes attribute breakouts via XML entity escaping, strips binary null bytes,
     collapses internal whitespace so the resulting tag remains well-formed on a single line,
-    and falls back to 'unknown' for missing or empty senders.
+    falls back to 'unknown' for missing/empty senders, falls back to 'General' for
+    blank/whitespace topics, and bounds attribute lengths to 256 characters.
     """
     resolved_sender = resolve_sender(sender=sender, from_user=from_user)
+    if topic is None:
+        resolved_topic = "General"
+    else:
+        cleaned_topic = str(topic).replace("\x00", "").strip()
+        resolved_topic = cleaned_topic if cleaned_topic else "General"
+
     safe_source = _sanitize_envelope_attribute(source)
     safe_sender = _sanitize_envelope_attribute(resolved_sender)
     safe_chat_type = _sanitize_envelope_attribute(chat_type)
-    safe_topic = _sanitize_envelope_attribute(topic)
+    safe_topic = _sanitize_envelope_attribute(resolved_topic)
     safe_message_id = _sanitize_envelope_attribute(message_id)
 
     return (

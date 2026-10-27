@@ -1698,6 +1698,91 @@ def test_format_context_envelope_edge_02_anonymous_or_missing_sender_fallback():
     assert root4.attrib["sender"] == "unknown"
 
 
+def test_format_context_envelope_edge_06_topic_whitespace_fallback():
+    # Empty string fallback
+    env_empty = format_context_envelope(
+        source="telegram",
+        sender="Alice",
+        chat_type="supergroup",
+        topic="",
+        message_id=501,
+    )
+    assert 'topic="General"' in env_empty
+    assert 'topic=""' not in env_empty
+    root_empty = ET.fromstring(env_empty)
+    assert root_empty.attrib["topic"] == "General"
+
+    # Whitespace-only fallback
+    env_whitespace = format_context_envelope(
+        source="telegram",
+        sender="Alice",
+        chat_type="supergroup",
+        topic="   \t\n  ",
+        message_id=502,
+    )
+    assert 'topic="General"' in env_whitespace
+    assert 'topic="   "' not in env_whitespace
+    root_ws = ET.fromstring(env_whitespace)
+    assert root_ws.attrib["topic"] == "General"
+
+    # Null byte with whitespace fallback
+    env_null = format_context_envelope(
+        source="telegram",
+        sender="Alice",
+        chat_type="supergroup",
+        topic="\x00   \x00",
+        message_id=503,
+    )
+    assert 'topic="General"' in env_null
+    root_null = ET.fromstring(env_null)
+    assert root_null.attrib["topic"] == "General"
+
+    # None topic fallback
+    env_none = format_context_envelope(
+        source="telegram",
+        sender="Alice",
+        chat_type="supergroup",
+        topic=None,  # type: ignore[arg-type]
+        message_id=504,
+    )
+    assert 'topic="General"' in env_none
+    root_none = ET.fromstring(env_none)
+    assert root_none.attrib["topic"] == "General"
+
+
+def test_format_context_envelope_err_05_attribute_length_overflow_truncation():
+    oversized_sender = "User" + "x" * 1000
+    oversized_topic = "Topic" + "y" * 1000
+
+    env = format_context_envelope(
+        source="telegram",
+        sender=oversized_sender,
+        chat_type="supergroup",
+        topic=oversized_topic,
+        message_id=601,
+    )
+
+    root = ET.fromstring(env)
+    assert len(root.attrib["sender"]) == 256
+    assert root.attrib["sender"] == oversized_sender[:256]
+    assert len(root.attrib["topic"]) == 256
+    assert root.attrib["topic"] == oversized_topic[:256]
+
+    # Test truncation occurs before XML entity escaping
+    special_oversized_sender = ("<test>&" * 50)[:300]
+    env_special = format_context_envelope(
+        source="telegram",
+        sender=special_oversized_sender,
+        chat_type="supergroup",
+        topic="General",
+        message_id=602,
+    )
+    root_special = ET.fromstring(env_special)
+    assert len(root_special.attrib["sender"]) == 256
+    assert root_special.attrib["sender"] == special_oversized_sender[:256]
+
+
+
 
 
 
