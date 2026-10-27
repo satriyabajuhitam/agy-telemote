@@ -224,9 +224,13 @@ async def test_message_intake_single_document(tmp_path: Path):
     assert prompt.chat_id == 200
     assert prompt.thread_id == 88
     assert prompt.user_message_id == 777
+    expected_doc_envelope = (
+        '<context source="telegram" sender="unknown" chat_type="private" '
+        'topic="General" message_id="777" />'
+    )
     assert (
         prompt.prompt
-        == f"User uploaded document to '{expected_path}'. Caption: Review this arch doc"
+        == f"{expected_doc_envelope}\nUser uploaded document to '{expected_path}'. Caption: Review this arch doc"
     )
     assert prompt.files == (expected_path,)
     assert expected_path.exists()
@@ -267,7 +271,14 @@ async def test_message_intake_single_photo(tmp_path: Path):
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     expected_path = (uploads_dir / "photo_p_large_99.jpg").resolve()
-    assert prompt.prompt == f"User uploaded photo to '{expected_path}'. Caption: Bug screenshot"
+    expected_photo_envelope = (
+        '<context source="telegram" sender="unknown" chat_type="private" '
+        'topic="General" message_id="888" />'
+    )
+    assert (
+        prompt.prompt
+        == f"{expected_photo_envelope}\nUser uploaded photo to '{expected_path}'. Caption: Bug screenshot"
+    )
     assert prompt.files == (expected_path,)
     assert expected_path.exists()
 
@@ -1886,6 +1897,185 @@ async def test_message_intake_handle_message_cfg_02_opt_out(tmp_path: Path, monk
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     assert "<context" not in prompt.prompt
     assert prompt.prompt == "Build without metadata"
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_edge_05_empty_text_dropped(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg_empty = MagicMock()
+    msg_empty.chat.type = "supergroup"
+    msg_empty.chat.id = -100123456789
+    msg_empty.message_thread_id = 42
+    msg_empty.message_id = 101
+    msg_empty.from_user.username = "alice"
+    msg_empty.topic = "General"
+    msg_empty.text = ""
+    msg_empty.caption = None
+    msg_empty.document = None
+    msg_empty.photo = None
+    msg_empty.voice = None
+    msg_empty.media_group_id = None
+
+    await intake.handle_message(msg_empty, bot=MagicMock())
+    on_ingested.assert_not_called()
+
+    msg_whitespace = MagicMock()
+    msg_whitespace.chat.type = "supergroup"
+    msg_whitespace.chat.id = -100123456789
+    msg_whitespace.message_thread_id = 42
+    msg_whitespace.message_id = 102
+    msg_whitespace.from_user.username = "alice"
+    msg_whitespace.topic = "General"
+    msg_whitespace.text = "   \t\n  "
+    msg_whitespace.caption = None
+    msg_whitespace.document = None
+    msg_whitespace.photo = None
+    msg_whitespace.voice = None
+    msg_whitespace.media_group_id = None
+
+    await intake.handle_message(msg_whitespace, bot=MagicMock())
+    on_ingested.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_env_02_single_document_envelope_synthesis(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    doc = MagicMock()
+    doc.file_id = "doc_schema_205"
+    doc.file_name = "schema.sql"
+
+    msg = MagicMock()
+    msg.chat.type = "group"
+    msg.chat.id = -100987654
+    msg.message_thread_id = 0
+    msg.message_id = 205
+    msg.from_user.username = "bob"
+    msg.from_user.first_name = "Bob"
+    msg.topic = None
+    msg.text = None
+    msg.caption = "Review schema changes"
+    msg.document = doc
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_text("CREATE TABLE users (id INT);", encoding="utf-8")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_path = (uploads_dir / "schema.sql").resolve()
+    expected_envelope = (
+        '<context source="telegram" sender="@bob" chat_type="group" '
+        'topic="General" message_id="205" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    expected_payload = f"User uploaded document to '{expected_path}'. Caption: Review schema changes"
+    assert prompt.prompt == f"{expected_envelope}\n{expected_payload}"
+    assert prompt.files == (expected_path,)
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_env_02_single_photo_envelope_synthesis(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    photo = MagicMock()
+    photo.file_id = "photo_mock_205"
+
+    msg = MagicMock()
+    msg.chat.type = "group"
+    msg.chat.id = -100987654
+    msg.message_thread_id = 0
+    msg.message_id = 205
+    msg.from_user.username = "bob"
+    msg.from_user.first_name = "Bob"
+    msg.topic = None
+    msg.text = None
+    msg.caption = "Review schema changes"
+    msg.document = None
+    msg.photo = [photo]
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_path = (uploads_dir / "photo_photo_mock_205.jpg").resolve()
+    expected_envelope = (
+        '<context source="telegram" sender="@bob" chat_type="group" '
+        'topic="General" message_id="205" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    expected_payload = f"User uploaded photo to '{expected_path}'. Caption: Review schema changes"
+    assert prompt.prompt == f"{expected_envelope}\n{expected_payload}"
+    assert prompt.files == (expected_path,)
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_cfg_02_opt_out_single_media(tmp_path: Path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "INJECT_ORIGIN_METADATA", False)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    doc = MagicMock()
+    doc.file_id = "doc_cfg_02"
+    doc.file_name = "test.txt"
+
+    msg = MagicMock()
+    msg.chat.type = "group"
+    msg.chat.id = -100987654
+    msg.message_thread_id = 0
+    msg.message_id = 206
+    msg.from_user.username = "bob"
+    msg.caption = "No metadata upload"
+    msg.document = doc
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_text("content", encoding="utf-8")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_path = (uploads_dir / "test.txt").resolve()
+    assert "<context" not in prompt.prompt
+    assert prompt.prompt == f"User uploaded document to '{expected_path}'. Caption: No metadata upload"
+
+
 
 
 
