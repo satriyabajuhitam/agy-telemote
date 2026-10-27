@@ -279,7 +279,12 @@ async def resolve_context_envelope(
                 if rec_name:
                     topic_val = rec_name
         except Exception:
-            pass
+            logger.debug(
+                "Failed to resolve topic name from database for chat %s thread %s",
+                chat_id,
+                thread_id,
+                exc_info=True,
+            )
 
     sender_val = getattr(message, "from_user", None) or getattr(message, "sender", None)
     return format_context_envelope(

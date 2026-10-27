@@ -46,7 +46,6 @@ RE_INTERNAL_TAGS = [
     re.compile(r"<thought(?:\s+[^>]*)?>[\s\S]*?(?:</thought>|$)", re.IGNORECASE),
     re.compile(r"<think(?:\s+[^>]*)?>[\s\S]*?(?:</think>|$)", re.IGNORECASE),
     re.compile(r"<context(?:\s+[^>]*)?>[\s\S]*?</\s*context\s*>", re.IGNORECASE),
-    re.compile(r"<context\b[^>]*?/\s*>", re.IGNORECASE),
     re.compile(r"<context\b[^>]*>", re.IGNORECASE),
     re.compile(
         r"<context\b[^\n>]*?(?:\n[ \t]+[a-zA-Z0-9_\-]+(?:\s*[:=][^\n>]*)?)*[^\n>]*?(?:\n|$)",

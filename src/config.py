@@ -145,7 +145,7 @@ _TRUTHY_BOOLEAN_STRINGS = frozenset({"true", "1", "yes"})
 _FALSY_BOOLEAN_STRINGS = frozenset({"false", "0", "no"})
 
 
-def _parse_bool_env(raw_value: Optional[str | object], default: bool = True, var_name: str = "") -> bool:
+def _parse_bool_env(raw_value: Optional[object], default: bool = True, var_name: str = "") -> bool:
     if raw_value is None:
         return default
     if not isinstance(raw_value, str):
