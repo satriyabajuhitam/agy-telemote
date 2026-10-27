@@ -141,6 +141,35 @@ logging.basicConfig(
 )
 logger = logging.getLogger("agy-telemote")
 
+_TRUTHY_BOOLEAN_STRINGS = frozenset({"true", "1", "yes"})
+_FALSY_BOOLEAN_STRINGS = frozenset({"false", "0", "no"})
+
+
+def _parse_bool_env(raw_value: Optional[str], default: bool = True, var_name: str = "") -> bool:
+    if raw_value is None:
+        return default
+    normalized = raw_value.strip().lower()
+    if not normalized:
+        return default
+    if normalized in _TRUTHY_BOOLEAN_STRINGS:
+        return True
+    if normalized in _FALSY_BOOLEAN_STRINGS:
+        return False
+    logger.warning(
+        "Invalid boolean value %r for %s; defaulting to %s",
+        raw_value,
+        var_name or "environment variable",
+        default,
+    )
+    return default
+
+
+INJECT_ORIGIN_METADATA: bool = _parse_bool_env(
+    os.getenv("INJECT_ORIGIN_METADATA"),
+    default=True,
+    var_name="INJECT_ORIGIN_METADATA",
+)
+
 
 class _ConfigModule(types.ModuleType):
     @property
