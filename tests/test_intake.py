@@ -154,7 +154,11 @@ async def test_message_intake_text_message(tmp_path: Path):
     assert prompt.chat_id == 100
     assert prompt.thread_id == 42
     assert prompt.user_message_id == 555
-    assert prompt.prompt == "Hello Antigravity!"
+    expected_envelope = (
+        '<context source="telegram" sender="unknown" chat_type="private" '
+        'topic="General" message_id="555" />'
+    )
+    assert prompt.prompt == f"{expected_envelope}\nHello Antigravity!"
     assert prompt.files == ()
 
 
@@ -179,7 +183,7 @@ async def test_message_intake_normalizes_slash_commands(tmp_path: Path):
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
-    assert prompt.prompt == "/grill-me review architecture"
+    assert prompt.prompt.endswith("/grill-me review architecture")
 
 
 @pytest.mark.asyncio
@@ -1780,6 +1784,110 @@ def test_format_context_envelope_err_05_attribute_length_overflow_truncation():
     root_special = ET.fromstring(env_special)
     assert len(root_special.attrib["sender"]) == 256
     assert root_special.attrib["sender"] == special_oversized_sender[:256]
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_env_01_supergroup_forum_topic(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 42
+    msg.message_id = 101
+    msg.from_user.username = "alice"
+    msg.from_user.first_name = "Alice"
+    msg.topic = "Feature Development"
+    msg.text = "Please build the auth module"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" '
+        'topic="Feature Development" message_id="101" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt == f"{expected_envelope}\nPlease build the auth module"
+    assert prompt.chat_id == -100123456789
+    assert prompt.thread_id == 42
+    assert prompt.user_message_id == 101
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_edge_01_flat_dm_fallback(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "private"
+    msg.chat.id = 98765
+    msg.message_thread_id = 0
+    msg.message_id = 102
+    msg.from_user.username = None
+    msg.from_user.first_name = "Eve"
+    msg.topic = None
+    msg.text = "Hello from flat DM"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="Eve" chat_type="private" '
+        'topic="General" message_id="102" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt == f"{expected_envelope}\nHello from flat DM"
+    assert prompt.chat_id == 98765
+    assert prompt.thread_id == 0
+    assert prompt.user_message_id == 102
+
+
+@pytest.mark.asyncio
+async def test_message_intake_handle_message_cfg_02_opt_out(tmp_path: Path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "INJECT_ORIGIN_METADATA", False)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = 100
+    msg.message_thread_id = 42
+    msg.message_id = 557
+    msg.from_user.username = "alice"
+    msg.topic = "Feature Development"
+    msg.text = "Build without metadata"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert "<context" not in prompt.prompt
+    assert prompt.prompt == "Build without metadata"
+
+
 
 
 

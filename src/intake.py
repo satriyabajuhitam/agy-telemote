@@ -183,12 +183,12 @@ def resolve_sender(sender: Optional[object] = None, *, from_user: Optional[objec
         username = username or user.get("username")
         first_name = first_name or user.get("first_name")
 
-    if username and str(username).strip():
-        u = str(username).strip().replace("\x00", "")
+    if isinstance(username, str) and username.strip():
+        u = username.strip().replace("\x00", "")
         if u:
             return f"@{u.lstrip('@')}"
-    if first_name and str(first_name).strip():
-        f = str(first_name).strip().replace("\x00", "")
+    if isinstance(first_name, str) and first_name.strip():
+        f = first_name.strip().replace("\x00", "")
         if f:
             return f
     return "unknown"
@@ -824,6 +824,59 @@ class MessageIntake:
             prompt = normalize_command(message.text.strip())
             if not prompt:
                 return
+
+            if getattr(config, "INJECT_ORIGIN_METADATA", True):
+                chat_type = "private"
+                if hasattr(message, "chat") and message.chat:
+                    ct = getattr(message.chat, "type", None)
+                    if isinstance(ct, str) and ct.strip():
+                        chat_type = ct.strip()
+                elif hasattr(message, "chat_type") and isinstance(message.chat_type, str):
+                    chat_type = message.chat_type.strip()
+
+                topic_val: Optional[str] = None
+                for attr in ("topic", "topic_name", "forum_topic_name"):
+                    raw = getattr(message, attr, None)
+                    if isinstance(raw, str) and raw.strip():
+                        topic_val = raw.strip()
+                        break
+
+                if not topic_val:
+                    reply_to = getattr(message, "reply_to_message", None)
+                    if reply_to:
+                        ftc = getattr(reply_to, "forum_topic_created", None)
+                        if ftc and isinstance(getattr(ftc, "name", None), str):
+                            name_str = ftc.name.strip()
+                            if name_str:
+                                topic_val = name_str
+
+                if not topic_val:
+                    ftc = getattr(message, "forum_topic_created", None)
+                    if ftc and isinstance(getattr(ftc, "name", None), str):
+                        name_str = ftc.name.strip()
+                        if name_str:
+                            topic_val = name_str
+
+                if not topic_val and chat_id and thread_id:
+                    try:
+                        from . import db
+                        topic_record = await db.get_topic(chat_id, thread_id)
+                        if topic_record and isinstance(topic_record.get("topic_name"), str):
+                            rec_name = topic_record["topic_name"].strip()
+                            if rec_name:
+                                topic_val = rec_name
+                    except Exception:
+                        pass
+
+                sender_val = getattr(message, "from_user", None) or getattr(message, "sender", None)
+                envelope = format_context_envelope(
+                    source="telegram",
+                    chat_type=chat_type,
+                    topic=topic_val if isinstance(topic_val, str) else None,
+                    message_id=user_message_id if user_message_id is not None else 0,
+                    from_user=sender_val,
+                )
+                prompt = f"{envelope}\n{prompt}"
 
             ingested = IngestedPrompt(
                 chat_id=chat_id,
