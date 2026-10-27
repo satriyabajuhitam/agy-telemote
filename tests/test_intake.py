@@ -2217,6 +2217,15 @@ async def test_album_debouncer_env_04_media_group_envelope_synthesis(tmp_path: P
 
 @pytest.mark.asyncio
 async def test_album_debouncer_err_03_partial_failure_with_authoritative_leading_envelope(tmp_path: Path):
+    """Scenario: [ERR-03] Media Album Partial Download Failure and Debouncer Concurrency.
+
+    GIVEN an incoming Telegram media group with 3 items where 1 item fails to download due to a network timeout
+    AND the items have differing captions or sender fields across the batch
+    WHEN AlbumDebouncer._flush_buffer triggers after the debounce window
+    THEN the synthesized prompt MUST prepend the single authoritative <context ... /> envelope using the leading message metadata
+    AND the prompt body MUST contain the successful file list and the download failure warning note [Catatan: Gagal mengunduh 1 lampiran]
+    AND no duplicate or partial context envelopes MUST be generated.
+    """
     uploads_dir = tmp_path / ".gateway" / "uploads"
     on_ingested = AsyncMock()
     intake = MessageIntake(
@@ -2279,7 +2288,7 @@ async def test_album_debouncer_err_03_partial_failure_with_authoritative_leading
         mf = MagicMock()
         if file_id == "p_fail_3":
             async def failing_dl(custom_path: Path):
-                raise RuntimeError("Network timeout simulation")
+                raise TimeoutError("Network timeout simulation")
             mf.download_to_drive = AsyncMock(side_effect=failing_dl)
         else:
             async def ok_dl(custom_path: Path):
@@ -2308,6 +2317,100 @@ async def test_album_debouncer_err_03_partial_failure_with_authoritative_leading
     assert "- `ok.txt`" in prompt.prompt
     assert "Pesan/Instruksi Pengguna: Leading caption Second caption" in prompt.prompt
     assert prompt.prompt.count("<context") == 1
+
+
+@pytest.mark.asyncio
+async def test_album_debouncer_err_03_direct_flush_concurrency_partial_failure(tmp_path: Path):
+    """Direct seam test on AlbumDebouncer._flush_buffer with concurrent arrival and partial failure."""
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    storage = UploadStorage(uploads_dir)
+    on_ingested = AsyncMock()
+    debouncer = AlbumDebouncer(
+        storage=storage,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    photo1 = MagicMock()
+    photo1.file_id = "p_direct_1"
+    msg1 = MagicMock()
+    msg1.chat.type = "supergroup"
+    msg1.chat.id = -10055
+    msg1.chat_id = -10055
+    msg1.message_thread_id = 0
+    msg1.message_id = 801
+    msg1.from_user.username = "direct_lead"
+    msg1.media_group_id = "direct_album"
+    msg1.caption = "Direct batch caption"
+    msg1.document = None
+    msg1.photo = [photo1]
+
+    doc2 = MagicMock()
+    doc2.file_id = "d_direct_2"
+    doc2.file_name = "data.csv"
+    msg2 = MagicMock()
+    msg2.chat.type = "supergroup"
+    msg2.chat.id = -10055
+    msg2.chat_id = -10055
+    msg2.message_thread_id = 0
+    msg2.message_id = 802
+    msg2.from_user.username = "direct_second"
+    msg2.media_group_id = "direct_album"
+    msg2.caption = "Direct batch caption"  # duplicate caption
+    msg2.document = doc2
+    msg2.photo = None
+
+    photo3 = MagicMock()
+    photo3.file_id = "p_direct_fail_3"
+    msg3 = MagicMock()
+    msg3.chat.type = "supergroup"
+    msg3.chat.id = -10055
+    msg3.chat_id = -10055
+    msg3.message_thread_id = 0
+    msg3.message_id = 803
+    msg3.from_user.username = "direct_third"
+    msg3.media_group_id = "direct_album"
+    msg3.caption = None
+    msg3.document = None
+    msg3.photo = [photo3]
+
+    async def fake_get_file(file_id: str):
+        mf = MagicMock()
+        if file_id == "p_direct_fail_3":
+            async def failing_dl(custom_path: Path):
+                raise asyncio.TimeoutError("Download timed out")
+            mf.download_to_drive = AsyncMock(side_effect=failing_dl)
+        else:
+            async def ok_dl(custom_path: Path):
+                custom_path.write_bytes(b"csv,data\n1,2\n")
+            mf.download_to_drive = AsyncMock(side_effect=ok_dl)
+        return mf
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=fake_get_file)
+
+    # Register all three messages concurrently into debouncer
+    await asyncio.gather(
+        debouncer.add_message(msg1, bot=bot),
+        debouncer.add_message(msg2, bot=bot),
+        debouncer.add_message(msg3, bot=bot),
+    )
+
+    await asyncio.sleep(0.08)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_envelope = (
+        '<context source="telegram" sender="@direct_lead" chat_type="supergroup" '
+        'topic="General" message_id="801" />'
+    )
+    assert prompt.prompt.startswith(expected_envelope)
+    assert prompt.prompt.count("<context") == 1
+    assert "[Catatan: Gagal mengunduh 1 lampiran]" in prompt.prompt
+    assert "- `photo_p_direct_1.jpg`" in prompt.prompt
+    assert "- `data.csv`" in prompt.prompt
+    assert "Pesan/Instruksi Pengguna: Direct batch caption" in prompt.prompt
+    assert len(prompt.files) == 2
 
 
 @pytest.mark.asyncio
