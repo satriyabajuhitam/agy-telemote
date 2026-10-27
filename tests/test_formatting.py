@@ -335,6 +335,41 @@ def test_clean_agent_response():
     assert clean_agent_response(raw5) == "Wait..."
 
 
+def test_clean_agent_response_ECHO_01_self_closing():
+    raw = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    expected = "Here is the implementation plan you requested:\n- Step 1: Initialize database"
+    assert clean_agent_response(raw) == expected
+
+    multiline_raw = (
+        '<context\n'
+        '    source="telegram"\n'
+        '    sender="@carol"\n'
+        '    chat_type="private"\n'
+        '    message_id="500"\n'
+        '/>\n'
+        "All tests passed."
+    )
+    assert clean_agent_response(multiline_raw) == "All tests passed."
+
+
+def test_clean_agent_response_ECHO_02_paired_block():
+    raw = (
+        '<context source="telegram">\n'
+        "sender=@bob chat_type=supergroup\n"
+        "</context>\n"
+        "The deployment completed successfully."
+    )
+    expected = "The deployment completed successfully."
+    assert clean_agent_response(raw) == expected
+
+    stray_closing = "Task completed.</context>"
+    assert clean_agent_response(stray_closing) == "Task completed."
+
+
 def test_repair_telegram_html():
     # 1. Overlapping mismatched tags (e.g. <b><i></b></i>)
     bad_nesting = "<b>bold <i>italic</b> still italic</i>"

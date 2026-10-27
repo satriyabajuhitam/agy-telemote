@@ -44,7 +44,9 @@ RE_INTERNAL_TAGS = [
     re.compile(r"<thinking(?:\s+[^>]*)?>[\s\S]*?(?:</thinking>|$)", re.IGNORECASE),
     re.compile(r"<thought(?:\s+[^>]*)?>[\s\S]*?(?:</thought>|$)", re.IGNORECASE),
     re.compile(r"<think(?:\s+[^>]*)?>[\s\S]*?(?:</think>|$)", re.IGNORECASE),
-    re.compile(r"</(?:WAITING_FOR_MESSAGES|thinking|thought|think)>", re.IGNORECASE),
+    re.compile(r"<context\b[^>]*?/\s*>", re.IGNORECASE),
+    re.compile(r"<context(?:\s+[^>]*)?>[\s\S]*?(?:</context>|$)", re.IGNORECASE),
+    re.compile(r"</(?:WAITING_FOR_MESSAGES|thinking|thought|think|context)>", re.IGNORECASE),
     re.compile(
         r"^\s*Thinking Process:\s*\n(?:\s*(?:\d+[\.\)]|[-*•])\s+[^\n]+(?:\n|$))+",
         re.IGNORECASE | re.MULTILINE,
@@ -250,9 +252,9 @@ def extract_transient_status(text: str) -> Optional[str]:
 
 def clean_agent_response(text: str) -> str:
     """
-    Strips internal assistant tags (e.g. <WAITING_FOR_MESSAGES>, <thinking>, <thought>, <think>)
-    and thinking process blocks so internal assistant reasoning or reactive waiting blocks
-    never leak to Telegram chat.
+    Strips internal assistant tags (e.g. <WAITING_FOR_MESSAGES>, <thinking>, <thought>, <think>),
+    context envelopes (<context ... />), and thinking process blocks so internal assistant
+    reasoning, reactive waiting blocks, or internal envelopes never leak to Telegram chat.
     """
     if not text:
         return ""
