@@ -10,7 +10,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional, Tuple
 
 # Ensure src is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -147,15 +146,15 @@ def is_dangerous_system_path(path: Path) -> bool:
 @dataclass(frozen=True)
 class TokenValidationResult:
     is_valid: bool
-    bot_username: Optional[str] = None
-    warning: Optional[str] = None
-    error: Optional[str] = None
+    bot_username: str | None = None
+    warning: str | None = None
+    error: str | None = None
     is_verified_online: bool = False
 
 
 def validate_token(
     token: str,
-    client: Optional[httpx.Client] = None,
+    client: httpx.Client | None = None,
     timeout: float = 5.0,
     allow_offline: bool = True,
 ) -> TokenValidationResult:
@@ -272,7 +271,7 @@ def validate_token(
         )
 
 
-def validate_allowed_users(raw_input: str) -> Tuple[bool, List[int], str]:
+def validate_allowed_users(raw_input: str) -> tuple[bool, list[int], str]:
     r"""Validate comma-separated Telegram User or Supergroup Chat IDs.
 
     - Rejects empty input sets with explicit error:
@@ -299,7 +298,7 @@ def validate_allowed_users(raw_input: str) -> Tuple[bool, List[int], str]:
             "Error: Allowed users cannot be empty. Specify at least one numeric Telegram ID.",
         )
 
-    parsed_ids: List[int] = []
+    parsed_ids: list[int] = []
     seen: set[int] = set()
 
     for token in raw_tokens:
@@ -317,7 +316,7 @@ def validate_allowed_users(raw_input: str) -> Tuple[bool, List[int], str]:
     return True, parsed_ids, ""
 
 
-def verify_agy_binary(agy_bin_path: Optional[str | Path] = None) -> Tuple[bool, str]:
+def verify_agy_binary(agy_bin_path: str | Path | None = None) -> tuple[bool, str]:
     """Check if Google Antigravity CLI binary exists and is executable.
 
     Checks specified path, then config.AGY_BIN, then system PATH via shutil.which('agy').
@@ -407,9 +406,9 @@ WantedBy=default.target
 
 def ensure_systemd_template(
     repo_dir: Path,
-    dest_dir: Optional[Path] = None,
+    dest_dir: Path | None = None,
     reload_daemon: bool = True,
-) -> Optional[Path]:
+) -> Path | None:
     """Ensure agy-telemote@.service is installed with dynamic paths.
 
     Reads systemd/agy-telemote@.service template (or built-in fallback), substitutes
@@ -482,7 +481,7 @@ def get_default_env_dir() -> Path:
     return USER_HOME_DIR / ".config" / "agy-telemote"
 
 
-def find_agent_config(slug: str) -> Optional[Path]:
+def find_agent_config(slug: str) -> Path | None:
     """Resolve an agent configuration file path by precedence.
 
     Order:
@@ -521,7 +520,7 @@ def get_service_status(slug: str) -> str:
         return "inactive"
 
 
-def validate_slug(slug: Optional[str]) -> bool:
+def validate_slug(slug: str | None) -> bool:
     if not slug or not isinstance(slug, str):
         return False
     return bool(SLUG_REGEX.match(slug))
@@ -533,7 +532,7 @@ def write_secure_env_file(target_file: Path, content: str) -> None:
     target_file.parent.mkdir(parents=True, exist_ok=True)
     temp_file = target_file.with_name(f".{target_file.name}.{os.getpid()}.{time.time_ns()}.tmp")
 
-    fd: Optional[int] = None
+    fd: int | None = None
     committed = False
     try:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -621,7 +620,7 @@ def cmd_new(args):
     if isinstance(model, str):
         model = model.strip() or None
 
-    parsed_ids: List[int] = []
+    parsed_ids: list[int] = []
 
     if not is_interactive:
         if not token:
@@ -1048,7 +1047,7 @@ def _discover_agents() -> dict[str, Path]:
     return agents
 
 
-def _get_agent_db_path(env_file: Path) -> Optional[Path]:
+def _get_agent_db_path(env_file: Path) -> Path | None:
     env_vars = dotenv.dotenv_values(env_file)
     custom_db = env_vars.get("DB_PATH")
     if custom_db:
@@ -1090,7 +1089,7 @@ def cmd_update(args) -> int:
     req_file = "requirements.txt"
     try:
         res = subprocess.run(
-            ["pip", "install", "--upgrade", "-r", req_file],
+            [sys.executable, "-m", "pip", "install", "--upgrade", "-r", req_file],
             cwd=str(repo_dir),
         )
         if res.returncode != 0:
@@ -1120,7 +1119,7 @@ def cmd_update(args) -> int:
             return 1
     else:
         agents = _discover_agents()
-        discovered_db_paths: List[Path] = []
+        discovered_db_paths: list[Path] = []
         for env_file in agents.values():
             db_p = _get_agent_db_path(env_file)
             if db_p and db_p not in discovered_db_paths:
@@ -1139,7 +1138,7 @@ def cmd_update(args) -> int:
     if slug:
         print(f"Restarting service 'agy-telemote@{slug}'...")
         try:
-            res = subprocess.run(["systemctl", "--user", "restart", f"agy-telemote@{slug}"])
+            res = run_systemctl("restart", slug, check=False)
             if res.returncode != 0:
                 print(f"Error: systemctl restart failed with exit code {res.returncode}")
                 return res.returncode
@@ -1155,7 +1154,7 @@ def cmd_update(args) -> int:
             if get_service_status(s) == "active":
                 print(f"Restarting active service 'agy-telemote@{s}'...")
                 try:
-                    res = subprocess.run(["systemctl", "--user", "restart", f"agy-telemote@{s}"])
+                    res = run_systemctl("restart", s, check=False)
                     if res.returncode != 0:
                         print(f"Error: systemctl restart failed for 'agy-telemote@{s}' with exit code {res.returncode}")
                         return res.returncode
@@ -1181,7 +1180,7 @@ def _has_other_agent_configs(exclude_slug: str) -> bool:
 def _is_matching_runner_process(
     proc,
     slug: str,
-    project_dir: Optional[Path],
+    project_dir: Path | None,
     current_pid: int,
 ) -> bool:
     try:
@@ -1216,7 +1215,7 @@ def _is_matching_runner_process(
 
 def verify_no_runner_processes(
     slug: str,
-    project_dir: Optional[Path] = None,
+    project_dir: Path | None = None,
     timeout: float = 3.0,
 ) -> bool:
     try:
@@ -1225,7 +1224,7 @@ def verify_no_runner_processes(
         return True
 
     current_pid = os.getpid()
-    matching_procs: List[object] = []
+    matching_procs: list[object] = []
 
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
@@ -1267,7 +1266,7 @@ def verify_no_runner_processes(
         if alive:
             psutil.wait_procs(alive, timeout=1.0)
 
-    remaining: List[int] = []
+    remaining: list[int] = []
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
             if _is_matching_runner_process(proc, slug, project_dir, current_pid):
@@ -1337,10 +1336,10 @@ def cmd_teardown(args: argparse.Namespace) -> int:
     if is_systemd_available():
         try:
             subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
-        except Exception:
+        except (subprocess.SubprocessError, OSError):
             pass
 
-    project_path: Optional[Path] = None
+    project_path: Path | None = None
     if getattr(args, "project_dir", None):
         project_path = Path(args.project_dir).expanduser().resolve()
     else:

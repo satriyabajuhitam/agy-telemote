@@ -847,17 +847,14 @@ def test_readme_structure_doc_01():
             or heading in content
         ), f"README.md must contain section heading: {heading}"
 
-    # Verify Antigravity Workspace Plugin Integration contents
     assert ".agents/plugins/agy-telemote" in content, (
         "README.md must reference .agents/plugins/agy-telemote"
     )
 
-    # Verify Telegram User Guide topics
     assert "/new" in content, "README.md Telegram User Guide must document /new"
     assert "voice note" in content.lower(), "README.md must document voice notes"
     assert "milestone" in content.lower(), "README.md must document milestone updates"
 
-    # Verify Configuration & Troubleshooting documents all required env vars [DOC-03]
     required_env_vars = [
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_ALLOWED_USERS",
@@ -878,14 +875,12 @@ def test_readme_commands_doc_02():
     readme_path = REPO_ROOT / "README.md"
     content = readme_path.read_text(encoding="utf-8")
 
-    # Verify required subcommands and scripts are documented
     assert "./install.sh" in content or "install.sh" in content, "README.md must document install.sh"
     assert "manage.py attach" in content, "README.md must document manage.py attach"
     assert "manage.py update" in content, "README.md must document manage.py update"
     assert "manage.py teardown" in content, "README.md must document manage.py teardown"
     assert "--purge-data" in content, "README.md must document --purge-data flag for teardown"
 
-    # Extract shell code blocks and validate all manage.py commands
     lines = content.splitlines()
     in_code_block = False
     code_blocks = []

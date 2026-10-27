@@ -3259,7 +3259,7 @@ def test_cmd_update_lifecycle_git_checkout_and_service_restart(tmp_path, monkeyp
     assert executed_cmds[0][0] == ["git", "pull"]
     assert executed_cmds[0][1].get("cwd") == str(repo_dir)
 
-    assert executed_cmds[1][0] == ["pip", "install", "--upgrade", "-r", "requirements.txt"]
+    assert executed_cmds[1][0] == [sys.executable, "-m", "pip", "install", "--upgrade", "-r", "requirements.txt"]
     assert executed_cmds[1][1].get("cwd") == str(repo_dir)
 
     assert executed_cmds[2][0] == ["systemctl", "--user", "restart", "agy-telemote@alpha-bot"]
@@ -3309,7 +3309,7 @@ def test_cmd_update_skips_git_pull_when_not_in_git_checkout(tmp_path, monkeypatc
     assert ret == 0
 
     assert len(executed_cmds) == 2
-    assert executed_cmds[0][0] == ["pip", "install", "--upgrade", "-r", "requirements.txt"]
+    assert executed_cmds[0][0] == [sys.executable, "-m", "pip", "install", "--upgrade", "-r", "requirements.txt"]
     assert executed_cmds[1][0] == ["systemctl", "--user", "restart", "agy-telemote@beta-bot"]
 
 
@@ -3379,7 +3379,7 @@ def test_cmd_update_pip_failure_stops_pipeline(tmp_path, monkeypatch):
     assert ret == 1
     assert len(executed_cmds) == 2
     assert executed_cmds[0] == ["git", "pull"]
-    assert executed_cmds[1] == ["pip", "install", "--upgrade", "-r", "requirements.txt"]
+    assert executed_cmds[1] == [sys.executable, "-m", "pip", "install", "--upgrade", "-r", "requirements.txt"]
 
 
 def test_cmd_update_without_slug_restarts_active_services(tmp_path, monkeypatch):
@@ -3776,6 +3776,101 @@ def test_cmd_update_pip_binary_not_found_returns_1(tmp_path, monkeypatch, capsys
     assert ret == 1
     captured = capsys.readouterr()
     assert "Error: pip binary not found." in captured.out
+
+
+def test_cmd_update_virtualenv_pip_and_run_systemctl(tmp_path, monkeypatch):
+    """cmd_update binds pip to sys.executable and delegates restart to run_systemctl."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "requirements.txt").touch()
+
+    env_dir = tmp_path / "home" / ".config" / "agy-telemote"
+    env_dir.mkdir(parents=True)
+    proj_dir = tmp_path / "workspace"
+    proj_dir.mkdir()
+    (env_dir / "my-bot.env").write_text(f"PROJECT_DIR={proj_dir}\n")
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    executed_cmds = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        executed_cmds.append(cmd)
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    mock_run_systemctl = MagicMock()
+    mock_run_systemctl.return_value = MagicMock(returncode=0)
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(manage, "run_systemctl", mock_run_systemctl)
+
+    args = MagicMock()
+    args.slug = "my-bot"
+
+    ret = manage.cmd_update(args)
+    assert ret == 0
+
+    assert [sys.executable, "-m", "pip", "install", "--upgrade", "-r", "requirements.txt"] in executed_cmds
+    assert ["pip", "install", "--upgrade", "-r", "requirements.txt"] not in executed_cmds
+    mock_run_systemctl.assert_called_once_with("restart", "my-bot", check=False)
+
+
+def test_cmd_teardown_daemon_reload_specific_exceptions(tmp_path, monkeypatch):
+    """cmd_teardown catches SubprocessError and OSError during daemon-reload without swallowing other exceptions."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage, "verify_no_runner_processes", lambda slug, project_dir=None: True)
+
+    def failing_subprocess_run(cmd, *args, **kwargs):
+        if cmd == ["systemctl", "--user", "daemon-reload"]:
+            raise subprocess.SubprocessError("daemon reload failed")
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", failing_subprocess_run)
+    monkeypatch.setattr(manage, "run_systemctl", MagicMock(return_value=MagicMock(returncode=0)))
+
+    args = MagicMock()
+    args.slug = "teardown-bot"
+    args.non_interactive = True
+    args.purge_data = False
+    args.project_dir = None
+
+    ret = manage.cmd_teardown(args)
+    assert ret == 0
+
+    def os_error_subprocess_run(cmd, *args, **kwargs):
+        if cmd == ["systemctl", "--user", "daemon-reload"]:
+            raise OSError("systemd socket unreachable")
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", os_error_subprocess_run)
+    ret2 = manage.cmd_teardown(args)
+    assert ret2 == 0
+
+    def unexpected_subprocess_run(cmd, *args, **kwargs):
+        if cmd == ["systemctl", "--user", "daemon-reload"]:
+            raise RuntimeError("unexpected fatal exception")
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", unexpected_subprocess_run)
+    with pytest.raises(RuntimeError, match="unexpected fatal exception"):
+        manage.cmd_teardown(args)
 
 
 # --- Ticket 05: Interactive Setup Wizard and Headless Execution Tests ---
