@@ -472,6 +472,78 @@ def test_clean_agent_response_ERR_02_stray_and_malformed_boundaries():
     assert clean_agent_response(multiline_unclosed_colon_boolean) == expected_unclosed
 
 
+def test_clean_agent_response_EDGE_04_code_block_disambiguation():
+    raw_with_fenced_code = (
+        "To inspect metadata, observe the incoming header format:\n"
+        "```xml\n"
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "```\n"
+        "That header is injected on every turn."
+    )
+    expected = (
+        "To inspect metadata, observe the incoming header format:\n"
+        "```xml\n"
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "```\n"
+        "That header is injected on every turn."
+    )
+    assert clean_agent_response(raw_with_fenced_code) == expected
+
+    raw_with_top_level_and_code = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "To inspect metadata, observe the incoming header format:\n"
+        "```xml\n"
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "```\n"
+        "That header is injected on every turn."
+    )
+    assert clean_agent_response(raw_with_top_level_and_code) == expected
+
+    raw_without_lang = (
+        "Example:\n"
+        "```\n"
+        '<context source="telegram" />\n'
+        "```"
+    )
+    expected_without_lang = (
+        "Example:\n"
+        "```\n"
+        '<context source="telegram" />\n'
+        "```"
+    )
+    assert clean_agent_response(raw_without_lang) == expected_without_lang
+
+
+def test_clean_agent_response_EDGE_07_pure_envelope_echo():
+    raw_self_closing = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />'
+    )
+    assert clean_agent_response(raw_self_closing) == ""
+
+    raw_multiline = (
+        "<context\n"
+        '    source="telegram"\n'
+        '    sender="@alice"\n'
+        '    chat_type="supergroup"\n'
+        '    topic="General"\n'
+        '    message_id="101"\n'
+        "/>"
+    )
+    assert clean_agent_response(raw_multiline) == ""
+
+    raw_paired = (
+        '<context source="telegram" sender="@alice">\n'
+        "</context>"
+    )
+    assert clean_agent_response(raw_paired) == ""
+
+    raw_with_whitespace = (
+        "   \n\n"
+        '<context source="telegram" sender="@alice" />\n\n  '
+    )
+    assert clean_agent_response(raw_with_whitespace) == ""
+
+
 def test_repair_telegram_html():
     # 1. Overlapping mismatched tags (e.g. <b><i></b></i>)
     bad_nesting = "<b>bold <i>italic</b> still italic</i>"
