@@ -4346,6 +4346,210 @@ async def test_pending_directive_tracker_consumed_by_voice_note_trk_02(tmp_path:
     assert "Analyze performance bottleneck" in prompt.prompt
 
 
+@getattr(pytest.mark, "TRK-03")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_document_caption_trk_03(tmp_path: Path):
+    """[TRK-03] GIVEN a pending directive '/learn' registered for (chat_id=1001, thread_id=5),
+    WHEN the user uploads a document with caption 'Always follow Google Python style guide',
+    THEN the pending directive MUST be consumed and cleared from the tracker and the resulting
+    IngestedPrompt prompt MUST anchor '/learn' at token index 0 preceding the caption.
+    """
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    tracker.set_pending(1001, 5, "/learn")
+    assert tracker.get_pending(1001, 5) == "/learn"
+
+    doc = MagicMock()
+    doc.file_id = "doc_learn_123"
+    doc.file_name = "guide.txt"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 103
+    msg.text = None
+    msg.caption = "Always follow Google Python style guide"
+    msg.document = doc
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"content of style guide")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.startswith("/learn")
+    assert prompt.prompt.split()[0] == "/learn"
+    caption_text = "Always follow Google Python style guide"
+    assert caption_text in prompt.prompt
+    assert prompt.prompt.find("/learn") < prompt.prompt.find(caption_text)
+
+
+@getattr(pytest.mark, "TRK-03")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_photo_caption_trk_03(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    tracker.set_pending(1001, 5, "/learn")
+    assert tracker.get_pending(1001, 5) == "/learn"
+
+    photo = MagicMock()
+    photo.file_id = "photo_learn_123"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 104
+    msg.text = None
+    msg.caption = "Always follow Google Python style guide"
+    msg.document = None
+    msg.photo = [photo]
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.startswith("/learn")
+    assert prompt.prompt.split()[0] == "/learn"
+    assert "Always follow Google Python style guide" in prompt.prompt
+
+
+@getattr(pytest.mark, "TRK-03")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_album_caption_trk_03(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+        debounce_window=0.05,
+    )
+
+    tracker.set_pending(1001, 5, "/learn")
+    assert tracker.get_pending(1001, 5) == "/learn"
+
+    photo = MagicMock()
+    photo.file_id = "p_album_1"
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 105
+    msg.media_group_id = "album_learn_group"
+    msg.text = None
+    msg.caption = "Always follow Google Python style guide"
+    msg.document = None
+    msg.photo = [photo]
+    msg.voice = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+    await asyncio.sleep(0.1)
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.startswith("/learn")
+    assert prompt.prompt.split()[0] == "/learn"
+    assert "Always follow Google Python style guide" in prompt.prompt
+
+
+@getattr(pytest.mark, "TRK-04")
+def test_pending_directive_tracker_overwrite_resets_ttl_trk_04():
+    """[TRK-04] GIVEN a pending directive '/plan' registered for (chat_id=1001, thread_id=5),
+    WHEN the user sends a bare '/boost' command in the same topic before consuming the plan directive,
+    THEN the pending directive for that topic MUST be updated to '/boost' and the 5-minute TTL timer
+    MUST reset to the current timestamp.
+    """
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    tracker.set_pending(1001, 5, "/plan")
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+    current_time = 1200.0
+    tracker.set_pending(1001, 5, "/boost")
+
+    assert tracker.get_pending(1001, 5) == "/boost"
+
+    current_time = 1350.0
+    assert tracker.get_pending(1001, 5) == "/boost"
+
+    current_time = 1501.0
+    assert tracker.get_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "TRK-04")
+def test_pending_directive_tracker_class_overwrite_resets_ttl_trk_04():
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+    PendingDirectiveTracker._default = tracker
+
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/plan")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/plan"
+
+        current_time = 1200.0
+        PendingDirectiveTracker.set_pending(1001, 5, "/boost")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/boost"
+
+        current_time = 1350.0
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/boost"
+
+        current_time = 1501.0
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
 @getattr(pytest.mark, "ASM-01")
 def test_assemble_prompt_with_directive_and_envelope_ASM_01():
     """[ASM-01] GIVEN an incoming instruction 'Create unit tests' with active directive '/plan'
@@ -4450,3 +4654,123 @@ def test_assemble_prompt_multiline_reply_and_ordering_ASM_02():
         directive="/boost",
     )
     assert prompt_no_env == '/boost\n<reply_context id="99">Error</reply_context>\nFix this'
+
+
+@getattr(pytest.mark, "ASM-03")
+def test_assemble_prompt_baseline_envelope_no_directive_ASM_03():
+    """[ASM-03] GIVEN an incoming instruction without any directive and an active Context Envelope,
+    WHEN _assemble_prompt generates the prompt,
+    THEN the prompt string MUST begin with '<context ' at character index 0 and NO slash prefix MUST be present.
+    """
+    envelope = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" '
+        'topic="Feature" message_id="103" />'
+    )
+    instruction = "Hello assistant"
+
+    prompt = _assemble_prompt(
+        body=instruction,
+        envelope=envelope,
+        directive=None,
+    )
+
+    assert prompt.startswith("<context ")
+    assert not prompt.startswith("/")
+    assert prompt.startswith(f"{envelope}\n{instruction}")
+
+
+@getattr(pytest.mark, "ASM-03")
+def test_assemble_prompt_baseline_envelope_with_reply_context_no_directive_ASM_03():
+    envelope = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" '
+        'topic="Feature" message_id="103" />'
+    )
+    reply_ctx = '<reply_context id="88" sender="user">Previous query</reply_context>'
+    instruction = "Follow-up question"
+
+    prompt = _assemble_prompt(
+        body=instruction,
+        envelope=envelope,
+        reply_ctx=reply_ctx,
+        directive="",
+    )
+
+    assert prompt.startswith("<context ")
+    assert not prompt.startswith("/")
+    assert prompt == f"{envelope}\n{reply_ctx}\n{instruction}"
+
+
+@getattr(pytest.mark, "ASM-04")
+def test_normalize_command_aliases_and_bot_mentions_ASM_04():
+    """[ASM-04] GIVEN raw user input containing Telegram-specific variants (/grill_me, /teamwork, /plan@my_bot),
+    WHEN normalize_command evaluates each input string,
+    THEN /grill_me normalizes to /grill-me, /teamwork to /teamwork-preview, and /plan@my_bot to /plan.
+    """
+    variant1 = "/grill_me Review architecture"
+    variant2 = "/teamwork Run parallel audit"
+    variant3 = "/plan@my_bot Design auth"
+
+    assert normalize_command(variant1) == "/grill-me Review architecture"
+    assert normalize_command(variant2) == "/teamwork-preview Run parallel audit"
+    assert normalize_command(variant3) == "/plan Design auth"
+
+
+@getattr(pytest.mark, "ASM-04")
+def test_normalize_command_bare_variants_ASM_04():
+    assert normalize_command("/grill_me") == "/grill-me"
+    assert normalize_command("/teamwork") == "/teamwork-preview"
+    assert normalize_command("/plan@my_bot") == "/plan"
+    assert normalize_command("/grill_me@my_bot") == "/grill-me"
+    assert normalize_command("/teamwork@my_bot") == "/teamwork-preview"
+
+
+@getattr(pytest.mark, "ASM-04")
+def test_normalize_command_case_insensitivity_and_multiple_mentions_ASM_04():
+    assert normalize_command("/GRILL_ME Review architecture") == "/grill-me Review architecture"
+    assert normalize_command("/TEAMWORK Run parallel audit") == "/teamwork-preview Run parallel audit"
+    assert normalize_command("/PLAN@my_bot Design auth") == "/plan Design auth"
+    assert normalize_command("/Plan@my_bot") == "/plan"
+    assert normalize_command("/GRILL-ME") == "/grill-me"
+    assert normalize_command("/plan@first_bot@second_bot Check boundaries") == "/plan Check boundaries"
+    assert normalize_command("") == ""
+    assert normalize_command("regular text") == "regular text"
+
+
+@getattr(pytest.mark, "ASM-04")
+def test_assemble_prompt_normalizes_directive_aliases_and_bot_mentions_ASM_04():
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="104" />'
+    prompt_grill = _assemble_prompt(body="Review architecture", envelope=envelope, directive="/grill_me")
+    assert prompt_grill.startswith(f"/grill-me {envelope}")
+
+    prompt_team = _assemble_prompt(body="Run audit", envelope=envelope, directive="/teamwork")
+    assert prompt_team.startswith(f"/teamwork-preview {envelope}")
+
+    prompt_mention = _assemble_prompt(body="Design auth", envelope=envelope, directive="/plan@my_bot")
+    assert prompt_mention.startswith(f"/plan {envelope}")
+
+
+@getattr(pytest.mark, "ASM-03")
+def test_assemble_prompt_whitespace_and_empty_directives_preserve_envelope_ASM_03():
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="105" />'
+    prompt_spaces = _assemble_prompt(body="Hello", envelope=envelope, directive="   ")
+    assert prompt_spaces.startswith("<context ")
+    assert not prompt_spaces.startswith("/")
+
+    prompt_slashes = _assemble_prompt(body="Hello", envelope=envelope, directive="///")
+    assert prompt_slashes.startswith("<context ")
+    assert not prompt_slashes.startswith("/")
+
+
+@getattr(pytest.mark, "ASM-04")
+def test_pending_directive_tracker_normalizes_directive_aliases_ASM_04():
+    tracker = PendingDirectiveTracker()
+    tracker.set_pending(1001, 5, "/grill_me")
+    assert tracker.get_pending(1001, 5) == "/grill-me"
+
+    tracker.set_pending(1001, 5, "/teamwork")
+    assert tracker.get_pending(1001, 5) == "/teamwork-preview"
+
+    tracker.set_pending(1001, 5, "/plan@my_bot")
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+

@@ -104,10 +104,13 @@ class PendingDirectiveTracker:
         directive: str,
     ) -> None:
         sanitized = directive.replace("\x00", "").replace("\r", "").replace("\n", "").strip()
-        command_name = sanitized.lstrip("/")
+        tokens = sanitized.split()
+        if not tokens:
+            return
+        command_name = tokens[0].lstrip("/")
         if not command_name:
             return
-        clean_dir = f"/{command_name}"
+        clean_dir = normalize_command(f"/{command_name}")
         t_id = thread_id if isinstance(thread_id, int) else 0
         now = self.clock_fn()
         with self._lock:
@@ -259,28 +262,35 @@ class UploadStorage:
         return False
 
 
+_COMMAND_ALIASES: dict[str, str] = {
+    "/grill_me": "/grill-me",
+    "/teamwork": "/teamwork-preview",
+}
+
+
 def normalize_command(text: str) -> str:
     """Normalizes Telegram bot slash commands to Antigravity CLI format.
 
     - /grill_me -> /grill-me
     - /teamwork -> /teamwork-preview
+    - Strips Telegram @bot mentions (e.g. /plan@my_bot -> /plan)
     """
     if not text:
-        return text
+        return ""
     stripped = text.strip()
-    if (
-        stripped == "/grill_me"
-        or stripped.startswith("/grill_me ")
-        or stripped.startswith("/grill_me@")
-    ):
-        return "/grill-me" + stripped[len("/grill_me") :]
-    if (
-        stripped == "/teamwork"
-        or stripped.startswith("/teamwork ")
-        or stripped.startswith("/teamwork@")
-    ):
-        return "/teamwork-preview" + stripped[len("/teamwork") :]
-    return stripped
+    if not stripped.startswith("/"):
+        return stripped
+
+    parts = stripped.split(maxsplit=1)
+    cmd_token = parts[0]
+    rest = parts[1] if len(parts) > 1 else ""
+
+    cmd_base = cmd_token.split("@")[0].lower()
+    norm_cmd = _COMMAND_ALIASES.get(cmd_base, cmd_base)
+
+    if rest:
+        return f"{norm_cmd} {rest}"
+    return norm_cmd
 
 
 def _sanitize_envelope_attribute(value: object, max_length: int = 256) -> str:
@@ -665,7 +675,7 @@ def _assemble_prompt(
         if tokens:
             command_name = tokens[0].lstrip("/")
             if command_name:
-                norm_directive = f"/{command_name}"
+                norm_directive = normalize_command(f"/{command_name}")
 
     clean_env = envelope.strip() if envelope and envelope.strip() else None
     clean_reply = reply_ctx.strip() if reply_ctx and reply_ctx.strip() else None
@@ -791,6 +801,7 @@ class AlbumDebouncer:
         download_timeout: float = 30.0,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
+        directive_tracker: Optional[PendingDirectiveTracker] = None,
     ) -> None:
         self.storage = storage
         self.on_ingested = on_ingested
@@ -798,7 +809,18 @@ class AlbumDebouncer:
         self.download_timeout = download_timeout
         self.sleep_fn = sleep_fn
         self.clock_fn = clock_fn
+        self._directive_tracker = directive_tracker
         self._buffers: dict[str, _MediaGroupBuffer] = {}
+
+    @property
+    def directive_tracker(self) -> PendingDirectiveTracker:
+        if self._directive_tracker is not None:
+            return self._directive_tracker
+        return PendingDirectiveTracker.get_default()
+
+    @directive_tracker.setter
+    def directive_tracker(self, value: Optional[PendingDirectiveTracker]) -> None:
+        self._directive_tracker = value
 
     @property
     def buffers(self) -> dict[str, _MediaGroupBuffer]:
@@ -925,7 +947,8 @@ class AlbumDebouncer:
         if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
             reply_ctx = _extract_reply_context_safe(buf.leading_message, buf.bot)
 
-        prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx)
+        directive = self.directive_tracker.consume_pending(buf.chat_id, buf.thread_id)
+        prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx, directive=directive)
 
         ingested = IngestedPrompt(
             chat_id=buf.chat_id,
@@ -1132,6 +1155,7 @@ class MessageIntake:
             download_timeout=self.download_timeout,
             sleep_fn=self.sleep_fn,
             clock_fn=self.clock_fn,
+            directive_tracker=self._directive_tracker,
         )
 
     @property
@@ -1143,6 +1167,8 @@ class MessageIntake:
     @directive_tracker.setter
     def directive_tracker(self, value: Optional[PendingDirectiveTracker]) -> None:
         self._directive_tracker = value
+        if hasattr(self, "album_debouncer") and self.album_debouncer is not None:
+            self.album_debouncer.directive_tracker = value
 
     @property
     def uploads_dir(self) -> Path:
@@ -1274,7 +1300,8 @@ class MessageIntake:
         if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True) and message is not None:
             reply_ctx = _extract_reply_context_safe(message, tg_bot)
 
-        prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx)
+        directive = self.directive_tracker.consume_pending(chat_id, thread_id)
+        prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx, directive=directive)
 
         ingested = IngestedPrompt(
             chat_id=chat_id,
