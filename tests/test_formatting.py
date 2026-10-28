@@ -508,6 +508,231 @@ def test_clean_agent_response_reply_context_regex_export():
     assert match.group(0) == sample
 
 
+def test_code_block_and_stray_reply_tags_ECHO_05_fenced_code_disambiguation():
+    raw_with_fenced_code = (
+        "Here is how the gateway passes quoted messages:\n"
+        "```xml\n"
+        '<reply_context id="101" sender="@alice">\n'
+        "quoted text\n"
+        "</reply_context>\n"
+        "```\n"
+        "This provides context to the agent."
+    )
+    expected = (
+        "Here is how the gateway passes quoted messages:\n"
+        "```xml\n"
+        '<reply_context id="101" sender="@alice">\n'
+        "quoted text\n"
+        "</reply_context>\n"
+        "```\n"
+        "This provides context to the agent."
+    )
+    assert clean_agent_response(raw_with_fenced_code) == expected
+
+    raw_with_top_level_and_code = (
+        '<reply_context id="999" sender="@mallory">\n'
+        "echoed text outside code block\n"
+        "</reply_context>\n"
+        "Here is how the gateway passes quoted messages:\n"
+        "```xml\n"
+        '<reply_context id="101" sender="@alice">\n'
+        "quoted text\n"
+        "</reply_context>\n"
+        "```\n"
+        "This provides context to the agent."
+    )
+    assert clean_agent_response(raw_with_top_level_and_code) == expected
+
+    raw_without_lang = (
+        "Example:\n"
+        "```\n"
+        '<reply_context id="101" sender="@alice">quoted text</reply_context>\n'
+        "```"
+    )
+    expected_without_lang = (
+        "Example:\n"
+        "```\n"
+        '<reply_context id="101" sender="@alice">quoted text</reply_context>\n'
+        "```"
+    )
+    assert clean_agent_response(raw_without_lang) == expected_without_lang
+
+    raw_4_backticks = (
+        "Example with 4 backticks:\n"
+        "````xml\n"
+        '<reply_context id="101" sender="@alice">quoted text</reply_context>\n'
+        "````"
+    )
+    assert clean_agent_response(raw_4_backticks) == raw_4_backticks
+
+    raw_tildes = (
+        "Example with tildes:\n"
+        "~~~xml\n"
+        '<reply_context id="101" sender="@alice">quoted text</reply_context>\n'
+        "~~~"
+    )
+    assert clean_agent_response(raw_tildes) == raw_tildes
+
+    stray_inside_and_outside_code = (
+        "</reply_context>\n"
+        "Here is the reference format:\n"
+        "```xml\n"
+        "</reply_context>\n"
+        "```\n\n"
+        "</reply_context>\n\n"
+        "All tags sanitized."
+    )
+    expected_stray_code = (
+        "Here is the reference format:\n"
+        "```xml\n"
+        "</reply_context>\n"
+        "```\n\n"
+        "All tags sanitized."
+    )
+    assert clean_agent_response(stray_inside_and_outside_code) == expected_stray_code
+
+    unclosed_inside_code = (
+        "```xml\n"
+        '<reply_context id="101" sender="@alice">\n'
+        "```\n"
+        "Follow the documentation."
+    )
+    assert clean_agent_response(unclosed_inside_code) == unclosed_inside_code
+
+
+def test_code_block_and_stray_reply_tags_ERR_08_stray_closing_and_unclosed():
+    middle_stray = "Previous message was delivered. </reply_context> Here is the next update."
+    assert clean_agent_response(middle_stray) == "Previous message was delivered. Here is the next update."
+
+    whitespace_stray = "Error log processed. </ reply_context > System running."
+    assert clean_agent_response(whitespace_stray) == "Error log processed. System running."
+
+    leading_and_trailing_stray = "</reply_context> Starting task now. </reply_context>\nAll done."
+    assert clean_agent_response(leading_and_trailing_stray) == "Starting task now.\nAll done."
+
+    newline_surrounded_stray = "Paragraph one.\n\n</reply_context>\n\nParagraph two."
+    assert clean_agent_response(newline_surrounded_stray) == "Paragraph one.\n\nParagraph two."
+
+    sentence_stray = "Task completed.</reply_context> Next task."
+    assert clean_agent_response(sentence_stray) == "Task completed. Next task."
+
+    consecutive_stray = "Hello </reply_context> </reply_context> world"
+    assert clean_agent_response(consecutive_stray) == "Hello world"
+
+    glued_stray = "Word1</reply_context>Word2"
+    assert clean_agent_response(glued_stray) == "Word1 Word2"
+
+    pure_stray = "   </reply_context>   "
+    assert clean_agent_response(pure_stray) == ""
+
+    unclosed_with_attributes = (
+        '<reply_context id="101" sender="@alice">\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    expected_unclosed = "Here is the implementation plan you requested:\n- Step 1: Initialize database"
+    assert clean_agent_response(unclosed_with_attributes) == expected_unclosed
+
+    unclosed_simple = (
+        '<reply_context id="101">\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    assert clean_agent_response(unclosed_simple) == expected_unclosed
+
+    unclosed_same_line = '<reply_context id="101">Here is the quick fix.'
+    assert clean_agent_response(unclosed_same_line) == "Here is the quick fix."
+
+    unclosed_multiline = (
+        "<reply_context\n"
+        '    id="101"\n'
+        '    sender="@alice"\n'
+        ">\n"
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    assert clean_agent_response(unclosed_multiline) == expected_unclosed
+
+    case_insensitive_stray = "Completed. </REPLY_CONTEXT> Next."
+    assert clean_agent_response(case_insensitive_stray) == "Completed. Next."
+
+    case_insensitive_unclosed = (
+        '<REPLY_CONTEXT id="101">\n'
+        "Here is the implementation plan you requested:\n"
+        "- Step 1: Initialize database"
+    )
+    assert clean_agent_response(case_insensitive_unclosed) == expected_unclosed
+
+    unclosed_before_closed = (
+        '<reply_context id="101">\n'
+        "Here is my explanation of the bug.\n"
+        '<reply_context id="102">\n'
+        "some quoted code\n"
+        "</reply_context>\n"
+        "And here is the fix."
+    )
+    expected_unclosed_before_closed = (
+        "Here is my explanation of the bug.\n\nAnd here is the fix."
+    )
+    assert clean_agent_response(unclosed_before_closed) == expected_unclosed_before_closed
+
+    multiple_unclosed_before_closed = (
+        '<reply_context id="101">\n'
+        '<reply_context id="102">\n'
+        "Conversational text between tags.\n"
+        '<reply_context id="103">\n'
+        "quoted code\n"
+        "</reply_context>\n"
+        "Final remarks."
+    )
+    expected_multiple_unclosed = "Conversational text between tags.\n\nFinal remarks."
+    assert clean_agent_response(multiple_unclosed_before_closed) == expected_multiple_unclosed
+
+    self_closing_pure = '<reply_context id="101" sender="@alice" />'
+    assert clean_agent_response(self_closing_pure) == ""
+
+    self_closing_multiline = (
+        "Start.\n"
+        '<reply_context id="101" sender="@alice" />\n'
+        "End."
+    )
+    assert clean_agent_response(self_closing_multiline) == "Start.\n\nEnd."
+
+    spaced_stray = "System ready. < / reply_context > All components active."
+    assert clean_agent_response(spaced_stray) == "System ready. All components active."
+
+    for sample in (
+        middle_stray,
+        whitespace_stray,
+        leading_and_trailing_stray,
+        newline_surrounded_stray,
+        sentence_stray,
+        unclosed_with_attributes,
+        unclosed_simple,
+        unclosed_same_line,
+        unclosed_multiline,
+        pure_stray,
+        unclosed_before_closed,
+        multiple_unclosed_before_closed,
+        self_closing_pure,
+        self_closing_multiline,
+        spaced_stray,
+    ):
+        first_pass = clean_agent_response(sample)
+        second_pass = clean_agent_response(first_pass)
+        assert second_pass == first_pass
+        assert clean_agent_response(second_pass) == first_pass
+
+
+def test_code_block_and_stray_reply_tags_regex_export():
+    from src.formatting import RE_REPLY_CONTEXT_STRAY_CLOSING
+
+    assert RE_REPLY_CONTEXT_STRAY_CLOSING.search("</reply_context>") is not None
+    assert RE_REPLY_CONTEXT_STRAY_CLOSING.search("</ reply_context >") is not None
+    assert RE_REPLY_CONTEXT_STRAY_CLOSING.search("< / reply_context >") is not None
+    assert RE_REPLY_CONTEXT_STRAY_CLOSING.search("</REPLY_CONTEXT>") is not None
+
+
 def test_clean_agent_response_ERR_02_stray_and_malformed_boundaries():
     middle_stray = "Previous message was delivered. </context> Here is the next update."
     assert clean_agent_response(middle_stray) == "Previous message was delivered. Here is the next update."
