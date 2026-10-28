@@ -51,7 +51,10 @@ def truncate_topic_title(title: Optional[str], max_utf16_units: int = 128) -> st
     """
     if not title or max_utf16_units <= 0:
         return ""
-    return title.encode("utf-16-le")[: max_utf16_units * 2].decode("utf-16-le", errors="ignore")
+    stripped = title.strip()
+    if not stripped:
+        return ""
+    return stripped.encode("utf-16-le")[: max_utf16_units * 2].decode("utf-16-le", errors="ignore")
 
 
 def get_retry_delay(exc: RetryAfter) -> float:

@@ -1760,6 +1760,100 @@ setattr(test_title_handler_edge_05_general_thread_title_rename_updates_database,
 
 
 @pytest.mark.asyncio
+async def test_title_handler_edge_11_astral_emoji_truncation_dispatched(tmp_db_path, monkeypatch):
+    """Scenario [EDGE-11]: Title Composed of Astral Multi-Byte Emojis Safely Truncated at UTF-16 Boundary and Dispatched."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Initial Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    astral_title = "🎉" * 70
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text=f"/title {astral_title}",
+        args=[astral_title],
+    )
+
+    await commands.title_handler(update, context)
+
+    expected_title = "🎉" * 64
+    context.bot.edit_forum_topic.assert_called_once_with(777, 42, name=expected_title)
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == expected_title
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert expected_title in reply_text
+
+
+@pytest.mark.asyncio
+async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db_path, monkeypatch):
+    """Scenario [EDGE-12]: Whitespace-Only Title Argument Reverts to ForceReply Interface."""
+    from telegram import ForceReply
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Persisted Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title      \t   \t   ",
+        args=[],
+    )
+
+    await commands.title_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_kwargs = update.message.reply_text.call_args[1]
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Please provide a new title for this topic:" in reply_text
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Persisted Topic Name"
+
+    context.bot.edit_forum_topic.assert_not_called()
+
+    update2, context2 = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title \t   ",
+        args=["\t", "   "],
+    )
+    await commands.title_handler(update2, context2)
+    reply_markup2 = update2.message.reply_text.call_args[1].get("reply_markup")
+    assert isinstance(reply_markup2, ForceReply)
+    context2.bot.edit_forum_topic.assert_not_called()
+
+
+setattr(test_title_handler_edge_11_astral_emoji_truncation_dispatched, "EDGE-11", True)
+setattr(test_title_handler_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-12", True)
+
+
+@pytest.mark.asyncio
 async def test_delete_handler_del_01_confirmation_keyboard(tmp_db_path, monkeypatch):
     """Scenario [DEL-01]: Delete Command in Specific Topic Presents Confirmation Inline Keyboard."""
     from telegram import InlineKeyboardMarkup
