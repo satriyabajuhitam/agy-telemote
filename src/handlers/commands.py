@@ -26,7 +26,6 @@ from ..tasks import topic_queue
 _deleting_topics: set[tuple[int, int]] = set()
 
 
-
 def _get_project_display_info() -> tuple[str, str]:
     return (
         config.PROJECT_DIR.name.replace("`", ""),
@@ -472,10 +471,16 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         return
 
     if not check_auth(update):
-        if query.data.startswith("delete_confirm:"):
-            await query.answer("Akses ditolak: Anda tidak memiliki izin untuk menghapus topik ini.", show_alert=True)
-        else:
-            await query.answer()
+        try:
+            if query.data.startswith("delete_confirm:"):
+                await query.answer(
+                    "Akses ditolak: Anda tidak memiliki izin untuk menghapus topik ini.",
+                    show_alert=True,
+                )
+            else:
+                await query.answer()
+        except Exception as e:
+            config.logger.warning("Failed to answer unauthorized callback query: %s", e)
         return
 
     data = query.data
@@ -505,23 +510,33 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         try:
             thread_id = int(data.split(":", 1)[1])
         except (IndexError, ValueError):
-            await query.answer()
+            try:
+                await query.answer()
+            except Exception as e:
+                config.logger.warning("Failed to answer malformed delete callback query: %s", e)
             return
 
         chat_id = (
-            update.effective_chat.id
-            if update.effective_chat
-            else (query.message.chat_id if query.message else 0)
-        ) or 0
+            (update.effective_chat.id if update.effective_chat else None)
+            or getattr(query.message, "chat_id", None)
+            or (query.message.chat.id if getattr(query.message, "chat", None) else None)
+            or 0
+        )
 
         topic_key = (chat_id, thread_id)
         if topic_key in _deleting_topics:
-            await query.answer("Penghapusan topik sedang diproses...")
+            try:
+                await query.answer("Penghapusan topik sedang diproses...")
+            except Exception as e:
+                config.logger.warning("Failed to answer duplicate delete callback query: %s", e)
             return
 
         _deleting_topics.add(topic_key)
         try:
-            await query.answer()
+            try:
+                await query.answer()
+            except Exception as e:
+                config.logger.warning("Failed to answer delete confirmation callback: %s", e)
 
             topic = await db.get_topic(chat_id, thread_id)
             topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"

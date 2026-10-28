@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
@@ -2216,3 +2217,317 @@ setattr(test_delete_callback_handler_del_03_inaccessible_message_fallback, "DEL-
 setattr(test_delete_callback_handler_del_03_unauthorized_click_blocked, "DEL-03", True)
 setattr(test_delete_handler_edge_06_thread_zero_and_none_rejection, "EDGE-06", True)
 setattr(test_delete_handler_edge_06_effective_chat_none_safety, "EDGE-06", True)
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_edge_13_rapid_duplicate_clicks_handled_idempotently(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-13]: Rapid Duplicate Confirm Button Clicks Handled Idempotently."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update1 = MagicMock(spec=Update)
+    update1.effective_user = MagicMock(spec=User, id=123)
+    update1.effective_chat = MagicMock(spec=Chat, id=777)
+    query1 = MagicMock()
+    query1.data = "delete_confirm:77"
+    query1.message = MagicMock(spec=Message, message_thread_id=77)
+    query1.answer = AsyncMock()
+    update1.callback_query = query1
+
+    update2 = MagicMock(spec=Update)
+    update2.effective_user = MagicMock(spec=User, id=123)
+    update2.effective_chat = MagicMock(spec=Chat, id=777)
+    query2 = MagicMock()
+    query2.data = "delete_confirm:77"
+    query2.message = MagicMock(spec=Message, message_thread_id=77)
+    query2.answer = AsyncMock()
+    update2.callback_query = query2
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    async def slow_drain(*args, **kwargs):
+        await asyncio.sleep(0.01)
+        return 1
+
+    with (
+        patch("src.tasks.topic_queue.drain", side_effect=slow_drain) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await asyncio.gather(
+            commands.delete_callback_handler(update1, context),
+            commands.delete_callback_handler(update2, context),
+        )
+
+        mock_drain.assert_awaited_once_with(77, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_abc123")
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=77)
+        mock_deliver.assert_awaited_once()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is None
+
+        answers = [query1.answer.call_args, query2.answer.call_args]
+        informational_answers = [a for a in answers if a and (a[0] or a[1].get("text"))]
+        assert len(informational_answers) == 1
+        call_args, call_kwargs = informational_answers[0]
+        notice_text = call_args[0] if call_args else call_kwargs.get("text", "")
+        assert "proses" in notice_text.lower() or "sedang" in notice_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_05_unauthorized_user_blocked_with_alert(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-05]: Unauthorized User Clicks Confirmation Button Blocked Silently with Alert."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=999)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:77"
+    query.message = MagicMock(spec=Message, message_thread_id=77)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once()
+        call_args, call_kwargs = query.answer.call_args
+        show_alert = call_kwargs.get("show_alert")
+        if show_alert is None and len(call_args) > 1:
+            show_alert = call_args[1]
+        assert show_alert is True
+
+        alert_text = call_args[0] if call_args else call_kwargs.get("text", "")
+        assert any(
+            token in alert_text.lower() for token in ["izin", "ditolak", "unauthorized", "akses"]
+        )
+
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+        mock_deliver.assert_not_called()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is not None
+        assert saved["topic_name"] == "Auth Spike"
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_edge_13_burst_triple_clicks_handled_idempotently(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-13]: Burst Triple Confirm Clicks Handled Idempotently."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    updates = []
+    for _ in range(3):
+        u = MagicMock(spec=Update)
+        u.effective_user = MagicMock(spec=User, id=123)
+        u.effective_chat = MagicMock(spec=Chat, id=777)
+        q = MagicMock()
+        q.data = "delete_confirm:77"
+        q.message = MagicMock(spec=Message, message_thread_id=77)
+        q.answer = AsyncMock()
+        u.callback_query = q
+        updates.append(u)
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    async def slow_drain(*args, **kwargs):
+        await asyncio.sleep(0.01)
+        return 1
+
+    with (
+        patch("src.tasks.topic_queue.drain", side_effect=slow_drain) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await asyncio.gather(
+            commands.delete_callback_handler(updates[0], context),
+            commands.delete_callback_handler(updates[1], context),
+            commands.delete_callback_handler(updates[2], context),
+        )
+
+        mock_drain.assert_awaited_once_with(77, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_abc123")
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=77)
+        mock_deliver.assert_awaited_once()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is None
+
+        answers = [u.callback_query.answer.call_args for u in updates]
+        in_progress_answers = [
+            a for a in answers if a and (a[0] or a[1].get("text")) and "proses" in str(a).lower()
+        ]
+        assert len(in_progress_answers) == 2
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_edge_13_query_answer_failure_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-13]: Deletion Sequence Proceeds Even If Telegram query.answer() Fails."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:77"
+    query.message = MagicMock(spec=Message, message_thread_id=77)
+    query.answer = AsyncMock(side_effect=NetworkError("Telegram connection reset"))
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(77, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_abc123")
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=77)
+        mock_deliver.assert_awaited_once()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is None
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_05_unauthorized_user_network_error_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-05]: Unauthorized Button Click Handles query.answer Exception Gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=999)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:77"
+    query.message = MagicMock(spec=Message, message_thread_id=77)
+    query.answer = AsyncMock(side_effect=NetworkError("Telegram connection dropped"))
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        mock_deliver.assert_not_called()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is not None
+        assert saved["topic_name"] == "Auth Spike"
+
+
+setattr(
+    test_delete_callback_handler_edge_13_rapid_duplicate_clicks_handled_idempotently,
+    "EDGE-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_edge_13_burst_triple_clicks_handled_idempotently,
+    "EDGE-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_edge_13_query_answer_failure_resilience,
+    "EDGE-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_05_unauthorized_user_blocked_with_alert,
+    "ERR-05",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_05_unauthorized_user_network_error_resilience,
+    "ERR-05",
+    True,
+)
