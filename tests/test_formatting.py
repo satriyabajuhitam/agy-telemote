@@ -405,6 +405,109 @@ def test_clean_agent_response_ECHO_03_multiline_whitespace():
     assert clean_agent_response(multiline_paired) == "The deployment completed successfully."
 
 
+def test_clean_agent_response_reply_context_ECHO_04():
+    raw = (
+        '<reply_context id="101" sender="@alice">\n'
+        "def calculate_total(): return items[0]\n"
+        "</reply_context>\n"
+        "I have fixed the indexing issue by checking if items is non-empty first."
+    )
+    expected = "I have fixed the indexing issue by checking if items is non-empty first."
+    assert clean_agent_response(raw) == expected
+
+    raw_trailing = (
+        "I have fixed the indexing issue by checking if items is non-empty first.\n"
+        '<reply_context id="101" sender="@alice">\n'
+        "def calculate_total(): return items[0]\n"
+        "</reply_context>"
+    )
+    assert clean_agent_response(raw_trailing) == expected
+
+    raw_middle = (
+        "First sentence.\n\n"
+        '<reply_context id="101" sender="@alice">\n'
+        "def calculate_total(): return items[0]\n"
+        "</reply_context>\n\n"
+        "Second sentence."
+    )
+    assert clean_agent_response(raw_middle) == "First sentence.\n\nSecond sentence."
+
+    raw_pure = (
+        '<reply_context id="101" sender="@alice">\n'
+        "def calculate_total(): return items[0]\n"
+        "</reply_context>"
+    )
+    assert clean_agent_response(raw_pure) == ""
+
+
+def test_clean_agent_response_reply_context_ECHO_06_multiline():
+    multiline_raw = (
+        "<reply_context\n"
+        '    id="101"\n'
+        '    sender="@alice"\n'
+        ">\n"
+        "def calculate_total(): return items[0]\n"
+        "</reply_context>\n"
+        "Operation completed successfully."
+    )
+    expected = "Operation completed successfully."
+    assert clean_agent_response(multiline_raw) == expected
+
+    multiline_spacing = (
+        "<reply_context\n"
+        '    id  =  "101"\n'
+        '    sender  =  "@alice"\n'
+        '    topic="Dev"\n'
+        " >\n"
+        "def calculate_total(): return items[0]\n"
+        "</reply_context>\n"
+        "Operation completed successfully."
+    )
+    assert clean_agent_response(multiline_spacing) == expected
+
+    multiline_closing = (
+        "<reply_context\n"
+        '    id="101"\n'
+        '    sender="@alice"\n'
+        ">\n"
+        "def calculate_total(): return items[0]\n"
+        "</  reply_context  >\n"
+        "Operation completed successfully."
+    )
+    assert clean_agent_response(multiline_closing) == expected
+
+    case_insensitive = (
+        "<REPLY_CONTEXT\n"
+        '    id="101"\n'
+        '    sender="@alice"\n'
+        ">\n"
+        "def calculate_total(): return items[0]\n"
+        "</REPLY_CONTEXT>\n"
+        "Operation completed successfully."
+    )
+    assert clean_agent_response(case_insensitive) == expected
+
+    multiple_blocks = (
+        '<reply_context id="101">\n'
+        "quoted 1\n"
+        "</reply_context>\n"
+        "Message body.\n"
+        '<reply_context id="102">\n'
+        "quoted 2\n"
+        "</reply_context>"
+    )
+    assert clean_agent_response(multiple_blocks) == "Message body."
+
+
+def test_clean_agent_response_reply_context_regex_export():
+    from src.formatting import RE_REPLY_CONTEXT_BLOCK
+
+    sample = '<reply_context id="101">\ncode\n</reply_context>'
+    match = RE_REPLY_CONTEXT_BLOCK.search(sample)
+    assert match is not None
+    assert match.group(0) == sample
+
+
 def test_clean_agent_response_ERR_02_stray_and_malformed_boundaries():
     middle_stray = "Previous message was delivered. </context> Here is the next update."
     assert clean_agent_response(middle_stray) == "Previous message was delivered. Here is the next update."

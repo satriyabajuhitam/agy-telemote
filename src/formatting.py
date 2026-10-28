@@ -59,6 +59,9 @@ RE_INTERNAL_TAGS = [
 ]
 
 RE_CONTEXT_STRAY_CLOSING = re.compile(r"([ \t]*</\s*context\s*>[ \t]*)+", re.IGNORECASE)
+RE_REPLY_CONTEXT_BLOCK = re.compile(
+    r"<reply_context(?:\s+[^>]*)?>[\s\S]*?</\s*reply_context\s*>", re.IGNORECASE
+)
 
 RE_WAITING_BLOCK = re.compile(
     r"<WAITING_FOR_MESSAGES(?:\s+[^>]*)?>([\s\S]*?)(?:</WAITING_FOR_MESSAGES>|$)", re.IGNORECASE
@@ -289,6 +292,7 @@ def clean_agent_response(text: str) -> str:
         return f"\x00CB_{nonce}_{idx}\x00"
 
     text = RE_FENCED_CODE_BLOCK.sub(mask_code_block, text)
+    text = RE_REPLY_CONTEXT_BLOCK.sub("", text)
 
     for pat in RE_INTERNAL_TAGS:
         text = pat.sub("", text)
