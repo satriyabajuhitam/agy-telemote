@@ -2865,13 +2865,347 @@ async def test_album_debouncer_cfg_04_opt_out(tmp_path: Path, monkeypatch):
     assert "Pesan/Instruksi Pengguna: Opt-out album" in prompt.prompt
 
 
+@pytest.mark.asyncio
+async def test_text_reply_context_rep_01_native_quote_precedence(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 42
+    msg.message_id = 501
+    msg.from_user.username = "charlie"
+    msg.from_user.first_name = "Charlie"
+    msg.topic = "Feature Development"
+    msg.text = "Please fix this index error"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    reply_msg = MagicMock()
+    reply_msg.message_id = 101
+    reply_msg.from_user.username = "alice"
+    reply_msg.from_user.first_name = "Alice"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = "def calculate_total():\n    return items[0]\n# full text fallback"
+    reply_msg.caption = None
+
+    quote_obj = MagicMock()
+    quote_obj.text = "def calculate_total(): return items[0]"
+
+    msg.reply_to_message = reply_msg
+    msg.quote = quote_obj
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+
+    expected_envelope = (
+        '<context source="telegram" sender="@charlie" chat_type="supergroup" '
+        'topic="Feature Development" message_id="501" />'
+    )
+    expected_reply_block = (
+        '<reply_context id="101" sender="@alice">'
+        'def calculate_total(): return items[0]'
+        '</reply_context>'
+    )
+    expected_prompt = f"{expected_envelope}\n{expected_reply_block}\nPlease fix this index error"
+
+    assert prompt.prompt == expected_prompt
+    assert prompt.prompt.startswith(expected_envelope)
+    assert f"\n{expected_reply_block}\n" in prompt.prompt
+    assert prompt.prompt.endswith("Please fix this index error")
 
 
+@pytest.mark.asyncio
+async def test_text_reply_context_rep_02_full_text_fallback(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 42
+    msg.message_id = 502
+    msg.from_user.username = "charlie"
+    msg.from_user.first_name = "Charlie"
+    msg.topic = "General"
+    msg.text = "How do I kill the old process?"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    reply_msg = MagicMock()
+    reply_msg.message_id = 202
+    reply_msg.from_user.username = "bob"
+    reply_msg.from_user.first_name = "Bob"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = "Server failed to start on port 8080: Address already in use"
+    reply_msg.caption = None
+
+    msg.reply_to_message = reply_msg
+    msg.quote = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+
+    expected_envelope = (
+        '<context source="telegram" sender="@charlie" chat_type="supergroup" '
+        'topic="General" message_id="502" />'
+    )
+    expected_reply_block = (
+        '<reply_context id="202" sender="@bob">'
+        'Server failed to start on port 8080: Address already in use'
+        '</reply_context>'
+    )
+    expected_prompt = f"{expected_envelope}\n{expected_reply_block}\nHow do I kill the old process?"
+
+    assert prompt.prompt == expected_prompt
+    assert prompt.prompt.startswith(expected_envelope)
+    assert f"\n{expected_reply_block}\n" in prompt.prompt
+    assert prompt.prompt.endswith("How do I kill the old process?")
 
 
+@pytest.mark.asyncio
+async def test_text_reply_context_omitted_when_origin_metadata_disabled(tmp_path: Path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "INJECT_ORIGIN_METADATA", False)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 42
+    msg.message_id = 503
+    msg.from_user.username = "charlie"
+    msg.from_user.first_name = "Charlie"
+    msg.topic = "General"
+    msg.text = "How do I kill the old process?"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    reply_msg = MagicMock()
+    reply_msg.message_id = 202
+    reply_msg.from_user.username = "bob"
+    reply_msg.from_user.first_name = "Bob"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = "Server failed to start on port 8080: Address already in use"
+    reply_msg.caption = None
+
+    msg.reply_to_message = reply_msg
+    msg.quote = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert "<context" not in prompt.prompt
+    assert "<reply_context" not in prompt.prompt
+    assert prompt.prompt == "How do I kill the old process?"
 
 
+@pytest.mark.asyncio
+async def test_text_reply_context_omitted_when_reply_context_disabled(tmp_path: Path, monkeypatch):
+    from src import config
+    monkeypatch.setattr(config, "INJECT_REPLY_CONTEXT", False, raising=False)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 42
+    msg.message_id = 504
+    msg.from_user.username = "charlie"
+    msg.from_user.first_name = "Charlie"
+    msg.topic = "General"
+    msg.text = "How do I kill the old process?"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    reply_msg = MagicMock()
+    reply_msg.message_id = 202
+    reply_msg.from_user.username = "bob"
+    reply_msg.from_user.first_name = "Bob"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = "Server failed to start on port 8080: Address already in use"
+    reply_msg.caption = None
+
+    msg.reply_to_message = reply_msg
+    msg.quote = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert "<context" in prompt.prompt
+    assert "<reply_context" not in prompt.prompt
+    assert prompt.prompt.endswith("How do I kill the old process?")
 
 
+@pytest.mark.asyncio
+async def test_text_reply_context_rep_02_caption_fallback(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
 
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 42
+    msg.message_id = 505
+    msg.from_user.username = "charlie"
+    msg.from_user.first_name = "Charlie"
+    msg.topic = "Ops"
+    msg.text = "Applying this configuration"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    reply_msg = MagicMock()
+    reply_msg.message_id = 303
+    reply_msg.from_user.username = "dana"
+    reply_msg.from_user.first_name = "Dana"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = None
+    reply_msg.caption = "Postgres production connection string"
+
+    msg.reply_to_message = reply_msg
+    msg.quote = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+
+    expected_envelope = (
+        '<context source="telegram" sender="@charlie" chat_type="supergroup" '
+        'topic="Ops" message_id="505" />'
+    )
+    expected_reply_block = (
+        '<reply_context id="303" sender="@dana">'
+        'Postgres production connection string'
+        '</reply_context>'
+    )
+    assert prompt.prompt == f"{expected_envelope}\n{expected_reply_block}\nApplying this configuration"
+
+
+@pytest.mark.asyncio
+async def test_text_reply_context_rep_04_bot_assistant_disambiguation(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    bot_mock = MagicMock()
+    bot_mock.id = 999999
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 42
+    msg.message_id = 506
+    msg.from_user.username = "charlie"
+    msg.from_user.first_name = "Charlie"
+    msg.topic = "Ops"
+    msg.text = "Can you undo that?"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    reply_msg = MagicMock()
+    reply_msg.message_id = 404
+    reply_msg.from_user.username = "telemote_bot"
+    reply_msg.from_user.first_name = "Telemote Bot"
+    reply_msg.from_user.id = 999999
+    reply_msg.from_user.is_bot = True
+    reply_msg.text = "I have updated src/auth.py with JWT verification."
+    reply_msg.caption = None
+
+    msg.reply_to_message = reply_msg
+    msg.quote = None
+
+    await intake.handle_message(msg, bot=bot_mock)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+
+    expected_reply_block = (
+        '<reply_context id="404" sender="assistant">'
+        'I have updated src/auth.py with JWT verification.'
+        '</reply_context>'
+    )
+    assert expected_reply_block in prompt.prompt
+
+
+@pytest.mark.asyncio
+async def test_text_reply_context_edge_08_whitespace_quote_omission(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 42
+    msg.message_id = 507
+    msg.from_user.username = "charlie"
+    msg.from_user.first_name = "Charlie"
+    msg.topic = "General"
+    msg.text = "Regular instruction without context"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    reply_msg = MagicMock()
+    reply_msg.message_id = 101
+    reply_msg.from_user.username = "alice"
+    reply_msg.from_user.first_name = "Alice"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = "Some previous message"
+    reply_msg.caption = None
+
+    quote_obj = MagicMock()
+    quote_obj.text = "   \t  \n  "
+
+    msg.reply_to_message = reply_msg
+    msg.quote = quote_obj
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert "<reply_context" not in prompt.prompt
+    expected_envelope = (
+        '<context source="telegram" sender="@charlie" chat_type="supergroup" '
+        'topic="General" message_id="507" />'
+    )
+    assert prompt.prompt == f"{expected_envelope}\nRegular instruction without context"
 

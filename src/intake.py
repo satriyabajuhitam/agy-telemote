@@ -273,7 +273,9 @@ def resolve_reply_context(
         mid = getattr(reply_msg, "message_id", None)
         if mid is None and isinstance(reply_msg, dict):
             mid = reply_msg.get("message_id")
-        if mid is None:
+        if mid is None or not isinstance(mid, (int, str)):
+            return None
+        if isinstance(mid, str) and not mid.strip():
             return None
 
         active_bot_id = bot_id
@@ -311,11 +313,12 @@ def resolve_reply_context(
                 or raw_is_bot == 1
                 or (isinstance(raw_is_bot, str) and raw_is_bot.lower() in ("true", "1"))
             )
-            sender_id = (
+            raw_sender_id = (
                 getattr(from_user, "id", None)
                 if not isinstance(from_user, dict)
                 else from_user.get("id")
             )
+            sender_id = raw_sender_id if isinstance(raw_sender_id, (int, str)) else None
 
         if is_bot or (
             active_bot_id is not None
@@ -363,10 +366,10 @@ def resolve_reply_context(
                     else getattr(quote_obj, "text", None)
                 )
             )
-            if q_text is not None:
-                if not str(q_text).strip():
+            if isinstance(q_text, str):
+                if not q_text.strip():
                     return None
-                raw_text = str(q_text)
+                raw_text = q_text
 
         if raw_text is None:
             t = (
@@ -374,16 +377,16 @@ def resolve_reply_context(
                 if not isinstance(reply_msg, dict)
                 else reply_msg.get("text")
             )
-            if t is not None and str(t).strip():
-                raw_text = str(t)
+            if isinstance(t, str) and t.strip():
+                raw_text = t
             else:
                 c = (
                     getattr(reply_msg, "caption", None)
                     if not isinstance(reply_msg, dict)
                     else reply_msg.get("caption")
                 )
-                if c is not None and str(c).strip():
-                    raw_text = str(c)
+                if isinstance(c, str) and c.strip():
+                    raw_text = c
 
         if raw_text is None:
             return None
@@ -1123,8 +1126,19 @@ class MessageIntake:
                 thread_id=thread_id,
                 user_message_id=user_message_id,
             )
+            reply_ctx: Optional[str] = None
+            if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
+                raw_bot_id = getattr(tg_bot, "id", None)
+                bot_id = raw_bot_id if isinstance(raw_bot_id, (int, str)) else None
+                reply_ctx = resolve_reply_context(message, bot_id=bot_id)
+
+            components: list[str] = []
             if envelope:
-                prompt = f"{envelope}\n{prompt}"
+                components.append(envelope)
+            if reply_ctx:
+                components.append(reply_ctx)
+            components.append(prompt)
+            prompt = "\n".join(components)
 
             ingested = IngestedPrompt(
                 chat_id=chat_id,
