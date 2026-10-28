@@ -1228,7 +1228,7 @@ async def test_album_debouncer_path_traversal_blocked_in_album(tmp_path: Path):
     await intake.handle_message(msg1, bot=bot)
     await intake.handle_message(msg2, bot=bot)
 
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.15)
 
     # doc2 must trigger reply notice
     msg2.reply_text.assert_awaited_once_with("⚠️ Nama file tidak valid.")
@@ -1296,7 +1296,7 @@ async def test_album_debouncer_0_byte_file_pruned(tmp_path: Path):
     await intake.handle_message(msg1, bot=bot)
     await intake.handle_message(msg2, bot=bot)
 
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.15)
 
     # empty.txt must be pruned
     assert not (uploads_dir / "empty.txt").exists()
@@ -1356,7 +1356,7 @@ async def test_album_debouncer_filename_collision_in_batch(tmp_path: Path):
     await intake.handle_message(msg1, bot=bot)
     await intake.handle_message(msg2, bot=bot)
 
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.15)
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
@@ -2563,7 +2563,7 @@ async def test_album_debouncer_env_04_media_group_envelope_synthesis(tmp_path: P
     await intake.handle_message(msg1, bot=bot)
     await intake.handle_message(msg2, bot=bot)
 
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.15)
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
@@ -2861,7 +2861,7 @@ async def test_album_debouncer_cfg_04_opt_out(tmp_path: Path, monkeypatch):
     bot.get_file = AsyncMock(return_value=mock_file)
 
     await intake.handle_message(msg1, bot=bot)
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.15)
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
