@@ -23,7 +23,6 @@ async def apply_migrations(db_path: Optional[Path] = None):
             "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
         )
 
-        # Get current version
         async with conn.execute("SELECT MAX(version) as v FROM schema_migrations") as cursor:
             row = await cursor.fetchone()
             current_version = row["v"] if row and row["v"] is not None else 0
@@ -37,12 +36,26 @@ async def apply_migrations(db_path: Optional[Path] = None):
                     if version > current_version:
                         config.logger.info("Applying migration %s", f.name)
                         sql = f.read_text(encoding="utf-8")
-                        await conn.executescript(sql)
+                        try:
+                            await conn.executescript(sql)
+                        except Exception as e:
+                            # SQLite lacks ALTER TABLE ADD COLUMN IF NOT EXISTS; handle pre-existing columns idempotently.
+                            if "duplicate column name" in str(e).lower():
+                                config.logger.warning("Column already exists for migration %s: %s", f.name, e)
+                            else:
+                                raise
                         await conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
                         await conn.commit()
                 except Exception as e:
                     config.logger.error("Failed to apply migration %s: %s", f.name, e)
                     raise
+
+        # SQLite lacks ALTER TABLE ADD COLUMN IF NOT EXISTS; guarantee effort column across dynamic or legacy states.
+        async with conn.execute("PRAGMA table_info(topics)") as cursor:
+            columns = [r["name"] for r in await cursor.fetchall()]
+        if columns and "effort" not in columns:
+            await conn.execute("ALTER TABLE topics ADD COLUMN effort TEXT DEFAULT 'medium'")
+            await conn.commit()
 
 
 @contextmanager
@@ -103,6 +116,17 @@ async def init_db(db_path: Optional[Path] = None) -> None:
     ensure_gateway_directory(config.PROJECT_DIR)
     await apply_migrations(db_path)
 
+def _format_topic_row(row: Union[aiosqlite.Row, Dict[str, Any]]) -> Dict[str, Any]:
+    topic = dict(row)
+    raw_effort = topic.get("effort")
+    if isinstance(raw_effort, str):
+        eff = raw_effort.strip().lower()
+        topic["effort"] = eff if eff in ("low", "medium", "high") else "medium"
+    else:
+        topic["effort"] = "medium"
+    return topic
+
+
 async def get_topic(chat_id: int, thread_id: int, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     async with get_db_connection(db_path) as conn:
         async with conn.execute(
@@ -111,7 +135,7 @@ async def get_topic(chat_id: int, thread_id: int, db_path: Optional[Path] = None
         ) as cursor:
             row = await cursor.fetchone()
             if row:
-                return dict(row)
+                return _format_topic_row(row)
             return None
 
 async def save_topic(
@@ -122,6 +146,7 @@ async def save_topic(
     conversation_id: Optional[str] = None,
     model: str = "flash",
     last_synced_step_index: Optional[int] = None,
+    effort: Optional[str] = None,
     db_path: Optional[Path] = None,
 ) -> None:
     if workspace_path is not None:
@@ -133,10 +158,18 @@ async def save_topic(
     if final_workspace.endswith("/") and final_workspace != "/":
         final_workspace = final_workspace.rstrip("/")
 
+    clean_effort: Optional[str] = None
+    if effort is not None:
+        if isinstance(effort, str):
+            candidate = effort.strip().lower()
+            clean_effort = candidate if candidate in ("low", "medium", "high") else "medium"
+        else:
+            clean_effort = "medium"
+
     async with get_db_connection(db_path) as conn:
         await conn.execute("""
-            INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, 0), CURRENT_TIMESTAMP)
+            INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index, effort, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, 0), COALESCE(?, 'medium'), CURRENT_TIMESTAMP)
             ON CONFLICT(chat_id, thread_id) DO UPDATE SET
                 topic_name = excluded.topic_name,
                 workspace_path = excluded.workspace_path,
@@ -146,8 +179,12 @@ async def save_topic(
                     WHEN ? IS NOT NULL THEN ?
                     ELSE topics.last_synced_step_index
                 END,
+                effort = CASE
+                    WHEN ? IS NOT NULL THEN ?
+                    ELSE COALESCE(topics.effort, 'medium')
+                END,
                 updated_at = CURRENT_TIMESTAMP
-        """, (chat_id, thread_id, topic_name, final_workspace, conversation_id, model, last_synced_step_index, last_synced_step_index, last_synced_step_index))
+        """, (chat_id, thread_id, topic_name, final_workspace, conversation_id, model, last_synced_step_index, clean_effort, last_synced_step_index, last_synced_step_index, clean_effort, clean_effort))
         await conn.commit()
 
 async def update_last_synced_step(
@@ -190,6 +227,25 @@ async def update_topic_model(
             SET model = ?, updated_at = CURRENT_TIMESTAMP
             WHERE chat_id = ? AND thread_id = ?
         """, (model, chat_id, thread_id))
+        await conn.commit()
+
+async def update_topic_effort(
+    chat_id: int,
+    thread_id: int,
+    effort: str,
+    db_path: Optional[Path] = None,
+) -> None:
+    if isinstance(effort, str):
+        candidate = effort.strip().lower()
+        clean_effort = candidate if candidate in ("low", "medium", "high") else "medium"
+    else:
+        clean_effort = "medium"
+    async with get_db_connection(db_path) as conn:
+        await conn.execute("""
+            UPDATE topics
+            SET effort = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE chat_id = ? AND thread_id = ?
+        """, (clean_effort, chat_id, thread_id))
         await conn.commit()
 
 async def update_topic_name(
@@ -257,7 +313,7 @@ async def list_topics(chat_id: int, db_path: Optional[Path] = None) -> List[Dict
             (chat_id,)
         ) as cursor:
             rows = await cursor.fetchall()
-            return [dict(r) for r in rows]
+            return [_format_topic_row(r) for r in rows]
 
 async def delete_topic(chat_id: int, thread_id: int, db_path: Optional[Path] = None) -> None:
     async with get_db_connection(db_path) as conn:
@@ -280,6 +336,6 @@ async def get_topic_by_conversation_id(conversation_id: str, db_path: Optional[P
         ) as cursor:
             row = await cursor.fetchone()
             if row:
-                return dict(row)
+                return _format_topic_row(row)
             return None
 
