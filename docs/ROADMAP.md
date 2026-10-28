@@ -18,8 +18,10 @@ Adaptasi fitur ke dalam `agy-telemote` tetap mempertahankan prinsip inti desain 
 
 ```mermaid
 flowchart TD
+    classDef completed fill:#2e7d32,stroke:#1b5e20,stroke-width:2px,color:#fff;
+
     subgraph Phase1["Fase 1: Quick Wins & Context Enrichment"]
-        P1_A["Reply-to-Message Context<br/>(Kutipan pesan di prompt)"]
+        P1_A["✅ Reply-to-Message Context<br/>(Selesai dikerjakan)"]:::completed
         P1_B["Directives Shortcut<br/>(/plan, /boost, /goal, /grill-me)"]
     end
 
@@ -42,19 +44,20 @@ flowchart TD
 
 ### Fase 1: Quick Wins & Context Enrichment (Prioritas Tertinggi)
 
-#### 1.1. Replied / Quoted Message Context Extraction
+#### 1.1. Replied / Quoted Message Context Extraction (✅ Selesai Dikerjakan)
+* **Status:** ✅ Selesai (Diimplementasikan via ADR-0011 dan PR #3, seluruh 9 tiket lolos uji TDD dan audit keamanan).
 * **Deskripsi:**  
-  Saat pengguna membalas (*reply*) pesan di Telegram (misalnya pesan error, saran solusi, atau potongan kode dari bot terdahulu), teks pesan yang dibalas diekstrak dan disematkan ke dalam prompt turn.
+  Saat pengguna membalas (*reply*) pesan di Telegram (misalnya pesan error, saran solusi, atau potongan kode dari bot terdahulu), teks pesan yang dibalas diekstrak dan disematkan ke dalam prompt turn secara aman dengan isolasi XML (`<reply_context>`).
 * **Format Prompt yang Dihasilkan:**
   ```text
-  [In reply to message:
-  "def calculate_total(): ... IndexError: list index out of range"]
-
+  <context source="telegram" sender="@user" chat_type="private" topic="General" message_id="123" />
+  <reply_context id="120" sender="assistant">def calculate_total(): ... IndexError: list index out of range</reply_context>
   Tolong perbaiki bug ini di baris 42.
   ```
 * **Komponen Terdampak:**  
-  * `src/intake.py` (`MessageIntake` & `IngestedPrompt`)
+  * `src/intake.py` (`MessageIntake`, `IngestedPrompt`, `resolve_reply_context`)
   * `src/handlers/messages.py` (`message_router`)
+  * `src/formatting.py` (`clean_agent_response` dengan echo sanitization)
 * **Referensi Sumber:**  
   * Repository: [ardiannurcahya/antigravity-cli-telegram-bot](https://github.com/ardiannurcahya/antigravity-cli-telegram-bot)
   * Commit: [`72167a2`](https://github.com/ardiannurcahya/antigravity-cli-telegram-bot/commit/72167a2) (*"feat(prompt): include quoted and replied message context in prompt (#62)"*)
@@ -125,7 +128,7 @@ flowchart TD
 
 | Fitur | Target Modul di `agy-telemote` | Modul Referensi di `ardiannurcahya/antigravity-cli-telegram-bot` | Status Prioritas |
 | :--- | :--- | :--- | :--- |
-| **Quoted Message Context** | `src/intake.py`, `src/handlers/messages.py` | `src/router/updates.ts` (Commit `72167a2`) | 🟢 Fase 1 |
+| **Quoted Message Context** | `src/intake.py`, `src/handlers/messages.py`, `src/formatting.py` | `src/router/updates.ts` (Commit `72167a2`) | ✅ **Selesai** (PR #3) |
 | **Directives Shortcut** | `src/handlers/commands.py` | `src/router/commands.ts` | 🟢 Fase 1 |
 | **Native PTY Runner (/usage, /credits)** | `src/pty_runner.py` (baru) | `src/pty-runner.ts`, `src/domain/*-report.ts` | 🟡 Fase 2 |
 | **Topic Parameter Controls (/effort, /mode)** | `src/db.py`, `src/turn_runner.py` | `src/router/commands.ts`, `src/domain/settings.ts` | 🟡 Fase 2 |

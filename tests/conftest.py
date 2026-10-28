@@ -27,3 +27,37 @@ def isolate_projects_environment(tmp_path, monkeypatch, request):
         monkeypatch.setattr(config, "USER_HOME_DIR", mock_home)
     yield
     projects.clear_project_cache()
+
+
+@pytest.fixture
+def make_mock_message():
+    """Factory fixture returning a MagicMock with spec=telegram.Message and safe defaults.
+
+    Prevents MagicMock from auto-instantiating child mocks for unset optional attributes
+    like `quote`, `reply_to_message`, `document`, `photo`, `voice`.
+    """
+    from unittest.mock import MagicMock
+    from telegram import Message
+
+    def _factory(**kwargs):
+        defaults = {
+            "quote": None,
+            "reply_to_message": None,
+            "document": None,
+            "photo": None,
+            "voice": None,
+            "caption": None,
+            "text": None,
+            "media_group_id": None,
+            "message_id": 100,
+            "message_thread_id": 0,
+            "from_user": None,
+        }
+        defaults.update(kwargs)
+        mock_msg = MagicMock(spec=Message)
+        for k, v in defaults.items():
+            setattr(mock_msg, k, v)
+        return mock_msg
+
+    return _factory
+

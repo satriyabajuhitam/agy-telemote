@@ -125,3 +125,21 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
 - **Reply Extractor**:
   The component within Message Intake resolving native Telegram quotes (`message.quote`) and replied messages (`message.reply_to_message`), enforcing source precedence, applying budget truncation, and synthesizing the Reply Context.
   _Avoid_: Quote parser, reply handler, message reference resolver.
+
+---
+
+### Directive & Interactive Command Domain
+
+- **Prompt Directive**:
+  A prefixed instruction shortcut (`/plan`, `/boost`, `/goal`, `/grill-me`, `/teamwork`, `/learn`) that alters the Subprocess Runner's reasoning mode or execution lifecycle for a specific turn without persisting global parameter changes.
+  _Avoid_: Slash command override, prompt flag, agent mode.
+
+- **Pending Directive**:
+  An ephemeral in-memory state bound to a Topic tracking an initiated directive awaiting the user's prompt payload via `ForceReply`.
+  _Avoid_: Waiting state, prompt buffer, temporary command.
+
+- **Confirmation Gate**:
+  An interactive verification barrier requiring explicit secondary approval via inline buttons before executing destructive actions (such as topic purge via `/delete`).
+  _Avoid_: Delete guard, double check, prompt confirmation.
+
+
