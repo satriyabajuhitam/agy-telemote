@@ -27,6 +27,7 @@ def make_mock_update(user_id=123, chat_id=456, thread_id=0, text="/cmd", args=No
     message.forum_topic_created = None
     message.forum_topic_edited = None
     message.forum_topic_closed = None
+    message.reply_to_message = None
     update.message = message
 
     context = MagicMock()
@@ -3525,3 +3526,285 @@ setattr(
     "ERR-14",
     True,
 )
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_01_bare_plan_emits_force_reply(tmp_db_path, monkeypatch):
+    """Scenario [DIR-01]: Bare Directive Triggers Instant ForceReply and Tailored Prompt.
+
+    GIVEN an authorized Telegram user in an active forum topic,
+    WHEN the user sends a bare '/plan' command with no inline arguments and not replying to any message,
+    THEN the bot MUST respond in <100ms with a ForceReply(selective=True) interface,
+    AND the reply message text MUST prompt the user for the plan instruction,
+    AND a pending directive for '/plan' MUST be stored in PendingDirectiveTracker for (chat_id, thread_id).
+    """
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan",
+        args=[],
+    )
+
+    await commands.directive_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_kwargs = update.message.reply_text.call_args[1]
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "plan" in reply_text.lower()
+    assert "instruction" in reply_text.lower()
+
+    pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+    assert pending == "/plan"
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_02_inline_argument_dispatches_immediately(tmp_db_path, monkeypatch):
+    """Scenario [DIR-02]: Inline Argument Directive Executes Immediately Without ForceReply.
+
+    GIVEN an authorized Telegram user in an active forum topic,
+    WHEN the user sends '/plan Design the authentication database schema',
+    THEN the bot MUST NOT send a ForceReply prompt,
+    AND the prompt payload MUST be dispatched immediately to the Topic Queue with directive '/plan' anchored at index 0.
+    """
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan Design the authentication database schema",
+        args=["Design", "the", "authentication", "database", "schema"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/plan")
+        assert "Design the authentication database schema" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(test_directive_handler_dir_01_bare_plan_emits_force_reply, "DIR-01", True)
+setattr(test_directive_handler_dir_02_inline_argument_dispatches_immediately, "DIR-02", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_01_bare_goal_directive(tmp_db_path, monkeypatch):
+    """Scenario [DIR-01]: Bare /goal directive triggers ForceReply with goal description prompt."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=10,
+        text="/goal",
+        args=[],
+    )
+
+    await commands.directive_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_kwargs = update.message.reply_text.call_args[1]
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "goal" in reply_text.lower()
+
+    pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=10)
+    assert pending == "/goal"
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_02_inline_boost_directive(tmp_db_path, monkeypatch):
+    """Scenario [DIR-02]: Inline /boost directive dispatches immediately without ForceReply."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=15,
+        text="/boost Optimize the caching layer",
+        args=["Optimize", "the", "caching", "layer"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 15
+        assert ingested.prompt.startswith("/boost")
+        assert "Optimize the caching layer" in ingested.prompt
+
+
+setattr(test_directive_handler_dir_01_bare_goal_directive, "DIR-01", True)
+setattr(test_directive_handler_dir_02_inline_boost_directive, "DIR-02", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_02_multiline_inline_arguments_preserve_newlines(tmp_db_path, monkeypatch):
+    """Scenario [DIR-02]: Inline multiline argument preserves newlines and indentation."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    multiline_payload = "Design the schema:\n- users table\n- sessions table"
+    full_text = f"/plan {multiline_payload}"
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text=full_text,
+        args=full_text.split()[1:],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        mock_dispatch.assert_called_once()
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert multiline_payload in ingested.prompt
+
+
+setattr(test_directive_handler_dir_02_multiline_inline_arguments_preserve_newlines, "DIR-02", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_01_slash_only_does_not_register_pending(tmp_db_path, monkeypatch):
+    """Scenario [DIR-01]: Lone slash without command token is ignored and does not set pending state."""
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/",
+        args=[],
+    )
+
+    await commands.directive_handler(update, context)
+
+    update.message.reply_text.assert_not_called()
+    assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+setattr(test_directive_handler_dir_01_slash_only_does_not_register_pending, "DIR-01", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_01_bare_directive_with_bot_mention(tmp_db_path, monkeypatch):
+    """Scenario [DIR-01]: Bare directive with bot mention strips username and registers clean directive."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=50,
+        text="/plan@telemote_bot",
+        args=[],
+    )
+
+    await commands.directive_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_kwargs = update.message.reply_text.call_args[1]
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+
+    pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=50)
+    assert pending == "/plan"
+
+
+setattr(test_directive_handler_dir_01_bare_directive_with_bot_mention, "DIR-01", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_02_clears_prior_pending_directive(tmp_db_path, monkeypatch):
+    """Scenario [DIR-02]: Inline directive invocation clears any existing pending directive for that topic."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    PendingDirectiveTracker.set_pending(chat_id=777, thread_id=42, directive="/boost")
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan Refactor database layer",
+        args=["Refactor", "database", "layer"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        mock_dispatch.assert_called_once()
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/plan")
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(test_directive_handler_dir_02_clears_prior_pending_directive, "DIR-02", True)
+
+

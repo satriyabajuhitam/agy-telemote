@@ -19,7 +19,14 @@ from .. import projects
 from .. import stt
 from ..auth import check_auth
 from ..identity import parse_agent_profile
-from ..intake import PendingDirectiveTracker
+from ..intake import (
+    IngestedPrompt,
+    PendingDirectiveTracker,
+    _assemble_prompt,
+    _extract_reply_context_safe,
+    normalize_command,
+    resolve_context_envelope,
+)
 from ..presentation import deliver_text, get_retry_delay, safe_reply, truncate_topic_title
 from ..tasks import topic_queue
 
@@ -810,3 +817,118 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 rename_handler = title_handler
+
+
+_DIRECTIVE_PROMPTS: dict[str, str] = {
+    "/plan": "Please provide your instructions for the plan:",
+    "/boost": "Please provide your instructions for /boost:",
+    "/goal": "Please describe the goal to achieve:",
+    "/grill-me": "Please describe what you would like to grill / refine:",
+    "/grill_me": "Please describe what you would like to grill / refine:",
+    "/teamwork": "Please provide your instructions for teamwork execution:",
+    "/teamwork-preview": "Please provide your instructions for teamwork execution:",
+    "/learn": "Please provide the convention or instructions to learn:",
+}
+
+
+def _get_directive_prompt(cmd: str) -> str:
+    norm = normalize_command(cmd)
+    if norm in _DIRECTIVE_PROMPTS:
+        return _DIRECTIVE_PROMPTS[norm]
+    base = cmd.split("@")[0].lower()
+    if base in _DIRECTIVE_PROMPTS:
+        return _DIRECTIVE_PROMPTS[base]
+    return f"Please provide your instructions for {cmd}:"
+
+
+async def directive_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not check_auth(update) or not update.message or not update.effective_chat:
+        return
+
+    chat_id = update.effective_chat.id
+    thread_id = update.message.message_thread_id or 0
+    user_message_id = update.message.message_id
+
+    raw_text = update.message.text or getattr(update.message, "caption", "") or ""
+    parts = raw_text.strip().split(maxsplit=1)
+    cmd_raw = parts[0] if parts else ""
+    if not cmd_raw:
+        return
+
+    if not cmd_raw.startswith("/"):
+        cmd_raw = f"/{cmd_raw}"
+    norm_cmd = normalize_command(cmd_raw)
+    cmd_directive = norm_cmd.split()[0] if norm_cmd else cmd_raw
+    if not cmd_directive.lstrip("/"):
+        return
+
+    args = getattr(context, "args", None)
+    if len(parts) > 1 and parts[1].strip():
+        inline_args = parts[1].strip()
+    elif args:
+        inline_args = " ".join(args).strip()
+    else:
+        inline_args = ""
+
+    replied_payload = ""
+    reply_to = getattr(update.message, "reply_to_message", None)
+    if not inline_args and reply_to:
+        text_val = getattr(reply_to, "text", None)
+        caption_val = getattr(reply_to, "caption", None)
+        if isinstance(text_val, str) and text_val.strip():
+            replied_payload = text_val.strip()
+        elif isinstance(caption_val, str) and caption_val.strip():
+            replied_payload = caption_val.strip()
+
+    payload = inline_args or replied_payload
+
+    if not payload:
+        PendingDirectiveTracker.set_pending(chat_id, thread_id, cmd_directive)
+        prompt_text = _get_directive_prompt(cmd_directive)
+        await safe_reply(
+            update.message,
+            prompt_text,
+            reply_markup=ForceReply(selective=True),
+        )
+        return
+
+    if not await db.get_topic(chat_id, thread_id):
+        name = "General" if thread_id == 0 else f"Topic-{thread_id}"
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=name,
+            workspace_path=str(config.PROJECT_DIR),
+            conversation_id=None,
+            model=config.DEFAULT_MODEL,
+            last_synced_step_index=0,
+        )
+
+    envelope = await resolve_context_envelope(
+        message=update.message,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        user_message_id=user_message_id,
+    )
+    reply_ctx: str | None = None
+    if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
+        reply_ctx = _extract_reply_context_safe(update.message, context.bot)
+
+    assembled_prompt = _assemble_prompt(
+        body=payload,
+        envelope=envelope,
+        reply_ctx=reply_ctx,
+        directive=cmd_directive,
+    )
+
+    PendingDirectiveTracker.clear_pending(chat_id, thread_id)
+
+    ingested = IngestedPrompt(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        user_message_id=user_message_id,
+        prompt=assembled_prompt,
+        files=(),
+        bot=context.bot,
+    )
+    await topic_queue.dispatch(ingested)
