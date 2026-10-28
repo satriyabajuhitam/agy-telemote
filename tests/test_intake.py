@@ -12,7 +12,9 @@ from src.intake import (
     IngestedPrompt,
     MessageIntake,
     PathTraversalError,
+    PendingActionTracker,
     PendingDirectiveTracker,
+    PENDING_TITLE_RENAME,
     UploadStorage,
     _MediaGroupBuffer,
     _assemble_prompt,
@@ -6008,4 +6010,139 @@ def test_pending_directive_tracker_class_level_prune_expired_ERR_09():
         assert PendingDirectiveTracker.get_pending(8888, 1) == "/review"
     finally:
         PendingDirectiveTracker.reset_default()
+
+
+def test_pending_action_tracker_basic_lifecycle():
+    tracker = PendingActionTracker()
+    assert tracker.get_pending(1001, 42) is None
+    assert tracker.consume_pending(1001, 42) is None
+
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    consumed = tracker.consume_pending(1001, 42)
+    assert consumed == PENDING_TITLE_RENAME
+    assert tracker.get_pending(1001, 42) is None
+
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+    tracker.clear_pending(1001, 42)
+    assert tracker.get_pending(1001, 42) is None
+
+
+def test_pending_action_tracker_5min_ttl_expiration():
+    current_time = 1000.0
+    tracker = PendingActionTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    current_time = 1299.9
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    current_time = 1300.1
+    assert tracker.get_pending(1001, 42) is None
+    assert tracker.consume_pending(1001, 42) is None
+
+
+def test_pending_action_tracker_prune_expired():
+    current_time = 1000.0
+    tracker = PendingActionTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    tracker.set_pending(1001, 1, PENDING_TITLE_RENAME)
+    tracker.set_pending(1001, 2, PENDING_TITLE_RENAME)
+
+    current_time = 1100.0
+    tracker.set_pending(1001, 3, PENDING_TITLE_RENAME)
+
+    current_time = 1350.0
+    pruned = tracker.prune_expired()
+    assert pruned == 2
+    assert tracker.get_pending(1001, 1) is None
+    assert tracker.get_pending(1001, 2) is None
+    assert tracker.get_pending(1001, 3) == PENDING_TITLE_RENAME
+
+
+def test_pending_action_tracker_singleton_and_classmethods():
+    PendingActionTracker.reset_default()
+    try:
+        PendingActionTracker.set_pending(777, 42, PENDING_TITLE_RENAME)
+        assert PendingActionTracker.get_pending(777, 42) == PENDING_TITLE_RENAME
+
+        consumed = PendingActionTracker.consume_pending(777, 42)
+        assert consumed == PENDING_TITLE_RENAME
+        assert PendingActionTracker.get_pending(777, 42) is None
+
+        PendingActionTracker.set_pending(777, 42, PENDING_TITLE_RENAME)
+        PendingActionTracker.clear_pending(777, 42)
+        assert PendingActionTracker.get_pending(777, 42) is None
+    finally:
+        PendingActionTracker.reset_default()
+
+
+def test_pending_action_tracker_normalize_key():
+    tracker = PendingActionTracker()
+    tracker.set_pending("-10012345", "42", PENDING_TITLE_RENAME)
+    assert tracker.get_pending(-10012345, 42) == PENDING_TITLE_RENAME
+    assert tracker.get_pending("-10012345", 42) == PENDING_TITLE_RENAME
+
+
+def test_pending_action_tracker_malformed_keys_and_zero_chat_guard():
+    tracker = PendingActionTracker()
+    assert tracker._normalize_key("--10012345", "--42") == (0, 0)
+    assert tracker._normalize_key("+10012345", "42") == (10012345, 42)
+    assert tracker._normalize_key("invalid", "not_a_thread") == (0, 0)
+    assert tracker._normalize_key(None, 42) == (0, 42)
+
+    # chat_id=0 MUST NOT be registered or stored
+    tracker.set_pending(0, 42, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(0, 42) is None
+    assert tracker.consume_pending(0, 42) is None
+    assert len(tracker._entries) == 0
+
+
+def test_pending_action_tracker_has_pending_and_has_action():
+    tracker = PendingActionTracker()
+    assert tracker.has_pending(1001, 42) is False
+    assert tracker.has_action(1001, 42, PENDING_TITLE_RENAME) is False
+
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+    assert tracker.has_pending(1001, 42) is True
+    assert tracker.has_action(1001, 42, PENDING_TITLE_RENAME) is True
+    assert tracker.has_action(1001, 42, "OTHER_ACTION") is False
+
+
+def test_pending_action_tracker_concurrent_atomic_consumption():
+    import concurrent.futures
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    results: list[str | None] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [executor.submit(tracker.consume_pending, 1001, 42) for _ in range(8)]
+        for f in concurrent.futures.as_completed(futures):
+            results.append(f.result())
+
+    assert results.count(PENDING_TITLE_RENAME) == 1
+    assert results.count(None) == 7
+    assert tracker.get_pending(1001, 42) is None
+
+
+def test_pending_directive_tracker_malformed_key_normalization():
+    assert PendingDirectiveTracker._normalize_key("--10012345", "--42") == (0, 0)
+    assert PendingDirectiveTracker._normalize_key("+10012345", "42") == (10012345, 42)
+
+
+def test_message_intake_action_tracker_property(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=AsyncMock(),
+    )
+    assert isinstance(intake.action_tracker, PendingActionTracker)
+
+    custom_tracker = PendingActionTracker(ttl=60.0)
+    intake.action_tracker = custom_tracker
+    assert intake.action_tracker is custom_tracker
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import functools
 import html
 import logging
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import (
     Generic,
     Optional,
     ParamSpec,
+    Protocol,
     Set,
     TypeVar,
 )
@@ -50,16 +52,23 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
+class _TrackerProtocol(Protocol):
+    @classmethod
+    def get_default(cls) -> object:
+        ...
+
+
 class _HybridTrackerMethod(Generic[_P, _R]):
     def __init__(self, fn: Callable[..., _R]) -> None:
         self.fn = fn
 
     def __get__(
         self,
-        obj: Optional[PendingDirectiveTracker],
-        cls: Optional[type[PendingDirectiveTracker]] = None,
+        obj: Optional[object],
+        cls: Optional[type[_TrackerProtocol]] = None,
     ) -> Callable[_P, _R]:
         if obj is None and cls is not None:
+            @functools.wraps(self.fn)
             def class_wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
                 default_inst = cls.get_default()
                 return self.fn(default_inst, *args, **kwargs)
@@ -101,14 +110,20 @@ class PendingDirectiveTracker:
         c_id: int = 0
         if isinstance(chat_id, int) and not isinstance(chat_id, bool):
             c_id = chat_id
-        elif isinstance(chat_id, str) and chat_id.strip().lstrip("-").isdigit():
-            c_id = int(chat_id.strip())
+        elif isinstance(chat_id, str):
+            try:
+                c_id = int(chat_id.strip())
+            except ValueError:
+                c_id = 0
 
         t_id: int = 0
         if isinstance(thread_id, int) and not isinstance(thread_id, bool):
-            t_id = thread_id
-        elif isinstance(thread_id, str) and thread_id.strip().lstrip("-").isdigit():
-            t_id = int(thread_id.strip())
+            t_id = max(0, thread_id)
+        elif isinstance(thread_id, str):
+            try:
+                t_id = max(0, int(thread_id.strip()))
+            except ValueError:
+                t_id = 0
 
         return (c_id, t_id)
 
@@ -133,6 +148,8 @@ class PendingDirectiveTracker:
             return
         clean_dir = normalize_command(f"/{command_name}")
         key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return
         with self._lock:
             now = self.clock_fn()
             self._entries[key] = (clean_dir, now)
@@ -140,6 +157,8 @@ class PendingDirectiveTracker:
     @_HybridTrackerMethod
     def get_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
         key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return None
         with self._lock:
             now = self.clock_fn()
             entry = self._entries.get(key)
@@ -154,6 +173,8 @@ class PendingDirectiveTracker:
     @_HybridTrackerMethod
     def consume_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
         key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return None
         with self._lock:
             now = self.clock_fn()
             entry = self._entries.pop(key, None)
@@ -167,6 +188,8 @@ class PendingDirectiveTracker:
     @_HybridTrackerMethod
     def clear_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> None:
         key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return
         with self._lock:
             self._entries.pop(key, None)
 
@@ -183,6 +206,153 @@ class PendingDirectiveTracker:
                 if self._entries.pop(k, None) is not None:
                     pruned += 1
             return pruned
+
+
+PENDING_TITLE_RENAME = "PENDING_TITLE_RENAME"
+
+
+class PendingActionTracker:
+    """In-memory ephemeral pending action tracker bound to (chat_id, thread_id) with 5-minute TTL."""
+
+    PENDING_TITLE_RENAME: str = PENDING_TITLE_RENAME
+    _default: Optional[PendingActionTracker] = None
+    _default_lock: threading.Lock = threading.Lock()
+
+    def __init__(
+        self,
+        ttl: float = 300.0,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.ttl = ttl
+        self.clock_fn = clock_fn
+        self._entries: dict[tuple[int, int], tuple[str, float]] = {}
+        self._lock = threading.RLock()
+
+    @classmethod
+    def get_default(cls) -> PendingActionTracker:
+        with cls._default_lock:
+            if cls._default is None:
+                cls._default = PendingActionTracker()
+            return cls._default
+
+    @classmethod
+    def reset_default(cls) -> None:
+        with cls._default_lock:
+            cls._default = None
+
+    @staticmethod
+    def _normalize_key(chat_id: int | str, thread_id: Optional[int | str] = 0) -> tuple[int, int]:
+        c_id: int = 0
+        if isinstance(chat_id, int) and not isinstance(chat_id, bool):
+            c_id = chat_id
+        elif isinstance(chat_id, str):
+            try:
+                c_id = int(chat_id.strip())
+            except ValueError:
+                c_id = 0
+
+        t_id: int = 0
+        if isinstance(thread_id, int) and not isinstance(thread_id, bool):
+            t_id = max(0, thread_id)
+        elif isinstance(thread_id, str):
+            try:
+                t_id = max(0, int(thread_id.strip()))
+            except ValueError:
+                t_id = 0
+
+        return (c_id, t_id)
+
+    @_HybridTrackerMethod
+    def set_pending(
+        self,
+        chat_id: int | str,
+        thread_id: Optional[int | str] = 0,
+        action: str = PENDING_TITLE_RENAME,
+    ) -> None:
+        if not action or not isinstance(action, str):
+            return
+        sanitized = action.strip()
+        if not sanitized:
+            return
+        key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return
+        with self._lock:
+            now = self.clock_fn()
+            self._entries[key] = (sanitized, now)
+
+    @_HybridTrackerMethod
+    def get_pending(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[str]:
+        key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return None
+        with self._lock:
+            now = self.clock_fn()
+            entry = self._entries.get(key)
+            if not entry:
+                return None
+            val, timestamp = entry
+            if (now - timestamp) > self.ttl:
+                self._entries.pop(key, None)
+                return None
+            return val
+
+    @_HybridTrackerMethod
+    def consume_pending(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[str]:
+        key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return None
+        with self._lock:
+            now = self.clock_fn()
+            entry = self._entries.pop(key, None)
+            if not entry:
+                return None
+            val, timestamp = entry
+            if (now - timestamp) > self.ttl:
+                return None
+            return val
+
+    @_HybridTrackerMethod
+    def clear_pending(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> None:
+        key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return
+        with self._lock:
+            self._entries.pop(key, None)
+
+    @_HybridTrackerMethod
+    def has_pending(
+        self,
+        chat_id: int | str,
+        thread_id: Optional[int | str] = 0,
+        action: Optional[str] = None,
+    ) -> bool:
+        pending = self.get_pending(chat_id, thread_id)
+        if pending is None:
+            return False
+        if action is not None:
+            return pending == action
+        return True
+
+    @_HybridTrackerMethod
+    def prune_expired(self) -> int:
+        with self._lock:
+            now = self.clock_fn()
+            expired_keys = [
+                k for k, (_, timestamp) in list(self._entries.items())
+                if (now - timestamp) > self.ttl
+            ]
+            pruned = 0
+            for k in expired_keys:
+                if self._entries.pop(k, None) is not None:
+                    pruned += 1
+            return pruned
+
+    set_action = set_pending
+    get_action = get_pending
+    consume_action = consume_pending
+    clear_action = clear_pending
+    has_action = has_pending
 
 
 class UploadStorage:
@@ -1181,6 +1351,7 @@ class MessageIntake:
         enable_voice: Optional[bool] = None,
         download_timeout: float = 30.0,
         directive_tracker: Optional[PendingDirectiveTracker] = None,
+        action_tracker: Optional[PendingActionTracker] = None,
     ) -> None:
         self._uploads_dir = Path(uploads_dir).resolve()
         self.storage = UploadStorage(self._uploads_dir)
@@ -1192,6 +1363,7 @@ class MessageIntake:
         self.enable_voice = enable_voice
         self.download_timeout = download_timeout
         self._directive_tracker = directive_tracker
+        self._action_tracker = action_tracker
         self.album_debouncer = AlbumDebouncer(
             storage=self.storage,
             on_ingested=self.on_ingested,
@@ -1213,6 +1385,16 @@ class MessageIntake:
         self._directive_tracker = value
         if hasattr(self, "album_debouncer") and self.album_debouncer is not None:
             self.album_debouncer.directive_tracker = value
+
+    @property
+    def action_tracker(self) -> PendingActionTracker:
+        if self._action_tracker is not None:
+            return self._action_tracker
+        return PendingActionTracker.get_default()
+
+    @action_tracker.setter
+    def action_tracker(self, value: Optional[PendingActionTracker]) -> None:
+        self._action_tracker = value
 
     @property
     def uploads_dir(self) -> Path:

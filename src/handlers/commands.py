@@ -21,7 +21,9 @@ from ..auth import check_auth
 from ..identity import parse_agent_profile
 from ..intake import (
     IngestedPrompt,
+    PendingActionTracker,
     PendingDirectiveTracker,
+    PENDING_TITLE_RENAME,
     _assemble_prompt,
     _extract_reply_context_safe,
     normalize_command,
@@ -736,7 +738,14 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     chat_id = update.effective_chat.id if update.effective_chat else 0
+    if not chat_id:
+        return
     thread_id = update.message.message_thread_id or 0
+
+    action_tracker: PendingActionTracker | None = None
+    if context is not None and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+        action_tracker = context.bot_data.get("action_tracker")
+    tracker = action_tracker or PendingActionTracker
 
     args = context.args
     if args:
@@ -752,6 +761,7 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     sanitized_title = truncate_topic_title(clean_title).strip()
 
     if not sanitized_title:
+        tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
         await safe_reply(
             update.message,
             "Please provide a new title for this topic:",
@@ -759,6 +769,7 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
+    tracker.clear_pending(chat_id, thread_id)
     safe_title = sanitized_title.replace("`", "")
 
     topic = await db.get_topic(chat_id, thread_id)

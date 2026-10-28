@@ -1622,10 +1622,13 @@ async def test_title_handler_ttl_01_topic_title_sync(tmp_db_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_title_handler_ttl_02_empty_arguments_emits_force_reply(tmp_db_path, monkeypatch):
-    """Scenario [TTL-02]: Empty Title Command Invocation Emits ForceReply Prompt."""
+async def test_title_bare_ttl_02_registers_pending_action_and_force_reply(tmp_db_path, monkeypatch):
+    """Scenario [TTL-02]: Empty Title Command Invocation Emits ForceReply Prompt and Registers PENDING_TITLE_RENAME."""
+    import time
     from telegram import ForceReply
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
 
+    PendingActionTracker.reset_default()
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1645,7 +1648,11 @@ async def test_title_handler_ttl_02_empty_arguments_emits_force_reply(tmp_db_pat
         args=[],
     )
 
+    start_time = time.monotonic()
     await commands.title_handler(update, context)
+    elapsed_ms = (time.monotonic() - start_time) * 1000.0
+
+    assert elapsed_ms < 100.0, f"Execution took {elapsed_ms}ms, expected <100ms"
 
     update.message.reply_text.assert_called_once()
     reply_kwargs = update.message.reply_text.call_args[1]
@@ -1655,6 +1662,8 @@ async def test_title_handler_ttl_02_empty_arguments_emits_force_reply(tmp_db_pat
     reply_text = update.message.reply_text.call_args[0][0]
     assert "title" in reply_text.lower()
 
+    assert PendingActionTracker.get_pending(777, 42) == PENDING_TITLE_RENAME
+
     topic = await db.get_topic(777, 42, db_path=tmp_db_path)
     assert topic is not None
     assert topic["topic_name"] == "Original Name"
@@ -1662,7 +1671,68 @@ async def test_title_handler_ttl_02_empty_arguments_emits_force_reply(tmp_db_pat
     context.bot.edit_forum_topic.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_title_bare_action_tracker_ttl_expiration(tmp_db_path, monkeypatch):
+    """Verify PendingActionTracker 5-minute TTL expiration for pending title rename."""
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
+
+    current_time = 1000.0
+    tracker = PendingActionTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(777, 42, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(777, 42) == PENDING_TITLE_RENAME
+
+    current_time = 1299.0
+    assert tracker.get_pending(777, 42) == PENDING_TITLE_RENAME
+
+    current_time = 1300.1
+    assert tracker.get_pending(777, 42) is None
+
+
+@pytest.mark.asyncio
+async def test_title_bare_injected_action_tracker_and_zero_chat_guard(tmp_db_path, monkeypatch):
+    """Verify title_handler respects context-injected action_tracker and guards against missing chat."""
+    from telegram import ForceReply
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
+
+    PendingActionTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    custom_tracker = PendingActionTracker(ttl=60.0)
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=888,
+        thread_id=55,
+        text="/title",
+        args=[],
+    )
+    context.bot_data = {"action_tracker": custom_tracker}
+
+    await commands.title_handler(update, context)
+
+    assert custom_tracker.get_pending(888, 55) == PENDING_TITLE_RENAME
+    assert PendingActionTracker.get_pending(888, 55) is None
+    reply_markup = update.message.reply_text.call_args[1].get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+
+    # Missing/zero chat ID guard
+    update_no_chat, context_no_chat = make_mock_update(
+        user_id=123,
+        chat_id=0,
+        thread_id=55,
+        text="/title",
+        args=[],
+    )
+    update_no_chat.effective_chat = None
+    await commands.title_handler(update_no_chat, context_no_chat)
+    assert custom_tracker.get_pending(0, 55) is None
+    assert PendingActionTracker.get_pending(0, 55) is None
+
+
+test_title_handler_ttl_02_empty_arguments_emits_force_reply = test_title_bare_ttl_02_registers_pending_action_and_force_reply
 setattr(test_title_handler_ttl_01_topic_title_sync, "TTL-01", True)
+setattr(test_title_bare_ttl_02_registers_pending_action_and_force_reply, "TTL-02", True)
 setattr(test_title_handler_ttl_02_empty_arguments_emits_force_reply, "TTL-02", True)
 
 
@@ -1799,10 +1869,12 @@ async def test_title_handler_edge_11_astral_emoji_truncation_dispatched(tmp_db_p
 
 
 @pytest.mark.asyncio
-async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db_path, monkeypatch):
+async def test_title_bare_edge_12_whitespace_tabs_fallback_force_reply(tmp_db_path, monkeypatch):
     """Scenario [EDGE-12]: Whitespace-Only Title Argument Reverts to ForceReply Interface."""
     from telegram import ForceReply
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
 
+    PendingActionTracker.reset_default()
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1831,12 +1903,16 @@ async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db
     assert reply_markup.selective is True
     reply_text = update.message.reply_text.call_args[0][0]
     assert "Please provide a new title for this topic:" in reply_text
+    assert PendingActionTracker.get_pending(777, 42) == PENDING_TITLE_RENAME
 
     topic = await db.get_topic(777, 42, db_path=tmp_db_path)
     assert topic is not None
     assert topic["topic_name"] == "Persisted Topic Name"
 
     context.bot.edit_forum_topic.assert_not_called()
+
+    PendingActionTracker.clear_pending(777, 42)
+    assert PendingActionTracker.get_pending(777, 42) is None
 
     update2, context2 = make_mock_update(
         user_id=123,
@@ -1848,10 +1924,13 @@ async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db
     await commands.title_handler(update2, context2)
     reply_markup2 = update2.message.reply_text.call_args[1].get("reply_markup")
     assert isinstance(reply_markup2, ForceReply)
+    assert PendingActionTracker.get_pending(777, 42) == PENDING_TITLE_RENAME
     context2.bot.edit_forum_topic.assert_not_called()
 
 
+test_title_handler_edge_12_whitespace_tabs_fallback_force_reply = test_title_bare_edge_12_whitespace_tabs_fallback_force_reply
 setattr(test_title_handler_edge_11_astral_emoji_truncation_dispatched, "EDGE-11", True)
+setattr(test_title_bare_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-12", True)
 setattr(test_title_handler_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-12", True)
 
 
