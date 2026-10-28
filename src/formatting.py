@@ -45,7 +45,10 @@ RE_INTERNAL_TAGS = [
     re.compile(r"<thinking(?:\s+[^>]*)?>[\s\S]*?(?:</thinking>|$)", re.IGNORECASE),
     re.compile(r"<thought(?:\s+[^>]*)?>[\s\S]*?(?:</thought>|$)", re.IGNORECASE),
     re.compile(r"<think(?:\s+[^>]*)?>[\s\S]*?(?:</think>|$)", re.IGNORECASE),
-    re.compile(r"<context(?:\s+[^>]*)?>[\s\S]*?</\s*context\s*>", re.IGNORECASE),
+    re.compile(
+        r"<context(?:\s+(?:(?!/\s*>)[^>])*)?>(?:(?!<context(?=[\s/>]|$))[\s\S])*?</\s*context\s*>",
+        re.IGNORECASE,
+    ),
     re.compile(r"<context(?=[\s/>]|$)[^>]*>", re.IGNORECASE),
     re.compile(
         r"<context(?=[\s/>]|$)[^\n>]*?(?:\n[ \t]+[a-zA-Z0-9_\-]+(?:\s*[:=][^\n>]*)?)*[^\n>]*?(?:\n|$)",
@@ -59,6 +62,20 @@ RE_INTERNAL_TAGS = [
 ]
 
 RE_CONTEXT_STRAY_CLOSING = re.compile(r"([ \t]*</\s*context\s*>[ \t]*)+", re.IGNORECASE)
+RE_REPLY_CONTEXT_BLOCK = re.compile(
+    r"<reply_context(?:\s+(?:(?!/\s*>)[^>])*)?>(?:(?!<reply_context(?=[\s/>]|$))[\s\S])*?</\s*reply_context\s*>",
+    re.IGNORECASE,
+)
+RE_REPLY_CONTEXT_OPENING = re.compile(
+    r"<reply_context(?=[\s/>]|$)[^>]*>", re.IGNORECASE
+)
+RE_REPLY_CONTEXT_UNCLOSED = re.compile(
+    r"<reply_context(?=[\s/>]|$)[^\n>]*?(?:\n[ \t]+[a-zA-Z0-9_\-]+(?:\s*[:=][^\n>]*)?)*[^\n>]*?(?:\n|$)",
+    re.IGNORECASE,
+)
+RE_REPLY_CONTEXT_STRAY_CLOSING = re.compile(
+    r"([ \t]*<\s*/\s*reply_context\s*>[ \t]*)+", re.IGNORECASE
+)
 
 RE_WAITING_BLOCK = re.compile(
     r"<WAITING_FOR_MESSAGES(?:\s+[^>]*)?>([\s\S]*?)(?:</WAITING_FOR_MESSAGES>|$)", re.IGNORECASE
@@ -257,7 +274,7 @@ def extract_transient_status(text: str) -> Optional[str]:
     return None
 
 
-def _clean_stray_closing_context(text: str) -> str:
+def _strip_stray_closing_tag(pattern: re.Pattern[str], text: str) -> str:
     def repl(m: re.Match[str]) -> str:
         start, end = m.span()
         at_start = start == 0 or text[start - 1] in ("\r", "\n")
@@ -266,14 +283,23 @@ def _clean_stray_closing_context(text: str) -> str:
             return ""
         return " "
 
-    return RE_CONTEXT_STRAY_CLOSING.sub(repl, text)
+    return pattern.sub(repl, text)
+
+
+def _clean_stray_closing_context(text: str) -> str:
+    return _strip_stray_closing_tag(RE_CONTEXT_STRAY_CLOSING, text)
+
+
+def _clean_stray_closing_reply_context(text: str) -> str:
+    return _strip_stray_closing_tag(RE_REPLY_CONTEXT_STRAY_CLOSING, text)
 
 
 def clean_agent_response(text: str) -> str:
     """
     Strips internal assistant tags (e.g. <WAITING_FOR_MESSAGES>, <thinking>, <thought>, <think>),
-    context envelopes (<context ... />), and thinking process blocks so internal assistant
-    reasoning, reactive waiting blocks, or internal envelopes never leak to Telegram chat.
+    context envelopes (<context ... />), reply context (<reply_context>...</reply_context>),
+    and thinking process blocks so internal assistant reasoning, reactive waiting blocks,
+    or internal envelopes never leak to Telegram chat.
     Markdown fenced code blocks are protected during sanitization so envelope syntax
     in code examples remains intact.
     """
@@ -289,10 +315,14 @@ def clean_agent_response(text: str) -> str:
         return f"\x00CB_{nonce}_{idx}\x00"
 
     text = RE_FENCED_CODE_BLOCK.sub(mask_code_block, text)
+    text = RE_REPLY_CONTEXT_BLOCK.sub("", text)
+    text = RE_REPLY_CONTEXT_OPENING.sub("", text)
+    text = RE_REPLY_CONTEXT_UNCLOSED.sub("", text)
 
     for pat in RE_INTERNAL_TAGS:
         text = pat.sub("", text)
     text = _clean_stray_closing_context(text)
+    text = _clean_stray_closing_reply_context(text)
     text = re.sub(r"\n{3,}", "\n\n", text)
 
     for idx, block in enumerate(code_blocks):

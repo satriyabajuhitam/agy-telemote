@@ -161,7 +161,7 @@ def normalize_command(text: str) -> str:
 
 
 def _sanitize_envelope_attribute(value: object, max_length: int = 256) -> str:
-    s = str(value).replace("\x00", "")
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(value))
     s = re.sub(r"[\r\n\t]+", " ", s)
     s = re.sub(r" +", " ", s).strip()
     if len(s) > max_length:
@@ -230,6 +230,320 @@ def format_context_envelope(
     )
 
 
+def format_reply_context(
+    message_id: int | str | None,
+    sender: Optional[object] = "unknown",
+    text: Optional[str] = "",
+) -> str:
+    """Formats an XML reply context block prepended to incoming prompts.
+
+    Attributes (id, sender) and inner text content are strictly sanitized using html.escape(..., quote=True)
+    with non-XML control characters and binary null bytes stripped prior to escaping to neutralize attribute breakouts,
+    tag injection, and XML malformedness exploits. Missing/empty senders fallback to 'unknown'.
+    """
+    safe_mid = 0 if message_id is None or (isinstance(message_id, str) and not message_id.strip()) else message_id
+    safe_id = _sanitize_envelope_attribute(safe_mid)
+    resolved_sender = resolve_sender(sender=sender)
+    safe_sender = _sanitize_envelope_attribute(resolved_sender)
+    raw_text = "" if text is None else str(text)
+    clean_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw_text)
+    safe_text = html.escape(clean_text, quote=True)
+    return f'<reply_context id="{safe_id}" sender="{safe_sender}">{safe_text}</reply_context>'
+
+
+TELEGRAM_SERVICE_MESSAGE_ATTRS: frozenset[str] = frozenset({
+    "forum_topic_created",
+    "forum_topic_edited",
+    "forum_topic_closed",
+    "forum_topic_reopened",
+    "general_forum_topic_hidden",
+    "general_forum_topic_unhidden",
+    "pinned_message",
+    "new_chat_members",
+    "left_chat_member",
+    "new_chat_title",
+    "new_chat_photo",
+    "delete_chat_photo",
+    "group_chat_created",
+    "supergroup_chat_created",
+    "channel_chat_created",
+    "message_auto_delete_timer_changed",
+    "migrate_to_chat_id",
+    "migrate_from_chat_id",
+    "video_chat_scheduled",
+    "video_chat_started",
+    "video_chat_ended",
+    "video_chat_participants_invited",
+    "chat_shared",
+    "users_shared",
+    "user_shared",
+    "write_access_allowed",
+    "proximity_alert_triggered",
+    "boost_added",
+    "chat_background_set",
+    "giveaway_created",
+    "giveaway",
+    "giveaway_winners",
+    "giveaway_completed",
+    "successful_payment",
+    "refunded_payment",
+    "chat_owner_left",
+    "chat_owner_changed",
+    "managed_bot_created",
+    "poll_option_added",
+    "poll_option_deleted",
+    "connected_website",
+})
+
+
+def _get_message_attr(msg: object, attr: str) -> Optional[object]:
+    """Safely extracts an attribute or dict key from a message, avoiding MagicMock auto-generation."""
+    if msg is None:
+        return None
+    if isinstance(msg, dict):
+        return msg.get(attr)
+    if hasattr(msg, "_mock_children"):
+        mock_dict = getattr(msg, "__dict__", {})
+        if attr in mock_dict:
+            return mock_dict[attr]
+        mock_children = getattr(msg, "_mock_children", {})
+        if attr in mock_children:
+            return mock_children[attr]
+        return None
+    return getattr(msg, attr, None)
+
+
+def _is_service_message(msg: object) -> bool:
+    """Detects whether a message is a Telegram service notification."""
+    if msg is None:
+        return False
+    if _get_message_attr(msg, "is_service") is True:
+        return True
+    if _get_message_attr(msg, "service") is True:
+        return True
+    if _get_message_attr(msg, "service_notification") is True:
+        return True
+    for attr in TELEGRAM_SERVICE_MESSAGE_ATTRS:
+        val = _get_message_attr(msg, attr)
+        if val is not None and bool(val):
+            return True
+    return False
+
+
+def resolve_reply_context(
+    message: Any,
+    bot_id: Optional[int | str] = None,
+) -> Optional[str]:
+    """Extracts and formats replied or quoted message context with bot disambiguation and length truncation."""
+    try:
+        if message is None:
+            return None
+
+        reply_msg = getattr(message, "reply_to_message", None)
+        quote_obj = getattr(message, "quote", None)
+        if reply_msg is None and isinstance(message, dict):
+            reply_msg = message.get("reply_to_message")
+            if quote_obj is None:
+                quote_obj = message.get("quote")
+
+        if reply_msg is None:
+            return None
+
+        if _is_service_message(reply_msg):
+            return None
+
+        mid = getattr(reply_msg, "message_id", None)
+        if mid is None and isinstance(reply_msg, dict):
+            mid = reply_msg.get("message_id")
+        if mid is None or not isinstance(mid, (int, str)):
+            logger.debug(
+                "Malformed or partial reply_to_message: message_id is missing or invalid (%r)",
+                mid,
+            )
+            return None
+        if isinstance(mid, str) and not mid.strip():
+            logger.debug("Malformed or partial reply_to_message: message_id is empty string")
+            return None
+
+        active_bot_id = bot_id
+        if active_bot_id is None:
+            bot_obj = getattr(message, "bot", None) or getattr(message, "_bot", None)
+            if bot_obj is None and hasattr(message, "get_bot"):
+                try:
+                    bot_obj = message.get_bot()
+                except Exception:
+                    pass
+            if bot_obj is not None:
+                active_bot_id = getattr(bot_obj, "id", None)
+        if active_bot_id is None:
+            token = getattr(config, "TELEGRAM_BOT_TOKEN", "")
+            if token and ":" in token:
+                try:
+                    active_bot_id = token.split(":", 1)[0]
+                except Exception:
+                    pass
+
+        from_user = getattr(reply_msg, "from_user", None)
+        if from_user is None and isinstance(reply_msg, dict):
+            from_user = reply_msg.get("from_user") or reply_msg.get("from")
+
+        is_bot = False
+        sender_id = None
+        if from_user is not None:
+            raw_is_bot = (
+                getattr(from_user, "is_bot", False)
+                if not isinstance(from_user, dict)
+                else from_user.get("is_bot", False)
+            )
+            is_bot = (
+                raw_is_bot is True
+                or raw_is_bot == 1
+                or (isinstance(raw_is_bot, str) and raw_is_bot.lower() in ("true", "1"))
+            )
+            raw_sender_id = (
+                getattr(from_user, "id", None)
+                if not isinstance(from_user, dict)
+                else from_user.get("id")
+            )
+            sender_id = raw_sender_id if isinstance(raw_sender_id, (int, str)) else None
+
+        if is_bot or (
+            active_bot_id is not None
+            and sender_id is not None
+            and str(sender_id) == str(active_bot_id)
+        ):
+            sender: str = "assistant"
+        else:
+            sender = resolve_sender(from_user=from_user)
+            if sender == "unknown":
+                raw_sender = getattr(reply_msg, "sender", None)
+                if raw_sender is None and isinstance(reply_msg, dict):
+                    raw_sender = reply_msg.get("sender")
+                if raw_sender is not None:
+                    sender = resolve_sender(sender=raw_sender)
+
+            if sender == "unknown":
+                sender_chat = getattr(reply_msg, "sender_chat", None)
+                if sender_chat is None and isinstance(reply_msg, dict):
+                    sender_chat = reply_msg.get("sender_chat")
+                if sender_chat is not None:
+                    chat_username = (
+                        getattr(sender_chat, "username", None)
+                        if not isinstance(sender_chat, dict)
+                        else sender_chat.get("username")
+                    )
+                    chat_title = (
+                        getattr(sender_chat, "title", None)
+                        if not isinstance(sender_chat, dict)
+                        else sender_chat.get("title")
+                    )
+                    if isinstance(chat_username, str) and chat_username.strip():
+                        sender = f"@{chat_username.strip().lstrip('@')}"
+                    elif isinstance(chat_title, str) and chat_title.strip():
+                        sender = chat_title.strip()
+
+        raw_text: Optional[str] = None
+        if quote_obj is not None:
+            q_text = (
+                quote_obj
+                if isinstance(quote_obj, str)
+                else (
+                    quote_obj.get("text")
+                    if isinstance(quote_obj, dict)
+                    else getattr(quote_obj, "text", None)
+                )
+            )
+            if not isinstance(q_text, str) or not q_text.strip():
+                return None
+            raw_text = q_text
+
+        if raw_text is None:
+            t = _get_message_attr(reply_msg, "text")
+            if isinstance(t, str) and t.strip():
+                raw_text = t
+            else:
+                c = _get_message_attr(reply_msg, "caption")
+                if isinstance(c, str) and c.strip():
+                    raw_text = c
+
+        if raw_text is None:
+            photo = _get_message_attr(reply_msg, "photo")
+            if photo:
+                raw_text = "[Photo]"
+            else:
+                doc = _get_message_attr(reply_msg, "document")
+                if doc:
+                    doc_name: Optional[str] = None
+                    if isinstance(doc, str) and doc.strip():
+                        doc_name = doc.strip()
+                    elif isinstance(doc, dict):
+                        raw_fn = doc.get("file_name") or doc.get("filename")
+                        if isinstance(raw_fn, str) and raw_fn.strip():
+                            doc_name = raw_fn.strip()
+                    else:
+                        raw_fn = _get_message_attr(doc, "file_name") or _get_message_attr(doc, "filename")
+                        if isinstance(raw_fn, str) and raw_fn.strip():
+                            doc_name = raw_fn.strip()
+
+                    if doc_name:
+                        raw_text = f"[Document: {doc_name}]"
+                    else:
+                        raw_text = "[Document]"
+                else:
+                    voice = _get_message_attr(reply_msg, "voice") or _get_message_attr(reply_msg, "voice_note")
+                    if voice:
+                        raw_text = "[Voice Note]"
+
+        if raw_text is None or not str(raw_text).strip():
+            return None
+
+        clean_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw_text)
+        max_reply_length = 1000
+        truncation_suffix = "\n... [teks terpotong]"
+        if len(clean_text) > max_reply_length:
+            body_text = clean_text[:max_reply_length] + truncation_suffix
+        else:
+            body_text = clean_text
+
+        return format_reply_context(message_id=mid, sender=sender, text=body_text)
+    except AttributeError as exc:
+        logger.debug("AttributeError while extracting reply context: %s", exc, exc_info=True)
+        return None
+    except Exception:
+        logger.debug("Failed to extract reply context from message", exc_info=True)
+        return None
+
+
+def _extract_reply_context_safe(message: Any, tg_bot: Any = None) -> Optional[str]:
+    """Extracts and formats reply context while catching attribute/runtime errors safely."""
+    raw_bot_id = getattr(tg_bot, "id", None)
+    bot_id = raw_bot_id if isinstance(raw_bot_id, (int, str)) else None
+    try:
+        return resolve_reply_context(message, bot_id=bot_id)
+    except AttributeError as exc:
+        logger.debug("AttributeError extracting reply context: %s", exc, exc_info=True)
+        return None
+    except Exception as exc:
+        logger.debug("Failed extracting reply context: %s", exc, exc_info=True)
+        return None
+
+
+def _assemble_prompt(
+    body: str,
+    envelope: Optional[str] = None,
+    reply_ctx: Optional[str] = None,
+) -> str:
+    """Assembles prompt with envelope header, optional reply context, and body instruction."""
+    components: list[str] = []
+    if envelope:
+        components.append(envelope)
+    if reply_ctx:
+        components.append(reply_ctx)
+    if body:
+        components.append(body)
+    return "\n".join(components)
+
+
 async def resolve_context_envelope(
     message: Any,
     chat_id: int,
@@ -257,14 +571,14 @@ async def resolve_context_envelope(
     if not topic_val:
         reply_to = getattr(message, "reply_to_message", None)
         if reply_to:
-            ftc = getattr(reply_to, "forum_topic_created", None)
+            ftc = _get_message_attr(reply_to, "forum_topic_created")
             if ftc and isinstance(getattr(ftc, "name", None), str):
                 name_str = ftc.name.strip()
                 if name_str:
                     topic_val = name_str
 
     if not topic_val:
-        ftc = getattr(message, "forum_topic_created", None)
+        ftc = _get_message_attr(message, "forum_topic_created")
         if ftc and isinstance(getattr(ftc, "name", None), str):
             name_str = ftc.name.strip()
             if name_str:
@@ -459,8 +773,11 @@ class AlbumDebouncer:
             thread_id=buf.thread_id,
             user_message_id=buf.user_message_id,
         )
-        if envelope:
-            prompt = f"{envelope}\n{prompt}"
+        reply_ctx: Optional[str] = None
+        if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
+            reply_ctx = _extract_reply_context_safe(buf.leading_message, buf.bot)
+
+        prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx)
 
         ingested = IngestedPrompt(
             chat_id=buf.chat_id,
@@ -741,13 +1058,42 @@ class MessageIntake:
     ) -> None:
         if not tg_bot:
             logger.error("No bot available to download %s %s", item_type, file_id)
+            if target_path and target_path.exists():
+                try:
+                    target_path.unlink()
+                except OSError:
+                    pass
             return
 
-        file = await tg_bot.get_file(file_id)
-        await asyncio.wait_for(
-            file.download_to_drive(custom_path=target_path),
-            timeout=self.download_timeout,
-        )
+        try:
+            file = await asyncio.wait_for(
+                tg_bot.get_file(file_id),
+                timeout=self.download_timeout,
+            )
+            await asyncio.wait_for(
+                file.download_to_drive(custom_path=target_path),
+                timeout=self.download_timeout,
+            )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            logger.warning(
+                "Timeout downloading %s %s: %s", item_type, file_id, exc
+            )
+            if target_path and target_path.exists():
+                try:
+                    target_path.unlink()
+                except OSError:
+                    pass
+            return
+        except Exception as exc:
+            logger.error(
+                "Failed to download %s %s: %s", item_type, file_id, exc
+            )
+            if target_path and target_path.exists():
+                try:
+                    target_path.unlink()
+                except OSError:
+                    pass
+            return
 
         if self.storage.prune_if_empty(target_path):
             logger.warning("Rejected/pruned 0-byte %s: %s", item_type, target_path)
@@ -764,8 +1110,11 @@ class MessageIntake:
                 user_message_id=user_message_id,
             )
 
-        if envelope:
-            prompt = f"{envelope}\n{prompt}"
+        reply_ctx: Optional[str] = None
+        if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True) and message is not None:
+            reply_ctx = _extract_reply_context_safe(message, tg_bot)
+
+        prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx)
 
         ingested = IngestedPrompt(
             chat_id=chat_id,
@@ -836,8 +1185,14 @@ class MessageIntake:
                     logger.error("No bot available to download voice note %s", voice_file_id)
                     return
 
-                file = await tg_bot.get_file(voice_file_id)
-                await file.download_to_drive(custom_path=voice_path)
+                file = await asyncio.wait_for(
+                    tg_bot.get_file(voice_file_id),
+                    timeout=self.download_timeout,
+                )
+                await asyncio.wait_for(
+                    file.download_to_drive(custom_path=voice_path),
+                    timeout=self.download_timeout,
+                )
 
                 if self.storage.prune_if_empty(voice_path):
                     logger.warning("Rejected/pruned 0-byte voice note: %s", voice_path)
@@ -864,10 +1219,14 @@ class MessageIntake:
                     thread_id=thread_id,
                     user_message_id=user_message_id,
                 )
-                prompt = (
-                    f"{envelope}\n{transcribed_text}"
-                    if envelope
-                    else transcribed_text
+                reply_ctx: Optional[str] = None
+                if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
+                    reply_ctx = _extract_reply_context_safe(message, tg_bot)
+
+                prompt = _assemble_prompt(
+                    transcribed_text,
+                    envelope=envelope,
+                    reply_ctx=reply_ctx,
                 )
 
                 ingested = IngestedPrompt(
@@ -879,6 +1238,15 @@ class MessageIntake:
                     bot=tg_bot,
                 )
                 await self.on_ingested(ingested)
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                logger.warning(
+                    "Timeout downloading voice note %s: %s", voice_file_id, exc
+                )
+                error_msg = "❌ Failed to download audio (timeout)."
+                if status_msg:
+                    await self._safe_edit_text(status_msg, error_msg)
+                else:
+                    await self._safe_reply_text(message, error_msg)
             except Exception as exc:
                 logger.error("Failed to transcribe voice: %s", exc)
                 error_msg = f"❌ Failed to transcribe audio: `{exc}`"
@@ -951,8 +1319,11 @@ class MessageIntake:
                 thread_id=thread_id,
                 user_message_id=user_message_id,
             )
-            if envelope:
-                prompt = f"{envelope}\n{prompt}"
+            reply_ctx: Optional[str] = None
+            if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
+                reply_ctx = _extract_reply_context_safe(message, tg_bot)
+
+            prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx)
 
             ingested = IngestedPrompt(
                 chat_id=chat_id,

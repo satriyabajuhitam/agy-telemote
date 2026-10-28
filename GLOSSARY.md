@@ -117,3 +117,11 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
 - **Echo Sanitizer**:
   The defensive filter within the Formatting and Presentation pipeline stripping echoed Context Envelopes and untrusted metadata tags before outbound transmission to Telegram topics.
   _Avoid_: Output cleaner, text scrubber.
+
+- **Reply Context**:
+  The structured XML block (`<reply_context id="..." sender="...">...</reply_context>`) prepended to an Ingested Prompt immediately following the Context Envelope, encapsulating a sanitized and length-bounded excerpt of a quoted or replied Telegram message.
+  _Avoid_: Quoted text, reply header, message quote, prompt quote.
+
+- **Reply Extractor**:
+  The component within Message Intake resolving native Telegram quotes (`message.quote`) and replied messages (`message.reply_to_message`), enforcing source precedence, applying budget truncation, and synthesizing the Reply Context.
+  _Avoid_: Quote parser, reply handler, message reference resolver.
