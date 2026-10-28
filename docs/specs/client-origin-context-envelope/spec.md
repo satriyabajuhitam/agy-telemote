@@ -4,7 +4,6 @@ Domain: client-origin-context-envelope
 Status: ready-for-agent
 
 ## Context & Motivation
-
 Antigravity Telemote (`agy-telemote`) bridges remote Telegram interactions to Google Antigravity CLI agent executions running on a host environment. During turn execution, the Subprocess Runner invokes the standalone `agy` CLI using the `-p "<prompt>"` execution interface. Previously, prompts were forwarded verbatim without ambient execution metadata, leaving the underlying agent unaware of its operational runtime context.
 
 In Telegram group chats and Supergroups utilizing forum topics, this absence of ambient context produced four key operational deficiencies (ADR-0011):
@@ -24,26 +23,8 @@ To resolve these issues, ADR-0011 establishes the **Client Origin Context Envelo
 
 ---
 
-## Testing Seams
-
-The features specified herein interact across three distinct system seams:
-1. **Inbound Intake Seam (`src/intake.py`)**:
-   - Class: `MessageIntake` (methods: `handle_message`, `_download_and_dispatch_single`, helper: `format_context_envelope`)
-   - Class: `AlbumDebouncer` (methods: `add_message`, `_flush_buffer`)
-   - Dataclass: `_MediaGroupBuffer` (origin metadata tracking: `chat_type`, `sender`, `topic_name` or leading message reference)
-   - Data structure: `IngestedPrompt` (field: `prompt: str`)
-2. **Outbound Formatting & Echo Sanitizer Seam (`src/formatting.py`)**:
-   - Function: `clean_agent_response(text: str) -> str`
-   - Precompiled regexes: `RE_CONTEXT_ENVELOPE`, `RE_CONTEXT_BLOCK` (with code fence masking to prevent accidental sanitization inside fenced code blocks)
-3. **Configuration Seam (`src/config.py`)**:
-   - Module variable: `INJECT_ORIGIN_METADATA: bool`
-
----
-
 ## Requirements
-
 ### Requirement: Context Envelope Synthesis Across Intake Message Types
-
 The `MessageIntake` module (`src/intake.py`) MUST synthesize and prepend a structured XML Context Envelope to `IngestedPrompt.prompt` on every turn across all intake message pathways, including plain text, single document uploads, single photo uploads, voice notes, and media albums.
 
 #### Scenario: [ENV-01] Text Message Context Envelope Generation
@@ -53,7 +34,6 @@ The `MessageIntake` module (`src/intake.py`) MUST synthesize and prepend a struc
 - AND the topic name is `"Feature Development"`
 - WHEN `MessageIntake.handle_message` processes the text message `"Please build the auth module"`
 - THEN `on_ingested` MUST receive an `IngestedPrompt` whose `prompt` starts with:
-  `<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature Development" message_id="101" />`
 - AND the original user text `"Please build the auth module"` MUST immediately follow the context envelope separated by a newline.
 
 #### Scenario: [ENV-02] Single Document and Photo Upload Envelope Synthesis
@@ -62,7 +42,6 @@ The `MessageIntake` module (`src/intake.py`) MUST synthesize and prepend a struc
 - AND the message includes an optional caption `"Review schema changes"`
 - WHEN `MessageIntake.handle_message` downloads the media file to `target_path`
 - THEN `on_ingested` MUST receive an `IngestedPrompt` whose `prompt` starts with:
-  `<context source="telegram" sender="@bob" chat_type="group" topic="General" message_id="205" />`
 - AND the synthesized media prompt referencing `target_path` and caption MUST follow the context envelope.
 
 #### Scenario: [ENV-03] Voice Note Transcription Envelope Synthesis
@@ -70,7 +49,6 @@ The `MessageIntake` module (`src/intake.py`) MUST synthesize and prepend a struc
 - AND voice transcription is enabled and produces transcribed text `"deploy to staging now"`
 - WHEN `MessageIntake.handle_message` completes speech-to-text processing
 - THEN `on_ingested` MUST receive an `IngestedPrompt` whose `prompt` begins with:
-  `<context source="telegram" sender="@carol" chat_type="supergroup" topic="General" message_id="309" />`
 - AND the transcribed audio text `"deploy to staging now"` MUST follow the context envelope.
 
 #### Scenario: [ENV-04] Media Album Ingestion Envelope Synthesis
@@ -78,7 +56,6 @@ The `MessageIntake` module (`src/intake.py`) MUST synthesize and prepend a struc
 - AND the leading message has `message_id = 401`, `chat.type = "supergroup"`, and sender `from_user.username = "dave"`
 - WHEN `AlbumDebouncer._flush_buffer` aggregates the uploaded files and combined caption
 - THEN `on_ingested` MUST receive an `IngestedPrompt` whose `prompt` begins with:
-  `<context source="telegram" sender="@dave" chat_type="supergroup" topic="General" message_id="401" />`
 - AND the multi-file inventory prompt MUST follow the context envelope.
 
 #### Scenario: [EDGE-01] Flat DM and Missing User Attributes Fallback
@@ -87,11 +64,6 @@ The `MessageIntake` module (`src/intake.py`) MUST synthesize and prepend a struc
 - AND `from_user.username` is None, but `from_user.first_name = "Eve"`
 - WHEN `MessageIntake.handle_message` processes the message
 - THEN the synthesized context envelope MUST contain:
-  - `source="telegram"`
-  - `sender="Eve"` (without `@` prefix)
-  - `chat_type="private"`
-  - `topic="General"`
-  - `message_id` matching the message ID string.
 
 #### Scenario: [EDGE-05] Empty or Whitespace-Only Text Body After Envelope Prepending
 - GIVEN an incoming Telegram text message containing only whitespace or empty string
@@ -107,17 +79,11 @@ The `MessageIntake` module (`src/intake.py`) MUST synthesize and prepend a struc
 - AND the prompt body MUST contain the successful file list and the download failure warning note `[Catatan: Gagal mengunduh 1 lampiran]`
 - AND no duplicate or partial context envelopes MUST be generated.
 
----
-
 ### Requirement: Strict Untrusted Attribute Sanitization & Security Boundary
-
 The `MessageIntake` module (`src/intake.py`) MUST treat all user-controlled metadata attributes (`sender`, `topic`) as untrusted edge data and strictly escape XML special characters (`"`, `'`, `<`, `>`, `&`) using `html.escape(..., quote=True)` before injecting attributes into the `<context ... />` envelope.
 
 #### Scenario: [SEC-01] XML Attribute Breakout Neutralization
 - GIVEN an incoming message where the sender display name contains XML breakout characters:
-  `Eve" onclick="alert(1)" <tag> & foo`
-- OR the forum topic name contains quotes and angle brackets:
-  `Topic "Alpha" & <Beta>`
 - WHEN `MessageIntake` constructs the Context Envelope
 - THEN all quotes, ampersands, and angle brackets MUST be escaped into their corresponding XML entities (`&quot;`, `&amp;`, `&lt;`, `&gt;`)
 - AND the envelope MUST NOT contain unescaped attribute boundaries or malformed XML tags.
@@ -142,7 +108,6 @@ The `MessageIntake` module (`src/intake.py`) MUST treat all user-controlled meta
 
 #### Scenario: [EDGE-06] Whitespace-Only Topic or Empty String Attribute Fallback
 - GIVEN an incoming message where the forum topic name is an empty string or whitespace-only (e.g. `"   "`)
-- OR the topic is unspecified in a non-forum group chat
 - WHEN `MessageIntake` constructs the Context Envelope
 - THEN the `topic` attribute MUST fallback to `"General"`
 - AND the envelope MUST NOT contain empty or whitespace-padded attribute values like `topic=""` or `topic="   "`.
@@ -153,10 +118,7 @@ The `MessageIntake` module (`src/intake.py`) MUST treat all user-controlled meta
 - THEN the oversized attribute string MUST be safely truncated to at most 256 characters before XML entity escaping
 - AND the envelope MUST remain well-formed XML without unbounded token bloat.
 
----
-
 ### Requirement: Configurable Context Envelope Opt-Out
-
 The configuration system (`src/config.py`) and `MessageIntake` module MUST provide an `INJECT_ORIGIN_METADATA: bool` configuration flag (defaulting to `True`) allowing administrators to disable metadata injection without disrupting turn execution.
 
 #### Scenario: [CFG-01] Default Enabled Context Envelope Injection
@@ -182,53 +144,23 @@ The configuration system (`src/config.py`) and `MessageIntake` module MUST provi
 - THEN it MUST safely log a warning and fail-safe to `True` (default enabled)
 - AND `MessageIntake` MUST proceed with metadata injection without raising an unhandled exception or halting turn execution.
 
----
-
 ### Requirement: Outbound Echo Sanitization in Response Formatting
-
 The formatting module (`src/formatting.py: clean_agent_response`) MUST detect and strip any echoed Context Envelope tags (self-closing `<context ... />` or paired `<context>...</context>` blocks) from agent responses before delivering turn results to Telegram, preventing internal envelope leaks into user chat bubbles.
 
 #### Scenario: [ECHO-01] Self-Closing Context Envelope Stripping
 - GIVEN an agent turn response where the model reflected the envelope header:
-  ```
-  <context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />
-  Here is the implementation plan you requested:
-  - Step 1: Initialize database
-  ```
 - WHEN `clean_agent_response` processes the text
 - THEN the `<context ... />` tag MUST be completely removed
 - AND the returned text MUST be:
-  ```
-  Here is the implementation plan you requested:
-  - Step 1: Initialize database
-  ```
 
 #### Scenario: [ECHO-02] Paired Context Block Stripping
 - GIVEN an agent turn response containing paired context tags:
-  ```
-  <context source="telegram">
-  sender=@bob chat_type=supergroup
-  </context>
-  The deployment completed successfully.
-  ```
 - WHEN `clean_agent_response` processes the text
 - THEN both the `<context>` and `</context>` tags and any metadata enclosed within them MUST be stripped
 - AND the returned text MUST be:
-  ```
-  The deployment completed successfully.
-  ```
 
 #### Scenario: [ECHO-03] Multi-Line and Whitespace Resilient Sanitization
 - GIVEN an agent turn response where the echoed context tag spans multiple lines with variable whitespace:
-  ```
-  <context
-      source="telegram"
-      sender="@carol"
-      chat_type="private"
-      message_id="500"
-  />
-  All tests passed.
-  ```
 - WHEN `clean_agent_response` processes the text
 - THEN the multi-line tag MUST be stripped
 - AND the user-facing text `"All tests passed."` MUST be preserved intact.
@@ -241,22 +173,12 @@ The formatting module (`src/formatting.py: clean_agent_response`) MUST detect an
 
 #### Scenario: [EDGE-04] Markdown and Code Block Disambiguation
 - GIVEN an agent turn response explaining context envelopes to the user within a markdown fenced code block:
-  ````
-  To inspect metadata, observe the incoming header format:
-  ```xml
-  <context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />
-  ```
-  That header is injected on every turn.
-  ````
 - WHEN `clean_agent_response` processes the response
 - THEN the context envelope inside the fenced code block MUST be preserved
 - AND any un-fenced top-level echoed envelope outside the code block MUST be stripped.
 
 #### Scenario: [EDGE-07] Pure-Envelope Echo Response Sanitization
 - GIVEN an agent turn response where the model reflected ONLY the `<context ... />` envelope with no conversational text:
-  ```
-  <context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />
-  ```
 - WHEN `clean_agent_response` processes the text
 - THEN `clean_agent_response` MUST return an empty string `""` without errors or stray whitespace.
 
@@ -264,3 +186,143 @@ The formatting module (`src/formatting.py: clean_agent_response`) MUST detect an
 - GIVEN an agent turn response containing echoed context envelopes, internal thinking tags, and user markdown text
 - WHEN `clean_agent_response` is executed on the output multiple consecutive times (`clean_agent_response(clean_agent_response(text))`)
 - THEN subsequent passes MUST produce the exact same sanitized string without mutating or degrading markdown formatting or user code.
+
+### Requirement: Quoted and Replied Message Context Extraction Across Intake Pathways
+The Intake module (`src/intake.py`) MUST inspect incoming Telegram messages across all intake pathways (plain text, single document, single photo, voice note transcription, and media album aggregation), extract quoted or referenced message context via the `Reply Extractor`, and synthesize an XML `<reply_context id="<id>" sender="<sender>">...</reply_context>` block placed immediately following the `<context ... />` envelope within `IngestedPrompt.prompt`.
+
+#### Scenario: [REP-01] Text Message with Native Telegram Quote Extraction
+- GIVEN an incoming Telegram text message in a Supergroup forum topic
+- AND the message contains a native Telegram quote object (`message.quote`) with text `"def calculate_total(): return items[0]"`
+- AND the message is replying to message ID 101 sent by user `@alice`
+- WHEN `MessageIntake.handle_message` evaluates the text message `"Please fix this index error"`
+- THEN `on_ingested` MUST receive an `IngestedPrompt` whose `prompt` begins with the `<context ... />` envelope immediately followed by:
+- AND the user prompt `"Please fix this index error"` MUST follow the `<reply_context>` block separated by a newline
+- AND the native quote text MUST take precedence over the full replied message text if both are present in the Telegram update payload.
+
+#### Scenario: [REP-02] Text Message with Full Replied Message Text Fallback
+- GIVEN an incoming Telegram text message replying to prior message ID 202
+- AND the incoming message contains `message.reply_to_message` with text `"Server failed to start on port 8080: Address already in use"`
+- AND the incoming message contains no native quote object (`message.quote` is None)
+- AND the replied message was sent by user `@bob`
+- WHEN `MessageIntake.handle_message` processes the user prompt `"How do I kill the old process?"`
+- THEN `on_ingested` MUST receive an `IngestedPrompt` containing:
+- AND the `<reply_context>` block MUST be positioned immediately after `<context ... />` and before the user instruction.
+
+#### Scenario: [REP-03] Non-Text Media Reply with Descriptive Placeholder Fallback
+- GIVEN an incoming Telegram message replying to message ID 303
+- AND the replied message contains no text or caption, but contains a photo attachment
+- AND in a separate case, a replied message contains a document named `"schema.sql"` with no caption
+- AND in a third case, a replied message contains an audio voice note with no caption
+- WHEN `MessageIntake.handle_message` extracts reply context for these messages
+- THEN for the photo reply, the body of `<reply_context id="303" ...>` MUST be `[Photo]`
+- AND for the document reply, the body of `<reply_context>` MUST be `[Document: schema.sql]`
+- AND for the voice note reply, the body of `<reply_context>` MUST be `[Voice Note]`
+- AND if a media reply contains a non-empty caption, the caption text MUST be used instead of the bracketed placeholder.
+
+#### Scenario: [REP-04] Bot Output Replied Message Disambiguation (sender="assistant")
+- GIVEN an incoming Telegram message replying to message ID 404
+- AND the replied message was generated by the bot (`reply_to_message.from_user.is_bot` is True or `from_user.id` matches the current bot ID)
+- AND the replied message text is `"I have updated src/auth.py with JWT verification."`
+- WHEN `MessageIntake.handle_message` constructs the reply context
+- THEN the `sender` attribute in `<reply_context>` MUST be set to `"assistant"`
+- AND the resulting tag MUST be `<reply_context id="404" sender="assistant">`
+- AND human senders MUST resolve to their `@username` or sanitized first name per `resolve_sender`.
+
+#### Scenario: [REP-05] Length Truncation at 1,000 Characters with Warning Suffix
+- GIVEN an incoming Telegram message replying to message ID 505 containing a lengthy log dump of 2,500 characters
+- WHEN `MessageIntake.handle_message` processes the reply context
+- THEN the extracted text within `<reply_context>` MUST be truncated to exactly 1,000 characters
+- AND the truncation warning suffix `\n... [teks terpotong]` MUST be appended immediately after the 1,000th character
+- AND the total enclosed text within `<reply_context>` MUST NOT exceed 1,000 characters plus the length of the warning suffix
+- AND message content of 1,000 characters or fewer MUST NOT have any truncation suffix appended.
+
+#### Scenario: [REP-06] Universal Intake Channel Reply Coverage (Document, Photo, Voice Note, Album)
+- GIVEN incoming Telegram messages with replies across all supported intake channels:
+- AND `INJECT_REPLY_CONTEXT` is True in `src/config.py` and `INJECT_ORIGIN_METADATA` is True
+- WHEN `MessageIntake` and `AlbumDebouncer` dispatch their respective `IngestedPrompt` objects
+- THEN each dispatched prompt MUST include `<reply_context>` with the respective replied message context placed between `<context ... />` and the synthesized file/audio instruction
+- AND if `INJECT_REPLY_CONTEXT` is set to False in `src/config.py`, no `<reply_context>` block MUST be injected across any channel while `<context ... />` remains intact
+- AND if `INJECT_ORIGIN_METADATA` is False, both `<context ... />` and `<reply_context>` MUST be omitted.
+
+#### Scenario: [EDGE-08] Silent Omission for Telegram Service Messages and Empty Replies
+- GIVEN an incoming Telegram message where `reply_to_message` is a Telegram service notification (e.g. `forum_topic_created`, `message_auto_delete_timer_changed`, pinned message notice, or user join/leave)
+- WHEN `MessageIntake.handle_message` evaluates the reply structure
+- THEN the `Reply Extractor` MUST silently omit the reply context
+- AND `IngestedPrompt.prompt` MUST NOT contain an empty `<reply_context></reply_context>` tag or malformed empty block.
+
+#### Scenario: [SEC-03] XML Entity Escaping in Reply Context Body and Attributes
+- GIVEN a replied message where the sender name contains XML characters `Mallory "Admin" <script>&foo`
+- AND the replied message body contains raw XML/HTML syntax:
+- WHEN `MessageIntake.handle_message` formats the `<reply_context>` block
+- THEN all quotes, ampersands, angle brackets, and attribute delimiters in attributes and inner content MUST be escaped using `html.escape(..., quote=True)`
+- AND the resulting tag MUST be well-formed XML:
+- AND null bytes (`\x00`) MUST be stripped from both attributes and body text prior to escaping.
+
+#### Scenario: [ERR-07] Missing or Malformed Replied Message Payload Resilience
+- GIVEN an incoming Telegram update where `reply_to_message` is a partial object or has missing expected attributes (e.g. `message_id` is None, `from_user` is None, or access raises an AttributeError)
+- WHEN `MessageIntake.handle_message` attempts reply context extraction
+- THEN the extractor MUST safely catch the exception, log a debug warning, and fallback to normal prompt ingestion without `<reply_context>`
+- AND turn processing MUST NOT crash or reject the incoming user turn.
+
+#### Scenario: [SEC-04] Tag Injection Containment and Nested Reply Context Neutralization
+- GIVEN an incoming Telegram message replying to message ID 701
+- AND the replied message text contains raw prompt injection XML tags:
+- WHEN `MessageIntake.handle_message` formats the `<reply_context>` block
+- THEN all XML tag brackets in the body MUST be escaped via `html.escape(..., quote=True)` such that `</reply_context>` is rendered as `&lt;/reply_context&gt;`
+- AND the synthesized prompt MUST enclose the escaped payload within a single well-formed `<reply_context id="701" sender="...">...</reply_context>` block
+- AND no raw XML tag breakout MUST occur into the top-level prompt structure.
+
+#### Scenario: [ERR-09] Media Download Network Timeout and Missing Bot Instance Resilience
+- GIVEN an incoming Telegram message containing a photo, document, or voice note replying to message ID 801
+- AND during media acquisition, `bot.get_file` or `download_to_drive` raises `asyncio.TimeoutError` due to a network timeout
+- WHEN `MessageIntake.handle_message` executes media intake
+- THEN `MessageIntake` MUST log an error or warning describing the failure
+- AND any partial temporary files on disk MUST be safely unlinked
+- AND turn processing MUST NOT crash or raise an unhandled exception into the Telegram update dispatcher
+- AND no corrupted or unclosed `<reply_context>` block MUST be emitted.
+
+#### Scenario: [EDGE-09] Album Debounce Concurrency with Heterogeneous Reply Metadata
+- GIVEN an incoming Telegram media group (album) batch with 3 media items under `media_group_id = "album_888"`
+- AND the leading message (message ID 901) contains a reply to message ID 100 sent by user `@alice` with text `"Baseline diagram"`
+- AND subsequent album messages (IDs 902 and 903) contain either no reply metadata or divergent reply headers
+- WHEN `AlbumDebouncer.add_message` receives each message concurrently during the debounce window
+- AND `AlbumDebouncer._flush_buffer` executes upon timer expiration
+- THEN the synthesized `IngestedPrompt` MUST authoritatively extract `<reply_context>` strictly from the leading message
+- AND the resulting prompt MUST contain exactly one `<reply_context id="100" sender="@alice">` block
+- AND divergent reply headers from non-leading items MUST be ignored without generating conflicting or duplicated tags.
+
+### Requirement: Outbound Echo Sanitization for Reply Context Tags
+The response formatting module (`src/formatting.py: clean_agent_response`) MUST detect and strip any reflected `<reply_context>...</reply_context>` blocks from outbound agent responses before transmission to Telegram, preventing internal prompt scaffolding from leaking into user chat bubbles while preserving legitimate mentions inside Markdown fenced code blocks.
+
+#### Scenario: [ECHO-04] Reflected Reply Context Block Sanitization
+- GIVEN an agent turn response where the LLM echoed back the injected reply context:
+- WHEN `clean_agent_response` sanitizes the text
+- THEN the entire `<reply_context>...</reply_context>` block and any enclosed text MUST be stripped
+- AND the sanitized output MUST contain only:
+- AND no residual leading or trailing blank lines from the stripped block MUST remain.
+
+#### Scenario: [ECHO-05] Fenced Code Block Disambiguation for Reply Context
+- GIVEN an agent turn response explaining the XML prompt format within a markdown fenced code block:
+- WHEN `clean_agent_response` processes the response
+- THEN the `<reply_context>` block inside the fenced code block MUST be preserved intact
+- AND any unfenced top-level `<reply_context>` block outside the code block MUST be stripped.
+
+#### Scenario: [ERR-08] Stray or Unclosed Reply Context Tag Containment
+- GIVEN an agent turn response containing a stray closing tag `</reply_context>` or an unclosed opening tag `<reply_context id="101">` with trailing text
+- WHEN `clean_agent_response` sanitizes the output
+- THEN stray closing tags `</reply_context>` MUST be stripped
+- AND unclosed `<reply_context>` blocks MUST NOT swallow or truncate conversational agent text following the tag
+- AND the sanitization pass MUST be idempotent such that `clean_agent_response(clean_agent_response(text))` yields the identical string.
+
+#### Scenario: [ECHO-06] Multi-Line and Whitespace Resilient Reply Context Echo Stripping
+- GIVEN an agent turn response where the echoed `<reply_context>` tag spans multiple lines with variable whitespace and linebreaks between attributes:
+- WHEN `clean_agent_response` sanitizes the output
+- THEN the entire multi-line `<reply_context>...</reply_context>` block MUST be stripped
+- AND the conversational text `"Operation completed successfully."` MUST be preserved intact without residual blank line bloat.
+
+#### Scenario: [ERR-10] Mixed Multi-Tag Reflection and Multi-Pass Sanitization Idempotency
+- GIVEN an agent turn response containing a compound echo payload with:
+- WHEN `clean_agent_response` sanitizes the text
+- THEN all top-level `<context ... />`, `<reply_context>`, and `<thinking>` tags MUST be purged
+- AND the code block and user text `"Task complete."` MUST be preserved intact
+- AND running three consecutive sanitization passes (`clean_agent_response(clean_agent_response(clean_agent_response(text)))`) MUST yield the identical string.
