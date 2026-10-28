@@ -493,7 +493,10 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     data = query.data
     if data.startswith("delete_cancel:") or data == "delete_cancel":
-        await query.answer("Penghapusan dibatalkan.")
+        try:
+            await query.answer("Penghapusan dibatalkan.")
+        except Exception as e:
+            config.logger.warning("Failed to answer cancel callback query: %s", e)
         if query.message:
             try:
                 if hasattr(query.message, "delete") and callable(query.message.delete):
@@ -514,9 +517,11 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 config.logger.warning("Failed to delete confirmation message: %s", e)
         return
 
-    if data.startswith("delete_confirm:"):
+    if data.startswith("delete_confirm:") or data == "delete_confirm":
         try:
             thread_id = int(data.split(":", 1)[1])
+            if thread_id <= 0:
+                raise ValueError("thread_id must be a positive integer")
         except (IndexError, ValueError):
             try:
                 await query.answer()
@@ -608,6 +613,12 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 )
         finally:
             _deleting_topics.discard(topic_key)
+        return
+
+    try:
+        await query.answer()
+    except Exception as e:
+        config.logger.warning("Failed to answer unrecognized callback query: %s", e)
 
 
 async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

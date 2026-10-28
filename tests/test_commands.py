@@ -3518,6 +3518,171 @@ setattr(
 
 
 @pytest.mark.asyncio
+async def test_delete_callback_handler_err_16_malformed_non_integer_thread_id(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-16]: Malformed non-integer thread ID handled gracefully without uncaught ValueError."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:not_an_int"
+    query.message = MagicMock(spec=Message, message_thread_id=999)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once_with()
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+        mock_deliver.assert_not_called()
+        assert len(commands._deleting_topics) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_data", ["delete_confirm", "delete_confirm:", "delete_confirm:   "])
+async def test_delete_callback_handler_err_16_malformed_missing_thread_id(
+    tmp_db_path, monkeypatch, missing_data
+):
+    """Scenario [ERR-16]: Malformed empty or missing thread ID handled gracefully without exception."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = missing_data
+    query.message = MagicMock(spec=Message, message_thread_id=999)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once_with()
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+        mock_deliver.assert_not_called()
+        assert len(commands._deleting_topics) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed_data", ["delete_confirm:0", "delete_confirm:-1", "delete_confirm:-999"])
+async def test_delete_callback_handler_err_16_malformed_zero_or_negative_thread_id(
+    tmp_db_path, monkeypatch, malformed_data
+):
+    """Scenario [ERR-16]: Non-positive thread ID treated as malformed and answered without deleting topic."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = malformed_data
+    query.message = MagicMock(spec=Message, message_thread_id=999)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once_with()
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+        mock_deliver.assert_not_called()
+        assert len(commands._deleting_topics) == 0
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_16_malformed_answer_failure_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-16]: Telegram failure when answering malformed query is logged without raising exception."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:bad_id"
+    query.message = MagicMock(spec=Message, message_thread_id=999)
+    query.answer = AsyncMock(side_effect=NetworkError("Telegram connection timed out"))
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+
+    with patch("src.config.logger.warning") as mock_logger_warning:
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once_with()
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to answer malformed delete callback query" in str(args) for args in warning_calls)
+        assert len(commands._deleting_topics) == 0
+
+
+setattr(
+    test_delete_callback_handler_err_16_malformed_non_integer_thread_id,
+    "ERR-16",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_16_malformed_missing_thread_id,
+    "ERR-16",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_16_malformed_zero_or_negative_thread_id,
+    "ERR-16",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_16_malformed_answer_failure_resilience,
+    "ERR-16",
+    True,
+)
+
+
+@pytest.mark.asyncio
 async def test_directive_handler_dir_01_bare_plan_emits_force_reply(tmp_db_path, monkeypatch):
     """Scenario [DIR-01]: Bare Directive Triggers Instant ForceReply and Tailored Prompt.
 
