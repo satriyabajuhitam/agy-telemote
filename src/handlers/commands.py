@@ -539,11 +539,27 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 config.logger.warning("Failed to answer delete confirmation callback: %s", e)
 
             topic = await db.get_topic(chat_id, thread_id)
-            topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"
-            conv_id = topic.get("conversation_id") if topic else None
+            topic_name = (topic.get("topic_name") if topic else None) or f"Topic {thread_id}"
+            conv_id = (topic.get("conversation_id") if topic else None) or None
+            if isinstance(conv_id, str):
+                conv_id = conv_id.strip() or None
 
-            await topic_queue.drain(thread_id, chat_id=chat_id)
-            PendingDirectiveTracker.clear_pending(chat_id, thread_id)
+            try:
+                await topic_queue.drain(thread_id, chat_id=chat_id)
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to drain queue for topic %d in chat %d: %s", thread_id, chat_id, e
+                )
+
+            try:
+                PendingDirectiveTracker.clear_pending(chat_id, thread_id)
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to clear pending directive for topic %d in chat %d: %s",
+                    thread_id,
+                    chat_id,
+                    e,
+                )
 
             if conv_id:
                 try:
@@ -551,16 +567,31 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 except Exception as e:
                     config.logger.warning("Failed to delete conversation %s: %s", conv_id, e)
 
-            await db.delete_topic(chat_id, thread_id)
+            try:
+                await db.delete_topic(chat_id, thread_id)
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to delete topic record %d in chat %d from database: %s",
+                    thread_id,
+                    chat_id,
+                    e,
+                )
 
             try:
                 await context.bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
             except Exception as e:
-                config.logger.warning("Failed to delete_forum_topic %d on Telegram: %s", thread_id, e)
+                config.logger.warning(
+                    "Failed to delete_forum_topic %d on Telegram: %s", thread_id, e
+                )
 
             safe_topic_name = topic_name.replace("`", "")
             del_msg = f"🗑️ Topic `{safe_topic_name}` (ID: `{thread_id}`) and its active Session trajectory have been permanently deleted."
-            await deliver_text(context.bot, chat_id, 0, del_msg)
+            try:
+                await deliver_text(context.bot, chat_id, 0, del_msg)
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to deliver topic deletion notification to general thread: %s", e
+                )
         finally:
             _deleting_topics.discard(topic_key)
 
@@ -722,7 +753,50 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
 
     if thread_id > 0:
-        await context.bot.edit_forum_topic(chat_id, thread_id, name=sanitized_title)
+        try:
+            await context.bot.edit_forum_topic(chat_id, thread_id, name=sanitized_title)
+        except RetryAfter as e:
+            config.logger.warning(
+                "Rate-limited editing forum topic %d in chat %d: retry in %ss",
+                thread_id,
+                chat_id,
+                e.retry_after,
+            )
+            s = max(1, int(get_retry_delay(e)))
+            safe_title = sanitized_title.replace("`", "")
+            await safe_reply(
+                update.message,
+                f"⏳ Telegram rate limit reached. Local topic title updated to `{safe_title}`, but please wait {s}s before updating Telegram tab visual title again.",
+            )
+            return
+        except (Forbidden, tg_error.BadRequest) as e:
+            config.logger.warning(
+                "Failed to rename forum topic %d in chat %d due to permissions: %s",
+                thread_id,
+                chat_id,
+                e,
+            )
+            safe_title = sanitized_title.replace("`", "")
+            await safe_reply(
+                update.message,
+                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
+            )
+            return
+        except tg_error.TelegramError as e:
+            if isinstance(e, (TimedOut, NetworkError)):
+                raise
+            config.logger.warning(
+                "Failed to rename forum topic %d in chat %d due to permissions: %s",
+                thread_id,
+                chat_id,
+                e,
+            )
+            safe_title = sanitized_title.replace("`", "")
+            await safe_reply(
+                update.message,
+                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
+            )
+            return
 
     safe_title = sanitized_title.replace("`", "")
     await safe_reply(

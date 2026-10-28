@@ -1855,6 +1855,95 @@ setattr(test_title_handler_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-1
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_cls,error_args",
+    [
+        (Forbidden, ("Bot lacks can_manage_topics permission",)),
+        (BadRequest, ("Not enough rights to manage topics",)),
+    ],
+)
+async def test_title_handler_err_04_permissions_handled_gracefully(
+    error_cls, error_args, tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-04]: Telegram API Forbidden or BadRequest During Topic Edit Handled Gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title New Permission Title",
+        args=["New", "Permission", "Title"],
+    )
+    context.bot.edit_forum_topic.side_effect = error_cls(*error_args)
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "New Permission Title"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "New Permission Title" in reply_text
+    assert "permission" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_handler_err_11_rate_limit_retry_after_handled_gracefully(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-11]: Telegram API Rate Limiting RetryAfter During Topic Rename Handled Gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Rapid Update",
+        args=["Rapid", "Update"],
+    )
+    context.bot.edit_forum_topic.side_effect = RetryAfter(15)
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Rapid Update"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "15" in reply_text
+    assert "rate limit" in reply_text.lower()
+
+
+setattr(test_title_handler_err_04_permissions_handled_gracefully, "ERR-04", True)
+setattr(test_title_handler_err_11_rate_limit_retry_after_handled_gracefully, "ERR-11", True)
+
+
+@pytest.mark.asyncio
 async def test_delete_handler_del_01_confirmation_keyboard(tmp_db_path, monkeypatch):
     """Scenario [DEL-01]: Delete Command in Specific Topic Presents Confirmation Inline Keyboard."""
     from telegram import InlineKeyboardMarkup
@@ -2529,5 +2618,436 @@ setattr(
 setattr(
     test_delete_callback_handler_err_05_unauthorized_user_network_error_resilience,
     "ERR-05",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_06_missing_topic_handled_gracefully(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-06]: Non-Existent Topic ID in Callback Handled Gracefully Without Exceptions."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:9999"
+    query.message = MagicMock(spec=Message, message_thread_id=9999)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once()
+        mock_drain.assert_awaited_once_with(9999, chat_id=777)
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=9999)
+        mock_deliver.assert_awaited_once()
+
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "9999" in del_args[3]
+
+        saved = await db.get_topic(777, 9999, db_path=tmp_db_path)
+        assert saved is None
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_06_missing_topic_telegram_error_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-06]: Non-existent topic where Telegram delete_forum_topic fails is handled gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:9999"
+    query.message = MagicMock(spec=Message, message_thread_id=9999)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock(side_effect=BadRequest("Topic not found"))
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once()
+        mock_drain.assert_awaited_once_with(9999, chat_id=777)
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=9999)
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to delete_forum_topic" in str(args) for args in warning_calls)
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "9999" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_13_agentapi_rpc_failure_does_not_abort_deletion(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-13]: AgentAPI Conversation Purge Failure (RPC exception) Does Not Abort Topic Deletion."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=88,
+        chat_id=777,
+        topic_name="Faulty Conv Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_faulty",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:88"
+    query.message = MagicMock(spec=Message, message_thread_id=88)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=1)) as mock_drain,
+        patch(
+            "src.agentapi.delete_conversation",
+            new=AsyncMock(side_effect=ConnectionError("ConnectRPC server unreachable")),
+        ) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(88, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_faulty")
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to delete conversation" in str(args) for args in warning_calls)
+
+        saved = await db.get_topic(777, 88, db_path=tmp_db_path)
+        assert saved is None
+
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=88)
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "Faulty Conv Topic" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_13_agentapi_filesystem_failure_does_not_abort_deletion(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-13]: AgentAPI Conversation Purge Failure (filesystem exception) Does Not Abort Topic Deletion."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=89,
+        chat_id=777,
+        topic_name="FS Faulty Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_fs_faulty",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:89"
+    query.message = MagicMock(spec=Message, message_thread_id=89)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=1)) as mock_drain,
+        patch(
+            "src.agentapi.delete_conversation",
+            new=AsyncMock(side_effect=OSError("Read-only file system")),
+        ) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(89, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_fs_faulty")
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to delete conversation" in str(args) for args in warning_calls)
+
+        saved = await db.get_topic(777, 89, db_path=tmp_db_path)
+        assert saved is None
+
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=89)
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "FS Faulty Topic" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_06_missing_topic_drain_failure_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-06]: Missing Topic ID where queue drain raises an exception is handled gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:9998"
+    query.message = MagicMock(spec=Message, message_thread_id=9998)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch(
+            "src.tasks.topic_queue.drain",
+            new=AsyncMock(side_effect=RuntimeError("Topic queue corrupted")),
+        ) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(9998, chat_id=777)
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=9998)
+        mock_deliver.assert_awaited_once()
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to drain queue" in str(args) for args in warning_calls)
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_06_null_or_missing_topic_name_fallback(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-06]: Topic record with null or missing topic_name falls back cleanly without exception."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    async with db.get_db_connection(tmp_db_path) as conn:
+        await conn.execute(
+            "INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path) VALUES (?, ?, ?, ?)",
+            (777, 9997, "", str(config.PROJECT_DIR)),
+        )
+        await conn.commit()
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:9997"
+    query.message = MagicMock(spec=Message, message_thread_id=9997)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)),
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert "Topic 9997" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_13_agentapi_whitespace_conv_id_skipped(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-13]: Whitespace-only conversation_id is skipped without calling delete_conversation."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=91,
+        chat_id=777,
+        topic_name="Whitespace Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="   ",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:91"
+    query.message = MagicMock(spec=Message, message_thread_id=91)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)),
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_del_conv.assert_not_called()
+        mock_deliver.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_13_deliver_text_failure_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-13]: Telegram delivery failure to General thread is logged and does not crash handler."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=92,
+        chat_id=777,
+        topic_name="Delivery Fail Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_delivery_fail",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:92"
+    query.message = MagicMock(spec=Message, message_thread_id=92)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)),
+        patch(
+            "src.agentapi.delete_conversation",
+            new=AsyncMock(side_effect=ConnectionError("RPC fail")),
+        ),
+        patch(
+            "src.handlers.commands.deliver_text",
+            new=AsyncMock(side_effect=RuntimeError("General thread deliver failed")),
+        ),
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to delete conversation" in str(args) for args in warning_calls)
+        assert any("Failed to deliver topic deletion notification" in str(args) for args in warning_calls)
+
+
+setattr(
+    test_delete_callback_handler_err_06_missing_topic_handled_gracefully,
+    "ERR-06",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_06_missing_topic_telegram_error_resilience,
+    "ERR-06",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_06_missing_topic_drain_failure_resilience,
+    "ERR-06",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_06_null_or_missing_topic_name_fallback,
+    "ERR-06",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_13_agentapi_rpc_failure_does_not_abort_deletion,
+    "ERR-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_13_agentapi_filesystem_failure_does_not_abort_deletion,
+    "ERR-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_13_agentapi_whitespace_conv_id_skipped,
+    "ERR-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_13_deliver_text_failure_resilience,
+    "ERR-13",
     True,
 )
