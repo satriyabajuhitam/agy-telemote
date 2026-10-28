@@ -2,7 +2,7 @@ import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
-from telegram import Update, User, Chat, Message
+from telegram import Chat, InlineKeyboardMarkup, Message, Update, User
 from telegram.constants import ParseMode
 from telegram.error import (
     BadRequest,
@@ -4961,4 +4961,194 @@ setattr(
 )
 
 
+@pytest.mark.asyncio
+async def test_effort_bare_handler_eff_01_default_medium(tmp_db_path, monkeypatch):
+    """[EFF-01] Bare /effort command displays current setting (defaulting to medium) and inline selection keyboard."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
 
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort", args=[]
+    )
+    await commands.effort_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "medium" in reply_text.lower()
+
+    reply_markup = call_kwargs.get("reply_markup")
+    assert reply_markup is not None
+    assert isinstance(reply_markup, InlineKeyboardMarkup)
+    buttons = [btn for row in reply_markup.inline_keyboard for btn in row]
+
+    button_callbacks = [b.callback_data for b in buttons]
+    assert "effort_set:low" in button_callbacks
+    assert "effort_set:medium" in button_callbacks
+    assert "effort_set:high" in button_callbacks
+
+    low_btn = next(b for b in buttons if b.callback_data == "effort_set:low")
+    med_btn = next(b for b in buttons if b.callback_data == "effort_set:medium")
+    high_btn = next(b for b in buttons if b.callback_data == "effort_set:high")
+    assert "🟢 Low" in low_btn.text
+    assert "🟡 Medium" in med_btn.text
+    assert "🔴 High" in high_btn.text
+
+
+@pytest.mark.asyncio
+async def test_effort_bare_handler_eff_01_existing_setting(tmp_db_path, monkeypatch):
+    """[EFF-01] Bare /effort command queries SQLite and displays active effort setting when set to high."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=55,
+        topic_name="Reasoning Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=55, text="/effort", args=[]
+    )
+    await commands.effort_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "high" in reply_text.lower()
+
+    reply_markup = call_kwargs.get("reply_markup")
+    assert reply_markup is not None
+    assert isinstance(reply_markup, InlineKeyboardMarkup)
+
+
+@pytest.mark.asyncio
+async def test_effort_bare_handler_unauthorized_user_ignored(tmp_db_path, monkeypatch):
+    """Verifies that unauthorized user calling /effort is ignored."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=999, chat_id=777, thread_id=42, text="/effort", args=[]
+    )
+    await commands.effort_handler(update, context)
+
+    update.message.reply_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_handler_eff_04_updates_effort_and_edits_message(tmp_db_path, monkeypatch):
+    """[EFF-04] Interactive callback query updates effort in SQLite and edits message inline."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:low"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    await commands.effort_callback_handler(update, context)
+
+    query.answer.assert_called_once()
+    query.edit_message_text.assert_called_once()
+    call_args, call_kwargs = query.edit_message_text.call_args
+    edited_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "low" in edited_text.lower()
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_handler_eff_04_unregistered_topic_creates_and_persists(tmp_db_path, monkeypatch):
+    """[EFF-04] Callback query on unregistered topic initializes topic record with selected effort."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=888)
+    query = MagicMock()
+    query.data = "effort_set:high"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 99
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    await commands.effort_callback_handler(update, context)
+
+    query.answer.assert_called_once()
+    query.edit_message_text.assert_called_once()
+    call_args, call_kwargs = query.edit_message_text.call_args
+    edited_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "high" in edited_text.lower()
+
+    topic = await db.get_topic(chat_id=888, thread_id=99, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_handler_unauthorized_user_ignored(tmp_db_path, monkeypatch):
+    """Verifies that unauthorized user clicking effort callback query does not update SQLite."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=999)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:low"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    await commands.effort_callback_handler(update, context)
+
+    query.edit_message_text.assert_not_called()
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "medium"
+
+
+setattr(test_effort_bare_handler_eff_01_default_medium, "EFF-01", True)
+setattr(test_effort_bare_handler_eff_01_existing_setting, "EFF-01", True)
+setattr(test_effort_callback_handler_eff_04_updates_effort_and_edits_message, "EFF-04", True)
+setattr(test_effort_callback_handler_eff_04_unregistered_topic_creates_and_persists, "EFF-04", True)

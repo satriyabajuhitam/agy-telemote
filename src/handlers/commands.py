@@ -369,6 +369,82 @@ async def model_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         )
 
 
+async def effort_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not check_auth(update) or not update.message:
+        return
+
+    chat_id = update.effective_chat.id if update.effective_chat else 0
+    thread_id = update.message.message_thread_id or 0
+
+    args = context.args or []
+    if not args:
+        topic = await db.get_topic(chat_id, thread_id)
+        current_effort = (
+            topic["effort"] if topic and isinstance(topic.get("effort"), str) else "medium"
+        )
+
+        keyboard = [
+            [
+                InlineKeyboardButton("🟢 Low", callback_data="effort_set:low"),
+                InlineKeyboardButton("🟡 Medium", callback_data="effort_set:medium"),
+                InlineKeyboardButton("🔴 High", callback_data="effort_set:high"),
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        msg = (
+            "⚙️ *Reasoning Effort Setting*\n\n"
+            f"Current reasoning effort: `{current_effort}`\n\n"
+            "Select reasoning effort for this topic:"
+        )
+        await safe_reply(update.message, msg, reply_markup=reply_markup)
+        return
+
+
+async def effort_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    await query.answer()
+    if not check_auth(update):
+        return
+
+    data = query.data
+    if data.startswith("effort_set:"):
+        selected_effort = data.split(":", 1)[1].strip().lower()
+        if selected_effort not in ("low", "medium", "high"):
+            return
+
+        chat_id = update.effective_chat.id if update.effective_chat else 0
+        thread_id = (
+            query.message.message_thread_id
+            if query.message and query.message.message_thread_id
+            else 0
+        )
+
+        topic = await db.get_topic(chat_id, thread_id)
+        if not topic:
+            default_name = "General" if thread_id == 0 else f"Topic {thread_id}"
+            await db.save_topic(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                topic_name=default_name,
+                workspace_path=str(config.PROJECT_DIR),
+                conversation_id=None,
+                model=config.DEFAULT_MODEL,
+                effort=selected_effort,
+                last_synced_step_index=0,
+            )
+        else:
+            await db.update_topic_effort(chat_id, thread_id, selected_effort)
+
+        await query.edit_message_text(
+            f"✅ Reasoning effort for this topic set to: `{selected_effort}`",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+
+
 async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
         return
