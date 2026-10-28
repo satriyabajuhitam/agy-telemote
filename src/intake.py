@@ -251,6 +251,85 @@ def format_reply_context(
     return f'<reply_context id="{safe_id}" sender="{safe_sender}">{safe_text}</reply_context>'
 
 
+TELEGRAM_SERVICE_MESSAGE_ATTRS: frozenset[str] = frozenset({
+    "forum_topic_created",
+    "forum_topic_edited",
+    "forum_topic_closed",
+    "forum_topic_reopened",
+    "general_forum_topic_hidden",
+    "general_forum_topic_unhidden",
+    "pinned_message",
+    "new_chat_members",
+    "left_chat_member",
+    "new_chat_title",
+    "new_chat_photo",
+    "delete_chat_photo",
+    "group_chat_created",
+    "supergroup_chat_created",
+    "channel_chat_created",
+    "message_auto_delete_timer_changed",
+    "migrate_to_chat_id",
+    "migrate_from_chat_id",
+    "video_chat_scheduled",
+    "video_chat_started",
+    "video_chat_ended",
+    "video_chat_participants_invited",
+    "chat_shared",
+    "users_shared",
+    "user_shared",
+    "write_access_allowed",
+    "proximity_alert_triggered",
+    "boost_added",
+    "chat_background_set",
+    "giveaway_created",
+    "giveaway",
+    "giveaway_winners",
+    "giveaway_completed",
+    "successful_payment",
+    "refunded_payment",
+    "chat_owner_left",
+    "chat_owner_changed",
+    "managed_bot_created",
+    "poll_option_added",
+    "poll_option_deleted",
+    "connected_website",
+})
+
+
+def _get_message_attr(msg: object, attr: str) -> Optional[object]:
+    """Safely extracts an attribute or dict key from a message, avoiding MagicMock auto-generation."""
+    if msg is None:
+        return None
+    if isinstance(msg, dict):
+        return msg.get(attr)
+    if hasattr(msg, "_mock_children"):
+        mock_dict = getattr(msg, "__dict__", {})
+        if attr in mock_dict:
+            return mock_dict[attr]
+        mock_children = getattr(msg, "_mock_children", {})
+        if attr in mock_children:
+            return mock_children[attr]
+        return None
+    return getattr(msg, attr, None)
+
+
+def _is_service_message(msg: object) -> bool:
+    """Detects whether a message is a Telegram service notification."""
+    if msg is None:
+        return False
+    if _get_message_attr(msg, "is_service") is True:
+        return True
+    if _get_message_attr(msg, "service") is True:
+        return True
+    if _get_message_attr(msg, "service_notification") is True:
+        return True
+    for attr in TELEGRAM_SERVICE_MESSAGE_ATTRS:
+        val = _get_message_attr(msg, attr)
+        if val is not None and bool(val):
+            return True
+    return False
+
+
 def resolve_reply_context(
     message: Any,
     bot_id: Optional[int | str] = None,
@@ -268,6 +347,9 @@ def resolve_reply_context(
                 quote_obj = message.get("quote")
 
         if reply_msg is None:
+            return None
+
+        if _is_service_message(reply_msg):
             return None
 
         mid = getattr(reply_msg, "message_id", None)
@@ -350,10 +432,10 @@ def resolve_reply_context(
                         if not isinstance(sender_chat, dict)
                         else sender_chat.get("title")
                     )
-                    if chat_username and str(chat_username).strip():
-                        sender = f"@{str(chat_username).strip().lstrip('@')}"
-                    elif chat_title and str(chat_title).strip():
-                        sender = str(chat_title).strip()
+                    if isinstance(chat_username, str) and chat_username.strip():
+                        sender = f"@{chat_username.strip().lstrip('@')}"
+                    elif isinstance(chat_title, str) and chat_title.strip():
+                        sender = chat_title.strip()
 
         raw_text: Optional[str] = None
         if quote_obj is not None:
@@ -366,29 +448,48 @@ def resolve_reply_context(
                     else getattr(quote_obj, "text", None)
                 )
             )
-            if isinstance(q_text, str):
-                if not q_text.strip():
-                    return None
-                raw_text = q_text
+            if not isinstance(q_text, str) or not q_text.strip():
+                return None
+            raw_text = q_text
 
         if raw_text is None:
-            t = (
-                getattr(reply_msg, "text", None)
-                if not isinstance(reply_msg, dict)
-                else reply_msg.get("text")
-            )
+            t = _get_message_attr(reply_msg, "text")
             if isinstance(t, str) and t.strip():
                 raw_text = t
             else:
-                c = (
-                    getattr(reply_msg, "caption", None)
-                    if not isinstance(reply_msg, dict)
-                    else reply_msg.get("caption")
-                )
+                c = _get_message_attr(reply_msg, "caption")
                 if isinstance(c, str) and c.strip():
                     raw_text = c
 
         if raw_text is None:
+            photo = _get_message_attr(reply_msg, "photo")
+            if photo:
+                raw_text = "[Photo]"
+            else:
+                doc = _get_message_attr(reply_msg, "document")
+                if doc:
+                    doc_name: Optional[str] = None
+                    if isinstance(doc, str) and doc.strip():
+                        doc_name = doc.strip()
+                    elif isinstance(doc, dict):
+                        raw_fn = doc.get("file_name") or doc.get("filename")
+                        if isinstance(raw_fn, str) and raw_fn.strip():
+                            doc_name = raw_fn.strip()
+                    else:
+                        raw_fn = _get_message_attr(doc, "file_name") or _get_message_attr(doc, "filename")
+                        if isinstance(raw_fn, str) and raw_fn.strip():
+                            doc_name = raw_fn.strip()
+
+                    if doc_name:
+                        raw_text = f"[Document: {doc_name}]"
+                    else:
+                        raw_text = "[Document]"
+                else:
+                    voice = _get_message_attr(reply_msg, "voice") or _get_message_attr(reply_msg, "voice_note")
+                    if voice:
+                        raw_text = "[Voice Note]"
+
+        if raw_text is None or not str(raw_text).strip():
             return None
 
         clean_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw_text)

@@ -3209,3 +3209,300 @@ async def test_text_reply_context_edge_08_whitespace_quote_omission(tmp_path: Pa
     )
     assert prompt.prompt == f"{expected_envelope}\nRegular instruction without context"
 
+
+def test_media_reply_or_service_omission_rep_03_photo_fallback():
+    incoming = MagicMock()
+    incoming.quote = None
+    reply_msg = MagicMock()
+    reply_msg.message_id = 303
+    reply_msg.from_user.username = "alice"
+    reply_msg.from_user.first_name = "Alice"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = None
+    reply_msg.caption = None
+    reply_msg.photo = [MagicMock()]
+    incoming.reply_to_message = reply_msg
+
+    result = resolve_reply_context(incoming)
+    assert result == '<reply_context id="303" sender="@alice">[Photo]</reply_context>'
+
+
+def test_media_reply_or_service_omission_rep_03_document_fallback():
+    incoming = MagicMock()
+    incoming.quote = None
+    reply_msg = MagicMock()
+    reply_msg.message_id = 303
+    reply_msg.from_user.username = "alice"
+    reply_msg.from_user.first_name = "Alice"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = None
+    reply_msg.caption = None
+    doc_mock = MagicMock()
+    doc_mock.file_name = "schema.sql"
+    reply_msg.document = doc_mock
+    incoming.reply_to_message = reply_msg
+
+    result = resolve_reply_context(incoming)
+    assert result == '<reply_context id="303" sender="@alice">[Document: schema.sql]</reply_context>'
+
+    unnamed_doc = MagicMock()
+    unnamed_doc.file_name = None
+    reply_msg.document = unnamed_doc
+    res_unnamed = resolve_reply_context(incoming)
+    assert res_unnamed == '<reply_context id="303" sender="@alice">[Document]</reply_context>'
+
+
+def test_media_reply_or_service_omission_rep_03_voice_note_fallback():
+    incoming = MagicMock()
+    incoming.quote = None
+    reply_msg = MagicMock()
+    reply_msg.message_id = 303
+    reply_msg.from_user.username = "alice"
+    reply_msg.from_user.first_name = "Alice"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = None
+    reply_msg.caption = None
+    reply_msg.voice = MagicMock()
+    incoming.reply_to_message = reply_msg
+
+    result = resolve_reply_context(incoming)
+    assert result == '<reply_context id="303" sender="@alice">[Voice Note]</reply_context>'
+
+
+def test_media_reply_or_service_omission_rep_03_caption_takes_precedence():
+    incoming = MagicMock()
+    incoming.quote = None
+    reply_msg = MagicMock()
+    reply_msg.message_id = 303
+    reply_msg.from_user.username = "alice"
+    reply_msg.from_user.first_name = "Alice"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = None
+    reply_msg.caption = "Database architecture overview"
+    reply_msg.photo = [MagicMock()]
+    incoming.reply_to_message = reply_msg
+
+    result = resolve_reply_context(incoming)
+    assert result == '<reply_context id="303" sender="@alice">Database architecture overview</reply_context>'
+
+    doc_mock = MagicMock()
+    doc_mock.file_name = "schema.sql"
+    reply_msg.document = doc_mock
+    reply_msg.caption = "Latest migrations"
+    assert resolve_reply_context(incoming) == '<reply_context id="303" sender="@alice">Latest migrations</reply_context>'
+
+    reply_msg.document = None
+    reply_msg.voice = MagicMock()
+    reply_msg.caption = "Explanation of outage"
+    assert resolve_reply_context(incoming) == '<reply_context id="303" sender="@alice">Explanation of outage</reply_context>'
+
+
+def test_media_reply_or_service_omission_edge_08_service_messages():
+    service_keys = [
+        "forum_topic_created",
+        "pinned_message",
+        "new_chat_members",
+        "left_chat_member",
+        "message_auto_delete_timer_changed",
+    ]
+    for key in service_keys:
+        incoming = MagicMock()
+        incoming.quote = None
+        reply_msg = MagicMock()
+        reply_msg.message_id = 303
+        reply_msg.from_user.username = "alice"
+        reply_msg.from_user.first_name = "Alice"
+        reply_msg.from_user.is_bot = False
+        reply_msg.text = None
+        reply_msg.caption = None
+        setattr(reply_msg, key, MagicMock())
+        incoming.reply_to_message = reply_msg
+
+        assert resolve_reply_context(incoming) is None
+
+        dict_payload = {
+            "reply_to_message": {
+                "message_id": 303,
+                "from_user": {"username": "alice", "id": 123},
+                key: {"some": "data"},
+            }
+        }
+        assert resolve_reply_context(dict_payload) is None
+
+
+def test_media_reply_or_service_omission_edge_08_non_content_and_whitespace():
+    incoming = MagicMock()
+    incoming.quote = None
+    reply_msg = MagicMock()
+    reply_msg.message_id = 303
+    reply_msg.from_user.username = "alice"
+    reply_msg.from_user.first_name = "Alice"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = None
+    reply_msg.caption = None
+    incoming.reply_to_message = reply_msg
+
+    assert resolve_reply_context(incoming) is None
+
+    reply_msg.text = "   \t \n  "
+    assert resolve_reply_context(incoming) is None
+
+    reply_msg.text = "Valid text"
+    quote_obj = MagicMock()
+    quote_obj.text = "   \t \n  "
+    incoming.quote = quote_obj
+    assert resolve_reply_context(incoming) is None
+
+
+@pytest.mark.asyncio
+async def test_media_reply_or_service_omission_edge_08_intake_silently_omits(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = -100123456789
+    msg.message_thread_id = 42
+    msg.message_id = 601
+    msg.from_user.username = "alice"
+    msg.from_user.first_name = "Alice"
+    msg.topic = "General"
+    msg.text = "Checking system status"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    reply_msg = MagicMock()
+    reply_msg.message_id = 303
+    reply_msg.from_user.username = "system"
+    reply_msg.from_user.first_name = "System"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = None
+    reply_msg.caption = None
+    reply_msg.forum_topic_created = MagicMock()
+
+    msg.reply_to_message = reply_msg
+    msg.quote = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert "<reply_context" not in prompt.prompt
+    expected_envelope = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" '
+        'topic="General" message_id="601" />'
+    )
+    assert prompt.prompt == f"{expected_envelope}\nChecking system status"
+
+
+def test_media_reply_or_service_omission_rep_03_document_filename_whitespace_and_dict():
+    incoming = {
+        "reply_to_message": {
+            "message_id": 303,
+            "from_user": {"username": "alice"},
+            "document": {"file_name": "   "},
+        }
+    }
+    assert resolve_reply_context(incoming) == '<reply_context id="303" sender="@alice">[Document]</reply_context>'
+
+    incoming["reply_to_message"]["document"] = {"file_name": "  schema.sql  "}
+    assert resolve_reply_context(incoming) == '<reply_context id="303" sender="@alice">[Document: schema.sql]</reply_context>'
+
+    incoming["reply_to_message"]["document"] = {"filename": "query.sql"}
+    assert resolve_reply_context(incoming) == '<reply_context id="303" sender="@alice">[Document: query.sql]</reply_context>'
+
+    incoming["reply_to_message"]["document"] = {"filename": "   "}
+    assert resolve_reply_context(incoming) == '<reply_context id="303" sender="@alice">[Document]</reply_context>'
+
+    mock_incoming = MagicMock()
+    mock_incoming.quote = None
+    mock_reply = MagicMock()
+    mock_reply.message_id = 303
+    mock_reply.from_user.username = "alice"
+    mock_reply.from_user.first_name = "Alice"
+    mock_reply.from_user.is_bot = False
+    mock_reply.text = None
+    mock_reply.caption = None
+    mock_doc = MagicMock()
+    mock_doc.file_name = MagicMock()
+    mock_reply.document = mock_doc
+    mock_incoming.reply_to_message = mock_reply
+    assert resolve_reply_context(mock_incoming) == '<reply_context id="303" sender="@alice">[Document]</reply_context>'
+
+
+def test_media_reply_or_service_omission_edge_08_quote_empty_or_whitespace_omitted():
+    mock_incoming = MagicMock()
+    mock_quote = MagicMock()
+    mock_quote.text = None
+    mock_incoming.quote = mock_quote
+    mock_reply = MagicMock()
+    mock_reply.message_id = 303
+    mock_reply.from_user.username = "alice"
+    mock_reply.from_user.first_name = "Alice"
+    mock_reply.from_user.is_bot = False
+    mock_reply.text = "Valid full text"
+    mock_reply.caption = None
+    mock_incoming.reply_to_message = mock_reply
+    assert resolve_reply_context(mock_incoming) is None
+
+    empty_dict_quote = {
+        "quote": {},
+        "reply_to_message": {
+            "message_id": 303,
+            "from_user": {"username": "alice"},
+            "text": "Valid full text",
+        },
+    }
+    assert resolve_reply_context(empty_dict_quote) is None
+
+    blank_dict_quote = {
+        "quote": {"text": "   \n\t  "},
+        "reply_to_message": {
+            "message_id": 303,
+            "from_user": {"username": "alice"},
+            "text": "Valid full text",
+        },
+    }
+    assert resolve_reply_context(blank_dict_quote) is None
+
+
+def test_media_reply_or_service_omission_edge_08_extended_service_messages():
+    extended_keys = [
+        "successful_payment",
+        "refunded_payment",
+        "chat_owner_left",
+        "chat_owner_changed",
+        "managed_bot_created",
+    ]
+    for key in extended_keys:
+        dict_payload = {
+            "reply_to_message": {
+                "message_id": 303,
+                "from_user": {"username": "alice"},
+                key: {"status": "ok"},
+            }
+        }
+        assert resolve_reply_context(dict_payload) is None
+
+
+def test_media_reply_or_service_omission_sender_chat_mock_resilience():
+    incoming = MagicMock()
+    incoming.quote = None
+    reply_msg = MagicMock()
+    reply_msg.message_id = 303
+    reply_msg.from_user = None
+    reply_msg.sender = None
+    reply_msg.text = None
+    reply_msg.caption = None
+    reply_msg.photo = [MagicMock()]
+    incoming.reply_to_message = reply_msg
+
+    result = resolve_reply_context(incoming)
+    assert result == '<reply_context id="303" sender="unknown">[Photo]</reply_context>'
+
+
