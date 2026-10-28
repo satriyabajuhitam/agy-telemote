@@ -1,6 +1,8 @@
 import asyncio
+import concurrent.futures
 import logging
 from pathlib import Path
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 import xml.etree.ElementTree as ET
 import pytest
@@ -5350,32 +5352,65 @@ def test_prompt_assembly_sanitizes_embedded_newlines_in_directive_token_ERR_10()
 @getattr(pytest.mark, "EDGE-08")
 def test_pending_directive_tracker_atomic_concurrency_race_EDGE_08():
     """[EDGE-08] GIVEN an active pending directive '/plan' registered for (chat_id=1001, thread_id=5),
-    WHEN two incoming messages in that topic arrive concurrently and call consume_pending simultaneously,
-    THEN exactly ONE message MUST receive '/plan', the sibling message MUST receive None,
+    WHEN 20 threads arrive concurrently and call consume_pending simultaneously,
+    THEN exactly ONE caller MUST receive '/plan', sibling callers MUST receive None,
     and the directive MUST NOT be attached more than once.
     """
-    import concurrent.futures
-    import threading
-
     tracker = PendingDirectiveTracker(ttl=300.0)
     tracker.set_pending(1001, 5, "/plan")
 
-    results: list[str | None] = []
-    barrier = threading.Barrier(2)
+    concurrency_count = 20
+    barrier = threading.Barrier(concurrency_count)
 
     def worker() -> str | None:
         barrier.wait()
         return tracker.consume_pending(1001, 5)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-        f1 = executor.submit(worker)
-        f2 = executor.submit(worker)
-        results = [f1.result(), f2.result()]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency_count) as executor:
+        futures = [executor.submit(worker) for _ in range(concurrency_count)]
+        results = [f.result() for f in futures]
 
     assert results.count("/plan") == 1
-    assert results.count(None) == 1
+    assert results.count(None) == concurrency_count - 1
     assert tracker.get_pending(1001, 5) is None
     assert tracker.consume_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "EDGE-08")
+def test_pending_directive_tracker_class_atomic_concurrency_race_EDGE_08():
+    """[EDGE-08] Atomic consumption via default classmethod singleton across concurrent threads."""
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/plan")
+
+        concurrency_count = 20
+        barrier = threading.Barrier(concurrency_count)
+
+        def worker() -> str | None:
+            barrier.wait()
+            return PendingDirectiveTracker.consume_pending(1001, 5)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency_count) as executor:
+            futures = [executor.submit(worker) for _ in range(concurrency_count)]
+            results = [f.result() for f in futures]
+
+        assert results.count("/plan") == 1
+        assert results.count(None) == concurrency_count - 1
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
+@getattr(pytest.mark, "EDGE-08")
+def test_pending_directive_tracker_key_normalization_bool_guard_EDGE_08():
+    """[EDGE-08] Boolean thread_id arguments do not collide with integer thread IDs."""
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 1, "/plan")
+
+    # Guard against Python bool being subclass of int
+    assert tracker.consume_pending(1001, True) is None
+    assert tracker.get_pending(1001, 1) == "/plan"
+    assert tracker.consume_pending(1001, 1) == "/plan"
 
 
 @getattr(pytest.mark, "EDGE-08")
@@ -5429,13 +5464,171 @@ async def test_message_intake_concurrent_messages_atomic_directive_consumption_E
     prompt2: IngestedPrompt = on_ingested.await_args_list[1][0][0]
 
     prompts = [prompt1.prompt, prompt2.prompt]
-    has_plan = [p for p in prompts if p.startswith("/plan") or "/plan" in p]
-    no_plan = [p for p in prompts if not (p.startswith("/plan") or "/plan" in p)]
+    has_plan = [p for p in prompts if p.split()[0] == "/plan"]
+    no_plan = [p for p in prompts if p.split()[0] != "/plan"]
 
     assert len(has_plan) == 1
     assert len(no_plan) == 1
     assert tracker.get_pending(1001, 5) is None
     assert tracker.consume_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "EDGE-08")
+@pytest.mark.asyncio
+async def test_message_intake_concurrent_photo_and_text_atomic_consumption_EDGE_08(tmp_path: Path):
+    """[EDGE-08] Concurrent arrival of photo without caption and text message consumes directive exactly once."""
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/plan")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    photo_item = MagicMock()
+    photo_item.file_id = "photo_race_1"
+
+    msg_photo = MagicMock()
+    msg_photo.chat_id = 1001
+    msg_photo.message_thread_id = 5
+    msg_photo.message_id = 201
+    msg_photo.text = None
+    msg_photo.caption = None
+    msg_photo.document = None
+    msg_photo.photo = [photo_item]
+    msg_photo.voice = None
+    msg_photo.media_group_id = None
+    msg_photo.chat.type = "supergroup"
+    msg_photo.chat.id = 1001
+    msg_photo.from_user.username = "alice"
+    msg_photo.from_user.first_name = "Alice"
+    msg_photo.from_user.is_bot = False
+    msg_photo.topic = "Feature"
+
+    async def fake_download(custom_path: Path):
+        await asyncio.sleep(0.01)
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    msg_text = MagicMock()
+    msg_text.chat_id = 1001
+    msg_text.message_thread_id = 5
+    msg_text.message_id = 202
+    msg_text.text = "Concurrent text query"
+    msg_text.caption = None
+    msg_text.document = None
+    msg_text.photo = None
+    msg_text.voice = None
+    msg_text.media_group_id = None
+    msg_text.chat.type = "supergroup"
+    msg_text.chat.id = 1001
+    msg_text.from_user.username = "alice"
+    msg_text.from_user.first_name = "Alice"
+    msg_text.from_user.is_bot = False
+    msg_text.topic = "Feature"
+
+    await asyncio.gather(
+        intake.handle_message(msg_photo, bot=bot),
+        intake.handle_message(msg_text, bot=bot),
+    )
+
+    assert on_ingested.await_count == 2
+    prompt_a: IngestedPrompt = on_ingested.await_args_list[0][0][0]
+    prompt_b: IngestedPrompt = on_ingested.await_args_list[1][0][0]
+
+    prompts = [prompt_a.prompt, prompt_b.prompt]
+    has_plan = [p for p in prompts if p.split()[0] == "/plan"]
+    no_plan = [p for p in prompts if p.split()[0] != "/plan"]
+
+    assert len(has_plan) == 1
+    assert len(no_plan) == 1
+    assert tracker.get_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "EDGE-08")
+@pytest.mark.asyncio
+async def test_message_intake_concurrent_two_photos_without_caption_atomic_consumption_EDGE_08(tmp_path: Path):
+    """[EDGE-08] Concurrent arrival of two photos without caption consumes directive exactly once."""
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/plan")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    photo_1 = MagicMock()
+    photo_1.file_id = "photo_p1"
+    msg1 = MagicMock()
+    msg1.chat_id = 1001
+    msg1.message_thread_id = 5
+    msg1.message_id = 301
+    msg1.text = None
+    msg1.caption = None
+    msg1.document = None
+    msg1.photo = [photo_1]
+    msg1.voice = None
+    msg1.media_group_id = None
+    msg1.chat.type = "supergroup"
+    msg1.chat.id = 1001
+    msg1.from_user.username = "bob"
+    msg1.from_user.first_name = "Bob"
+    msg1.from_user.is_bot = False
+    msg1.topic = "Design"
+
+    photo_2 = MagicMock()
+    photo_2.file_id = "photo_p2"
+    msg2 = MagicMock()
+    msg2.chat_id = 1001
+    msg2.message_thread_id = 5
+    msg2.message_id = 302
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = None
+    msg2.photo = [photo_2]
+    msg2.voice = None
+    msg2.media_group_id = None
+    msg2.chat.type = "supergroup"
+    msg2.chat.id = 1001
+    msg2.from_user.username = "bob"
+    msg2.from_user.first_name = "Bob"
+    msg2.from_user.is_bot = False
+    msg2.topic = "Design"
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await asyncio.gather(
+        intake.handle_message(msg1, bot=bot),
+        intake.handle_message(msg2, bot=bot),
+    )
+
+    assert on_ingested.await_count == 2
+    prompt1: IngestedPrompt = on_ingested.await_args_list[0][0][0]
+    prompt2: IngestedPrompt = on_ingested.await_args_list[1][0][0]
+
+    prompts = [prompt1.prompt, prompt2.prompt]
+    has_plan = [p for p in prompts if p.split()[0] == "/plan"]
+    no_plan = [p for p in prompts if p.split()[0] != "/plan"]
+
+    assert len(has_plan) == 1
+    assert len(no_plan) == 1
+    assert tracker.get_pending(1001, 5) is None
 
 
 @getattr(pytest.mark, "EDGE-09")
@@ -5560,4 +5753,93 @@ async def test_message_intake_pending_directive_consumed_by_document_without_cap
     assert "/learn" in ingested.prompt
     assert str(expected_path) in ingested.prompt
     assert ingested.prompt.split()[0] == "/learn"
+
+
+@getattr(pytest.mark, "EDGE-09")
+@pytest.mark.asyncio
+async def test_message_intake_photo_download_failure_does_not_consume_pending_directive_EDGE_09(tmp_path: Path):
+    """[EDGE-09] Failed or timed-out download does not consume pending directive, allowing retry."""
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/learn")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    photo_item = MagicMock()
+    photo_item.file_id = "photo_fail_1"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 801
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = [photo_item]
+    msg.voice = None
+    msg.media_group_id = None
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=asyncio.TimeoutError("Download timed out"))
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_not_called()
+    assert tracker.get_pending(1001, 5) == "/learn"
+
+
+@getattr(pytest.mark, "EDGE-09")
+@pytest.mark.asyncio
+async def test_message_intake_pending_directive_consumed_by_photo_no_envelope_EDGE_09(tmp_path: Path, monkeypatch):
+    """[EDGE-09] Pending directive attaches at token index 0 even without context envelope."""
+    monkeypatch.setattr("src.config.INJECT_ORIGIN_METADATA", False)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/learn")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    photo_item = MagicMock()
+    photo_item.file_id = "photo_learn_no_env"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 901
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = [photo_item]
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    ingested: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert tracker.get_pending(1001, 5) is None
+    expected_path = (uploads_dir / "photo_photo_learn_no_env.jpg").resolve()
+    assert ingested.files == (expected_path,)
+    assert ingested.prompt.startswith("/learn ")
+    assert str(expected_path) in ingested.prompt
 

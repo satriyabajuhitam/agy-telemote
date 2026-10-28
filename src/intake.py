@@ -96,6 +96,22 @@ class PendingDirectiveTracker:
         with cls._default_lock:
             cls._default = None
 
+    @staticmethod
+    def _normalize_key(chat_id: int | str, thread_id: Optional[int | str] = 0) -> tuple[int, int]:
+        c_id: int = 0
+        if isinstance(chat_id, int) and not isinstance(chat_id, bool):
+            c_id = chat_id
+        elif isinstance(chat_id, str) and chat_id.strip().lstrip("-").isdigit():
+            c_id = int(chat_id.strip())
+
+        t_id: int = 0
+        if isinstance(thread_id, int) and not isinstance(thread_id, bool):
+            t_id = thread_id
+        elif isinstance(thread_id, str) and thread_id.strip().lstrip("-").isdigit():
+            t_id = int(thread_id.strip())
+
+        return (c_id, t_id)
+
     @_HybridTrackerMethod
     def set_pending(
         self,
@@ -116,31 +132,31 @@ class PendingDirectiveTracker:
         if not command_name:
             return
         clean_dir = normalize_command(f"/{command_name}")
-        t_id = thread_id if isinstance(thread_id, int) else 0
+        key = self._normalize_key(chat_id, thread_id)
         with self._lock:
             now = self.clock_fn()
-            self._entries[(chat_id, t_id)] = (clean_dir, now)
+            self._entries[key] = (clean_dir, now)
 
     @_HybridTrackerMethod
     def get_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
-        t_id = thread_id if isinstance(thread_id, int) else 0
+        key = self._normalize_key(chat_id, thread_id)
         with self._lock:
             now = self.clock_fn()
-            entry = self._entries.get((chat_id, t_id))
+            entry = self._entries.get(key)
             if not entry:
                 return None
             val, timestamp = entry
             if (now - timestamp) > self.ttl:
-                self._entries.pop((chat_id, t_id), None)
+                self._entries.pop(key, None)
                 return None
             return val
 
     @_HybridTrackerMethod
     def consume_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
-        t_id = thread_id if isinstance(thread_id, int) else 0
+        key = self._normalize_key(chat_id, thread_id)
         with self._lock:
             now = self.clock_fn()
-            entry = self._entries.pop((chat_id, t_id), None)
+            entry = self._entries.pop(key, None)
             if not entry:
                 return None
             val, timestamp = entry
@@ -150,9 +166,9 @@ class PendingDirectiveTracker:
 
     @_HybridTrackerMethod
     def clear_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> None:
-        t_id = thread_id if isinstance(thread_id, int) else 0
+        key = self._normalize_key(chat_id, thread_id)
         with self._lock:
-            self._entries.pop((chat_id, t_id), None)
+            self._entries.pop(key, None)
 
     @_HybridTrackerMethod
     def prune_expired(self) -> int:
