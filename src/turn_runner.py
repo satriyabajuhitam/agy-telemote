@@ -9,7 +9,8 @@ import os
 import signal
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Protocol, runtime_checkable, Callable, Awaitable
+from typing import Any, Optional, Protocol, runtime_checkable, Callable, Awaitable, Sequence
+from urllib.parse import unquote, urlparse
 
 from . import config, db, agentapi
 from .formatting import clean_agent_response, extract_transient_status
@@ -154,6 +155,81 @@ def is_deliverable_artifact(
     return False
 
 
+def resolve_and_validate_artifact_path(
+    candidate: str | Path,
+    working_dir: str | Path,
+    allowed_dirs: Optional[Sequence[str | Path]] = None,
+) -> Optional[Path]:
+    candidate_str = str(candidate).strip()
+    if not candidate_str:
+        return None
+
+    if candidate_str.startswith("file://"):
+        candidate_str = unquote(urlparse(candidate_str).path)
+
+    candidate_str = candidate_str.replace("\\", "/")
+    unquoted = unquote(candidate_str)
+
+    if "\x00" in candidate_str or "\x00" in unquoted:
+        logger.warning("Security warning: Null byte detected in artifact path: %r", candidate_str)
+        return None
+
+    try:
+        candidate_path = Path(unquoted)
+        working_path = Path(working_dir).resolve()
+        if candidate_path.is_absolute():
+            resolved_path = candidate_path.resolve()
+        else:
+            resolved_path = (working_path / candidate_path).resolve()
+    except (ValueError, OSError) as exc:
+        logger.warning(
+            "Security warning: Failed to resolve artifact path %r: %s",
+            candidate_str,
+            exc,
+        )
+        return None
+
+    roots: list[Path] = [working_path]
+    try:
+        roots.append(config.BRAIN_DIR.resolve())
+    except Exception:
+        pass
+
+    try:
+        ide_brain = (config.USER_HOME_DIR / ".gemini" / "antigravity" / "brain").resolve()
+        if ide_brain != config.BRAIN_DIR.resolve():
+            roots.append(ide_brain)
+    except Exception:
+        pass
+
+    if allowed_dirs:
+        for ad in allowed_dirs:
+            try:
+                roots.append(Path(ad).resolve())
+            except Exception:
+                pass
+
+    is_allowed = False
+    for root in roots:
+        try:
+            if resolved_path.is_relative_to(root):
+                is_allowed = True
+                break
+        except (ValueError, AttributeError):
+            pass
+
+    if not is_allowed:
+        logger.warning(
+            "Security warning: Artifact path escapes allowed directories: %s (raw: %r)",
+            resolved_path,
+            candidate_str,
+        )
+        return None
+
+    return resolved_path
+
+
+
 class TurnRunner:
     def __init__(
         self,
@@ -210,11 +286,25 @@ class TurnRunner:
             str_path = str(raw_path).strip()
             if not str_path or str_path in seen_artifacts:
                 return
+            p = resolve_and_validate_artifact_path(str_path, working_dir)
+            if p is None or not p.is_file():
+                return
+            try:
+                if p.stat().st_size == 0:
+                    logger.warning("Advisory notice: Skipping 0-byte empty artifact file: %s", p)
+                    return
+            except OSError as exc:
+                logger.warning("Filesystem error inspecting artifact %s: %s", p, exc)
+                return
+            seen_artifacts.add(str(p))
             seen_artifacts.add(str_path)
-            p = Path(str_path)
+            collected_artifacts.add(str(p))
             guessed_type, _ = mimetypes.guess_type(str(p))
             mime_type = guessed_type or "application/octet-stream"
-            await sink.on_artifact(p, mime_type)
+            try:
+                await sink.on_artifact(p, mime_type)
+            except Exception as exc:
+                logger.warning("Failed to deliver artifact %s: %s", p, exc)
 
         async def _heartbeat_worker():
             try:
@@ -356,16 +446,9 @@ class TurnRunner:
                             else (su.get("parameters") if isinstance(su.get("parameters"), dict) else {})
                         )
                         candidate_str = extract_artifact_candidate_path(params)
-                        if candidate_str and is_deliverable_artifact(candidate_str, params):
-                            candidate_file = Path(candidate_str)
-                            resolved_file = (
-                                (Path(working_dir) / candidate_file).resolve()
-                                if not candidate_file.is_absolute()
-                                else candidate_file.resolve()
-                            )
-                            if resolved_file.is_file():
-                                str_resolved = str(resolved_file)
-                                collected_artifacts.add(str_resolved)
+                        if candidate_str:
+                            resolved_file = resolve_and_validate_artifact_path(candidate_str, working_dir)
+                            if resolved_file is not None and is_deliverable_artifact(resolved_file, params):
                                 await _forward_artifact(resolved_file)
 
                     if step_type == "tool" and state == "ACTIVE":

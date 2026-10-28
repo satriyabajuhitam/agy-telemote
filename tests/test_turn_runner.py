@@ -12,7 +12,9 @@ from src.turn_runner import (
     TurnRunner,
     TurnSession,
     TurnResult,
+    resolve_and_validate_artifact_path,
 )
+
 
 
 def test_progress_sink_protocol_conformance():
@@ -914,6 +916,274 @@ async def test_artifact_tool_detection_art_02_source_code_edit_omitted(
     assert "spec.md" in call_caption
     assert "runner.py" not in call_caption
     assert "index.ts" not in call_caption
+
+
+@pytest.mark.asyncio
+async def test_artifact_hygiene_edge_art_traversal_path_traversal_and_null_byte_rejected(
+    mock_process_factory, tmp_path, caplog
+):
+    """[EDGE-ART-TRAVERSAL] Path traversal sequence or null bytes rejected, sensitive host files omitted."""
+    import json
+    import logging
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {
+                        "Path": "../../etc/passwd",
+                        "ArtifactMetadata": {"Summary": "Sensitive host file attempt"},
+                    },
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_to_file",
+                "tool_info": {
+                    "name": "write_to_file",
+                    "parameters": {"TargetFile": f"{tmp_path}/escape\x00_test.md"},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "edit_file",
+                "tool_info": {
+                    "name": "edit_file",
+                    "parameters": {"path": "/etc/shadow"},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Turn finished", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run_turn(prompt="Test traversal defense", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert mock_bot.send_document.call_count == 0
+    assert len(result.artifacts) == 0
+    assert not any("/etc/passwd" in a for a in result.artifacts)
+    assert not any("/etc/shadow" in a for a in result.artifacts)
+
+    warning_logs = [record.message for record in caplog.records if record.levelno >= logging.WARNING]
+    assert any("Security warning" in msg for msg in warning_logs)
+    assert any("escapes allowed directories" in msg or "traversal" in msg.lower() for msg in warning_logs)
+    assert any("null byte" in msg.lower() for msg in warning_logs)
+
+
+@pytest.mark.asyncio
+async def test_artifact_hygiene_edge_art_empty_zero_byte_file_skipped(
+    mock_process_factory, tmp_path, caplog
+):
+    """[EDGE-ART-EMPTY] Zero-byte empty files skipped from Telegram forwarding with advisory notice."""
+    import json
+    import logging
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    empty_doc = scratch_dir / "empty_plan.md"
+    empty_doc.write_bytes(b"")
+
+    valid_doc = scratch_dir / "valid_plan.md"
+    valid_doc.write_bytes(b"# Legitimate Plan Content\nDetailed steps.")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(empty_doc)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_to_file",
+                "tool_info": {
+                    "name": "write_to_file",
+                    "parameters": {"TargetFile": str(valid_doc)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Plan created", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    with caplog.at_level(logging.INFO):
+        result = await runner.run_turn(prompt="Write plan files", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert str(empty_doc) not in result.artifacts
+    assert str(valid_doc) in result.artifacts
+
+    assert mock_bot.send_document.call_count == 1
+    call_caption = mock_bot.send_document.call_args.kwargs.get("caption", "")
+    assert "valid_plan.md" in call_caption
+    assert "empty_plan.md" not in call_caption
+
+    advisory_records = [
+        record.message for record in caplog.records
+        if "0-byte" in record.message or "empty" in record.message.lower()
+    ]
+    assert len(advisory_records) >= 1
+    assert any("advisory" in record.lower() for record in advisory_records)
+
+
+def test_artifact_hygiene_resolve_and_validate_artifact_path_allowed_and_escaped(tmp_path):
+    from src import config
+
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+
+    assert resolve_and_validate_artifact_path("", ws) is None
+    assert resolve_and_validate_artifact_path("   ", ws) is None
+
+    assert resolve_and_validate_artifact_path("plan\x00.md", ws) is None
+    assert resolve_and_validate_artifact_path(f"{ws}/sub\x00/doc.md", ws) is None
+    assert resolve_and_validate_artifact_path("doc%00.md", ws) is None
+
+    valid_sub = ws / "reports" / "summary.pdf"
+    valid_sub.parent.mkdir(parents=True, exist_ok=True)
+    valid_sub.write_text("dummy")
+    assert resolve_and_validate_artifact_path("reports/summary.pdf", ws) == valid_sub.resolve()
+
+    assert resolve_and_validate_artifact_path("reports/../reports/summary.pdf", ws) == valid_sub.resolve()
+
+    assert resolve_and_validate_artifact_path("../../etc/passwd", ws) is None
+    assert resolve_and_validate_artifact_path("../../../etc/shadow", ws) is None
+    assert resolve_and_validate_artifact_path(r"..\..\etc\passwd", ws) is None
+    assert resolve_and_validate_artifact_path(r"..\..\..\etc\shadow", ws) is None
+    assert resolve_and_validate_artifact_path("%2e%2e%2f%2e%2e%2fetc%2fpasswd", ws) is None
+
+    assert resolve_and_validate_artifact_path("file:///etc/passwd", ws) is None
+    assert resolve_and_validate_artifact_path(f"file://{valid_sub}", ws) == valid_sub.resolve()
+
+    assert resolve_and_validate_artifact_path("/etc/passwd", ws) is None
+    assert resolve_and_validate_artifact_path("/var/log/syslog", ws) is None
+
+    brain_file = config.BRAIN_DIR / "artifact_deliverable.md"
+    brain_file.parent.mkdir(parents=True, exist_ok=True)
+    brain_file.write_text("brain deliverable")
+    assert resolve_and_validate_artifact_path(str(brain_file), ws) == brain_file.resolve()
+
+    custom_dir = tmp_path / "custom_artifacts"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    custom_file = custom_dir / "custom.md"
+    custom_file.write_text("custom")
+    assert resolve_and_validate_artifact_path(str(custom_file), ws, allowed_dirs=[custom_dir]) == custom_file.resolve()
+
+
+def test_artifact_hygiene_blocks_gemini_credentials_and_host_secrets(tmp_path, caplog):
+    import logging
+    from src import config
+
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+
+    secret_file = config.USER_HOME_DIR / ".gemini" / "jetski-standalone-oauth-token"
+    auth_cli_file = config.USER_HOME_DIR / ".gemini" / "antigravity-cli" / "auth.json"
+
+    with caplog.at_level(logging.WARNING):
+        assert resolve_and_validate_artifact_path(str(secret_file), ws) is None
+        assert resolve_and_validate_artifact_path(str(auth_cli_file), ws) is None
+
+    assert any("Security warning" in r.message for r in caplog.records)
+    assert any("escapes allowed directories" in r.message for r in caplog.records)
+
+
+def test_artifact_hygiene_symlink_traversal_escaping_workspace_rejected(tmp_path, caplog):
+    import logging
+
+    ws = tmp_path / "workspace"
+    scratch = ws / ".scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+
+    leak_link = scratch / "passwd_symlink"
+    try:
+        leak_link.symlink_to("/etc/passwd")
+    except OSError:
+        pytest.skip("Symlink creation not supported in this environment")
+
+    with caplog.at_level(logging.WARNING):
+        resolved = resolve_and_validate_artifact_path(str(leak_link), ws)
+
+    assert resolved is None
+    assert any("Security warning" in r.message for r in caplog.records)
+    assert any("escapes allowed directories" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_artifact_hygiene_sink_delivery_exception_resilience(
+    mock_process_factory, tmp_path, caplog
+):
+    import json
+    import logging
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    valid_doc = scratch_dir / "deliverable.md"
+    valid_doc.write_bytes(b"# Deliverable Document")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(valid_doc)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Turn succeeded", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_sink = AsyncMock(spec=ProgressSink)
+    mock_sink.on_artifact.side_effect = RuntimeError("Sink connection timeout")
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run_turn(prompt="Deliver document", session=session, sink=mock_sink)
+
+    assert result.is_error is False
+    assert result.final_text == "Turn succeeded"
+    assert str(valid_doc.resolve()) in result.artifacts
+    assert any("Failed to deliver artifact" in r.message for r in caplog.records)
+
+
+
 
 
 
