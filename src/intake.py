@@ -161,7 +161,7 @@ def normalize_command(text: str) -> str:
 
 
 def _sanitize_envelope_attribute(value: object, max_length: int = 256) -> str:
-    s = str(value).replace("\x00", "")
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(value))
     s = re.sub(r"[\r\n\t]+", " ", s)
     s = re.sub(r" +", " ", s).strip()
     if len(s) > max_length:
@@ -228,6 +228,27 @@ def format_context_envelope(
         f'chat_type="{safe_chat_type}" topic="{safe_topic}" '
         f'message_id="{safe_message_id}" />'
     )
+
+
+def format_reply_context(
+    message_id: int | str | None,
+    sender: Optional[object] = "unknown",
+    text: Optional[str] = "",
+) -> str:
+    """Formats an XML reply context block prepended to incoming prompts.
+
+    Attributes (id, sender) and inner text content are strictly sanitized using html.escape(..., quote=True)
+    with non-XML control characters and binary null bytes stripped prior to escaping to neutralize attribute breakouts,
+    tag injection, and XML malformedness exploits. Missing/empty senders fallback to 'unknown'.
+    """
+    safe_mid = 0 if message_id is None or (isinstance(message_id, str) and not message_id.strip()) else message_id
+    safe_id = _sanitize_envelope_attribute(safe_mid)
+    resolved_sender = resolve_sender(sender=sender)
+    safe_sender = _sanitize_envelope_attribute(resolved_sender)
+    raw_text = "" if text is None else str(text)
+    clean_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw_text)
+    safe_text = html.escape(clean_text, quote=True)
+    return f'<reply_context id="{safe_id}" sender="{safe_sender}">{safe_text}</reply_context>'
 
 
 async def resolve_context_envelope(
