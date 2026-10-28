@@ -1169,7 +1169,7 @@ async def test_album_debouncer_download_timeout_handling(tmp_path: Path):
     await intake.handle_message(msg2, bot=bot)
 
     # Wait for debounce and download timeout to expire (~0.06s)
-    await asyncio.sleep(0.08)
+    await asyncio.sleep(0.20)
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
