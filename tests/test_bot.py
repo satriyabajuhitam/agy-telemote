@@ -1,8 +1,10 @@
+import datetime
 from pathlib import Path
+import re
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import psutil
-from telegram import Update, Message
+from telegram import CallbackQuery, Chat, Message, Update, User
 from telegram.error import NetworkError
 from telegram.ext import (
     Application,
@@ -71,7 +73,7 @@ async def test_post_init_successful(tmp_path, monkeypatch):
 
     # Verify retained commands
     expected_retained = [
-        "start", "help", "new", "model", "clear", "stop", "status", "delete",
+        "start", "help", "new", "model", "clear", "stop", "status", "delete", "title",
         "goal", "schedule", "plan", "browser", "boost", "grill_me", "teamwork", "learn"
     ]
     assert registered_names == expected_retained
@@ -196,9 +198,10 @@ def test_build_application_registered_handlers():
     assert "status" in command_to_callback
     assert command_to_callback["status"] == commands.status_handler
 
-    # 3. bind_thread_ws callback query handler MUST be completely absent
+    # 3. bind_thread_ws callback query handler MUST be completely absent, delete pattern present
     for pat in callback_query_patterns:
         assert "bind_thread_ws" not in pat
+    assert r"^delete_(confirm|cancel):" in callback_query_patterns
 
     # 4. Error handler registered
     assert len(app.error_handlers) > 0
@@ -595,4 +598,153 @@ setattr(
     "REG-02",
     True,
 )
+
+
+def test_build_application_registers_delete_callback_reg_03():
+    """Scenario [REG-03]: Bot Application Registers Delete Confirmation Callback Pattern.
+
+    GIVEN the application builder in src/bot.py,
+    WHEN build_application configures callback query handlers,
+    THEN a CallbackQueryHandler MUST be registered with regex pattern '^delete_(confirm|cancel):'
+    AND MUST route callbacks to commands.delete_callback_handler.
+    """
+    app = bot.build_application("123456:dummy_test_token")
+    registered_handlers = app.handlers[0]
+
+    delete_callback_handlers = [
+        handler
+        for handler in registered_handlers
+        if isinstance(handler, CallbackQueryHandler)
+        and handler.pattern is not None
+        and handler.pattern.pattern == r"^delete_(confirm|cancel):"
+    ]
+
+    assert len(delete_callback_handlers) == 1, (
+        "Expected exactly one CallbackQueryHandler registered with pattern '^delete_(confirm|cancel):'"
+    )
+    handler = delete_callback_handlers[0]
+    assert handler.callback == commands.delete_callback_handler
+
+    dummy_user = User(id=1, first_name="TestUser", is_bot=False)
+
+    confirm_update = Update(
+        update_id=101,
+        callback_query=CallbackQuery(
+            id="q_confirm",
+            from_user=dummy_user,
+            chat_instance="ci_test",
+            data="delete_confirm:42",
+        ),
+    )
+    match_confirm = handler.check_update(confirm_update)
+    assert match_confirm is not None and bool(match_confirm)
+    assert match_confirm.group(1) == "confirm"
+
+    cancel_update = Update(
+        update_id=102,
+        callback_query=CallbackQuery(
+            id="q_cancel",
+            from_user=dummy_user,
+            chat_instance="ci_test",
+            data="delete_cancel:42",
+        ),
+    )
+    match_cancel = handler.check_update(cancel_update)
+    assert match_cancel is not None and bool(match_cancel)
+    assert match_cancel.group(1) == "cancel"
+
+    invalid_action_update = Update(
+        update_id=103,
+        callback_query=CallbackQuery(
+            id="q_invalid",
+            from_user=dummy_user,
+            chat_instance="ci_test",
+            data="delete_other:42",
+        ),
+    )
+    assert not handler.check_update(invalid_action_update)
+
+    prefix_tampered_update = Update(
+        update_id=104,
+        callback_query=CallbackQuery(
+            id="q_tampered",
+            from_user=dummy_user,
+            chat_instance="ci_test",
+            data="prefix_delete_confirm:42",
+        ),
+    )
+    assert not handler.check_update(prefix_tampered_update)
+
+    message_update = Update(
+        update_id=105,
+        message=Message(
+            message_id=1,
+            date=datetime.datetime.now(datetime.timezone.utc),
+            chat=Chat(id=1, type="private"),
+            from_user=dummy_user,
+            text="hello",
+        ),
+    )
+    assert not handler.check_update(message_update)
+
+
+@pytest.mark.asyncio
+async def test_post_init_registers_title_and_directives_in_menu_reg_04(tmp_path, monkeypatch):
+    """Scenario [REG-04]: Post-Init Command Menu Registration Includes Title and Directive Commands.
+
+    GIVEN post_init in src/bot.py,
+    WHEN post_init builds the BotCommand list for application.bot.set_my_commands,
+    THEN the command list MUST include title along with plan, boost, goal, grill_me, teamwork, and learn,
+    AND bot.set_my_commands MUST be invoked with these commands.
+    """
+    mock_app = _make_mock_app()
+    target_dir = tmp_path / "my_project_workspace"
+
+    monkeypatch.setattr(config, "PROJECT_DIR", target_dir)
+    monkeypatch.setattr(config, "GATEWAY_DIR", target_dir / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", target_dir / ".gateway" / "uploads")
+    monkeypatch.setattr(db, "init_db", AsyncMock())
+    monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
+    monkeypatch.setattr(psutil, "cpu_percent", MagicMock(return_value=25.0))
+
+    await bot.post_init(mock_app)
+
+    mock_app.bot.set_my_commands.assert_awaited_once()
+    registered_cmds = mock_app.bot.set_my_commands.call_args[0][0]
+    registered_names = [cmd.command for cmd in registered_cmds]
+
+    required_commands = [
+        "title",
+        "plan",
+        "boost",
+        "goal",
+        "grill_me",
+        "teamwork",
+        "learn",
+    ]
+    command_name_pattern = re.compile(r"^[a-z0-9_]{1,32}$")
+    cmd_dict = {cmd.command: cmd.description for cmd in registered_cmds}
+
+    for cmd in required_commands:
+        assert cmd in registered_names, f"Expected command /{cmd} in set_my_commands list"
+        assert command_name_pattern.match(cmd), f"Command /{cmd} does not conform to Telegram naming constraints"
+        desc = cmd_dict[cmd]
+        assert isinstance(desc, str) and 3 <= len(desc) <= 256, (
+            f"Command /{cmd} description '{desc}' must be between 3 and 256 characters"
+        )
+
+    assert cmd_dict["title"] == "Rename current forum topic and sync session title"
+
+
+setattr(
+    test_build_application_registers_delete_callback_reg_03,
+    "REG-03",
+    True,
+)
+setattr(
+    test_post_init_registers_title_and_directives_in_menu_reg_04,
+    "REG-04",
+    True,
+)
+
 

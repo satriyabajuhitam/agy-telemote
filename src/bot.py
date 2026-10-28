@@ -74,6 +74,7 @@ async def post_init(application: Application) -> None:
         BotCommand("stop", "Cancel active Turn or drain Topic Queue"),
         BotCommand("status", "Check system resources, active Session, and Topic Queue"),
         BotCommand("delete", "Delete this topic and permanently purge Session memory"),
+        BotCommand("title", "Rename current forum topic and sync session title"),
 
         BotCommand("goal", "Autonomous focus mode to achieve target"),
         BotCommand("schedule", "Schedule reminders or recurring cron jobs"),
@@ -243,6 +244,11 @@ def build_application(token: Optional[str] = None) -> Application:
 
     # Callback Query Handlers
     app.add_handler(CallbackQueryHandler(commands.model_callback_handler, pattern=r"^model_select:"))
+    app.add_handler(
+        CallbackQueryHandler(
+            commands.delete_callback_handler, pattern=r"^delete_(confirm|cancel):"
+        )
+    )
 
     # Message Router (Text, Voice, Photos, Documents) - Excludes commands and status updates
     app.add_handler(
