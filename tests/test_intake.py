@@ -4550,6 +4550,189 @@ def test_pending_directive_tracker_class_overwrite_resets_ttl_trk_04():
         PendingDirectiveTracker.reset_default()
 
 
+@getattr(pytest.mark, "TRK-04")
+def test_pending_directive_tracker_overwrite_topic_isolation_trk_04():
+    """[TRK-04] GIVEN active pending directives across distinct topics and chats,
+    WHEN one topic overwrites its directive with a newer directive,
+    THEN only that specific topic's directive and TTL timer MUST be updated,
+    preserving neighboring topics and chats without cross-talk.
+    """
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    tracker.set_pending(1001, 5, "/plan")
+    tracker.set_pending(1001, 6, "/goal")
+
+    current_time = 1100.0
+    tracker.set_pending(1002, 5, "/review")
+
+    current_time = 1200.0
+    tracker.set_pending(1001, 5, "/boost")
+
+    assert tracker.get_pending(1001, 5) == "/boost"
+    assert tracker.get_pending(1001, 6) == "/goal"
+    assert tracker.get_pending(1002, 5) == "/review"
+
+    current_time = 1301.0
+    assert tracker.get_pending(1001, 5) == "/boost"
+    assert tracker.get_pending(1001, 6) is None
+    assert tracker.get_pending(1002, 5) == "/review"
+
+    current_time = 1401.0
+    assert tracker.get_pending(1001, 5) == "/boost"
+    assert tracker.get_pending(1002, 5) is None
+
+    current_time = 1501.0
+    assert tracker.get_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "TRK-04")
+def test_pending_directive_tracker_overwrite_with_bot_mention_and_alias_trk_04():
+    """[TRK-04] GIVEN an existing pending directive '/plan',
+    WHEN the user overwrites it with '/boost@my_bot' and later '/grill_me',
+    THEN bot mentions MUST be stripped and aliases normalized to canonical CLI directives.
+    """
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    tracker.set_pending(1001, 5, "/plan")
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+    current_time = 1100.0
+    tracker.set_pending(1001, 5, "/boost@my_bot")
+    assert tracker.get_pending(1001, 5) == "/boost"
+
+    current_time = 1200.0
+    tracker.set_pending(1001, 5, "/grill_me")
+    assert tracker.get_pending(1001, 5) == "/grill-me"
+
+    tracker.set_pending(1001, 5, None)  # type: ignore[arg-type]
+    assert tracker.get_pending(1001, 5) == "/grill-me"
+
+
+@getattr(pytest.mark, "TRK-03")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_document_caption_with_context_envelope_trk_03(tmp_path: Path):
+    """[TRK-03] GIVEN a pending directive '/learn' in a forum topic with active context envelope and reply context,
+    WHEN the user uploads a document with caption 'Always follow Google Python style guide',
+    THEN the pending directive MUST be consumed and anchored at token index 0 preceding context envelope and caption.
+    """
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    tracker.set_pending(1001, 5, "/learn")
+
+    doc = MagicMock()
+    doc.file_id = "doc_learn_env_456"
+    doc.file_name = "styleguide.pdf"
+
+    reply_msg = MagicMock()
+    reply_msg.message_id = 99
+    reply_msg.from_user.username = "lead_dev"
+    reply_msg.from_user.first_name = "Lead"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = "Please follow project standards"
+    reply_msg.caption = None
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = 1001
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 105
+    msg.from_user.username = "alice"
+    msg.from_user.first_name = "Alice"
+    msg.topic = "Engineering"
+    msg.text = None
+    msg.caption = "Always follow Google Python style guide"
+    msg.document = doc
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_to_message = reply_msg
+    msg.quote = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"pdf styleguide content")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert prompt.prompt.startswith("/learn <context ")
+    assert prompt.prompt.split()[0] == "/learn"
+    assert '<reply_context id="99" sender="@lead_dev">Please follow project standards</reply_context>' in prompt.prompt
+    assert "Always follow Google Python style guide" in prompt.prompt
+    assert prompt.prompt.find("/learn") < prompt.prompt.find("<context")
+    assert prompt.prompt.find("<context") < prompt.prompt.find("<reply_context")
+    assert prompt.prompt.find("<reply_context") < prompt.prompt.find("Always follow Google Python style guide")
+
+
+@getattr(pytest.mark, "TRK-03")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_photo_caption_default_tracker_trk_03(tmp_path: Path):
+    """[TRK-03] GIVEN a pending directive registered via class-level PendingDirectiveTracker.set_pending,
+    WHEN a photo with caption is processed by MessageIntake initialized without explicit tracker,
+    THEN the default tracker's directive MUST be consumed and cleared cleanly.
+    """
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+    )
+
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/learn")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/learn"
+
+        photo = MagicMock()
+        photo.file_id = "photo_default_trk"
+
+        msg = MagicMock()
+        msg.chat_id = 1001
+        msg.message_thread_id = 5
+        msg.message_id = 106
+        msg.text = None
+        msg.caption = "Always follow Google Python style guide"
+        msg.document = None
+        msg.photo = [photo]
+        msg.voice = None
+        msg.media_group_id = None
+
+        async def fake_download(custom_path: Path):
+            custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+        mock_file = MagicMock()
+        mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+        bot = MagicMock()
+        bot.get_file = AsyncMock(return_value=mock_file)
+
+        await intake.handle_message(msg, bot=bot)
+
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+        on_ingested.assert_awaited_once()
+        prompt: IngestedPrompt = on_ingested.await_args[0][0]
+        assert prompt.prompt.startswith("/learn")
+        assert "Always follow Google Python style guide" in prompt.prompt
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
 @getattr(pytest.mark, "ASM-01")
 def test_assemble_prompt_with_directive_and_envelope_ASM_01():
     """[ASM-01] GIVEN an incoming instruction 'Create unit tests' with active directive '/plan'

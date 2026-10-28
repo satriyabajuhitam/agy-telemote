@@ -103,6 +103,8 @@ class PendingDirectiveTracker:
         thread_id: Optional[int],
         directive: str,
     ) -> None:
+        if not directive or not isinstance(directive, str):
+            return
         sanitized = directive.replace("\x00", "").replace("\r", "").replace("\n", "").strip()
         tokens = sanitized.split()
         if not tokens:
