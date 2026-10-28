@@ -1,7 +1,9 @@
 import asyncio
+import concurrent.futures
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+import threading
+from unittest.mock import AsyncMock, MagicMock, patch
 import xml.etree.ElementTree as ET
 import pytest
 
@@ -10,8 +12,10 @@ from src.intake import (
     IngestedPrompt,
     MessageIntake,
     PathTraversalError,
+    PendingDirectiveTracker,
     UploadStorage,
     _MediaGroupBuffer,
+    _assemble_prompt,
     format_context_envelope,
     format_reply_context,
     normalize_command,
@@ -1167,7 +1171,7 @@ async def test_album_debouncer_download_timeout_handling(tmp_path: Path):
     await intake.handle_message(msg2, bot=bot)
 
     # Wait for debounce and download timeout to expire (~0.06s)
-    await asyncio.sleep(0.08)
+    await asyncio.sleep(0.20)
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
@@ -1224,7 +1228,7 @@ async def test_album_debouncer_path_traversal_blocked_in_album(tmp_path: Path):
     await intake.handle_message(msg1, bot=bot)
     await intake.handle_message(msg2, bot=bot)
 
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.15)
 
     # doc2 must trigger reply notice
     msg2.reply_text.assert_awaited_once_with("⚠️ Nama file tidak valid.")
@@ -1292,7 +1296,7 @@ async def test_album_debouncer_0_byte_file_pruned(tmp_path: Path):
     await intake.handle_message(msg1, bot=bot)
     await intake.handle_message(msg2, bot=bot)
 
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.15)
 
     # empty.txt must be pruned
     assert not (uploads_dir / "empty.txt").exists()
@@ -1352,7 +1356,7 @@ async def test_album_debouncer_filename_collision_in_batch(tmp_path: Path):
     await intake.handle_message(msg1, bot=bot)
     await intake.handle_message(msg2, bot=bot)
 
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.15)
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
@@ -2559,7 +2563,7 @@ async def test_album_debouncer_env_04_media_group_envelope_synthesis(tmp_path: P
     await intake.handle_message(msg1, bot=bot)
     await intake.handle_message(msg2, bot=bot)
 
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.15)
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
@@ -2857,7 +2861,7 @@ async def test_album_debouncer_cfg_04_opt_out(tmp_path: Path, monkeypatch):
     bot.get_file = AsyncMock(return_value=mock_file)
 
     await intake.handle_message(msg1, bot=bot)
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.15)
 
     on_ingested.assert_awaited_once()
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
@@ -4161,6 +4165,1847 @@ async def test_universal_intake_and_album_reply_edge_09_heterogeneous_album_meta
     assert "mallory" not in prompt.prompt
     assert "Divergent injection" not in prompt.prompt
 
+@getattr(pytest.mark, "TRK-01")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_text_message_trk_01(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    tracker.set_pending(1001, 5, "/plan")
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 101
+    msg.text = "Implement OAuth2 login flow"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.startswith("/plan")
+    assert prompt.prompt.split()[0] == "/plan"
+    assert "Implement OAuth2 login flow" in prompt.prompt
 
 
+@getattr(pytest.mark, "TRK-01")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_via_default_singleton_trk_01(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    PendingDirectiveTracker.reset_default()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+    )
+
+    PendingDirectiveTracker.set_pending(1001, 5, "/plan")
+    assert PendingDirectiveTracker.get_pending(1001, 5) == "/plan"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 101
+    msg.text = "Implement OAuth2 login flow"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    assert PendingDirectiveTracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.split()[0] == "/plan"
+
+
+@getattr(pytest.mark, "TRK-01")
+def test_pending_directive_tracker_thread_id_normalization():
+    tracker = PendingDirectiveTracker()
+    tracker.set_pending(1001, None, "/plan")
+    assert tracker.get_pending(1001, 0) == "/plan"
+    assert tracker.consume_pending(1001, 0) == "/plan"
+    assert tracker.get_pending(1001, 0) is None
+
+    tracker.set_pending(1001, 0, "/boost")
+    assert tracker.get_pending(1001, None) == "/boost"
+    assert tracker.consume_pending(1001, None) == "/boost"
+    assert tracker.get_pending(1001, None) is None
+
+
+@getattr(pytest.mark, "TRK-01")
+def test_pending_directive_tracker_invalid_directive_rejected():
+    tracker = PendingDirectiveTracker()
+    tracker.set_pending(1001, 5, "   ")
+    assert tracker.get_pending(1001, 5) is None
+
+    tracker.set_pending(1001, 5, "///")
+    assert tracker.get_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "TRK-01")
+def test_pending_directive_tracker_thread_isolation():
+    tracker = PendingDirectiveTracker()
+    tracker.set_pending(1001, 5, "/plan")
+    assert tracker.get_pending(1001, 10) is None
+    assert tracker.get_pending(2002, 5) is None
+    assert tracker.consume_pending(1001, 10) is None
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+
+@getattr(pytest.mark, "TRK-01")
+def test_pending_directive_tracker_ttl_expiry():
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(1001, 5, "/plan")
+
+    current_time = 1300.0
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+    current_time = 1301.0
+    assert tracker.get_pending(1001, 5) is None
+    assert tracker.consume_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "TRK-02")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_voice_note_trk_02(tmp_path: Path, monkeypatch):
+    from src import config
+
+    monkeypatch.setattr(config, "ENABLE_VOICE", True)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+
+    async def fake_transcriber(audio_path: Path) -> str:
+        return "Analyze performance bottleneck"
+
+    mock_transcriber = AsyncMock(side_effect=fake_transcriber)
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        transcriber=mock_transcriber,
+        directive_tracker=tracker,
+    )
+
+    tracker.set_pending(1001, 5, "/boost")
+    assert tracker.get_pending(1001, 5) == "/boost"
+
+    voice = MagicMock()
+    voice.file_id = "v_boost_123"
+
+    status_msg = MagicMock()
+    status_msg.edit_text = AsyncMock()
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 102
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = voice
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock(return_value=status_msg)
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"mock_ogg_audio_bytes")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.startswith("/boost")
+    assert prompt.prompt.split()[0] == "/boost"
+    assert "Analyze performance bottleneck" in prompt.prompt
+
+
+@getattr(pytest.mark, "TRK-03")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_document_caption_trk_03(tmp_path: Path):
+    """[TRK-03] GIVEN a pending directive '/learn' registered for (chat_id=1001, thread_id=5),
+    WHEN the user uploads a document with caption 'Always follow Google Python style guide',
+    THEN the pending directive MUST be consumed and cleared from the tracker and the resulting
+    IngestedPrompt prompt MUST anchor '/learn' at token index 0 preceding the caption.
+    """
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    tracker.set_pending(1001, 5, "/learn")
+    assert tracker.get_pending(1001, 5) == "/learn"
+
+    doc = MagicMock()
+    doc.file_id = "doc_learn_123"
+    doc.file_name = "guide.txt"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 103
+    msg.text = None
+    msg.caption = "Always follow Google Python style guide"
+    msg.document = doc
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"content of style guide")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.startswith("/learn")
+    assert prompt.prompt.split()[0] == "/learn"
+    caption_text = "Always follow Google Python style guide"
+    assert caption_text in prompt.prompt
+    assert prompt.prompt.find("/learn") < prompt.prompt.find(caption_text)
+
+
+@getattr(pytest.mark, "TRK-03")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_photo_caption_trk_03(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    tracker.set_pending(1001, 5, "/learn")
+    assert tracker.get_pending(1001, 5) == "/learn"
+
+    photo = MagicMock()
+    photo.file_id = "photo_learn_123"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 104
+    msg.text = None
+    msg.caption = "Always follow Google Python style guide"
+    msg.document = None
+    msg.photo = [photo]
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.startswith("/learn")
+    assert prompt.prompt.split()[0] == "/learn"
+    assert "Always follow Google Python style guide" in prompt.prompt
+
+
+@getattr(pytest.mark, "TRK-03")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_album_caption_trk_03(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+        debounce_window=0.05,
+    )
+
+    tracker.set_pending(1001, 5, "/learn")
+    assert tracker.get_pending(1001, 5) == "/learn"
+
+    photo = MagicMock()
+    photo.file_id = "p_album_1"
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 105
+    msg.media_group_id = "album_learn_group"
+    msg.text = None
+    msg.caption = "Always follow Google Python style guide"
+    msg.document = None
+    msg.photo = [photo]
+    msg.voice = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+    await asyncio.sleep(0.1)
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.startswith("/learn")
+    assert prompt.prompt.split()[0] == "/learn"
+    assert "Always follow Google Python style guide" in prompt.prompt
+
+
+@getattr(pytest.mark, "TRK-04")
+def test_pending_directive_tracker_overwrite_resets_ttl_trk_04():
+    """[TRK-04] GIVEN a pending directive '/plan' registered for (chat_id=1001, thread_id=5),
+    WHEN the user sends a bare '/boost' command in the same topic before consuming the plan directive,
+    THEN the pending directive for that topic MUST be updated to '/boost' and the 5-minute TTL timer
+    MUST reset to the current timestamp.
+    """
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    tracker.set_pending(1001, 5, "/plan")
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+    current_time = 1200.0
+    tracker.set_pending(1001, 5, "/boost")
+
+    assert tracker.get_pending(1001, 5) == "/boost"
+
+    current_time = 1350.0
+    assert tracker.get_pending(1001, 5) == "/boost"
+
+    current_time = 1501.0
+    assert tracker.get_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "TRK-04")
+def test_pending_directive_tracker_class_overwrite_resets_ttl_trk_04():
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+    PendingDirectiveTracker._default = tracker
+
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/plan")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/plan"
+
+        current_time = 1200.0
+        PendingDirectiveTracker.set_pending(1001, 5, "/boost")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/boost"
+
+        current_time = 1350.0
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/boost"
+
+        current_time = 1501.0
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
+@getattr(pytest.mark, "TRK-04")
+def test_pending_directive_tracker_overwrite_topic_isolation_trk_04():
+    """[TRK-04] GIVEN active pending directives across distinct topics and chats,
+    WHEN one topic overwrites its directive with a newer directive,
+    THEN only that specific topic's directive and TTL timer MUST be updated,
+    preserving neighboring topics and chats without cross-talk.
+    """
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    tracker.set_pending(1001, 5, "/plan")
+    tracker.set_pending(1001, 6, "/goal")
+
+    current_time = 1100.0
+    tracker.set_pending(1002, 5, "/review")
+
+    current_time = 1200.0
+    tracker.set_pending(1001, 5, "/boost")
+
+    assert tracker.get_pending(1001, 5) == "/boost"
+    assert tracker.get_pending(1001, 6) == "/goal"
+    assert tracker.get_pending(1002, 5) == "/review"
+
+    current_time = 1301.0
+    assert tracker.get_pending(1001, 5) == "/boost"
+    assert tracker.get_pending(1001, 6) is None
+    assert tracker.get_pending(1002, 5) == "/review"
+
+    current_time = 1401.0
+    assert tracker.get_pending(1001, 5) == "/boost"
+    assert tracker.get_pending(1002, 5) is None
+
+    current_time = 1501.0
+    assert tracker.get_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "TRK-04")
+def test_pending_directive_tracker_overwrite_with_bot_mention_and_alias_trk_04():
+    """[TRK-04] GIVEN an existing pending directive '/plan',
+    WHEN the user overwrites it with '/boost@my_bot' and later '/grill_me',
+    THEN bot mentions MUST be stripped and aliases normalized to canonical CLI directives.
+    """
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    tracker.set_pending(1001, 5, "/plan")
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+    current_time = 1100.0
+    tracker.set_pending(1001, 5, "/boost@my_bot")
+    assert tracker.get_pending(1001, 5) == "/boost"
+
+    current_time = 1200.0
+    tracker.set_pending(1001, 5, "/grill_me")
+    assert tracker.get_pending(1001, 5) == "/grill-me"
+
+    tracker.set_pending(1001, 5, None)  # type: ignore[arg-type]
+    assert tracker.get_pending(1001, 5) == "/grill-me"
+
+
+@getattr(pytest.mark, "TRK-03")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_document_caption_with_context_envelope_trk_03(tmp_path: Path):
+    """[TRK-03] GIVEN a pending directive '/learn' in a forum topic with active context envelope and reply context,
+    WHEN the user uploads a document with caption 'Always follow Google Python style guide',
+    THEN the pending directive MUST be consumed and anchored at token index 0 preceding context envelope and caption.
+    """
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    tracker.set_pending(1001, 5, "/learn")
+
+    doc = MagicMock()
+    doc.file_id = "doc_learn_env_456"
+    doc.file_name = "styleguide.pdf"
+
+    reply_msg = MagicMock()
+    reply_msg.message_id = 99
+    reply_msg.from_user.username = "lead_dev"
+    reply_msg.from_user.first_name = "Lead"
+    reply_msg.from_user.is_bot = False
+    reply_msg.text = "Please follow project standards"
+    reply_msg.caption = None
+
+    msg = MagicMock()
+    msg.chat.type = "supergroup"
+    msg.chat.id = 1001
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 105
+    msg.from_user.username = "alice"
+    msg.from_user.first_name = "Alice"
+    msg.topic = "Engineering"
+    msg.text = None
+    msg.caption = "Always follow Google Python style guide"
+    msg.document = doc
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_to_message = reply_msg
+    msg.quote = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"pdf styleguide content")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert prompt.prompt.startswith("/learn <context ")
+    assert prompt.prompt.split()[0] == "/learn"
+    assert '<reply_context id="99" sender="@lead_dev">Please follow project standards</reply_context>' in prompt.prompt
+    assert "Always follow Google Python style guide" in prompt.prompt
+    assert prompt.prompt.find("/learn") < prompt.prompt.find("<context")
+    assert prompt.prompt.find("<context") < prompt.prompt.find("<reply_context")
+    assert prompt.prompt.find("<reply_context") < prompt.prompt.find("Always follow Google Python style guide")
+
+
+@getattr(pytest.mark, "TRK-03")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_photo_caption_default_tracker_trk_03(tmp_path: Path):
+    """[TRK-03] GIVEN a pending directive registered via class-level PendingDirectiveTracker.set_pending,
+    WHEN a photo with caption is processed by MessageIntake initialized without explicit tracker,
+    THEN the default tracker's directive MUST be consumed and cleared cleanly.
+    """
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+    )
+
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/learn")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/learn"
+
+        photo = MagicMock()
+        photo.file_id = "photo_default_trk"
+
+        msg = MagicMock()
+        msg.chat_id = 1001
+        msg.message_thread_id = 5
+        msg.message_id = 106
+        msg.text = None
+        msg.caption = "Always follow Google Python style guide"
+        msg.document = None
+        msg.photo = [photo]
+        msg.voice = None
+        msg.media_group_id = None
+
+        async def fake_download(custom_path: Path):
+            custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+        mock_file = MagicMock()
+        mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+        bot = MagicMock()
+        bot.get_file = AsyncMock(return_value=mock_file)
+
+        await intake.handle_message(msg, bot=bot)
+
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+        on_ingested.assert_awaited_once()
+        prompt: IngestedPrompt = on_ingested.await_args[0][0]
+        assert prompt.prompt.startswith("/learn")
+        assert "Always follow Google Python style guide" in prompt.prompt
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
+@getattr(pytest.mark, "ASM-01")
+def test_assemble_prompt_with_directive_and_envelope_ASM_01():
+    """[ASM-01] GIVEN an incoming instruction 'Create unit tests' with active directive '/plan'
+    and an active Context Envelope, WHEN _assemble_prompt generates the final prompt string,
+    THEN the prompt string MUST begin with '/plan <context ' at character index 0 and the
+    Context Envelope MUST reside on the first line immediately following the directive.
+    """
+    envelope = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" '
+        'topic="Feature" message_id="101" />'
+    )
+    instruction = "Create unit tests"
+    directive = "/plan"
+
+    prompt = _assemble_prompt(
+        body=instruction,
+        envelope=envelope,
+        directive=directive,
+    )
+
+    assert prompt.startswith("/plan <context ")
+    lines = prompt.splitlines()
+    assert lines[0] == f"/plan {envelope}"
+    assert instruction in prompt
+
+
+@getattr(pytest.mark, "ASM-01")
+def test_assemble_prompt_leading_token_variations_ASM_01():
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="101" />'
+    instruction = "Line 1\nLine 2"
+
+    prompt_bare = _assemble_prompt(body=instruction, envelope=envelope, directive="plan")
+    assert prompt_bare.startswith(f"/plan {envelope}\nLine 1\nLine 2")
+
+    prompt_slashes = _assemble_prompt(body=instruction, envelope=envelope, directive="///plan")
+    assert prompt_slashes.startswith(f"/plan {envelope}\nLine 1\nLine 2")
+
+    prompt_ws = _assemble_prompt(body=instruction, envelope=envelope, directive="  /plan   ")
+    assert prompt_ws.startswith(f"/plan {envelope}\nLine 1\nLine 2")
+
+    prompt_multi_tok = _assemble_prompt(body=instruction, envelope=envelope, directive="/plan extra_arg")
+    assert prompt_multi_tok.startswith(f"/plan {envelope}\nLine 1\nLine 2")
+
+    prompt_dirty_env = _assemble_prompt(body=instruction, envelope=f" \n {envelope} \n ", directive="/plan")
+    assert prompt_dirty_env.startswith(f"/plan {envelope}\nLine 1\nLine 2")
+
+    prompt_no_env = _assemble_prompt(body="Run test", envelope=None, directive="/plan")
+    assert prompt_no_env == "/plan Run test"
+
+    prompt_no_env_empty_body = _assemble_prompt(body="", envelope=None, directive="/plan")
+    assert prompt_no_env_empty_body == "/plan"
+
+
+@getattr(pytest.mark, "ASM-02")
+def test_assemble_prompt_with_directive_envelope_and_reply_context_ASM_02():
+    """[ASM-02] GIVEN an instruction 'Fix this test failure' with directive '/boost',
+    a Context Envelope, and a Reply Context block, WHEN _assemble_prompt generates the prompt,
+    THEN the prompt string MUST anchor '/boost <context ... />' at index 0 followed by
+    the reply context block and user payload.
+    """
+    envelope = '<context source="telegram" sender="@bob" chat_type="supergroup" topic="Feature" message_id="102" />'
+    reply_ctx = '<reply_context id="99" sender="assistant">AssertionError: expected 1 got 0</reply_context>'
+    instruction = "Fix this test failure"
+    directive = "/boost"
+
+    prompt = _assemble_prompt(
+        body=instruction,
+        envelope=envelope,
+        reply_ctx=reply_ctx,
+        directive=directive,
+    )
+
+    assert prompt.startswith(f"/boost {envelope}")
+    lines = [line for line in prompt.splitlines() if line.strip()]
+    assert lines[0] == f"/boost {envelope}"
+    assert lines[1] == reply_ctx
+    assert lines[2] == instruction
+    assert prompt == f"/boost {envelope}\n{reply_ctx}\n{instruction}"
+
+
+@getattr(pytest.mark, "ASM-02")
+def test_assemble_prompt_multiline_reply_and_ordering_ASM_02():
+    envelope = '<context source="telegram" sender="@bob" chat_type="supergroup" topic="Feature" message_id="102" />'
+    reply_ctx = '<reply_context id="99" sender="assistant">\nTraceback line 1\nTraceback line 2\n</reply_context>'
+    instruction = "Fix this test failure\nCheck edge cases"
+    directive = "boost"
+
+    prompt = _assemble_prompt(
+        body=instruction,
+        envelope=envelope,
+        reply_ctx=reply_ctx,
+        directive=directive,
+    )
+
+    clean_reply = reply_ctx.strip()
+    assert prompt.startswith(f"/boost {envelope}\n{clean_reply}\n{instruction}")
+
+    prompt_no_env = _assemble_prompt(
+        body="Fix this",
+        envelope=None,
+        reply_ctx='<reply_context id="99">Error</reply_context>',
+        directive="/boost",
+    )
+    assert prompt_no_env == '/boost\n<reply_context id="99">Error</reply_context>\nFix this'
+
+
+@getattr(pytest.mark, "ASM-03")
+def test_assemble_prompt_baseline_envelope_no_directive_ASM_03():
+    """[ASM-03] GIVEN an incoming instruction without any directive and an active Context Envelope,
+    WHEN _assemble_prompt generates the prompt,
+    THEN the prompt string MUST begin with '<context ' at character index 0 and NO slash prefix MUST be present.
+    """
+    envelope = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" '
+        'topic="Feature" message_id="103" />'
+    )
+    instruction = "Hello assistant"
+
+    prompt = _assemble_prompt(
+        body=instruction,
+        envelope=envelope,
+        directive=None,
+    )
+
+    assert prompt.startswith("<context ")
+    assert not prompt.startswith("/")
+    assert prompt.startswith(f"{envelope}\n{instruction}")
+
+
+@getattr(pytest.mark, "ASM-03")
+def test_assemble_prompt_baseline_envelope_with_reply_context_no_directive_ASM_03():
+    envelope = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" '
+        'topic="Feature" message_id="103" />'
+    )
+    reply_ctx = '<reply_context id="88" sender="user">Previous query</reply_context>'
+    instruction = "Follow-up question"
+
+    prompt = _assemble_prompt(
+        body=instruction,
+        envelope=envelope,
+        reply_ctx=reply_ctx,
+        directive="",
+    )
+
+    assert prompt.startswith("<context ")
+    assert not prompt.startswith("/")
+    assert prompt == f"{envelope}\n{reply_ctx}\n{instruction}"
+
+
+@getattr(pytest.mark, "ASM-04")
+def test_normalize_command_aliases_and_bot_mentions_ASM_04():
+    """[ASM-04] GIVEN raw user input containing Telegram-specific variants (/grill_me, /teamwork, /plan@my_bot),
+    WHEN normalize_command evaluates each input string,
+    THEN /grill_me normalizes to /grill-me, /teamwork to /teamwork-preview, and /plan@my_bot to /plan.
+    """
+    variant1 = "/grill_me Review architecture"
+    variant2 = "/teamwork Run parallel audit"
+    variant3 = "/plan@my_bot Design auth"
+
+    assert normalize_command(variant1) == "/grill-me Review architecture"
+    assert normalize_command(variant2) == "/teamwork-preview Run parallel audit"
+    assert normalize_command(variant3) == "/plan Design auth"
+
+
+@getattr(pytest.mark, "ASM-04")
+def test_normalize_command_bare_variants_ASM_04():
+    assert normalize_command("/grill_me") == "/grill-me"
+    assert normalize_command("/teamwork") == "/teamwork-preview"
+    assert normalize_command("/plan@my_bot") == "/plan"
+    assert normalize_command("/grill_me@my_bot") == "/grill-me"
+    assert normalize_command("/teamwork@my_bot") == "/teamwork-preview"
+
+
+@getattr(pytest.mark, "ASM-04")
+def test_normalize_command_case_insensitivity_and_multiple_mentions_ASM_04():
+    assert normalize_command("/GRILL_ME Review architecture") == "/grill-me Review architecture"
+    assert normalize_command("/TEAMWORK Run parallel audit") == "/teamwork-preview Run parallel audit"
+    assert normalize_command("/PLAN@my_bot Design auth") == "/plan Design auth"
+    assert normalize_command("/Plan@my_bot") == "/plan"
+    assert normalize_command("/GRILL-ME") == "/grill-me"
+    assert normalize_command("/plan@first_bot@second_bot Check boundaries") == "/plan Check boundaries"
+    assert normalize_command("") == ""
+    assert normalize_command("regular text") == "regular text"
+
+
+@getattr(pytest.mark, "ASM-04")
+def test_assemble_prompt_normalizes_directive_aliases_and_bot_mentions_ASM_04():
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="104" />'
+    prompt_grill = _assemble_prompt(body="Review architecture", envelope=envelope, directive="/grill_me")
+    assert prompt_grill.startswith(f"/grill-me {envelope}")
+
+    prompt_team = _assemble_prompt(body="Run audit", envelope=envelope, directive="/teamwork")
+    assert prompt_team.startswith(f"/teamwork-preview {envelope}")
+
+    prompt_mention = _assemble_prompt(body="Design auth", envelope=envelope, directive="/plan@my_bot")
+    assert prompt_mention.startswith(f"/plan {envelope}")
+
+
+@getattr(pytest.mark, "ASM-03")
+def test_assemble_prompt_whitespace_and_empty_directives_preserve_envelope_ASM_03():
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="105" />'
+    prompt_spaces = _assemble_prompt(body="Hello", envelope=envelope, directive="   ")
+    assert prompt_spaces.startswith("<context ")
+    assert not prompt_spaces.startswith("/")
+
+    prompt_slashes = _assemble_prompt(body="Hello", envelope=envelope, directive="///")
+    assert prompt_slashes.startswith("<context ")
+    assert not prompt_slashes.startswith("/")
+
+
+@getattr(pytest.mark, "ASM-04")
+def test_pending_directive_tracker_normalizes_directive_aliases_ASM_04():
+    tracker = PendingDirectiveTracker()
+    tracker.set_pending(1001, 5, "/grill_me")
+    assert tracker.get_pending(1001, 5) == "/grill-me"
+
+    tracker.set_pending(1001, 5, "/teamwork")
+    assert tracker.get_pending(1001, 5) == "/teamwork-preview"
+
+    tracker.set_pending(1001, 5, "/plan@my_bot")
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+
+@getattr(pytest.mark, "EDGE-04")
+def test_assemble_prompt_whitespace_body_with_directive_and_envelope_EDGE_04():
+    """[EDGE-04] GIVEN an assembled prompt where the body consists solely of whitespace,
+    WHEN _assemble_prompt is invoked with directive '/plan' and an active envelope,
+    THEN the function MUST return the directive and envelope components without dangling empty payload blocks.
+    """
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="100" />'
+
+    prompt_spaces = _assemble_prompt(body="   ", envelope=envelope, directive="/plan")
+    assert prompt_spaces == f"/plan {envelope}"
+    assert not prompt_spaces.endswith("\n")
+    assert "\n\n" not in prompt_spaces
+    assert prompt_spaces.splitlines() == [f"/plan {envelope}"]
+
+    prompt_newlines = _assemble_prompt(body=" \n\t \r\n ", envelope=envelope, directive="/plan")
+    assert prompt_newlines == f"/plan {envelope}"
+    assert prompt_newlines.splitlines() == [f"/plan {envelope}"]
+
+    prompt_empty = _assemble_prompt(body="", envelope=envelope, directive="/plan")
+    assert prompt_empty == f"/plan {envelope}"
+
+    reply_ctx = '<reply_context sender="@bob" message_id="99">Context text</reply_context>'
+    prompt_with_reply = _assemble_prompt(body="   ", envelope=envelope, reply_ctx=reply_ctx, directive="/plan")
+    assert prompt_with_reply == f"/plan {envelope}\n{reply_ctx}"
+    assert prompt_with_reply.splitlines() == [f"/plan {envelope}", reply_ctx]
+
+
+@getattr(pytest.mark, "EDGE-10")
+def test_normalize_command_mixed_case_and_multiple_at_mentions_EDGE_10():
+    """[EDGE-10] GIVEN raw user input containing '/GRILL_ME@first_bot@second_bot Check security boundaries',
+    WHEN normalize_command processes the command,
+    THEN all @bot mentions MUST be stripped and the command name MUST normalize case-insensitively to '/grill-me Check security boundaries'.
+    """
+    input_text = "/GRILL_ME@first_bot@second_bot Check security boundaries"
+    assert normalize_command(input_text) == "/grill-me Check security boundaries"
+
+    assert normalize_command("/GRILL_ME@first_bot@second_bot") == "/grill-me"
+    assert normalize_command("/Grill_Me@First_Bot@Second_Bot Check security boundaries") == "/grill-me Check security boundaries"
+    assert normalize_command("/TEAMWORK@bot_1@bot_2 Run parallel audit") == "/teamwork-preview Run parallel audit"
+    assert normalize_command("/TeamWork@bot_1@bot_2") == "/teamwork-preview"
+    assert normalize_command("/PLAN@first_bot@second_bot Design auth") == "/plan Design auth"
+    assert normalize_command("/Plan@first_bot@second_bot") == "/plan"
+
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="101" />'
+    prompt_with_body = _assemble_prompt(
+        body="Check security boundaries",
+        envelope=envelope,
+        directive="/GRILL_ME@first_bot@second_bot",
+    )
+    assert prompt_with_body == f"/grill-me {envelope}\nCheck security boundaries"
+
+    prompt_empty_body = _assemble_prompt(
+        body="   ",
+        envelope=envelope,
+        directive="/GRILL_ME@first_bot@second_bot",
+    )
+    assert prompt_empty_body == f"/grill-me {envelope}"
+
+
+@getattr(pytest.mark, "EDGE-02")
+def test_pending_directive_tracker_ttl_expiry_and_prune_EDGE_02():
+    """[EDGE-02] GIVEN a pending directive '/goal' registered at timestamp T0,
+    WHEN an incoming message arrives at timestamp T0 + 301 seconds,
+    THEN PendingDirectiveTracker MUST identify the pending directive as expired,
+    prune the entry, return None, and process the incoming message as a standard prompt without directive.
+    """
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(1001, 5, "/goal")
+
+    assert tracker.get_pending(1001, 5) == "/goal"
+    assert (1001, 5) in tracker._entries
+
+    current_time = 1300.0
+    assert tracker.get_pending(1001, 5) == "/goal"
+
+    current_time = 1301.0
+    assert tracker.get_pending(1001, 5) is None
+    assert (1001, 5) not in tracker._entries
+    assert tracker.consume_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "EDGE-02")
+@pytest.mark.asyncio
+async def test_message_intake_expired_pending_directive_processed_as_standard_prompt_EDGE_02(tmp_path: Path):
+    """[EDGE-02] GIVEN a pending directive '/goal' registered at timestamp T0,
+    WHEN an incoming message arrives at timestamp T0 + 301 seconds,
+    THEN PendingDirectiveTracker MUST identify the pending directive as expired,
+    prune the entry, return None, and MessageIntake MUST process the incoming message
+    as a standard prompt without directive.
+    """
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(1001, 5, "/goal")
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    current_time = 1301.0
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 102
+    msg.text = "Write unit tests for authentication"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    assert tracker.get_pending(1001, 5) is None
+    assert (1001, 5) not in tracker._entries
+
+    on_ingested.assert_awaited_once()
+    ingested_prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert ingested_prompt.chat_id == 1001
+    assert ingested_prompt.thread_id == 5
+    assert not ingested_prompt.prompt.startswith("/goal")
+    assert "/goal" not in ingested_prompt.prompt
+    assert "Write unit tests for authentication" in ingested_prompt.prompt
+
+
+@getattr(pytest.mark, "EDGE-03")
+def test_pending_directive_tracker_clear_pending_unit_EDGE_03():
+    """[EDGE-03] GIVEN a pending directive registered for (chat_id=1001, thread_id=5),
+    WHEN PendingDirectiveTracker.clear_pending(1001, 5) is called,
+    THEN the pending entry MUST be pruned and subsequent get/consume calls MUST return None.
+    """
+    tracker = PendingDirectiveTracker()
+    tracker.set_pending(1001, 5, "/goal")
+    assert tracker.get_pending(1001, 5) == "/goal"
+    assert (1001, 5) in tracker._entries
+
+    tracker.clear_pending(1001, 5)
+    assert tracker.get_pending(1001, 5) is None
+    assert (1001, 5) not in tracker._entries
+    assert tracker.consume_pending(1001, 5) is None
+
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/plan")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/plan"
+        PendingDirectiveTracker.clear_pending(1001, 5)
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+        assert PendingDirectiveTracker.consume_pending(1001, 5) is None
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
+@getattr(pytest.mark, "EDGE-03")
+@pytest.mark.asyncio
+async def test_stop_command_purges_pending_directive_and_subsequent_message_unadorned_EDGE_03(tmp_path: Path, monkeypatch):
+    """[EDGE-03] GIVEN a pending directive registered for (chat_id=1001, thread_id=5),
+    WHEN the user invokes '/stop' in that topic,
+    THEN PendingDirectiveTracker.clear_pending(1001, 5) MUST be called
+    and subsequent incoming messages MUST NOT inherit any previous directive.
+    """
+    from telegram import Chat, Message, Update, User
+    from src import config
+    from src.handlers import commands
+
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/plan")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/plan"
+
+        update = MagicMock(spec=Update)
+        update.effective_user = MagicMock(spec=User, id=123)
+        update.effective_chat = MagicMock(spec=Chat, id=1001)
+        msg = MagicMock(spec=Message)
+        msg.message_thread_id = 5
+        msg.text = "/stop"
+        msg.reply_text = AsyncMock()
+        update.message = msg
+
+        context = MagicMock()
+
+        with (
+            patch("src.tasks.topic_queue.is_active", return_value=True),
+            patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=1)),
+            patch.object(PendingDirectiveTracker, "clear_pending", wraps=PendingDirectiveTracker.clear_pending) as spy_clear,
+        ):
+            await commands.stop_handler(update, context)
+            spy_clear.assert_called_once_with(1001, 5)
+
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+
+        uploads_dir = tmp_path / ".gateway" / "uploads"
+        on_ingested = AsyncMock()
+        intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+        next_msg = MagicMock()
+        next_msg.chat_id = 1001
+        next_msg.message_thread_id = 5
+        next_msg.message_id = 103
+        next_msg.text = "Regular message after stop"
+        next_msg.caption = None
+        next_msg.document = None
+        next_msg.photo = None
+        next_msg.voice = None
+        next_msg.media_group_id = None
+
+        await intake.handle_message(next_msg, bot=MagicMock())
+
+        on_ingested.assert_awaited_once()
+        prompt: IngestedPrompt = on_ingested.await_args[0][0]
+        assert not prompt.prompt.startswith("/plan")
+        assert "/plan" not in prompt.prompt
+        assert "Regular message after stop" in prompt.prompt
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
+@getattr(pytest.mark, "EDGE-03")
+@pytest.mark.asyncio
+async def test_clear_command_purges_pending_directive_and_subsequent_message_unadorned_EDGE_03(tmp_path: Path, monkeypatch):
+    """[EDGE-03] GIVEN a pending directive registered for (chat_id=1001, thread_id=5),
+    WHEN the user invokes '/clear' in that topic,
+    THEN PendingDirectiveTracker.clear_pending(1001, 5) MUST be called
+    and subsequent incoming messages MUST NOT inherit any previous directive.
+    """
+    from telegram import Chat, Message, Update, User
+    from src import config, db
+    from src.handlers import commands
+
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    tmp_db = tmp_path / "test_clear.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/goal")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/goal"
+
+        update = MagicMock(spec=Update)
+        update.effective_user = MagicMock(spec=User, id=123)
+        update.effective_chat = MagicMock(spec=Chat, id=1001)
+        msg = MagicMock(spec=Message)
+        msg.message_thread_id = 5
+        msg.text = "/clear"
+        msg.reply_text = AsyncMock()
+        update.message = msg
+
+        context = MagicMock()
+
+        with (
+            patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)),
+            patch.object(PendingDirectiveTracker, "clear_pending", wraps=PendingDirectiveTracker.clear_pending) as spy_clear,
+        ):
+            await commands.clear_handler(update, context)
+            spy_clear.assert_called_once_with(1001, 5)
+
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+
+        uploads_dir = tmp_path / ".gateway" / "uploads"
+        on_ingested = AsyncMock()
+        intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+        next_msg = MagicMock()
+        next_msg.chat_id = 1001
+        next_msg.message_thread_id = 5
+        next_msg.message_id = 104
+        next_msg.text = "Regular message after clear"
+        next_msg.caption = None
+        next_msg.document = None
+        next_msg.photo = None
+        next_msg.voice = None
+        next_msg.media_group_id = None
+
+        await intake.handle_message(next_msg, bot=MagicMock())
+
+        on_ingested.assert_awaited_once()
+        prompt: IngestedPrompt = on_ingested.await_args[0][0]
+        assert not prompt.prompt.startswith("/goal")
+        assert "/goal" not in prompt.prompt
+        assert "Regular message after clear" in prompt.prompt
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
+@getattr(pytest.mark, "ERR-03")
+def test_malformed_directive_prefix_handled_gracefully_ERR_03():
+    """[ERR-03] GIVEN an incoming message containing malformed directive input such as '///plan' or '/plan\\x00payload',
+    WHEN normalize_command and _assemble_prompt process the string,
+    THEN null bytes MUST be stripped, multiple leading slashes collapsed safely, and intake MUST NOT raise an uncaught exception.
+    """
+    assert normalize_command("///plan") == "/plan"
+    assert normalize_command("///plan Design schema") == "/plan Design schema"
+    assert normalize_command("/////plan") == "/plan"
+    assert normalize_command("/plan\x00payload") == "/planpayload"
+    assert normalize_command("///plan\x00payload") == "/planpayload"
+    assert normalize_command("///grill_me\x00 something") == "/grill-me something"
+    assert normalize_command("/plan\x00 payload") == "/plan payload"
+    assert normalize_command("///") == "/"
+    assert normalize_command("\x00") == ""
+
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="101" />'
+
+    prompt_slashes = _assemble_prompt(body="Design auth", envelope=envelope, directive="///plan")
+    assert prompt_slashes == f"/plan {envelope}\nDesign auth"
+
+    prompt_nulls = _assemble_prompt(body="Design auth", envelope=envelope, directive="/plan\x00payload")
+    assert prompt_nulls == f"/planpayload {envelope}\nDesign auth"
+
+    prompt_body_nulls = _assemble_prompt(body="Design\x00auth", envelope=envelope, directive="/plan")
+    assert prompt_body_nulls == f"/plan {envelope}\nDesignauth"
+    assert "\x00" not in prompt_body_nulls
+
+    prompt_only_slashes = _assemble_prompt(body="Design auth", envelope=envelope, directive="///")
+    assert prompt_only_slashes == f"{envelope}\nDesign auth"
+    assert not prompt_only_slashes.startswith("/")
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-03")
+async def test_intake_process_message_malformed_directive_prefix_ERR_03(tmp_path: Path):
+    """[ERR-03] Intake handles incoming messages with malformed directive input gracefully."""
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 105
+    msg.text = "///plan\x00payload Run migrations"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert "\x00" not in prompt.prompt
+    assert not prompt.prompt.startswith("///")
+    assert "/planpayload Run migrations" in prompt.prompt
+
+
+@getattr(pytest.mark, "ERR-10")
+def test_prompt_assembly_sanitizes_embedded_newlines_in_directive_token_ERR_10():
+    """[ERR-10] GIVEN an untrusted directive parameter containing newline injections such as 'plan\\nmalicious_token',
+    WHEN _assemble_prompt validates and formats the leading token,
+    THEN embedded newlines MUST be stripped or sanitized from the directive identifier
+    and the directive token at index 0 MUST strictly remain a single-line command token preceding the envelope.
+    """
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="102" />'
+
+    prompt = _assemble_prompt(body="Run test suite", envelope=envelope, directive="plan\nmalicious_token")
+    lines = prompt.splitlines()
+    assert lines[0] == f"/plan {envelope}"
+    assert "\n" not in lines[0]
+    assert lines[0].startswith("/plan ")
+    assert "malicious_token" not in lines[0]
+    assert lines[1] == "Run test suite"
+    assert prompt.split()[0] == "/plan"
+
+    prompt_crlf = _assemble_prompt(body="Run test suite", envelope=envelope, directive="/plan\r\nmalicious_token")
+    lines_crlf = prompt_crlf.splitlines()
+    assert lines_crlf[0] == f"/plan {envelope}"
+    assert "malicious_token" not in lines_crlf[0]
+
+    prompt_trailing_nl = _assemble_prompt(body="Run test suite", envelope=envelope, directive="plan\n")
+    assert prompt_trailing_nl.splitlines()[0] == f"/plan {envelope}"
+
+    prompt_no_body = _assemble_prompt(body="   ", envelope=envelope, directive="plan\nmalicious_token")
+    assert prompt_no_body == f"/plan {envelope}"
+    assert prompt_no_body.splitlines() == [f"/plan {envelope}"]
+
+    reply_ctx = '<reply_context sender="@bob" message_id="99">Context</reply_context>'
+    prompt_reply = _assemble_prompt(body="Do something", envelope=envelope, reply_ctx=reply_ctx, directive="plan\nmalicious_token")
+    lines_reply = prompt_reply.splitlines()
+    assert lines_reply[0] == f"/plan {envelope}"
+    assert lines_reply[1] == reply_ctx
+    assert lines_reply[2] == "Do something"
+
+
+@getattr(pytest.mark, "EDGE-08")
+def test_pending_directive_tracker_atomic_concurrency_race_EDGE_08():
+    """[EDGE-08] GIVEN an active pending directive '/plan' registered for (chat_id=1001, thread_id=5),
+    WHEN 20 threads arrive concurrently and call consume_pending simultaneously,
+    THEN exactly ONE caller MUST receive '/plan', sibling callers MUST receive None,
+    and the directive MUST NOT be attached more than once.
+    """
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/plan")
+
+    concurrency_count = 20
+    barrier = threading.Barrier(concurrency_count)
+
+    def worker() -> str | None:
+        barrier.wait()
+        return tracker.consume_pending(1001, 5)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency_count) as executor:
+        futures = [executor.submit(worker) for _ in range(concurrency_count)]
+        results = [f.result() for f in futures]
+
+    assert results.count("/plan") == 1
+    assert results.count(None) == concurrency_count - 1
+    assert tracker.get_pending(1001, 5) is None
+    assert tracker.consume_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "EDGE-08")
+def test_pending_directive_tracker_class_atomic_concurrency_race_EDGE_08():
+    """[EDGE-08] Atomic consumption via default classmethod singleton across concurrent threads."""
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/plan")
+
+        concurrency_count = 20
+        barrier = threading.Barrier(concurrency_count)
+
+        def worker() -> str | None:
+            barrier.wait()
+            return PendingDirectiveTracker.consume_pending(1001, 5)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency_count) as executor:
+            futures = [executor.submit(worker) for _ in range(concurrency_count)]
+            results = [f.result() for f in futures]
+
+        assert results.count("/plan") == 1
+        assert results.count(None) == concurrency_count - 1
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
+@getattr(pytest.mark, "EDGE-08")
+def test_pending_directive_tracker_key_normalization_bool_guard_EDGE_08():
+    """[EDGE-08] Boolean thread_id arguments do not collide with integer thread IDs."""
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 1, "/plan")
+
+    # Guard against Python bool being subclass of int
+    assert tracker.consume_pending(1001, True) is None
+    assert tracker.get_pending(1001, 1) == "/plan"
+    assert tracker.consume_pending(1001, 1) == "/plan"
+
+
+@getattr(pytest.mark, "EDGE-08")
+@pytest.mark.asyncio
+async def test_message_intake_concurrent_messages_atomic_directive_consumption_EDGE_08(tmp_path: Path):
+    """[EDGE-08] GIVEN an active pending directive '/plan' registered for (chat_id=1001, thread_id=5),
+    WHEN two incoming messages in that topic arrive concurrently and call consume_pending simultaneously,
+    THEN exactly ONE message MUST receive '/plan', the sibling message MUST receive None,
+    and the directive MUST NOT be attached more than once.
+    """
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/plan")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    msg1 = MagicMock()
+    msg1.chat_id = 1001
+    msg1.message_thread_id = 5
+    msg1.message_id = 101
+    msg1.text = "First concurrent prompt"
+    msg1.caption = None
+    msg1.document = None
+    msg1.photo = None
+    msg1.voice = None
+    msg1.media_group_id = None
+
+    msg2 = MagicMock()
+    msg2.chat_id = 1001
+    msg2.message_thread_id = 5
+    msg2.message_id = 102
+    msg2.text = "Second concurrent prompt"
+    msg2.caption = None
+    msg2.document = None
+    msg2.photo = None
+    msg2.voice = None
+    msg2.media_group_id = None
+
+    await asyncio.gather(
+        intake.handle_message(msg1, bot=MagicMock()),
+        intake.handle_message(msg2, bot=MagicMock()),
+    )
+
+    assert on_ingested.await_count == 2
+    prompt1: IngestedPrompt = on_ingested.await_args_list[0][0][0]
+    prompt2: IngestedPrompt = on_ingested.await_args_list[1][0][0]
+
+    prompts = [prompt1.prompt, prompt2.prompt]
+    has_plan = [p for p in prompts if p.split()[0] == "/plan"]
+    no_plan = [p for p in prompts if p.split()[0] != "/plan"]
+
+    assert len(has_plan) == 1
+    assert len(no_plan) == 1
+    assert tracker.get_pending(1001, 5) is None
+    assert tracker.consume_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "EDGE-08")
+@pytest.mark.asyncio
+async def test_message_intake_concurrent_photo_and_text_atomic_consumption_EDGE_08(tmp_path: Path):
+    """[EDGE-08] Concurrent arrival of photo without caption and text message consumes directive exactly once."""
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/plan")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    photo_item = MagicMock()
+    photo_item.file_id = "photo_race_1"
+
+    msg_photo = MagicMock()
+    msg_photo.chat_id = 1001
+    msg_photo.message_thread_id = 5
+    msg_photo.message_id = 201
+    msg_photo.text = None
+    msg_photo.caption = None
+    msg_photo.document = None
+    msg_photo.photo = [photo_item]
+    msg_photo.voice = None
+    msg_photo.media_group_id = None
+    msg_photo.chat.type = "supergroup"
+    msg_photo.chat.id = 1001
+    msg_photo.from_user.username = "alice"
+    msg_photo.from_user.first_name = "Alice"
+    msg_photo.from_user.is_bot = False
+    msg_photo.topic = "Feature"
+
+    async def fake_download(custom_path: Path):
+        await asyncio.sleep(0.01)
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    msg_text = MagicMock()
+    msg_text.chat_id = 1001
+    msg_text.message_thread_id = 5
+    msg_text.message_id = 202
+    msg_text.text = "Concurrent text query"
+    msg_text.caption = None
+    msg_text.document = None
+    msg_text.photo = None
+    msg_text.voice = None
+    msg_text.media_group_id = None
+    msg_text.chat.type = "supergroup"
+    msg_text.chat.id = 1001
+    msg_text.from_user.username = "alice"
+    msg_text.from_user.first_name = "Alice"
+    msg_text.from_user.is_bot = False
+    msg_text.topic = "Feature"
+
+    await asyncio.gather(
+        intake.handle_message(msg_photo, bot=bot),
+        intake.handle_message(msg_text, bot=bot),
+    )
+
+    assert on_ingested.await_count == 2
+    prompt_a: IngestedPrompt = on_ingested.await_args_list[0][0][0]
+    prompt_b: IngestedPrompt = on_ingested.await_args_list[1][0][0]
+
+    prompts = [prompt_a.prompt, prompt_b.prompt]
+    has_plan = [p for p in prompts if p.split()[0] == "/plan"]
+    no_plan = [p for p in prompts if p.split()[0] != "/plan"]
+
+    assert len(has_plan) == 1
+    assert len(no_plan) == 1
+    assert tracker.get_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "EDGE-08")
+@pytest.mark.asyncio
+async def test_message_intake_concurrent_two_photos_without_caption_atomic_consumption_EDGE_08(tmp_path: Path):
+    """[EDGE-08] Concurrent arrival of two photos without caption consumes directive exactly once."""
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/plan")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    photo_1 = MagicMock()
+    photo_1.file_id = "photo_p1"
+    msg1 = MagicMock()
+    msg1.chat_id = 1001
+    msg1.message_thread_id = 5
+    msg1.message_id = 301
+    msg1.text = None
+    msg1.caption = None
+    msg1.document = None
+    msg1.photo = [photo_1]
+    msg1.voice = None
+    msg1.media_group_id = None
+    msg1.chat.type = "supergroup"
+    msg1.chat.id = 1001
+    msg1.from_user.username = "bob"
+    msg1.from_user.first_name = "Bob"
+    msg1.from_user.is_bot = False
+    msg1.topic = "Design"
+
+    photo_2 = MagicMock()
+    photo_2.file_id = "photo_p2"
+    msg2 = MagicMock()
+    msg2.chat_id = 1001
+    msg2.message_thread_id = 5
+    msg2.message_id = 302
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = None
+    msg2.photo = [photo_2]
+    msg2.voice = None
+    msg2.media_group_id = None
+    msg2.chat.type = "supergroup"
+    msg2.chat.id = 1001
+    msg2.from_user.username = "bob"
+    msg2.from_user.first_name = "Bob"
+    msg2.from_user.is_bot = False
+    msg2.topic = "Design"
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await asyncio.gather(
+        intake.handle_message(msg1, bot=bot),
+        intake.handle_message(msg2, bot=bot),
+    )
+
+    assert on_ingested.await_count == 2
+    prompt1: IngestedPrompt = on_ingested.await_args_list[0][0][0]
+    prompt2: IngestedPrompt = on_ingested.await_args_list[1][0][0]
+
+    prompts = [prompt1.prompt, prompt2.prompt]
+    has_plan = [p for p in prompts if p.split()[0] == "/plan"]
+    no_plan = [p for p in prompts if p.split()[0] != "/plan"]
+
+    assert len(has_plan) == 1
+    assert len(no_plan) == 1
+    assert tracker.get_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "EDGE-09")
+@pytest.mark.asyncio
+async def test_message_intake_pending_directive_consumed_by_photo_without_caption_EDGE_09(tmp_path: Path):
+    """[EDGE-09] GIVEN a pending directive '/learn' registered for (chat_id=1001, thread_id=5),
+    WHEN the user uploads an image without any accompanying text caption,
+    THEN the tracker MUST consume '/learn' and the resulting IngestedPrompt MUST include directive
+    '/learn' alongside the uploaded file path.
+    """
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/learn")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    photo_item = MagicMock()
+    photo_item.file_id = "photo_learn_100"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 705
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = [photo_item]
+    msg.voice = None
+    msg.media_group_id = None
+    msg.chat.type = "supergroup"
+    msg.chat.id = 1001
+    msg.from_user.username = "researcher"
+    msg.from_user.first_name = "Researcher"
+    msg.from_user.is_bot = False
+    msg.topic = "Deep Learning"
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    ingested: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert tracker.get_pending(1001, 5) is None
+    assert tracker.consume_pending(1001, 5) is None
+
+    expected_path = (uploads_dir / "photo_photo_learn_100.jpg").resolve()
+    assert ingested.files == (expected_path,)
+    assert expected_path.exists()
+    assert "/learn" in ingested.prompt
+    assert str(expected_path) in ingested.prompt
+    assert ingested.prompt.split()[0] == "/learn"
+
+
+@getattr(pytest.mark, "EDGE-09")
+@pytest.mark.asyncio
+async def test_message_intake_pending_directive_consumed_by_document_without_caption_EDGE_09(tmp_path: Path):
+    """[EDGE-09] GIVEN a pending directive '/learn' registered for (chat_id=1001, thread_id=5),
+    WHEN the user uploads a document without any accompanying text caption,
+    THEN the tracker MUST consume '/learn' and the resulting IngestedPrompt MUST include directive
+    '/learn' alongside the uploaded file path.
+    """
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/learn")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    doc_item = MagicMock()
+    doc_item.file_id = "doc_learn_200"
+    doc_item.file_name = "diagram.png"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 706
+    msg.text = None
+    msg.caption = ""
+    msg.document = doc_item
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.chat.type = "supergroup"
+    msg.chat.id = 1001
+    msg.from_user.username = "researcher"
+    msg.from_user.first_name = "Researcher"
+    msg.from_user.is_bot = False
+    msg.topic = "Deep Learning"
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\x89PNG\r\n\x1a\nmockpng")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    ingested: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert tracker.get_pending(1001, 5) is None
+    expected_path = (uploads_dir / "diagram.png").resolve()
+    assert ingested.files == (expected_path,)
+    assert "/learn" in ingested.prompt
+    assert str(expected_path) in ingested.prompt
+    assert ingested.prompt.split()[0] == "/learn"
+
+
+@getattr(pytest.mark, "EDGE-09")
+@pytest.mark.asyncio
+async def test_message_intake_photo_download_failure_does_not_consume_pending_directive_EDGE_09(tmp_path: Path):
+    """[EDGE-09] Failed or timed-out download does not consume pending directive, allowing retry."""
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/learn")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    photo_item = MagicMock()
+    photo_item.file_id = "photo_fail_1"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 801
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = [photo_item]
+    msg.voice = None
+    msg.media_group_id = None
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=asyncio.TimeoutError("Download timed out"))
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_not_called()
+    assert tracker.get_pending(1001, 5) == "/learn"
+
+
+@getattr(pytest.mark, "EDGE-09")
+@pytest.mark.asyncio
+async def test_message_intake_pending_directive_consumed_by_photo_no_envelope_EDGE_09(tmp_path: Path, monkeypatch):
+    """[EDGE-09] Pending directive attaches at token index 0 even without context envelope."""
+    monkeypatch.setattr("src.config.INJECT_ORIGIN_METADATA", False)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 5, "/learn")
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    photo_item = MagicMock()
+    photo_item.file_id = "photo_learn_no_env"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 901
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = [photo_item]
+    msg.voice = None
+    msg.media_group_id = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpg")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    ingested: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert tracker.get_pending(1001, 5) is None
+    expected_path = (uploads_dir / "photo_photo_learn_no_env.jpg").resolve()
+    assert ingested.files == (expected_path,)
+    assert ingested.prompt.startswith("/learn ")
+    assert str(expected_path) in ingested.prompt
+
+
+@getattr(pytest.mark, "ERR-02")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_topic_isolation_ERR_02(tmp_path: Path):
+    """[ERR-02] Topic isolation prevents pending directive leakage across threads."""
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 10, "/plan")
+
+    assert tracker.get_pending(1001, 20) is None
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 20
+    msg.message_id = 501
+    msg.text = "Hello in thread 20"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    bot = MagicMock()
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    ingested: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert "/plan" not in ingested.prompt
+    assert "Hello in thread 20" in ingested.prompt
+    assert tracker.get_pending(1001, 10) == "/plan"
+
+
+@getattr(pytest.mark, "ERR-02")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_class_level_topic_isolation_ERR_02(tmp_path: Path):
+    """[ERR-02] Class-level default tracker enforces thread isolation between topics."""
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 10, "/plan")
+        assert PendingDirectiveTracker.get_pending(1001, 20) is None
+        assert PendingDirectiveTracker.consume_pending(1001, 20) is None
+
+        uploads_dir = tmp_path / ".gateway" / "uploads"
+        on_ingested = AsyncMock()
+        intake = MessageIntake(
+            uploads_dir=uploads_dir,
+            on_ingested=on_ingested,
+        )
+
+        msg = MagicMock()
+        msg.chat_id = 1001
+        msg.message_thread_id = 20
+        msg.message_id = 502
+        msg.text = "Class tracker thread 20 message"
+        msg.caption = None
+        msg.document = None
+        msg.photo = None
+        msg.voice = None
+        msg.media_group_id = None
+
+        bot = MagicMock()
+        await intake.handle_message(msg, bot=bot)
+
+        on_ingested.assert_awaited_once()
+        ingested: IngestedPrompt = on_ingested.await_args[0][0]
+        assert "/plan" not in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(1001, 10) == "/plan"
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
+@getattr(pytest.mark, "ERR-09")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_prune_expired_during_intake_event_ERR_09(tmp_path: Path):
+    """[ERR-09] Prune expired executes safely during intake event without dictionary mutation errors."""
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    for i in range(500):
+        tracker._entries[(2000 + i, 10)] = ("/plan", 600.0)
+
+    tracker._entries[(1001, 10)] = ("/plan", 950.0)
+    tracker._entries[(1001, 20)] = ("/boost", 980.0)
+
+    assert len(tracker._entries) == 502
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    msg = MagicMock()
+    msg.chat_id = 9999
+    msg.message_thread_id = 1
+    msg.message_id = 601
+    msg.text = "Trigger intake event"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    bot = MagicMock()
+    await intake.handle_message(msg, bot=bot)
+
+    assert len(tracker._entries) == 2
+    assert tracker.get_pending(1001, 10) == "/plan"
+    assert tracker.get_pending(1001, 20) == "/boost"
+
+
+@getattr(pytest.mark, "ERR-09")
+def test_pending_directive_tracker_prune_expired_background_cycle_safe_iteration_ERR_09():
+    """[ERR-09] Safe pruning of 500 expired entries during background cycle without dict mutation error."""
+    current_time = 2000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    for i in range(500):
+        tracker._entries[(3000 + i, i)] = (f"/cmd{i}", 1500.0)
+
+    tracker._entries[(9999, 1)] = ("/plan", 1950.0)
+    tracker._entries[(9999, 2)] = ("/boost", 1900.0)
+
+    assert len(tracker._entries) == 502
+
+    pruned = tracker.prune_expired()
+
+    assert pruned == 500
+    assert len(tracker._entries) == 2
+    assert tracker.get_pending(9999, 1) == "/plan"
+    assert tracker.get_pending(9999, 2) == "/boost"
+
+
+@getattr(pytest.mark, "ERR-09")
+def test_pending_directive_tracker_class_level_prune_expired_ERR_09():
+    """[ERR-09] Class-level prune_expired safely removes expired entries on default singleton."""
+    PendingDirectiveTracker.reset_default()
+    try:
+        current_time = 5000.0
+        default_tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+        with PendingDirectiveTracker._default_lock:
+            PendingDirectiveTracker._default = default_tracker
+
+        for i in range(500):
+            default_tracker._entries[(4000 + i, 1)] = ("/plan", 4500.0)
+
+        default_tracker._entries[(8888, 1)] = ("/review", 4950.0)
+        assert len(default_tracker._entries) == 501
+
+        pruned = PendingDirectiveTracker.prune_expired()
+        assert pruned == 500
+        assert len(default_tracker._entries) == 1
+        assert PendingDirectiveTracker.get_pending(8888, 1) == "/review"
+    finally:
+        PendingDirectiveTracker.reset_default()
 

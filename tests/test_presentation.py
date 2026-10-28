@@ -7,11 +7,14 @@ import time
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
-from telegram import ReactionTypeEmoji
+from telegram import ForceReply, ReactionTypeEmoji
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, RetryAfter
 
+from src import config, db
+from src.handlers import commands
 from src.turn_runner import ProgressSink
+from tests.test_commands import make_mock_update
 from src.presentation import (
     MAX_RETRIES,
     TelegramProgressSink,
@@ -428,9 +431,7 @@ async def test_telegram_progress_sink_on_milestone():
     assert bot.delete_message.call_count == 1
     assert bot.delete_message.call_args.kwargs["message_id"] == 888
     assert sink.status_msg_id is None
-    mock_delivery.assert_called_once_with(
-        bot, 10, 20, "### Milestone 1\nProgress accomplished."
-    )
+    mock_delivery.assert_called_once_with(bot, 10, 20, "### Milestone 1\nProgress accomplished.")
 
     # Failed delivery returns False
     mock_delivery.side_effect = RuntimeError("Telegram send failed")
@@ -921,3 +922,114 @@ def test_truncate_topic_title_presentation():
     assert truncate_topic_title("Hello World", max_utf16_units=-1) == ""
     assert truncate_topic_title("Hello World", max_utf16_units=-10) == ""
 
+
+def test_truncate_topic_title_edge_11_astral_emoji_slicing():
+    """Scenario [EDGE-11]: Title Composed of Astral Multi-Byte Emojis Safely Truncated at UTF-16 Boundary."""
+    emojis_70 = "🎉" * 70
+    assert len(emojis_70) == 70
+    assert len(emojis_70.encode("utf-16-le")) == 140 * 2
+
+    truncated = truncate_topic_title(emojis_70)
+    assert len(truncated) == 64
+    assert truncated == "🎉" * 64
+    assert len(truncated.encode("utf-16-le")) == 256
+
+    assert truncated.encode("utf-8").decode("utf-8") == truncated
+    for char in truncated:
+        assert ord(char) == 0x1F389
+        assert not (0xD800 <= ord(char) <= 0xDFFF)
+
+    assert truncate_topic_title("      \t   \t   ") == ""
+
+
+@pytest.mark.asyncio
+async def test_title_handler_edge_11_astral_emoji_truncation_dispatched(tmp_db_path, monkeypatch):
+    """Scenario [EDGE-11]: Title Composed of Astral Multi-Byte Emojis Safely Truncated at UTF-16 Boundary and Dispatched."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Initial Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    astral_title = "🎉" * 70
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text=f"/title {astral_title}",
+        args=[astral_title],
+    )
+
+    await commands.title_handler(update, context)
+
+    expected_title = "🎉" * 64
+    context.bot.edit_forum_topic.assert_called_once_with(777, 42, name=expected_title)
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == expected_title
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert expected_title in reply_text
+
+
+@pytest.mark.asyncio
+async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db_path, monkeypatch):
+    """Scenario [EDGE-12]: Whitespace-Only Title Argument Reverts to ForceReply Interface."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Persisted Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title      \t   \t   ",
+        args=[],
+    )
+
+    await commands.title_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_kwargs = update.message.reply_text.call_args[1]
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Please provide a new title for this topic:" in reply_text
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Persisted Topic Name"
+
+    context.bot.edit_forum_topic.assert_not_called()
+
+    update2, context2 = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title \t   ",
+        args=["\t", "   "],
+    )
+    await commands.title_handler(update2, context2)
+    reply_markup2 = update2.message.reply_text.call_args[1].get("reply_markup")
+    assert isinstance(reply_markup2, ForceReply)
+    context2.bot.edit_forum_topic.assert_not_called()
+
+
+setattr(test_truncate_topic_title_edge_11_astral_emoji_slicing, "EDGE-11", True)
+setattr(test_title_handler_edge_11_astral_emoji_truncation_dispatched, "EDGE-11", True)
+setattr(test_title_handler_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-12", True)

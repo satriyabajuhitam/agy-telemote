@@ -1,9 +1,12 @@
+import datetime
+import logging
 from pathlib import Path
+import re
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import psutil
-from telegram import Update, Message
-from telegram.error import NetworkError
+from telegram import CallbackQuery, Chat, Message, Update, User
+from telegram.error import NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -71,7 +74,7 @@ async def test_post_init_successful(tmp_path, monkeypatch):
 
     # Verify retained commands
     expected_retained = [
-        "start", "help", "new", "model", "clear", "stop", "status", "delete",
+        "start", "help", "new", "model", "clear", "stop", "status", "delete", "title",
         "goal", "schedule", "plan", "browser", "boost", "grill_me", "teamwork", "learn"
     ]
     assert registered_names == expected_retained
@@ -196,9 +199,10 @@ def test_build_application_registered_handlers():
     assert "status" in command_to_callback
     assert command_to_callback["status"] == commands.status_handler
 
-    # 3. bind_thread_ws callback query handler MUST be completely absent
+    # 3. bind_thread_ws callback query handler MUST be completely absent, delete pattern present
     for pat in callback_query_patterns:
         assert "bind_thread_ws" not in pat
+    assert r"^delete_(confirm|cancel):" in callback_query_patterns
 
     # 4. Error handler registered
     assert len(app.error_handlers) > 0
@@ -528,4 +532,321 @@ async def test_post_init_threaded_mode_introspection_error(caplog):
         await bot.post_init(mock_app)
 
     assert "Failed to introspect bot capabilities during post_init: Network connection reset" in caplog.text
+
+
+def test_build_application_registers_directive_commands_reg_01():
+    """Scenario [REG-01]: Bot Application Registers Directive Commands and Canonical Aliases.
+
+    GIVEN the application builder in src/bot.py,
+    WHEN build_application configures handler routing,
+    THEN CommandHandler entries MUST be registered for plan, boost, goal, grill_me,
+    grill-me, teamwork, teamwork-preview, and learn routing to commands.directive_handler.
+    """
+    app = bot.build_application("123456:dummy_test_token")
+    command_to_callback = {}
+    for handler in app.handlers[0]:
+        if isinstance(handler, CommandHandler):
+            for cmd in handler.commands:
+                command_to_callback[cmd] = handler.callback
+
+    expected_directives = [
+        "plan",
+        "boost",
+        "goal",
+        "grill_me",
+        "grill-me",
+        "teamwork",
+        "teamwork-preview",
+        "learn",
+    ]
+    for cmd in expected_directives:
+        assert cmd in command_to_callback, f"Command /{cmd} not registered"
+        assert (
+            command_to_callback[cmd] == commands.directive_handler
+        ), f"Command /{cmd} does not route to commands.directive_handler"
+
+
+def test_build_application_registers_title_commands_reg_02():
+    """Scenario [REG-02]: Bot Application Registers Title and Rename Commands.
+
+    GIVEN the application builder in src/bot.py,
+    WHEN build_application configures command handlers,
+    THEN CommandHandler entries MUST be registered for title and rename
+    routing to commands.title_handler.
+    """
+    app = bot.build_application("123456:dummy_test_token")
+    command_to_callback = {}
+    for handler in app.handlers[0]:
+        if isinstance(handler, CommandHandler):
+            for cmd in handler.commands:
+                command_to_callback[cmd] = handler.callback
+
+    expected_title_commands = ["title", "rename"]
+    for cmd in expected_title_commands:
+        assert cmd in command_to_callback, f"Command /{cmd} not registered"
+        assert (
+            command_to_callback[cmd] == commands.title_handler
+        ), f"Command /{cmd} does not route to commands.title_handler"
+
+
+setattr(
+    test_build_application_registers_directive_commands_reg_01,
+    "REG-01",
+    True,
+)
+setattr(
+    test_build_application_registers_title_commands_reg_02,
+    "REG-02",
+    True,
+)
+
+
+def test_build_application_registers_delete_callback_reg_03():
+    """Scenario [REG-03]: Bot Application Registers Delete Confirmation Callback Pattern.
+
+    GIVEN the application builder in src/bot.py,
+    WHEN build_application configures callback query handlers,
+    THEN a CallbackQueryHandler MUST be registered with regex pattern '^delete_(confirm|cancel):'
+    AND MUST route callbacks to commands.delete_callback_handler.
+    """
+    app = bot.build_application("123456:dummy_test_token")
+    registered_handlers = app.handlers[0]
+
+    delete_callback_handlers = [
+        handler
+        for handler in registered_handlers
+        if isinstance(handler, CallbackQueryHandler)
+        and handler.pattern is not None
+        and handler.pattern.pattern == r"^delete_(confirm|cancel):"
+    ]
+
+    assert len(delete_callback_handlers) == 1, (
+        "Expected exactly one CallbackQueryHandler registered with pattern '^delete_(confirm|cancel):'"
+    )
+    handler = delete_callback_handlers[0]
+    assert handler.callback == commands.delete_callback_handler
+
+    dummy_user = User(id=1, first_name="TestUser", is_bot=False)
+
+    confirm_update = Update(
+        update_id=101,
+        callback_query=CallbackQuery(
+            id="q_confirm",
+            from_user=dummy_user,
+            chat_instance="ci_test",
+            data="delete_confirm:42",
+        ),
+    )
+    match_confirm = handler.check_update(confirm_update)
+    assert match_confirm is not None and bool(match_confirm)
+    assert match_confirm.group(1) == "confirm"
+
+    cancel_update = Update(
+        update_id=102,
+        callback_query=CallbackQuery(
+            id="q_cancel",
+            from_user=dummy_user,
+            chat_instance="ci_test",
+            data="delete_cancel:42",
+        ),
+    )
+    match_cancel = handler.check_update(cancel_update)
+    assert match_cancel is not None and bool(match_cancel)
+    assert match_cancel.group(1) == "cancel"
+
+    invalid_action_update = Update(
+        update_id=103,
+        callback_query=CallbackQuery(
+            id="q_invalid",
+            from_user=dummy_user,
+            chat_instance="ci_test",
+            data="delete_other:42",
+        ),
+    )
+    assert not handler.check_update(invalid_action_update)
+
+    prefix_tampered_update = Update(
+        update_id=104,
+        callback_query=CallbackQuery(
+            id="q_tampered",
+            from_user=dummy_user,
+            chat_instance="ci_test",
+            data="prefix_delete_confirm:42",
+        ),
+    )
+    assert not handler.check_update(prefix_tampered_update)
+
+    message_update = Update(
+        update_id=105,
+        message=Message(
+            message_id=1,
+            date=datetime.datetime.now(datetime.timezone.utc),
+            chat=Chat(id=1, type="private"),
+            from_user=dummy_user,
+            text="hello",
+        ),
+    )
+    assert not handler.check_update(message_update)
+
+
+@pytest.mark.asyncio
+async def test_post_init_registers_title_and_directives_in_menu_reg_04(tmp_path, monkeypatch):
+    """Scenario [REG-04]: Post-Init Command Menu Registration Includes Title and Directive Commands.
+
+    GIVEN post_init in src/bot.py,
+    WHEN post_init builds the BotCommand list for application.bot.set_my_commands,
+    THEN the command list MUST include title along with plan, boost, goal, grill_me, teamwork, and learn,
+    AND bot.set_my_commands MUST be invoked with these commands.
+    """
+    mock_app = _make_mock_app()
+    target_dir = tmp_path / "my_project_workspace"
+
+    monkeypatch.setattr(config, "PROJECT_DIR", target_dir)
+    monkeypatch.setattr(config, "GATEWAY_DIR", target_dir / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", target_dir / ".gateway" / "uploads")
+    monkeypatch.setattr(db, "init_db", AsyncMock())
+    monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
+    monkeypatch.setattr(psutil, "cpu_percent", MagicMock(return_value=25.0))
+
+    await bot.post_init(mock_app)
+
+    mock_app.bot.set_my_commands.assert_awaited_once()
+    registered_cmds = mock_app.bot.set_my_commands.call_args[0][0]
+    registered_names = [cmd.command for cmd in registered_cmds]
+
+    required_commands = [
+        "title",
+        "plan",
+        "boost",
+        "goal",
+        "grill_me",
+        "teamwork",
+        "learn",
+    ]
+    command_name_pattern = re.compile(r"^[a-z0-9_]{1,32}$")
+    cmd_dict = {cmd.command: cmd.description for cmd in registered_cmds}
+
+    for cmd in required_commands:
+        assert cmd in registered_names, f"Expected command /{cmd} in set_my_commands list"
+        assert command_name_pattern.match(cmd), f"Command /{cmd} does not conform to Telegram naming constraints"
+        desc = cmd_dict[cmd]
+        assert isinstance(desc, str) and 3 <= len(desc) <= 256, (
+            f"Command /{cmd} description '{desc}' must be between 3 and 256 characters"
+        )
+
+    assert cmd_dict["title"] == "Rename current forum topic and sync session title"
+
+
+setattr(
+    test_build_application_registers_delete_callback_reg_03,
+    "REG-03",
+    True,
+)
+setattr(
+    test_post_init_registers_title_and_directives_in_menu_reg_04,
+    "REG-04",
+    True,
+)
+
+
+def test_unregistered_command_prefix_routes_to_standard_processing_err_07():
+    """Scenario [ERR-07]: Unrecognized Command Prefix Does Not Trigger Directive Routing.
+
+    GIVEN an incoming message containing an unregistered command '/unknown_directive test',
+    WHEN the bot evaluates application handlers,
+    THEN directive handlers MUST NOT match
+    AND the message MUST route to standard message processing or be ignored without error.
+    """
+    app = bot.build_application("123456:dummy_test_token")
+    dummy_user = User(id=12345, first_name="Test", is_bot=False, username="tester")
+    dummy_chat = Chat(id=12345, type="private")
+
+    for raw_command_text in ("/unknown_directive test", "/unknown_directive", "/not_a_directive extra arg"):
+        message = Message(
+            message_id=101,
+            date=datetime.datetime.now(datetime.timezone.utc),
+            chat=dummy_chat,
+            from_user=dummy_user,
+            text=raw_command_text,
+        )
+        update = Update(update_id=201, message=message)
+
+        for handler in app.handlers[0]:
+            if getattr(handler, "callback", None) == commands.directive_handler:
+                assert not handler.check_update(update), (
+                    f"Directive handler {handler} unexpectedly matched unregistered command '{raw_command_text}'"
+                )
+
+        for handler in app.handlers[0]:
+            if isinstance(handler, (CommandHandler, bot.DirectiveCommandHandler)):
+                assert not handler.check_update(update), (
+                    f"Command handler {handler} unexpectedly matched unregistered command '{raw_command_text}'"
+                )
+
+        matched_handlers = [
+            handler
+            for handler in app.handlers[0]
+            if handler.check_update(update)
+        ]
+        assert len(matched_handlers) == 1, (
+            f"Expected exactly 1 handler to match '{raw_command_text}', but matched {len(matched_handlers)}"
+        )
+        assert matched_handlers[0].callback == messages.message_router, (
+            f"Expected message router to handle '{raw_command_text}', but got {matched_handlers[0].callback}"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "telegram_exc",
+    [
+        TelegramError("Transient Telegram API gateway outage"),
+        TimedOut("Request timed out during set_my_commands"),
+    ],
+)
+async def test_post_init_set_my_commands_telegram_outage_resilience_err_15(
+    telegram_exc, tmp_path, monkeypatch, caplog
+):
+    """Scenario [ERR-15]: Post-Init SetMyCommands Telegram Failure Logs Warning Without Crashing Startup.
+
+    GIVEN post_init executing during a transient Telegram API outage,
+    WHEN application.bot.set_my_commands raises TelegramError or TimedOut,
+    THEN post_init MUST catch the exception, log an error,
+    AND MUST NOT crash the bot application initialization.
+    """
+    mock_app = _make_mock_app()
+    mock_app.bot.set_my_commands = AsyncMock(side_effect=telegram_exc)
+
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", tmp_path / ".gateway" / "uploads")
+    monkeypatch.setattr(db, "init_db", AsyncMock())
+    monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
+    monkeypatch.setattr(psutil, "cpu_percent", MagicMock(return_value=15.0))
+
+    with caplog.at_level(logging.ERROR):
+        await bot.post_init(mock_app)
+
+    assert "Failed to register bot commands" in caplog.text
+    error_records = [
+        rec
+        for rec in caplog.records
+        if rec.levelno == logging.ERROR and "Failed to register bot commands" in rec.message
+    ]
+    assert len(error_records) >= 1
+    assert str(telegram_exc) in error_records[0].message
+
+
+setattr(
+    test_unregistered_command_prefix_routes_to_standard_processing_err_07,
+    "ERR-07",
+    True,
+)
+setattr(
+    test_post_init_set_my_commands_telegram_outage_resilience_err_15,
+    "ERR-15",
+    True,
+)
+
+
 

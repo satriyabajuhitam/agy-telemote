@@ -1,10 +1,10 @@
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional, Sequence
 import httpx
 import psutil
 from telegram import BotCommand, Update
-from telegram.error import NetworkError, TimedOut
+from telegram.error import NetworkError, TelegramError, TimedOut
 from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
@@ -13,7 +13,7 @@ from telegram.ext import (
     CallbackQueryHandler,
     ContextTypes,
     MessageHandler,
-    filters
+    filters as ext_filters,
 )
 
 from . import config
@@ -23,6 +23,8 @@ from .handlers import messages
 from .handlers import topics
 from .handlers.messages import intake
 from .tasks import topic_queue
+
+filters = ext_filters
 
 async def post_init(application: Application) -> None:
     config.logger.info("Initializing SQLite database at %s", config.DB_PATH)
@@ -72,6 +74,7 @@ async def post_init(application: Application) -> None:
         BotCommand("stop", "Cancel active Turn or drain Topic Queue"),
         BotCommand("status", "Check system resources, active Session, and Topic Queue"),
         BotCommand("delete", "Delete this topic and permanently purge Session memory"),
+        BotCommand("title", "Rename current forum topic and sync session title"),
 
         BotCommand("goal", "Autonomous focus mode to achieve target"),
         BotCommand("schedule", "Schedule reminders or recurring cron jobs"),
@@ -85,6 +88,8 @@ async def post_init(application: Application) -> None:
     try:
         await application.bot.set_my_commands(commands_list)
         config.logger.info("Bot commands successfully registered.")
+    except (TelegramError, TimedOut) as e:
+        config.logger.error("Failed to register bot commands: %s", e)
     except Exception as e:
         config.logger.error("Failed to register bot commands: %s", e)
 
@@ -114,6 +119,67 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
             )
         except Exception:
             pass
+
+
+class DirectiveCommandHandler(CommandHandler):
+    """CommandHandler supporting hyphenated command aliases (e.g., /grill-me, /teamwork-preview).
+
+    python-telegram-bot's default CommandHandler strictly validates commands against
+    ^[\\da-z_]{1,32}$, rejecting hyphenated aliases that Telegram clients still deliver.
+    """
+
+    def __init__(
+        self,
+        command: str | Sequence[str] | set[str],
+        callback: Callable[..., Any],
+        filters: Optional[ext_filters.BaseFilter] = None,
+        block: bool = True,
+        has_args: Optional[bool | int] = None,
+    ) -> None:
+        super(CommandHandler, self).__init__(callback, block=block)
+        if isinstance(command, str):
+            commands = frozenset({command.lower()})
+        else:
+            commands = frozenset(x.lower() for x in command)
+        self.commands: frozenset[str] = commands
+        self.filters: ext_filters.BaseFilter = (
+            filters if filters is not None else ext_filters.UpdateType.MESSAGES
+        )
+        self.has_args: Optional[bool | int] = has_args
+        if isinstance(self.has_args, int) and self.has_args < 0:
+            raise ValueError("CommandHandler argument has_args cannot be a negative integer")
+
+    def check_update(
+        self, update: object
+    ) -> bool | tuple[list[str], bool | Optional[dict[str, Any]]] | None:
+        if isinstance(update, Update) and update.effective_message:
+            message = update.effective_message
+            if message.text and message.text.startswith("/"):
+                parts = message.text.split()
+                if not parts:
+                    return None
+                token = parts[0][1:]
+                bot_user = None
+                try:
+                    if message.get_bot():
+                        bot_user = message.get_bot().username
+                except Exception:
+                    bot_user = None
+                cmd_parts = token.split("@")
+                if len(cmd_parts) > 1 and bot_user:
+                    if cmd_parts[1].lower() != bot_user.lower():
+                        return None
+                cmd_name = cmd_parts[0].lower()
+                if cmd_name in self.commands:
+                    args = parts[1:]
+                    if not self._check_correct_args(args):
+                        return None
+                    filter_result = self.filters.check_update(update)
+                    if filter_result:
+                        return args, filter_result
+                    return False
+        return None
+
 
 def build_application(token: Optional[str] = None) -> Application:
     bot_token = token or config.TELEGRAM_BOT_TOKEN or "123456:dummytoken"
@@ -162,6 +228,16 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(CommandHandler("delete", commands.delete_handler))
     app.add_handler(CommandHandler("list", commands.list_handler))
     app.add_handler(CommandHandler("status", commands.status_handler))
+    app.add_handler(CommandHandler("plan", commands.directive_handler))
+    app.add_handler(CommandHandler("boost", commands.directive_handler))
+    app.add_handler(CommandHandler("goal", commands.directive_handler))
+    app.add_handler(CommandHandler("grill_me", commands.directive_handler))
+    app.add_handler(DirectiveCommandHandler("grill-me", commands.directive_handler))
+    app.add_handler(CommandHandler("teamwork", commands.directive_handler))
+    app.add_handler(DirectiveCommandHandler("teamwork-preview", commands.directive_handler))
+    app.add_handler(CommandHandler("learn", commands.directive_handler))
+    app.add_handler(CommandHandler("title", commands.title_handler))
+    app.add_handler(CommandHandler("rename", commands.title_handler))
 
     # Native Telegram Topic Event Handlers
     app.add_handler(MessageHandler(filters.StatusUpdate.FORUM_TOPIC_CREATED, topics.topic_created_handler))
@@ -170,13 +246,18 @@ def build_application(token: Optional[str] = None) -> Application:
 
     # Callback Query Handlers
     app.add_handler(CallbackQueryHandler(commands.model_callback_handler, pattern=r"^model_select:"))
+    app.add_handler(
+        CallbackQueryHandler(
+            commands.delete_callback_handler, pattern=r"^delete_(confirm|cancel):"
+        )
+    )
 
-    # Message Router (Text, Voice, Photos, Documents) - Excludes commands and status updates
+    # Fallback Message Router (Text, Voice, Photos, Documents)
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.VOICE | filters.PHOTO | filters.Document.ALL)
             & ~filters.StatusUpdate.ALL,
-            messages.message_router
+            messages.message_router,
         )
     )
 

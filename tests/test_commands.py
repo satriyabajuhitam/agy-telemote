@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
@@ -26,6 +27,7 @@ def make_mock_update(user_id=123, chat_id=456, thread_id=0, text="/cmd", args=No
     message.forum_topic_created = None
     message.forum_topic_edited = None
     message.forum_topic_closed = None
+    message.reply_to_message = None
     update.message = message
 
     context = MagicMock()
@@ -80,7 +82,9 @@ async def test_new_handler_custom_title(tmp_db_path, monkeypatch):
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
 
-    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new Auth Feature", args=["Auth", "Feature"])
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=0, text="/new Auth Feature", args=["Auth", "Feature"]
+    )
     mock_topic = MagicMock()
     mock_topic.message_thread_id = 88
     context.bot.create_forum_topic.return_value = mock_topic
@@ -136,6 +140,7 @@ async def test_new_handler_fallback_on_create_failure(tmp_db_path, monkeypatch):
 async def test_new_handler_retry_after(tmp_db_path, monkeypatch):
     from datetime import timedelta
     from telegram.error import RetryAfter
+
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -150,7 +155,9 @@ async def test_new_handler_retry_after(tmp_db_path, monkeypatch):
     assert "retry in 7s" in reply
 
     # Test RetryAfter with timedelta object via presentation.get_retry_delay
-    update2, context2 = make_mock_update(user_id=123, chat_id=777, thread_id=5, text="/new", args=[])
+    update2, context2 = make_mock_update(
+        user_id=123, chat_id=777, thread_id=5, text="/new", args=[]
+    )
     context2.bot.create_forum_topic.side_effect = RetryAfter(timedelta(seconds=14))
 
     await commands.new_handler(update2, context2)
@@ -173,7 +180,7 @@ async def test_status_handler(tmp_db_path, monkeypatch):
         workspace_path=str(config.PROJECT_DIR),
         conversation_id="conv-abc-123",
         model="pro",
-        db_path=tmp_db_path
+        db_path=tmp_db_path,
     )
 
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=42, text="/status")
@@ -205,10 +212,7 @@ async def test_status_handler_markdown_bad_request_fallback(tmp_db_path, monkeyp
     await db.init_db(tmp_db_path)
 
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/status")
-    update.message.reply_text.side_effect = [
-        BadRequest("Can't parse entities"),
-        AsyncMock()
-    ]
+    update.message.reply_text.side_effect = [BadRequest("Can't parse entities"), AsyncMock()]
 
     await commands.status_handler(update, context)
     assert update.message.reply_text.call_count == 2
@@ -253,6 +257,7 @@ async def test_start_and_help_handlers(monkeypatch):
 @pytest.mark.asyncio
 async def test_native_topic_created_handler(tmp_db_path, monkeypatch):
     from src.handlers import topics
+
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -284,6 +289,7 @@ async def test_native_topic_created_handler(tmp_db_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_message_router_fallback_topic_creation(tmp_db_path, monkeypatch):
     from src.handlers import messages
+
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -316,6 +322,7 @@ async def test_message_router_fallback_topic_creation(tmp_db_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_message_router_uploads_gitignore(tmp_db_path, tmp_path, monkeypatch):
     from src.handlers import messages
+
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     mock_proj = tmp_path / "test_proj"
@@ -365,7 +372,13 @@ async def test_new_handler_underscores_markdown_safety(tmp_db_path, monkeypatch)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
 
-    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new feat_auth_oauth2", args=["feat_auth_oauth2"])
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=0,
+        text="/new feat_auth_oauth2",
+        args=["feat_auth_oauth2"],
+    )
     mock_topic = MagicMock()
     mock_topic.message_thread_id = 101
     context.bot.create_forum_topic.return_value = mock_topic
@@ -385,7 +398,9 @@ async def test_status_handler_resilience_to_errors(tmp_db_path, monkeypatch):
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
 
-    monkeypatch.setattr(projects, "get_or_create_project_id", MagicMock(side_effect=RuntimeError("Disk failure")))
+    monkeypatch.setattr(
+        projects, "get_or_create_project_id", MagicMock(side_effect=RuntimeError("Disk failure"))
+    )
     monkeypatch.setattr("psutil.disk_usage", MagicMock(side_effect=OSError("Drive unmounted")))
 
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/status")
@@ -403,7 +418,9 @@ async def test_model_handler_unregistered_topic(tmp_db_path, monkeypatch):
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
 
-    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=202, text="/model pro", args=["pro"])
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=202, text="/model pro", args=["pro"]
+    )
     await commands.model_handler(update, context)
 
     saved = await db.get_topic(777, 202, db_path=tmp_db_path)
@@ -450,11 +467,27 @@ async def test_delete_handler_with_underscores(tmp_db_path, monkeypatch):
         topic_name="feat_payment_gateway",
         workspace_path=str(config.PROJECT_DIR),
         conversation_id=None,
-        db_path=tmp_db_path
+        db_path=tmp_db_path,
     )
 
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=404, text="/delete")
     await commands.delete_handler(update, context)
+
+    # Confirmation prompt presented, topic not deleted yet
+    saved = await db.get_topic(777, 404, db_path=tmp_db_path)
+    assert saved is not None
+
+    cb_update = MagicMock(spec=Update)
+    cb_update.effective_user = MagicMock(spec=User, id=123)
+    cb_update.effective_chat = MagicMock(spec=Chat, id=777)
+    cb_query = MagicMock()
+    cb_query.data = "delete_confirm:404"
+    cb_query.message = MagicMock(spec=Message)
+    cb_query.message.message_thread_id = 404
+    cb_query.answer = AsyncMock()
+    cb_update.callback_query = cb_query
+
+    await commands.delete_callback_handler(cb_update, context)
 
     saved = await db.get_topic(777, 404, db_path=tmp_db_path)
     assert saved is None
@@ -468,6 +501,7 @@ async def test_delete_handler_with_underscores(tmp_db_path, monkeypatch):
 async def test_message_router_voice_note_with_underscores(tmp_db_path, tmp_path, monkeypatch):
     from src.handlers import messages
     from src import stt
+
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     mock_proj = tmp_path / "voice_proj"
@@ -504,7 +538,9 @@ async def test_message_router_voice_note_with_underscores(tmp_db_path, tmp_path,
     context.bot.get_file = AsyncMock(return_value=mock_tg_file)
     context.bot.send_message = AsyncMock()
 
-    monkeypatch.setattr(stt, "transcribe_audio", AsyncMock(return_value="check_file_syntax and test_run"))
+    monkeypatch.setattr(
+        stt, "transcribe_audio", AsyncMock(return_value="check_file_syntax and test_run")
+    )
 
     with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(update, context)
@@ -514,6 +550,7 @@ async def test_message_router_voice_note_with_underscores(tmp_db_path, tmp_path,
 @pytest.mark.asyncio
 async def test_message_router_upload_path_traversal_blocked(tmp_db_path, tmp_path, monkeypatch):
     from src.handlers import messages
+
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     mock_proj = tmp_path / "traversal_proj"
@@ -557,6 +594,7 @@ async def test_message_router_upload_path_traversal_blocked(tmp_db_path, tmp_pat
 
 def test_bot_setup_and_handlers():
     import src.bot
+
     app = src.bot.build_application("123456:dummytoken")
     assert len(app.handlers[0]) >= 8
 
@@ -627,7 +665,9 @@ async def test_model_handler_menu_keyboard_preservation(tmp_db_path, monkeypatch
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
 
-    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/model", args=[])
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=10, text="/model", args=[]
+    )
     await commands.model_handler(update, context)
 
     update.message.reply_text.assert_called_once()
@@ -635,11 +675,7 @@ async def test_model_handler_menu_keyboard_preservation(tmp_db_path, monkeypatch
     assert "reply_markup" in kwargs
     reply_markup = kwargs["reply_markup"]
     assert reply_markup is not None
-    button_callbacks = [
-        btn.callback_data
-        for row in reply_markup.inline_keyboard
-        for btn in row
-    ]
+    button_callbacks = [btn.callback_data for row in reply_markup.inline_keyboard for btn in row]
     assert "model_select:flash_lite" in button_callbacks
     assert "model_select:flash" in button_callbacks
     assert "model_select:pro" in button_callbacks
@@ -652,7 +688,9 @@ async def test_model_handler_menu_keyboard_preservation_on_fallback(tmp_db_path,
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
 
-    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/model", args=[])
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=10, text="/model", args=[]
+    )
     update.message.reply_text.side_effect = [
         BadRequest("Can't parse entities in markdown"),
         AsyncMock(),
@@ -685,7 +723,9 @@ def test_no_redundant_badrequest_reply_wrappers_in_commands():
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                assert alias.name != "BadRequest", "BadRequest should not be imported in commands.py"
+                assert alias.name != "BadRequest", (
+                    "BadRequest should not be imported in commands.py"
+                )
 
     # Assert no try ... except BadRequest blocks
     for node in ast.walk(tree):
@@ -697,7 +737,9 @@ def test_no_redundant_badrequest_reply_wrappers_in_commands():
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if node.func.attr == "reply_text":
-                pytest.fail("Direct message.reply_text call found in commands.py; must use safe_reply instead")
+                pytest.fail(
+                    "Direct message.reply_text call found in commands.py; must use safe_reply instead"
+                )
 
 
 @pytest.mark.asyncio
@@ -939,7 +981,9 @@ async def test_new_handler_empty_whitespace_title_fallback(tmp_db_path, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_new_handler_flat_fallback_cancels_task_and_shows_botfather_tip(tmp_db_path, monkeypatch):
+async def test_new_handler_flat_fallback_cancels_task_and_shows_botfather_tip(
+    tmp_db_path, monkeypatch
+):
     """Verifies that flat fallback drains active/queued Turns for (chat_id, origin_thread) and appends BotFather tip in private DM."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -1079,8 +1123,10 @@ async def test_new_handler_flat_fallback_cleans_old_conversation_and_preserves_m
     update, context = make_mock_update(user_id=123, chat_id=888, thread_id=0, text="/new", args=[])
     context.bot.create_forum_topic.side_effect = BadRequest("Chat is not a forum")
 
-    with patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv, \
-         patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain:
+    with (
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+    ):
         await commands.new_handler(update, context)
         mock_del_conv.assert_awaited_once_with("conv-to-delete")
         mock_drain.assert_awaited_once_with(0, chat_id=888)
@@ -1094,7 +1140,7 @@ async def test_new_handler_flat_fallback_cleans_old_conversation_and_preserves_m
 
 @pytest.mark.asyncio
 async def test_delete_handler_cancels_and_drains_tasks(tmp_db_path, monkeypatch):
-    """Verifies /delete on thread_id > 0 drains active and pending Turns with chat_id."""
+    """Verifies /delete confirmation on thread_id > 0 drains active and pending Turns with chat_id."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1110,9 +1156,25 @@ async def test_delete_handler_cancels_and_drains_tasks(tmp_db_path, monkeypatch)
 
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=50, text="/delete")
 
-    with patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=2)) as mock_drain, \
-         patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del:
+    cb_update = MagicMock(spec=Update)
+    cb_update.effective_user = MagicMock(spec=User, id=123)
+    cb_update.effective_chat = MagicMock(spec=Chat, id=777)
+    cb_query = MagicMock()
+    cb_query.data = "delete_confirm:50"
+    cb_query.message = MagicMock(spec=Message)
+    cb_query.message.message_thread_id = 50
+    cb_query.answer = AsyncMock()
+    cb_update.callback_query = cb_query
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=2)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del,
+    ):
         await commands.delete_handler(update, context)
+        mock_drain.assert_not_called()
+        mock_del.assert_not_called()
+
+        await commands.delete_callback_handler(cb_update, context)
         mock_drain.assert_awaited_once_with(50, chat_id=777)
         mock_del.assert_awaited_once_with("conv-to-del")
 
@@ -1256,7 +1318,9 @@ async def test_new_handler_utf16_surrogate_emoji_bounding(tmp_db_path, monkeypat
     await db.init_db(tmp_db_path)
 
     emojis_65 = "🎉" * 65
-    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text=f"/new {emojis_65}", args=[emojis_65])
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=0, text=f"/new {emojis_65}", args=[emojis_65]
+    )
     mock_topic = MagicMock()
     mock_topic.message_thread_id = 99
     context.bot.create_forum_topic.return_value = mock_topic
@@ -1270,33 +1334,38 @@ async def test_new_handler_utf16_surrogate_emoji_bounding(tmp_db_path, monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error_text", [
-    "Topic_title_too_long",
-    "Topic_name_invalid",
-    "name is empty",
-    "title is too long",
-    "Topic title too long",
-    "Topic title is invalid",
-    "Topic name invalid",
-    "Topic name is invalid",
-    "Invalid topic title",
-    "Invalid topic name",
-    "Title is invalid",
-    "Name is invalid",
-    "Name is too long",
-    "Title too long",
-    "Topic_title_empty",
-    "Topic name is empty",
-    "NAME_INVALID",
-    "NAME_EMPTY",
-    "TITLE_INVALID",
-    "TITLE_EMPTY",
-    "Name invalid",
-    "Name empty",
-    "Name too long",
-    "Title too long",
-])
-async def test_new_handler_badrequest_payload_error_preserves_session(tmp_db_path, monkeypatch, error_text):
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "Topic_title_too_long",
+        "Topic_name_invalid",
+        "name is empty",
+        "title is too long",
+        "Topic title too long",
+        "Topic title is invalid",
+        "Topic name invalid",
+        "Topic name is invalid",
+        "Invalid topic title",
+        "Invalid topic name",
+        "Title is invalid",
+        "Name is invalid",
+        "Name is too long",
+        "Title too long",
+        "Topic_title_empty",
+        "Topic name is empty",
+        "NAME_INVALID",
+        "NAME_EMPTY",
+        "TITLE_INVALID",
+        "TITLE_EMPTY",
+        "Name invalid",
+        "Name empty",
+        "Name too long",
+        "Title too long",
+    ],
+)
+async def test_new_handler_badrequest_payload_error_preserves_session(
+    tmp_db_path, monkeypatch, error_text
+):
     """Verifies that BadRequest payload errors (title too long / invalid) preserve active Session in SQLite,
     notify user, and do not drain Turns or delete conversation.
     """
@@ -1316,11 +1385,15 @@ async def test_new_handler_badrequest_payload_error_preserves_session(tmp_db_pat
         db_path=tmp_db_path,
     )
 
-    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new Bad Title", args=["Bad", "Title"])
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=0, text="/new Bad Title", args=["Bad", "Title"]
+    )
     context.bot.create_forum_topic.side_effect = BadRequest(error_text)
 
-    with patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain, \
-         patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del:
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del,
+    ):
         await commands.new_handler(update, context)
 
         mock_drain.assert_not_called()
@@ -1329,7 +1402,9 @@ async def test_new_handler_badrequest_payload_error_preserves_session(tmp_db_pat
     # Verify user notified
     update.message.reply_text.assert_called_once()
     reply = update.message.reply_text.call_args[0][0]
-    assert "⚠️ Invalid topic title. Active Session preserved; please retry with a valid title." in reply
+    assert (
+        "⚠️ Invalid topic title. Active Session preserved; please retry with a valid title." in reply
+    )
 
     # Verify active Session preserved in SQLite
     topic_in_db = await db.get_topic(777, 0, db_path=tmp_db_path)
@@ -1339,7 +1414,9 @@ async def test_new_handler_badrequest_payload_error_preserves_session(tmp_db_pat
 
 
 @pytest.mark.asyncio
-async def test_new_handler_badrequest_capability_error_falls_back_to_flat_dm(tmp_db_path, monkeypatch):
+async def test_new_handler_badrequest_capability_error_falls_back_to_flat_dm(
+    tmp_db_path, monkeypatch
+):
     """Verifies that BadRequest capability errors ('chat is not a forum', 'forum_closed') trigger flat DM fallback."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -1356,11 +1433,15 @@ async def test_new_handler_badrequest_capability_error_falls_back_to_flat_dm(tmp
         db_path=tmp_db_path,
     )
 
-    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/new Fallback", args=["Fallback"])
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=0, text="/new Fallback", args=["Fallback"]
+    )
     context.bot.create_forum_topic.side_effect = BadRequest("Chat is not a forum")
 
-    with patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain, \
-         patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del:
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del,
+    ):
         await commands.new_handler(update, context)
 
         mock_drain.assert_called_once()
@@ -1392,13 +1473,16 @@ async def test_commands_canonical_terminology_in_replies(tmp_db_path, monkeypatc
     upd_clear, ctx_clear = make_mock_update(user_id=123, chat_id=777, thread_id=10, text="/clear")
     await commands.clear_handler(upd_clear, ctx_clear)
     clear_text = upd_clear.message.reply_text.call_args[0][0]
-    assert "🧹 Cleared! Active Session trajectory in this topic has been reset. Ready for a fresh Session!" in clear_text
+    assert (
+        "🧹 Cleared! Active Session trajectory in this topic has been reset. Ready for a fresh Session!"
+        in clear_text
+    )
     assert "conversation history" not in clear_text.lower()
 
 
 @pytest.mark.asyncio
 async def test_delete_handler_delivers_confirmation_via_deliver_text(tmp_db_path, monkeypatch):
-    """Verifies that delete_handler delivers its confirmation message via deliver_text to thread_id=0."""
+    """Verifies that deletion delivers its summary message via deliver_text to thread_id=0."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1413,8 +1497,22 @@ async def test_delete_handler_delivers_confirmation_via_deliver_text(tmp_db_path
     )
 
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=404, text="/delete")
+
+    cb_update = MagicMock(spec=Update)
+    cb_update.effective_user = MagicMock(spec=User, id=123)
+    cb_update.effective_chat = MagicMock(spec=Chat, id=777)
+    cb_query = MagicMock()
+    cb_query.data = "delete_confirm:404"
+    cb_query.message = MagicMock(spec=Message)
+    cb_query.message.message_thread_id = 404
+    cb_query.answer = AsyncMock()
+    cb_update.callback_query = cb_query
+
     with patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver:
         await commands.delete_handler(update, context)
+        mock_deliver.assert_not_called()
+
+        await commands.delete_callback_handler(cb_update, context)
         mock_deliver.assert_awaited_once()
         call_args = mock_deliver.call_args[0]
         assert call_args[0] == context.bot
@@ -1488,8 +1586,3300 @@ async def test_status_handler_topic_queue_metrics_variations(tmp_db_path, monkey
         assert "• Topic Queue: Idle (2 queued)" in reply
 
 
+@pytest.mark.asyncio
+async def test_title_handler_ttl_01_topic_title_sync(tmp_db_path, monkeypatch):
+    """Scenario [TTL-01]: Topic Title Updated in SQLite Database and Telegram Forum Topic API."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Old Topic Title",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Database Migration Task",
+        args=["Database", "Migration", "Task"],
+    )
+
+    await commands.title_handler(update, context)
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Database Migration Task"
+
+    context.bot.edit_forum_topic.assert_called_once_with(777, 42, name="Database Migration Task")
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Database Migration Task" in reply_text
 
 
+@pytest.mark.asyncio
+async def test_title_handler_ttl_02_empty_arguments_emits_force_reply(tmp_db_path, monkeypatch):
+    """Scenario [TTL-02]: Empty Title Command Invocation Emits ForceReply Prompt."""
+    from telegram import ForceReply
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title",
+        args=[],
+    )
+
+    await commands.title_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_kwargs = update.message.reply_text.call_args[1]
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "title" in reply_text.lower()
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Original Name"
+
+    context.bot.edit_forum_topic.assert_not_called()
+
+
+setattr(test_title_handler_ttl_01_topic_title_sync, "TTL-01", True)
+setattr(test_title_handler_ttl_02_empty_arguments_emits_force_reply, "TTL-02", True)
+
+
+@pytest.mark.asyncio
+async def test_title_handler_ttl_03_title_truncation_and_control_character_sanitization(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [TTL-03]: Title Truncation and Control Character Sanitization Under 128 Characters."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Initial Topic",
+        db_path=tmp_db_path,
+    )
+
+    raw_title = "Feature\nwith\nnewlines\x00\x08and\tcontrol\x1fchars   " + ("A" * 150)
+    args = raw_title.split()
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text=f"/title {raw_title}",
+        args=args,
+    )
+
+    await commands.title_handler(update, context)
+
+    context.bot.edit_forum_topic.assert_called_once()
+    passed_name = context.bot.edit_forum_topic.call_args[1]["name"]
+
+    assert len(passed_name) <= 128
+    assert "\n" not in passed_name
+    assert "\r" not in passed_name
+    assert "\t" not in passed_name
+    assert "\x00" not in passed_name
+    assert "\x08" not in passed_name
+    assert "\x1f" not in passed_name
+    assert "  " not in passed_name
+    assert passed_name.startswith("Feature with newlines and control chars")
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == passed_name
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert passed_name in reply_text
+
+
+@pytest.mark.asyncio
+async def test_title_handler_edge_05_general_thread_title_rename_updates_database(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-05]: General Thread Title Rename Updates Database With Telegram Fallback."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=0,
+        topic_name="Initial General Title",
+        conversation_id="conv-general-0",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=0,
+        text="/title Main Project Hub",
+        args=["Main", "Project", "Hub"],
+    )
+
+    await commands.title_handler(update, context)
+
+    topic = await db.get_topic(777, 0, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Main Project Hub"
+    assert topic["conversation_id"] == "conv-general-0"
+
+    context.bot.edit_forum_topic.assert_not_called()
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Main Project Hub" in reply_text
+
+
+setattr(
+    test_title_handler_ttl_03_title_truncation_and_control_character_sanitization, "TTL-03", True
+)
+setattr(test_title_handler_edge_05_general_thread_title_rename_updates_database, "EDGE-05", True)
+
+
+@pytest.mark.asyncio
+async def test_title_handler_edge_11_astral_emoji_truncation_dispatched(tmp_db_path, monkeypatch):
+    """Scenario [EDGE-11]: Title Composed of Astral Multi-Byte Emojis Safely Truncated at UTF-16 Boundary and Dispatched."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Initial Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    astral_title = "🎉" * 70
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text=f"/title {astral_title}",
+        args=[astral_title],
+    )
+
+    await commands.title_handler(update, context)
+
+    expected_title = "🎉" * 64
+    context.bot.edit_forum_topic.assert_called_once_with(777, 42, name=expected_title)
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == expected_title
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert expected_title in reply_text
+
+
+@pytest.mark.asyncio
+async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db_path, monkeypatch):
+    """Scenario [EDGE-12]: Whitespace-Only Title Argument Reverts to ForceReply Interface."""
+    from telegram import ForceReply
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Persisted Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title      \t   \t   ",
+        args=[],
+    )
+
+    await commands.title_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_kwargs = update.message.reply_text.call_args[1]
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Please provide a new title for this topic:" in reply_text
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Persisted Topic Name"
+
+    context.bot.edit_forum_topic.assert_not_called()
+
+    update2, context2 = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title \t   ",
+        args=["\t", "   "],
+    )
+    await commands.title_handler(update2, context2)
+    reply_markup2 = update2.message.reply_text.call_args[1].get("reply_markup")
+    assert isinstance(reply_markup2, ForceReply)
+    context2.bot.edit_forum_topic.assert_not_called()
+
+
+setattr(test_title_handler_edge_11_astral_emoji_truncation_dispatched, "EDGE-11", True)
+setattr(test_title_handler_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-12", True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_cls,error_args",
+    [
+        (Forbidden, ("Bot lacks can_manage_topics permission",)),
+        (BadRequest, ("Not enough rights to manage topics",)),
+    ],
+)
+async def test_title_handler_err_04_permissions_handled_gracefully(
+    error_cls, error_args, tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-04]: Telegram API Forbidden or BadRequest During Topic Edit Handled Gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title New Permission Title",
+        args=["New", "Permission", "Title"],
+    )
+    context.bot.edit_forum_topic.side_effect = error_cls(*error_args)
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="New Permission Title")
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "New Permission Title"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "New Permission Title" in reply_text
+    assert "permission" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_handler_err_04_permissions_new_topic_sqlite_created(tmp_db_path, monkeypatch):
+    """Scenario [ERR-04]: Permission error when topic row does not pre-exist in database still creates SQLite state."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=55,
+        text="/title Fresh Topic Without Preexisting Row",
+        args=["Fresh", "Topic", "Without", "Preexisting", "Row"],
+    )
+    context.bot.edit_forum_topic.side_effect = Forbidden("Bot lacks can_manage_topics permission")
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    context.bot.edit_forum_topic.assert_awaited_once_with(
+        777, 55, name="Fresh Topic Without Preexisting Row"
+    )
+
+    topic = await db.get_topic(777, 55, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Fresh Topic Without Preexisting Row"
+    assert topic["model"] == config.DEFAULT_MODEL
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Fresh Topic Without Preexisting Row" in reply_text
+    assert "permission" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_handler_err_11_rate_limit_retry_after_handled_gracefully(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-11]: Telegram API Rate Limiting RetryAfter During Topic Rename Handled Gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Rapid Update",
+        args=["Rapid", "Update"],
+    )
+    context.bot.edit_forum_topic.side_effect = RetryAfter(15)
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="Rapid Update")
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Rapid Update"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "15" in reply_text
+    assert "rate limit" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitization(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-11]: Floating rate limit delay rounds up and markdown backticks are stripped in advisory."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Prior Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Feature `Kernel` Hotfix",
+        args=["Feature", "`Kernel`", "Hotfix"],
+    )
+    context.bot.edit_forum_topic.side_effect = RetryAfter(15.2)
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+        warning_msg = mock_warning.call_args[0][0] % mock_warning.call_args[0][1:]
+        assert "16s" in warning_msg
+
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="Feature `Kernel` Hotfix")
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Feature `Kernel` Hotfix"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "16s" in reply_text
+    assert "`Feature Kernel Hotfix`" in reply_text
+    assert "rate limit" in reply_text.lower()
+
+
+setattr(test_title_handler_err_04_permissions_handled_gracefully, "ERR-04", True)
+setattr(test_title_handler_err_04_permissions_new_topic_sqlite_created, "ERR-04", True)
+setattr(test_title_handler_err_11_rate_limit_retry_after_handled_gracefully, "ERR-11", True)
+setattr(test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitization, "ERR-11", True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_instance",
+    [
+        NetworkError("Telegram connection reset"),
+        TimedOut("Request timed out"),
+    ],
+)
+async def test_title_handler_err_12_network_and_timeout_preserve_local_consistency(
+    error_instance, tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-12]: Telegram API NetworkError or TimedOut During Topic Rename Preserves Local Consistency."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Critical Hotfix",
+        args=["Critical", "Hotfix"],
+    )
+    context.bot.edit_forum_topic.side_effect = error_instance
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="Critical Hotfix")
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Critical Hotfix"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Critical Hotfix" in reply_text
+    assert "saved locally" in reply_text.lower()
+    assert "local topic title" in reply_text.lower()
+    assert "timed out" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_handler_err_12_network_error_backtick_sanitized(tmp_db_path, monkeypatch):
+    """Scenario [ERR-12]: NetworkError advisory notice strips backticks in safe_title and updates SQLite."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title `Critical` `Hotfix`",
+        args=["`Critical`", "`Hotfix`"],
+    )
+    context.bot.edit_forum_topic.side_effect = NetworkError("Connection reset by peer")
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "`Critical` `Hotfix`"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "`Critical Hotfix`" in reply_text
+    assert "saved locally" in reply_text.lower()
+    assert "timed out" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_handler_err_12_existing_metadata_preserved_under_network_error(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-12]: Topic metadata preserved in SQLite when Telegram edit raises NetworkError."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=88,
+        topic_name="Old Architecture",
+        workspace_path="/workspace/alpha",
+        conversation_id="conv_persist_456",
+        model="claude-3-5-sonnet",
+        last_synced_step_index=42,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=88,
+        text="/title New Resilient Seam",
+        args=["New", "Resilient", "Seam"],
+    )
+    context.bot.edit_forum_topic.side_effect = NetworkError("Host unreachable")
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 88, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "New Resilient Seam"
+    assert topic["workspace_path"] == "/workspace/alpha"
+    assert topic["conversation_id"] == "conv_persist_456"
+    assert topic["model"] == "claude-3-5-sonnet"
+    assert topic["last_synced_step_index"] == 42
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "saved locally" in reply_text.lower()
+    assert "New Resilient Seam" in reply_text
+    assert "timed out" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_handler_err_12_text_fallback_timed_out(tmp_db_path, monkeypatch):
+    """Scenario [ERR-12]: Empty context.args falls back to message text under TimedOut."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=99,
+        text="/title Fallback Title",
+        args=None,
+    )
+    context.args = None
+    context.bot.edit_forum_topic.side_effect = TimedOut("Socket timeout")
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 99, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Fallback Title"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Fallback Title" in reply_text
+    assert "saved locally" in reply_text.lower()
+    assert "timed out" in reply_text.lower()
+
+
+setattr(test_title_handler_err_12_network_and_timeout_preserve_local_consistency, "ERR-12", True)
+setattr(test_title_handler_err_12_network_error_backtick_sanitized, "ERR-12", True)
+setattr(test_title_handler_err_12_existing_metadata_preserved_under_network_error, "ERR-12", True)
+setattr(test_title_handler_err_12_text_fallback_timed_out, "ERR-12", True)
+
+
+@pytest.mark.asyncio
+async def test_delete_handler_del_01_confirmation_keyboard(tmp_db_path, monkeypatch):
+    """Scenario [DEL-01]: Delete Command in Specific Topic Presents Confirmation Inline Keyboard."""
+    from telegram import InlineKeyboardMarkup
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=77, text="/delete")
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+    ):
+        await commands.delete_handler(update, context)
+
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is not None
+        assert saved["topic_name"] == "Auth Spike"
+
+        update.message.reply_text.assert_called_once()
+        call_args, call_kwargs = update.message.reply_text.call_args
+        reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+        assert (
+            "⚠️ Apakah Anda yakin ingin menghapus topik Auth Spike dan seluruh memori sesinya?"
+            in reply_text
+        )
+
+        reply_markup = call_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, InlineKeyboardMarkup)
+        buttons = [btn for row in reply_markup.inline_keyboard for btn in row]
+        confirm_btn = next((b for b in buttons if b.callback_data == "delete_confirm:77"), None)
+        cancel_btn = next((b for b in buttons if b.callback_data == "delete_cancel:77"), None)
+
+        assert confirm_btn is not None
+        assert "Ya, Hapus" in confirm_btn.text
+        assert cancel_btn is not None
+        assert "Batal" in cancel_btn.text
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_del_02_confirm_triggers_deletion(tmp_db_path, monkeypatch):
+    """Scenario [DEL-02]: Confirm Button Triggers Topic Drain, Conversation Purge, and Topic Deletion."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:77"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 77
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=1)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once()
+        mock_drain.assert_awaited_once_with(77, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_abc123")
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is None
+
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=77)
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "Auth Spike" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
+setattr(test_delete_handler_del_01_confirmation_keyboard, "DEL-01", True)
+setattr(test_delete_callback_handler_del_02_confirm_triggers_deletion, "DEL-02", True)
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_del_03_cancel_deletes_prompt(tmp_db_path, monkeypatch):
+    """Scenario [DEL-03]: Cancel Button Deletes Confirmation Keyboard Prompt Cleanly."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_cancel:77"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 77
+    query.message.delete = AsyncMock()
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once_with("Penghapusan dibatalkan.")
+        query.message.delete.assert_awaited_once()
+
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+        mock_deliver.assert_not_called()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is not None
+        assert saved["topic_name"] == "Auth Spike"
+
+
+@pytest.mark.asyncio
+async def test_delete_handler_edge_06_thread_zero_rejection(monkeypatch):
+    """Scenario [EDGE-06]: Delete Invoked in General Thread Rejects Immediately Without Keyboard."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(
+        user_id=123, chat_id=-1001234567, thread_id=0, text="/delete"
+    )
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+    ):
+        await commands.delete_handler(update, context)
+
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+
+        update.message.reply_text.assert_called_once()
+        call_args, call_kwargs = update.message.reply_text.call_args
+        reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+        reply_markup = call_kwargs.get("reply_markup")
+
+        assert reply_markup is None
+        assert "General thread cannot be deleted" in reply_text
+        assert "/clear" in reply_text
+
+
+setattr(test_delete_callback_handler_del_03_cancel_deletes_prompt, "DEL-03", True)
+setattr(test_delete_handler_edge_06_thread_zero_rejection, "EDGE-06", True)
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_del_03_cancel_exception_resilience(tmp_db_path, monkeypatch):
+    """Scenario [DEL-03]: Cancellation handles query.message.delete() exceptions gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_cancel:77"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 77
+    query.message.delete = AsyncMock(side_effect=BadRequest("Message to delete not found"))
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once_with("Penghapusan dibatalkan.")
+        query.message.delete.assert_awaited_once()
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is not None
+        assert saved["topic_name"] == "Auth Spike"
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_del_03_inaccessible_message_fallback(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DEL-03]: InaccessibleMessage lacking delete method falls back to bot.delete_message."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_cancel:77"
+    inaccessible_msg = MagicMock()
+    del inaccessible_msg.delete
+    inaccessible_msg.message_id = 888
+    inaccessible_msg.chat_id = 777
+    query.message = inaccessible_msg
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_message = AsyncMock()
+
+    await commands.delete_callback_handler(update, context)
+
+    query.answer.assert_awaited_once_with("Penghapusan dibatalkan.")
+    context.bot.delete_message.assert_awaited_once_with(chat_id=777, message_id=888)
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_del_03_unauthorized_click_blocked(tmp_db_path, monkeypatch):
+    """Scenario [DEL-03]: Unauthorized user clicking cancel does not delete message or answer with confirmation."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=999)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_cancel:77"
+    query.message = MagicMock(spec=Message)
+    query.message.delete = AsyncMock()
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+
+    await commands.delete_callback_handler(update, context)
+
+    query.answer.assert_awaited_once_with()
+    query.message.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_val", [0, None])
+async def test_delete_handler_edge_06_thread_zero_and_none_rejection(
+    thread_val, tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-06]: Delete in General thread with thread_id=0 or None rejects without DB mutation."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=0,
+        chat_id=-1001234567,
+        topic_name="General",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=-1001234567, thread_id=thread_val, text="/delete"
+    )
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+    ):
+        await commands.delete_handler(update, context)
+
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+
+        update.message.reply_text.assert_called_once()
+        call_args, call_kwargs = update.message.reply_text.call_args
+        reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+        reply_markup = call_kwargs.get("reply_markup")
+
+        assert reply_markup is None
+        assert "General thread cannot be deleted" in reply_text
+        assert "/clear" in reply_text
+
+        topic = await db.get_topic(-1001234567, 0, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "General"
+
+
+@pytest.mark.asyncio
+async def test_delete_handler_edge_06_effective_chat_none_safety(monkeypatch):
+    """Scenario [EDGE-06]: Defensive verification that None effective_chat is safely handled."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=0, text="/delete")
+    update.effective_chat = None
+
+    await commands.delete_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "General thread cannot be deleted" in reply
+
+
+setattr(test_delete_callback_handler_del_03_cancel_exception_resilience, "DEL-03", True)
+setattr(test_delete_callback_handler_del_03_inaccessible_message_fallback, "DEL-03", True)
+setattr(test_delete_callback_handler_del_03_unauthorized_click_blocked, "DEL-03", True)
+setattr(test_delete_handler_edge_06_thread_zero_and_none_rejection, "EDGE-06", True)
+setattr(test_delete_handler_edge_06_effective_chat_none_safety, "EDGE-06", True)
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_edge_13_rapid_duplicate_clicks_handled_idempotently(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-13]: Rapid Duplicate Confirm Button Clicks Handled Idempotently."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update1 = MagicMock(spec=Update)
+    update1.effective_user = MagicMock(spec=User, id=123)
+    update1.effective_chat = MagicMock(spec=Chat, id=777)
+    query1 = MagicMock()
+    query1.data = "delete_confirm:77"
+    query1.message = MagicMock(spec=Message, message_thread_id=77)
+    query1.answer = AsyncMock()
+    update1.callback_query = query1
+
+    update2 = MagicMock(spec=Update)
+    update2.effective_user = MagicMock(spec=User, id=123)
+    update2.effective_chat = MagicMock(spec=Chat, id=777)
+    query2 = MagicMock()
+    query2.data = "delete_confirm:77"
+    query2.message = MagicMock(spec=Message, message_thread_id=77)
+    query2.answer = AsyncMock()
+    update2.callback_query = query2
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    async def slow_drain(*args, **kwargs):
+        await asyncio.sleep(0.01)
+        return 1
+
+    with (
+        patch("src.tasks.topic_queue.drain", side_effect=slow_drain) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await asyncio.gather(
+            commands.delete_callback_handler(update1, context),
+            commands.delete_callback_handler(update2, context),
+        )
+
+        mock_drain.assert_awaited_once_with(77, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_abc123")
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=77)
+        mock_deliver.assert_awaited_once()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is None
+
+        answers = [query1.answer.call_args, query2.answer.call_args]
+        informational_answers = [a for a in answers if a and (a[0] or a[1].get("text"))]
+        assert len(informational_answers) == 1
+        call_args, call_kwargs = informational_answers[0]
+        notice_text = call_args[0] if call_args else call_kwargs.get("text", "")
+        assert "proses" in notice_text.lower() or "sedang" in notice_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_05_unauthorized_user_blocked_with_alert(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-05]: Unauthorized User Clicks Confirmation Button Blocked Silently with Alert."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=999)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:77"
+    query.message = MagicMock(spec=Message, message_thread_id=77)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once()
+        call_args, call_kwargs = query.answer.call_args
+        show_alert = call_kwargs.get("show_alert")
+        if show_alert is None and len(call_args) > 1:
+            show_alert = call_args[1]
+        assert show_alert is True
+
+        alert_text = call_args[0] if call_args else call_kwargs.get("text", "")
+        assert any(
+            token in alert_text.lower() for token in ["izin", "ditolak", "unauthorized", "akses"]
+        )
+
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+        mock_deliver.assert_not_called()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is not None
+        assert saved["topic_name"] == "Auth Spike"
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_edge_13_burst_triple_clicks_handled_idempotently(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-13]: Burst Triple Confirm Clicks Handled Idempotently."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    updates = []
+    for _ in range(3):
+        u = MagicMock(spec=Update)
+        u.effective_user = MagicMock(spec=User, id=123)
+        u.effective_chat = MagicMock(spec=Chat, id=777)
+        q = MagicMock()
+        q.data = "delete_confirm:77"
+        q.message = MagicMock(spec=Message, message_thread_id=77)
+        q.answer = AsyncMock()
+        u.callback_query = q
+        updates.append(u)
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    async def slow_drain(*args, **kwargs):
+        await asyncio.sleep(0.01)
+        return 1
+
+    with (
+        patch("src.tasks.topic_queue.drain", side_effect=slow_drain) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await asyncio.gather(
+            commands.delete_callback_handler(updates[0], context),
+            commands.delete_callback_handler(updates[1], context),
+            commands.delete_callback_handler(updates[2], context),
+        )
+
+        mock_drain.assert_awaited_once_with(77, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_abc123")
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=77)
+        mock_deliver.assert_awaited_once()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is None
+
+        answers = [u.callback_query.answer.call_args for u in updates]
+        in_progress_answers = [
+            a for a in answers if a and (a[0] or a[1].get("text")) and "proses" in str(a).lower()
+        ]
+        assert len(in_progress_answers) == 2
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_edge_13_query_answer_failure_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-13]: Deletion Sequence Proceeds Even If Telegram query.answer() Fails."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:77"
+    query.message = MagicMock(spec=Message, message_thread_id=77)
+    query.answer = AsyncMock(side_effect=NetworkError("Telegram connection reset"))
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(77, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_abc123")
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=77)
+        mock_deliver.assert_awaited_once()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is None
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_05_unauthorized_user_network_error_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-05]: Unauthorized Button Click Handles query.answer Exception Gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=999)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:77"
+    query.message = MagicMock(spec=Message, message_thread_id=77)
+    query.answer = AsyncMock(side_effect=NetworkError("Telegram connection dropped"))
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        mock_deliver.assert_not_called()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is not None
+        assert saved["topic_name"] == "Auth Spike"
+
+
+setattr(
+    test_delete_callback_handler_edge_13_rapid_duplicate_clicks_handled_idempotently,
+    "EDGE-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_edge_13_burst_triple_clicks_handled_idempotently,
+    "EDGE-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_edge_13_query_answer_failure_resilience,
+    "EDGE-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_05_unauthorized_user_blocked_with_alert,
+    "ERR-05",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_05_unauthorized_user_network_error_resilience,
+    "ERR-05",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_06_missing_topic_handled_gracefully(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-06]: Non-Existent Topic ID in Callback Handled Gracefully Without Exceptions."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:9999"
+    query.message = MagicMock(spec=Message, message_thread_id=9999)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once()
+        mock_drain.assert_awaited_once_with(9999, chat_id=777)
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=9999)
+        mock_deliver.assert_awaited_once()
+
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "9999" in del_args[3]
+
+        saved = await db.get_topic(777, 9999, db_path=tmp_db_path)
+        assert saved is None
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_06_missing_topic_telegram_error_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-06]: Non-existent topic where Telegram delete_forum_topic fails is handled gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:9999"
+    query.message = MagicMock(spec=Message, message_thread_id=9999)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock(side_effect=BadRequest("Topic not found"))
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once()
+        mock_drain.assert_awaited_once_with(9999, chat_id=777)
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=9999)
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to delete_forum_topic" in str(args) for args in warning_calls)
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "9999" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_13_agentapi_rpc_failure_does_not_abort_deletion(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-13]: AgentAPI Conversation Purge Failure (RPC exception) Does Not Abort Topic Deletion."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=88,
+        chat_id=777,
+        topic_name="Faulty Conv Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_faulty",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:88"
+    query.message = MagicMock(spec=Message, message_thread_id=88)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=1)) as mock_drain,
+        patch(
+            "src.agentapi.delete_conversation",
+            new=AsyncMock(side_effect=ConnectionError("ConnectRPC server unreachable")),
+        ) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(88, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_faulty")
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to delete conversation" in str(args) for args in warning_calls)
+
+        saved = await db.get_topic(777, 88, db_path=tmp_db_path)
+        assert saved is None
+
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=88)
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "Faulty Conv Topic" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_13_agentapi_filesystem_failure_does_not_abort_deletion(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-13]: AgentAPI Conversation Purge Failure (filesystem exception) Does Not Abort Topic Deletion."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=89,
+        chat_id=777,
+        topic_name="FS Faulty Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_fs_faulty",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:89"
+    query.message = MagicMock(spec=Message, message_thread_id=89)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=1)) as mock_drain,
+        patch(
+            "src.agentapi.delete_conversation",
+            new=AsyncMock(side_effect=OSError("Read-only file system")),
+        ) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(89, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_fs_faulty")
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to delete conversation" in str(args) for args in warning_calls)
+
+        saved = await db.get_topic(777, 89, db_path=tmp_db_path)
+        assert saved is None
+
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=89)
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "FS Faulty Topic" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_06_missing_topic_drain_failure_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-06]: Missing Topic ID where queue drain raises an exception is handled gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:9998"
+    query.message = MagicMock(spec=Message, message_thread_id=9998)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch(
+            "src.tasks.topic_queue.drain",
+            new=AsyncMock(side_effect=RuntimeError("Topic queue corrupted")),
+        ) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(9998, chat_id=777)
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=9998)
+        mock_deliver.assert_awaited_once()
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to drain queue" in str(args) for args in warning_calls)
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_06_null_or_missing_topic_name_fallback(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-06]: Topic record with null or missing topic_name falls back cleanly without exception."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    async with db.get_db_connection(tmp_db_path) as conn:
+        await conn.execute(
+            "INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path) VALUES (?, ?, ?, ?)",
+            (777, 9997, "", str(config.PROJECT_DIR)),
+        )
+        await conn.commit()
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:9997"
+    query.message = MagicMock(spec=Message, message_thread_id=9997)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)),
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert "Topic 9997" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_13_agentapi_whitespace_conv_id_skipped(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-13]: Whitespace-only conversation_id is skipped without calling delete_conversation."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=91,
+        chat_id=777,
+        topic_name="Whitespace Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="   ",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:91"
+    query.message = MagicMock(spec=Message, message_thread_id=91)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)),
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_del_conv.assert_not_called()
+        mock_deliver.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_13_deliver_text_failure_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-13]: Telegram delivery failure to General thread is logged and does not crash handler."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=92,
+        chat_id=777,
+        topic_name="Delivery Fail Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_delivery_fail",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:92"
+    query.message = MagicMock(spec=Message, message_thread_id=92)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)),
+        patch(
+            "src.agentapi.delete_conversation",
+            new=AsyncMock(side_effect=ConnectionError("RPC fail")),
+        ),
+        patch(
+            "src.handlers.commands.deliver_text",
+            new=AsyncMock(side_effect=RuntimeError("General thread deliver failed")),
+        ),
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to delete conversation" in str(args) for args in warning_calls)
+        assert any(
+            "Failed to deliver topic deletion notification" in str(args) for args in warning_calls
+        )
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_14_bad_request_retains_db_deletion_and_notice(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-14]: Telegram API BadRequest during delete_forum_topic is caught, warning logged, SQLite cleared, notice delivered."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=141,
+        chat_id=777,
+        topic_name="Bad Request Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_bad_req",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:141"
+    query.message = MagicMock(spec=Message, message_thread_id=141)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock(side_effect=BadRequest("Chat not found"))
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=1)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(141, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_bad_req")
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=141)
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any(
+            "Failed to delete_forum_topic" in str(args) and "permissions or API error" in str(args)
+            for args in warning_calls
+        )
+
+        saved = await db.get_topic(777, 141, db_path=tmp_db_path)
+        assert saved is None
+        assert (777, 141) not in commands._deleting_topics
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "Bad Request Topic" in del_args[3]
+        assert "141" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_14_forbidden_retains_db_deletion_and_notice(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-14]: Telegram API Forbidden during delete_forum_topic is caught, warning logged, SQLite cleared, notice delivered."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=142,
+        chat_id=777,
+        topic_name="Forbidden Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_forbidden",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:142"
+    query.message = MagicMock(spec=Message, message_thread_id=142)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock(
+        side_effect=Forbidden("Forbidden: bot lacks delete permissions")
+    )
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(142, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_forbidden")
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=142)
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any(
+            "Failed to delete_forum_topic" in str(args) and "permissions or API error" in str(args)
+            for args in warning_calls
+        )
+
+        saved = await db.get_topic(777, 142, db_path=tmp_db_path)
+        assert saved is None
+        assert (777, 142) not in commands._deleting_topics
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "Forbidden Topic" in del_args[3]
+        assert "142" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_14_backticks_and_none_conv_id_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-14]: Telegram API error with backtick title and None conv_id sanitizes and frees lock."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=143,
+        chat_id=777,
+        topic_name="Hotfix `v2.1` Critical",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id=None,
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:143"
+    query.message = MagicMock(spec=Message, message_thread_id=143)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock(
+        side_effect=Forbidden("Forbidden: bot lacks rights to delete topic")
+    )
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(143, chat_id=777)
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=143)
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any(
+            "Failed to delete_forum_topic" in str(args) and "permissions or API error" in str(args)
+            for args in warning_calls
+        )
+
+        saved = await db.get_topic(777, 143, db_path=tmp_db_path)
+        assert saved is None
+        assert (777, 143) not in commands._deleting_topics
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "Hotfix v2.1 Critical" in del_args[3]
+        assert "`Hotfix `v2.1` Critical`" not in del_args[3]
+        assert "143" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
+setattr(
+    test_delete_callback_handler_err_06_missing_topic_handled_gracefully,
+    "ERR-06",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_06_missing_topic_telegram_error_resilience,
+    "ERR-06",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_06_missing_topic_drain_failure_resilience,
+    "ERR-06",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_06_null_or_missing_topic_name_fallback,
+    "ERR-06",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_13_agentapi_rpc_failure_does_not_abort_deletion,
+    "ERR-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_13_agentapi_filesystem_failure_does_not_abort_deletion,
+    "ERR-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_13_agentapi_whitespace_conv_id_skipped,
+    "ERR-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_13_deliver_text_failure_resilience,
+    "ERR-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_14_bad_request_retains_db_deletion_and_notice,
+    "ERR-14",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_14_forbidden_retains_db_deletion_and_notice,
+    "ERR-14",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_14_backticks_and_none_conv_id_resilience,
+    "ERR-14",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_16_malformed_non_integer_thread_id(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-16]: Malformed non-integer thread ID handled gracefully without uncaught ValueError."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:not_an_int"
+    query.message = MagicMock(spec=Message, message_thread_id=999)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once_with()
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+        mock_deliver.assert_not_called()
+        assert len(commands._deleting_topics) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_data", ["delete_confirm", "delete_confirm:", "delete_confirm:   "])
+async def test_delete_callback_handler_err_16_malformed_missing_thread_id(
+    tmp_db_path, monkeypatch, missing_data
+):
+    """Scenario [ERR-16]: Malformed empty or missing thread ID handled gracefully without exception."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = missing_data
+    query.message = MagicMock(spec=Message, message_thread_id=999)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once_with()
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+        mock_deliver.assert_not_called()
+        assert len(commands._deleting_topics) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed_data", ["delete_confirm:0", "delete_confirm:-1", "delete_confirm:-999"])
+async def test_delete_callback_handler_err_16_malformed_zero_or_negative_thread_id(
+    tmp_db_path, monkeypatch, malformed_data
+):
+    """Scenario [ERR-16]: Non-positive thread ID treated as malformed and answered without deleting topic."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = malformed_data
+    query.message = MagicMock(spec=Message, message_thread_id=999)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once_with()
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+        mock_deliver.assert_not_called()
+        assert len(commands._deleting_topics) == 0
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_16_malformed_answer_failure_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-16]: Telegram failure when answering malformed query is logged without raising exception."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:bad_id"
+    query.message = MagicMock(spec=Message, message_thread_id=999)
+    query.answer = AsyncMock(side_effect=NetworkError("Telegram connection timed out"))
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+
+    with patch("src.config.logger.warning") as mock_logger_warning:
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once_with()
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any("Failed to answer malformed delete callback query" in str(args) for args in warning_calls)
+        assert len(commands._deleting_topics) == 0
+
+
+setattr(
+    test_delete_callback_handler_err_16_malformed_non_integer_thread_id,
+    "ERR-16",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_16_malformed_missing_thread_id,
+    "ERR-16",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_16_malformed_zero_or_negative_thread_id,
+    "ERR-16",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_16_malformed_answer_failure_resilience,
+    "ERR-16",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_01_bare_plan_emits_force_reply(tmp_db_path, monkeypatch):
+    """Scenario [DIR-01]: Bare Directive Triggers Instant ForceReply and Tailored Prompt.
+
+    GIVEN an authorized Telegram user in an active forum topic,
+    WHEN the user sends a bare '/plan' command with no inline arguments and not replying to any message,
+    THEN the bot MUST respond in <100ms with a ForceReply(selective=True) interface,
+    AND the reply message text MUST prompt the user for the plan instruction,
+    AND a pending directive for '/plan' MUST be stored in PendingDirectiveTracker for (chat_id, thread_id).
+    """
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan",
+        args=[],
+    )
+
+    await commands.directive_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_kwargs = update.message.reply_text.call_args[1]
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "plan" in reply_text.lower()
+    assert "instruction" in reply_text.lower()
+
+    pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+    assert pending == "/plan"
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_02_inline_argument_dispatches_immediately(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-02]: Inline Argument Directive Executes Immediately Without ForceReply.
+
+    GIVEN an authorized Telegram user in an active forum topic,
+    WHEN the user sends '/plan Design the authentication database schema',
+    THEN the bot MUST NOT send a ForceReply prompt,
+    AND the prompt payload MUST be dispatched immediately to the Topic Queue with directive '/plan' anchored at index 0.
+    """
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan Design the authentication database schema",
+        args=["Design", "the", "authentication", "database", "schema"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/plan")
+        assert "Design the authentication database schema" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(test_directive_handler_dir_01_bare_plan_emits_force_reply, "DIR-01", True)
+setattr(test_directive_handler_dir_02_inline_argument_dispatches_immediately, "DIR-02", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_01_bare_goal_directive(tmp_db_path, monkeypatch):
+    """Scenario [DIR-01]: Bare /goal directive triggers ForceReply with goal description prompt."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=10,
+        text="/goal",
+        args=[],
+    )
+
+    await commands.directive_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_kwargs = update.message.reply_text.call_args[1]
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "goal" in reply_text.lower()
+
+    pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=10)
+    assert pending == "/goal"
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_02_inline_boost_directive(tmp_db_path, monkeypatch):
+    """Scenario [DIR-02]: Inline /boost directive dispatches immediately without ForceReply."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=15,
+        text="/boost Optimize the caching layer",
+        args=["Optimize", "the", "caching", "layer"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 15
+        assert ingested.prompt.startswith("/boost")
+        assert "Optimize the caching layer" in ingested.prompt
+
+
+setattr(test_directive_handler_dir_01_bare_goal_directive, "DIR-01", True)
+setattr(test_directive_handler_dir_02_inline_boost_directive, "DIR-02", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_02_multiline_inline_arguments_preserve_newlines(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-02]: Inline multiline argument preserves newlines and indentation."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    multiline_payload = "Design the schema:\n- users table\n- sessions table"
+    full_text = f"/plan {multiline_payload}"
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text=full_text,
+        args=full_text.split()[1:],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        mock_dispatch.assert_called_once()
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert multiline_payload in ingested.prompt
+
+
+setattr(test_directive_handler_dir_02_multiline_inline_arguments_preserve_newlines, "DIR-02", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_01_slash_only_does_not_register_pending(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-01]: Lone slash without command token is ignored and does not set pending state."""
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/",
+        args=[],
+    )
+
+    await commands.directive_handler(update, context)
+
+    update.message.reply_text.assert_not_called()
+    assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+setattr(test_directive_handler_dir_01_slash_only_does_not_register_pending, "DIR-01", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_01_bare_directive_with_bot_mention(tmp_db_path, monkeypatch):
+    """Scenario [DIR-01]: Bare directive with bot mention strips username and registers clean directive."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=50,
+        text="/plan@telemote_bot",
+        args=[],
+    )
+
+    await commands.directive_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_kwargs = update.message.reply_text.call_args[1]
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+
+    pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=50)
+    assert pending == "/plan"
+
+
+setattr(test_directive_handler_dir_01_bare_directive_with_bot_mention, "DIR-01", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_02_clears_prior_pending_directive(tmp_db_path, monkeypatch):
+    """Scenario [DIR-02]: Inline directive invocation clears any existing pending directive for that topic."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    PendingDirectiveTracker.set_pending(chat_id=777, thread_id=42, directive="/boost")
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan Refactor database layer",
+        args=["Refactor", "database", "layer"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        mock_dispatch.assert_called_once()
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/plan")
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(test_directive_handler_dir_02_clears_prior_pending_directive, "DIR-02", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_coupled_bare_directive_dispatches_immediately(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03]: Reply-Coupled Bare Directive Dispatches Replied Message Content Immediately.
+
+    GIVEN an authorized Telegram user replying to a message containing 'Refactor the user model',
+    WHEN the user sends a bare '/boost' command as the reply,
+    THEN the bot MUST NOT send ForceReply,
+    AND the replied message content MUST be extracted as prompt payload,
+    AND dispatched immediately to the Topic Queue with directive '/boost' anchored at index 0.
+    """
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "Refactor the user model"
+    replied_message.caption = None
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/boost")
+        assert "Refactor the user model" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(
+    test_directive_handler_dir_03_reply_coupled_bare_directive_dispatches_immediately,
+    "DIR-03",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_coupled_caption_payload_dispatches_immediately(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03]: Bare directive replying to message with caption dispatches caption as payload."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = None
+    replied_message.caption = "Refactor the user model from caption"
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/boost")
+        assert "Refactor the user model from caption" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(
+    test_directive_handler_dir_03_reply_coupled_caption_payload_dispatches_immediately,
+    "DIR-03",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_04_bot_mention_stripped_and_payload_dispatched(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-04]: Directive with Bot Mention Strips Mention and Handles Payload.
+
+    GIVEN an authorized Telegram user in a group chat,
+    WHEN the user sends '/plan@telemote_bot Refactor the intake debouncer',
+    THEN the bot mention '@telemote_bot' MUST be stripped,
+    AND the prompt payload MUST be dispatched immediately with normalized directive '/plan'.
+    """
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=-1001234567890,
+        thread_id=42,
+        text="/plan@telemote_bot Refactor the intake debouncer",
+        args=["Refactor", "the", "intake", "debouncer"],
+    )
+    update.effective_chat.type = "supergroup"
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == -1001234567890
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/plan")
+        assert "@telemote_bot" not in ingested.prompt
+        assert "Refactor the intake debouncer" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(-1001234567890, 42) is None
+
+
+setattr(test_directive_handler_dir_04_bot_mention_stripped_and_payload_dispatched, "DIR-04", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_04_bot_mention_with_alias_normalized_and_dispatched(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-04]: Bot mention stripped with command alias normalized (e.g. /grill_me -> /grill-me)."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=-1001234567890,
+        thread_id=42,
+        text="/grill_me@telemote_bot Review the schema",
+        args=["Review", "the", "schema"],
+    )
+    update.effective_chat.type = "supergroup"
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/grill-me")
+        assert "@telemote_bot" not in ingested.prompt
+        assert "Review the schema" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(-1001234567890, 42) is None
+
+
+setattr(
+    test_directive_handler_dir_04_bot_mention_with_alias_normalized_and_dispatched, "DIR-04", True
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_coupled_quote_dispatches_quoted_text(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03]: Bare directive replying with a quote dispatches the quoted excerpt as payload."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "Long message body where only part is quoted"
+    update.message.reply_to_message = replied_message
+    quote_mock = MagicMock()
+    quote_mock.text = "only part is quoted"
+    update.message.quote = quote_mock
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/boost")
+        assert "only part is quoted" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(test_directive_handler_dir_03_reply_coupled_quote_dispatches_quoted_text, "DIR-03", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_coupled_with_bot_mention_dispatches_cleanly(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03] & [DIR-04]: Bare directive with bot mention replying to a message strips mention and dispatches."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=-1001234567890,
+        thread_id=15,
+        text="/boost@telemote_bot",
+        args=[],
+    )
+    update.effective_chat.type = "supergroup"
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "Refactor the user model"
+    replied_message.caption = None
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/boost")
+        assert "@telemote_bot" not in ingested.prompt
+        assert "Refactor the user model" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(-1001234567890, 15) is None
+
+
+setattr(
+    test_directive_handler_dir_03_reply_coupled_with_bot_mention_dispatches_cleanly, "DIR-03", True
+)
+setattr(
+    test_directive_handler_dir_03_reply_coupled_with_bot_mention_dispatches_cleanly, "DIR-04", True
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_07_bare_reply_to_empty_or_non_text_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-07]: Bare Directive Replying to Empty or Non-Text Message Triggers ForceReply Fallback."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = None
+    replied_message.caption = None
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_kwargs = update.message.reply_text.call_args[1]
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/plan"
+
+
+setattr(
+    test_directive_handler_edge_07_bare_reply_to_empty_or_non_text_triggers_force_reply,
+    "EDGE-07",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_coupled_str_quote_dispatches_cleanly(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03]: Bare directive replying with quote provided as a string extracts and dispatches quoted text."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "Full message that is not quoted"
+    update.message.reply_to_message = replied_message
+    update.message.quote = "only part is quoted as string"
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/boost")
+        assert "only part is quoted as string" in ingested.prompt
+        assert "Full message that is not quoted" not in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(test_directive_handler_dir_03_reply_coupled_str_quote_dispatches_cleanly, "DIR-03", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_to_str_message_dispatches_cleanly(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03]: Bare directive replying to message provided as direct string dispatches payload."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost",
+        args=[],
+    )
+    update.message.reply_to_message = "Refactor the user model as string"
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/boost")
+        assert "Refactor the user model as string" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(test_directive_handler_dir_03_reply_to_str_message_dispatches_cleanly, "DIR-03", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_07_null_bytes_in_replied_message_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-07]: Bare directive replying to message containing only null bytes triggers ForceReply."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "  \x00\x00  "
+    replied_message.caption = None
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_kwargs = update.message.reply_text.call_args[1]
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/plan"
+
+
+setattr(
+    test_directive_handler_edge_07_null_bytes_in_replied_message_triggers_force_reply,
+    "EDGE-07",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_04_bot_mention_case_insensitive_stripping(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-04]: Bot mention with mixed-case username in supergroup is cleanly stripped."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=-1001234567890,
+        thread_id=42,
+        text="/PLAN@Telemote_Bot Refactor the intake debouncer",
+        args=["Refactor", "the", "intake", "debouncer"],
+    )
+    update.effective_chat.type = "supergroup"
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/plan")
+        assert "@Telemote_Bot" not in ingested.prompt
+        assert "@telemote_bot" not in ingested.prompt
+        assert "Refactor the intake debouncer" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(-1001234567890, 42) is None
+
+
+setattr(test_directive_handler_dir_04_bot_mention_case_insensitive_stripping, "DIR-04", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_01_bare_directive_with_whitespace_and_newlines_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-01]: Bare Directive with Whitespace Only Triggers ForceReply."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/goal   \n\n\t  \n",
+        args=[],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_args, reply_kwargs = update.message.reply_text.call_args
+        assert reply_args[0] == "Please describe the goal to achieve:"
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/goal"
+
+
+setattr(
+    test_directive_handler_edge_01_bare_directive_with_whitespace_and_newlines_triggers_force_reply,
+    "EDGE-01",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_01_whitespace_only_args_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-01]: Directive with whitespace-only arguments in context.args triggers ForceReply."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/goal",
+        args=["   ", "\n", "\t  "],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_args, reply_kwargs = update.message.reply_text.call_args
+        assert reply_args[0] == "Please describe the goal to achieve:"
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/goal"
+
+
+setattr(
+    test_directive_handler_edge_01_whitespace_only_args_triggers_force_reply,
+    "EDGE-01",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_07_reply_to_sticker_only_message_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-07]: Replying to message containing only a sticker without caption triggers ForceReply fallback."""
+    from telegram import ForceReply, Sticker
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = None
+    replied_message.caption = None
+    replied_message.sticker = MagicMock(spec=Sticker)
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_args, reply_kwargs = update.message.reply_text.call_args
+        assert reply_args[0] == "Please provide your instructions for the plan:"
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/plan"
+
+
+setattr(
+    test_directive_handler_edge_07_reply_to_sticker_only_message_triggers_force_reply,
+    "EDGE-07",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_07_reply_to_media_without_caption_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-07]: Replying to message containing media with whitespace/empty caption triggers ForceReply fallback."""
+    from telegram import ForceReply, PhotoSize
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan   \n  ",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = None
+    replied_message.caption = "   \n\t  "
+    replied_message.photo = [MagicMock(spec=PhotoSize)]
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_args, reply_kwargs = update.message.reply_text.call_args
+        assert reply_args[0] == "Please provide your instructions for the plan:"
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/plan"
+
+
+setattr(
+    test_directive_handler_edge_07_reply_to_media_without_caption_triggers_force_reply,
+    "EDGE-07",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_07_reply_to_whitespace_only_text_message_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-07]: Replying to message containing only whitespace text triggers ForceReply fallback."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "   \n\t  \r\n  "
+    replied_message.caption = None
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_args, reply_kwargs = update.message.reply_text.call_args
+        assert reply_args[0] == "Please provide your instructions for the plan:"
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/plan"
+
+
+setattr(
+    test_directive_handler_edge_07_reply_to_whitespace_only_text_message_triggers_force_reply,
+    "EDGE-07",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_err_01_unauthorized_user_directive_rejected_silently(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-01]: Unauthorized User Directive Invocation Rejected Silently.
+
+    GIVEN an incoming Telegram update containing '/plan Design schema',
+    WHEN check_auth evaluates the sender and returns False,
+    THEN the command handler MUST immediately terminate without replying,
+    AND NO message MUST be dispatched to the Topic Queue.
+    """
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=999,
+        chat_id=777,
+        thread_id=42,
+        text="/plan Design schema",
+        args=["Design", "schema"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        context.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_err_01_check_auth_evaluates_false_terminates_immediately(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-01]: check_auth returning False terminates immediately without replies or dispatch."""
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr("src.handlers.commands.check_auth", lambda update: False)
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan Design schema",
+        args=["Design", "schema"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        context.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_err_08_plan_punctuation_arguments_preserved_and_dispatched(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-08]: Directive Invoked with Only Punctuation or Delimiters Safely Sanitized.
+
+    GIVEN an authorized Telegram user sending '/plan ???' or '/boost ...',
+    WHEN directive_handler processes the arguments,
+    THEN the handler MUST preserve the argument string without crashing,
+    AND MUST dispatch the instruction to the Topic Queue with the directive anchored at index 0.
+    """
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan ???",
+        args=["???"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/plan")
+        assert "???" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_err_08_boost_ellipsis_arguments_preserved_and_dispatched(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-08]: Directive '/boost ...' preserves ellipsis arguments and dispatches immediately."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost ...",
+        args=["..."],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/boost")
+        assert "..." in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_err_08_delimiters_and_symbols_preserved(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-08]: Directive with delimiters and symbols preserves characters without crashing."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    delimiters = "::: --- !!! ??? ###"
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text=f"/plan {delimiters}",
+        args=delimiters.split(),
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/plan")
+        assert delimiters in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+setattr(
+    test_directive_handler_err_01_unauthorized_user_directive_rejected_silently,
+    "ERR-01",
+    True,
+)
+setattr(
+    test_directive_handler_err_01_check_auth_evaluates_false_terminates_immediately,
+    "ERR-01",
+    True,
+)
+setattr(
+    test_directive_handler_err_08_plan_punctuation_arguments_preserved_and_dispatched,
+    "ERR-08",
+    True,
+)
+setattr(
+    test_directive_handler_err_08_boost_ellipsis_arguments_preserved_and_dispatched,
+    "ERR-08",
+    True,
+)
+setattr(
+    test_directive_handler_err_08_delimiters_and_symbols_preserved,
+    "ERR-08",
+    True,
+)
 
 
 

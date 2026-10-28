@@ -1,5 +1,7 @@
+import math
+import re
 import psutil
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
 from telegram import error as tg_error
@@ -17,8 +19,19 @@ from .. import projects
 from .. import stt
 from ..auth import check_auth
 from ..identity import parse_agent_profile
+from ..intake import (
+    IngestedPrompt,
+    PendingDirectiveTracker,
+    _assemble_prompt,
+    _extract_reply_context_safe,
+    normalize_command,
+    resolve_context_envelope,
+)
 from ..presentation import deliver_text, get_retry_delay, safe_reply, truncate_topic_title
 from ..tasks import topic_queue
+
+
+_deleting_topics: set[tuple[int, int]] = set()
 
 
 def _get_project_display_info() -> tuple[str, str]:
@@ -35,9 +48,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     profile = parse_agent_profile(config.PROJECT_DIR)
     safe_agent_name = profile.name.replace("`", "").replace("*", "")
     safe_archetype = (
-        f" ({profile.archetype.replace('`', '').replace('*', '')})"
-        if profile.archetype
-        else ""
+        f" ({profile.archetype.replace('`', '').replace('*', '')})" if profile.archetype else ""
     )
 
     project_name, project_path = _get_project_display_info()
@@ -97,7 +108,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     origin_thread = update.message.message_thread_id or 0
 
     current_topic = await db.get_topic(chat_id, origin_thread)
@@ -266,7 +277,7 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
 
     topic = await db.get_topic(chat_id, thread_id)
@@ -332,7 +343,7 @@ async def model_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     data = query.data
     if data.startswith("model_select:"):
         selected_model = data.split(":", 1)[1]
-        chat_id = update.effective_chat.id
+        chat_id = update.effective_chat.id if update.effective_chat else 0
         thread_id = query.message.message_thread_id or 0
 
         topic = await db.get_topic(chat_id, thread_id)
@@ -360,8 +371,9 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
+    PendingDirectiveTracker.clear_pending(chat_id, thread_id)
     was_active = topic_queue.is_active(thread_id, chat_id=chat_id)
     drained = await topic_queue.drain(thread_id, chat_id=chat_id)
 
@@ -391,8 +403,9 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
+    PendingDirectiveTracker.clear_pending(chat_id, thread_id)
 
     await topic_queue.drain(thread_id, chat_id=chat_id)
 
@@ -428,7 +441,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
 
     if thread_id == 0:
@@ -440,37 +453,172 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         else:
             await safe_reply(
                 update.message,
-                "⚠️ The General thread cannot be deleted. Use `/delete` inside the specific topic you want to remove.",
+                "⚠️ The General thread cannot be deleted. Use `/clear` to reset active Session trajectory, or use `/delete` inside the specific topic you want to remove.",
             )
         return
 
     topic = await db.get_topic(chat_id, thread_id)
     topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"
-    conv_id = topic.get("conversation_id") if topic else None
 
-    # Cancel active Turn if any and drain pending turns
-    await topic_queue.drain(thread_id, chat_id=chat_id)
+    keyboard = [
+        [
+            InlineKeyboardButton("🗑️ Ya, Hapus", callback_data=f"delete_confirm:{thread_id}"),
+            InlineKeyboardButton("❌ Batal", callback_data=f"delete_cancel:{thread_id}"),
+        ]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    confirm_msg = (
+        f"⚠️ Apakah Anda yakin ingin menghapus topik {topic_name} dan seluruh memori sesinya?"
+    )
+    await safe_reply(update.message, confirm_msg, reply_markup=reply_markup)
 
-    # Delete conversation from disk if present
-    if conv_id:
+
+async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    if not check_auth(update):
         try:
-            await agentapi.delete_conversation(conv_id)
+            if query.data.startswith("delete_confirm:"):
+                await query.answer(
+                    "Akses ditolak: Anda tidak memiliki izin untuk menghapus topik ini.",
+                    show_alert=True,
+                )
+            else:
+                await query.answer()
         except Exception as e:
-            config.logger.warning("Failed to delete conversation %s: %s", conv_id, e)
+            config.logger.warning("Failed to answer unauthorized callback query: %s", e)
+        return
 
-    # Delete topic from database
-    await db.delete_topic(chat_id, thread_id)
+    data = query.data
+    if data.startswith("delete_cancel:") or data == "delete_cancel":
+        try:
+            await query.answer("Penghapusan dibatalkan.")
+        except Exception as e:
+            config.logger.warning("Failed to answer cancel callback query: %s", e)
+        if query.message:
+            try:
+                if hasattr(query.message, "delete") and callable(query.message.delete):
+                    await query.message.delete()
+                elif (
+                    hasattr(context, "bot") and context.bot and hasattr(query.message, "message_id")
+                ):
+                    msg_chat_id = (
+                        getattr(query.message, "chat_id", None)
+                        or (query.message.chat.id if getattr(query.message, "chat", None) else None)
+                        or (update.effective_chat.id if update.effective_chat else None)
+                    )
+                    if msg_chat_id:
+                        await context.bot.delete_message(
+                            chat_id=msg_chat_id, message_id=query.message.message_id
+                        )
+            except Exception as e:
+                config.logger.warning("Failed to delete confirmation message: %s", e)
+        return
 
-    # Delete forum topic from Telegram DM
+    if data.startswith("delete_confirm:") or data == "delete_confirm":
+        try:
+            thread_id = int(data.split(":", 1)[1])
+            if thread_id <= 0:
+                raise ValueError("thread_id must be a positive integer")
+        except (IndexError, ValueError):
+            try:
+                await query.answer()
+            except Exception as e:
+                config.logger.warning("Failed to answer malformed delete callback query: %s", e)
+            return
+
+        chat_id = (
+            (update.effective_chat.id if update.effective_chat else None)
+            or getattr(query.message, "chat_id", None)
+            or (query.message.chat.id if getattr(query.message, "chat", None) else None)
+            or 0
+        )
+
+        topic_key = (chat_id, thread_id)
+        if topic_key in _deleting_topics:
+            try:
+                await query.answer("Penghapusan topik sedang diproses...")
+            except Exception as e:
+                config.logger.warning("Failed to answer duplicate delete callback query: %s", e)
+            return
+
+        _deleting_topics.add(topic_key)
+        try:
+            try:
+                await query.answer()
+            except Exception as e:
+                config.logger.warning("Failed to answer delete confirmation callback: %s", e)
+
+            topic = await db.get_topic(chat_id, thread_id)
+            topic_name = (topic.get("topic_name") if topic else None) or f"Topic {thread_id}"
+            conv_id = (topic.get("conversation_id") if topic else None) or None
+            if isinstance(conv_id, str):
+                conv_id = conv_id.strip() or None
+
+            try:
+                await topic_queue.drain(thread_id, chat_id=chat_id)
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to drain queue for topic %d in chat %d: %s", thread_id, chat_id, e
+                )
+
+            try:
+                PendingDirectiveTracker.clear_pending(chat_id, thread_id)
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to clear pending directive for topic %d in chat %d: %s",
+                    thread_id,
+                    chat_id,
+                    e,
+                )
+
+            if conv_id:
+                try:
+                    await agentapi.delete_conversation(conv_id)
+                except Exception as e:
+                    config.logger.warning("Failed to delete conversation %s: %s", conv_id, e)
+
+            try:
+                await db.delete_topic(chat_id, thread_id)
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to delete topic record %d in chat %d from database: %s",
+                    thread_id,
+                    chat_id,
+                    e,
+                )
+
+            try:
+                await context.bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
+            except (Forbidden, tg_error.BadRequest) as e:
+                config.logger.warning(
+                    "Failed to delete_forum_topic %d on Telegram due to permissions or API error: %s",
+                    thread_id,
+                    e,
+                )
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to delete_forum_topic %d on Telegram: %s", thread_id, e
+                )
+
+            safe_topic_name = topic_name.replace("`", "")
+            del_msg = f"🗑️ Topic `{safe_topic_name}` (ID: `{thread_id}`) and its active Session trajectory have been permanently deleted."
+            try:
+                await deliver_text(context.bot, chat_id, 0, del_msg)
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to deliver topic deletion notification to general thread: %s", e
+                )
+        finally:
+            _deleting_topics.discard(topic_key)
+        return
+
     try:
-        await context.bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
+        await query.answer()
     except Exception as e:
-        config.logger.warning("Failed to delete_forum_topic %d on Telegram: %s", thread_id, e)
-
-    # Inform user in General
-    safe_topic_name = topic_name.replace("`", "")
-    del_msg = f"🗑️ Topic `{safe_topic_name}` (ID: `{thread_id}`) and its active Session trajectory have been permanently deleted."
-    await deliver_text(context.bot, chat_id, 0, del_msg)
+        config.logger.warning("Failed to answer unrecognized callback query: %s", e)
 
 
 async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -492,7 +640,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
 
     project_name, project_path = _get_project_display_info()
@@ -551,9 +699,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     safe_profile_name = profile.name.replace("`", "")
     safe_profile_source = profile.source.replace("`", "")
     profile_archetype_line = (
-        f"• Archetype: `{profile.archetype.replace('`', '')}`\n"
-        if profile.archetype
-        else ""
+        f"• Archetype: `{profile.archetype.replace('`', '')}`\n" if profile.archetype else ""
     )
 
     msg = (
@@ -583,3 +729,247 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
     await safe_reply(update.message, msg)
+
+
+async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not check_auth(update) or not update.message:
+        return
+
+    chat_id = update.effective_chat.id if update.effective_chat else 0
+    thread_id = update.message.message_thread_id or 0
+
+    args = context.args
+    if args:
+        raw_title = " ".join(args).strip()
+    elif update.message.text:
+        parts = update.message.text.split(maxsplit=1)
+        raw_title = parts[1].strip() if len(parts) > 1 else ""
+    else:
+        raw_title = ""
+
+    clean_title = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", raw_title)
+    clean_title = " ".join(clean_title.split()).strip()
+    sanitized_title = truncate_topic_title(clean_title).strip()
+
+    if not sanitized_title:
+        await safe_reply(
+            update.message,
+            "Please provide a new title for this topic:",
+            reply_markup=ForceReply(selective=True),
+        )
+        return
+
+    safe_title = sanitized_title.replace("`", "")
+
+    topic = await db.get_topic(chat_id, thread_id)
+    if topic:
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=sanitized_title,
+            workspace_path=topic.get("workspace_path"),
+            conversation_id=topic.get("conversation_id"),
+            model=topic.get("model", config.DEFAULT_MODEL),
+            last_synced_step_index=topic.get("last_synced_step_index"),
+        )
+    else:
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=sanitized_title,
+            model=config.DEFAULT_MODEL,
+        )
+
+    if thread_id > 0:
+        try:
+            await context.bot.edit_forum_topic(chat_id, thread_id, name=sanitized_title)
+        except RetryAfter as e:
+            delay = max(1, int(math.ceil(get_retry_delay(e))))
+            config.logger.warning(
+                "Rate-limited editing forum topic %d in chat %d: retry in %ds",
+                thread_id,
+                chat_id,
+                delay,
+            )
+            await safe_reply(
+                update.message,
+                f"⏳ Telegram rate limit reached. Local topic title updated to `{safe_title}`, but please wait {delay}s before updating Telegram tab visual title again.",
+            )
+            return
+        except (Forbidden, tg_error.BadRequest) as e:
+            config.logger.warning(
+                "Failed to rename forum topic %d in chat %d due to permissions: %s",
+                thread_id,
+                chat_id,
+                e,
+            )
+            await safe_reply(
+                update.message,
+                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
+            )
+            return
+        except (NetworkError, TimedOut) as e:
+            config.logger.warning(
+                "Network error or timeout renaming forum topic %d in chat %d: %s",
+                thread_id,
+                chat_id,
+                e,
+            )
+            await safe_reply(
+                update.message,
+                f"⚠️ Local topic title saved locally as `{safe_title}`, but Telegram API synchronization timed out.",
+            )
+            return
+
+    await safe_reply(
+        update.message,
+        f"🏷️ Topic title updated to `{safe_title}`.",
+    )
+
+
+rename_handler = title_handler
+
+
+_DIRECTIVE_PROMPTS: dict[str, str] = {
+    "/plan": "Please provide your instructions for the plan:",
+    "/boost": "Please provide your instructions for /boost:",
+    "/goal": "Please describe the goal to achieve:",
+    "/grill-me": "Please describe what you would like to grill / refine:",
+    "/grill_me": "Please describe what you would like to grill / refine:",
+    "/teamwork": "Please provide your instructions for teamwork execution:",
+    "/teamwork-preview": "Please provide your instructions for teamwork execution:",
+    "/learn": "Please provide the convention or instructions to learn:",
+}
+
+
+def _get_directive_prompt(cmd: str) -> str:
+    norm = normalize_command(cmd)
+    if norm in _DIRECTIVE_PROMPTS:
+        return _DIRECTIVE_PROMPTS[norm]
+    base = cmd.split("@")[0].lower()
+    if base in _DIRECTIVE_PROMPTS:
+        return _DIRECTIVE_PROMPTS[base]
+    return f"Please provide your instructions for {cmd}:"
+
+
+async def directive_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not check_auth(update) or not update.message or not update.effective_chat:
+        return
+
+    chat_id = update.effective_chat.id
+    thread_id = update.message.message_thread_id or 0
+    user_message_id = update.message.message_id
+
+    raw_text = (update.message.text or getattr(update.message, "caption", "") or "").replace(
+        "\x00", ""
+    )
+    parts = raw_text.strip().split(maxsplit=1)
+    cmd_raw = parts[0] if parts else ""
+    if not cmd_raw:
+        return
+
+    if not cmd_raw.startswith("/"):
+        cmd_raw = f"/{cmd_raw}"
+    norm_cmd = normalize_command(cmd_raw)
+    cmd_directive = norm_cmd.split()[0] if norm_cmd else cmd_raw
+    if not cmd_directive.lstrip("/"):
+        return
+
+    args = getattr(context, "args", None)
+    if len(parts) > 1 and parts[1].strip():
+        inline_args = parts[1].strip()
+    elif args:
+        raw_args = " ".join(str(a) for a in args).replace("\x00", "").strip()
+        inline_args = raw_args if raw_args else ""
+    else:
+        inline_args = ""
+
+    replied_payload = ""
+    reply_to = getattr(update.message, "reply_to_message", None)
+    quote_obj = getattr(update.message, "quote", None) or (
+        getattr(reply_to, "quote", None) if reply_to is not None else None
+    )
+    if not inline_args:
+        if quote_obj is not None:
+            if isinstance(quote_obj, str):
+                q_text = quote_obj
+            elif isinstance(quote_obj, dict):
+                q_text = quote_obj.get("text")
+            else:
+                q_text = getattr(quote_obj, "text", None)
+            clean_q = q_text.replace("\x00", "").strip() if isinstance(q_text, str) else ""
+            if clean_q:
+                replied_payload = clean_q
+
+        if not replied_payload and reply_to is not None:
+            if isinstance(reply_to, str):
+                text_val = reply_to
+                caption_val = None
+            elif isinstance(reply_to, dict):
+                text_val = reply_to.get("text")
+                caption_val = reply_to.get("caption")
+            else:
+                text_val = getattr(reply_to, "text", None)
+                caption_val = getattr(reply_to, "caption", None)
+
+            clean_text = text_val.replace("\x00", "").strip() if isinstance(text_val, str) else ""
+            clean_caption = (
+                caption_val.replace("\x00", "").strip() if isinstance(caption_val, str) else ""
+            )
+            if clean_text:
+                replied_payload = clean_text
+            elif clean_caption:
+                replied_payload = clean_caption
+
+    payload = inline_args or replied_payload
+
+    if not payload:
+        PendingDirectiveTracker.set_pending(chat_id, thread_id, cmd_directive)
+        prompt_text = _get_directive_prompt(cmd_directive)
+        await safe_reply(
+            update.message,
+            prompt_text,
+            reply_markup=ForceReply(selective=True),
+        )
+        return
+
+    if not await db.get_topic(chat_id, thread_id):
+        name = "General" if thread_id == 0 else f"Topic-{thread_id}"
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=name,
+            workspace_path=str(config.PROJECT_DIR),
+            conversation_id=None,
+            model=config.DEFAULT_MODEL,
+            last_synced_step_index=0,
+        )
+
+    envelope = await resolve_context_envelope(
+        message=update.message,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        user_message_id=user_message_id,
+    )
+    reply_ctx: str | None = None
+    if inline_args and envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
+        reply_ctx = _extract_reply_context_safe(update.message, context.bot)
+
+    assembled_prompt = _assemble_prompt(
+        body=payload,
+        envelope=envelope,
+        reply_ctx=reply_ctx,
+        directive=cmd_directive,
+    )
+
+    PendingDirectiveTracker.clear_pending(chat_id, thread_id)
+
+    ingested = IngestedPrompt(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        user_message_id=user_message_id,
+        prompt=assembled_prompt,
+        files=(),
+        bot=context.bot,
+    )
+    await topic_queue.dispatch(ingested)
