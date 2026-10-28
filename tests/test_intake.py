@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 import xml.etree.ElementTree as ET
@@ -3504,5 +3505,278 @@ def test_media_reply_or_service_omission_sender_chat_mock_resilience():
 
     result = resolve_reply_context(incoming)
     assert result == '<reply_context id="303" sender="unknown">[Photo]</reply_context>'
+
+
+@pytest.mark.asyncio
+async def test_reply_error_resilience_err_07_missing_or_malformed_reply_payload(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+    msg_none_mid = MagicMock()
+    msg_none_mid.chat.type = "private"
+    msg_none_mid.chat.id = 111
+    msg_none_mid.message_thread_id = 0
+    msg_none_mid.message_id = 701
+    msg_none_mid.text = "Hello with broken reply"
+    msg_none_mid.caption = None
+    msg_none_mid.document = None
+    msg_none_mid.photo = None
+    msg_none_mid.voice = None
+    msg_none_mid.media_group_id = None
+    msg_none_mid.from_user.username = "bob"
+    msg_none_mid.from_user.first_name = "Bob"
+    msg_none_mid.from_user.is_bot = False
+    msg_none_mid.quote = None
+
+    reply_none_mid = MagicMock()
+    reply_none_mid.message_id = None
+    reply_none_mid.text = "Original message text"
+    msg_none_mid.reply_to_message = reply_none_mid
+
+    with caplog.at_level(logging.DEBUG):
+        await intake.handle_message(msg_none_mid, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt1: IngestedPrompt = on_ingested.await_args[0][0]
+    assert "<reply_context" not in prompt1.prompt
+    assert "Hello with broken reply" in prompt1.prompt
+    assert any("reply" in record.message.lower() for record in caplog.records)
+    on_ingested.reset_mock()
+    caplog.clear()
+
+    class FaultyReply:
+        @property
+        def message_id(self):
+            raise AttributeError("Corrupted message_id")
+
+        @property
+        def text(self):
+            return "Some text"
+
+    msg_attr_error = MagicMock()
+    msg_attr_error.chat.type = "private"
+    msg_attr_error.chat.id = 111
+    msg_attr_error.message_thread_id = 0
+    msg_attr_error.message_id = 702
+    msg_attr_error.text = "Message with faulty reply object"
+    msg_attr_error.caption = None
+    msg_attr_error.document = None
+    msg_attr_error.photo = None
+    msg_attr_error.voice = None
+    msg_attr_error.media_group_id = None
+    msg_attr_error.from_user.username = "bob"
+    msg_attr_error.quote = None
+    msg_attr_error.reply_to_message = FaultyReply()
+
+    with caplog.at_level(logging.DEBUG):
+        await intake.handle_message(msg_attr_error, bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt2: IngestedPrompt = on_ingested.await_args[0][0]
+    assert "<reply_context" not in prompt2.prompt
+    assert "Message with faulty reply object" in prompt2.prompt
+    on_ingested.reset_mock()
+    caplog.clear()
+
+    class FaultyMessage:
+        chat_id = 111
+        message_thread_id = 0
+        message_id = 703
+        text = "Message where reply_to_message raises"
+        caption = None
+        document = None
+        photo = None
+        voice = None
+        media_group_id = None
+        quote = None
+        chat = MagicMock(type="private", id=111)
+        from_user = MagicMock(username="bob", first_name="Bob", is_bot=False)
+
+        @property
+        def reply_to_message(self):
+            raise AttributeError("Access to reply_to_message failed")
+
+    with caplog.at_level(logging.DEBUG):
+        await intake.handle_message(FaultyMessage(), bot=MagicMock())
+
+    on_ingested.assert_awaited_once()
+    prompt3: IngestedPrompt = on_ingested.await_args[0][0]
+    assert "<reply_context" not in prompt3.prompt
+    assert "Message where reply_to_message raises" in prompt3.prompt
+
+
+@pytest.mark.asyncio
+async def test_reply_error_resilience_err_09_media_download_timeout_and_bot_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        download_timeout=0.05,
+    )
+
+    reply_801 = MagicMock()
+    reply_801.message_id = 801
+    reply_801.from_user.username = "alice"
+    reply_801.text = "Target to reply"
+
+    doc = MagicMock()
+    doc.file_id = "doc_timeout_1"
+    doc.file_name = "report.pdf"
+
+    doc_msg = MagicMock()
+    doc_msg.chat_id = 301
+    doc_msg.message_thread_id = 1
+    doc_msg.message_id = 901
+    doc_msg.text = None
+    doc_msg.caption = "Document caption"
+    doc_msg.document = doc
+    doc_msg.photo = None
+    doc_msg.voice = None
+    doc_msg.media_group_id = None
+    doc_msg.reply_to_message = reply_801
+
+    target_doc_path = (uploads_dir / "report.pdf").resolve()
+
+    async def hanging_doc_download(custom_path: Path):
+        custom_path.write_bytes(b"partial doc data")
+        await asyncio.sleep(1.0)
+
+    mock_doc_file = MagicMock()
+    mock_doc_file.download_to_drive = AsyncMock(side_effect=hanging_doc_download)
+    bot_timeout = MagicMock()
+    bot_timeout.get_file = AsyncMock(return_value=mock_doc_file)
+
+    with caplog.at_level(logging.WARNING):
+        await intake.handle_message(doc_msg, bot=bot_timeout)
+
+    on_ingested.assert_not_called()
+    assert not target_doc_path.exists()
+    assert any("timeout" in record.message.lower() for record in caplog.records)
+    caplog.clear()
+
+    # Also verify bot.get_file raising asyncio.TimeoutError directly
+    bot_get_file_timeout = MagicMock()
+    bot_get_file_timeout.get_file = AsyncMock(side_effect=asyncio.TimeoutError("get_file timeout"))
+
+    with caplog.at_level(logging.WARNING):
+        await intake.handle_message(doc_msg, bot=bot_get_file_timeout)
+
+    on_ingested.assert_not_called()
+    assert any("timeout" in record.message.lower() for record in caplog.records)
+    caplog.clear()
+
+    photo = MagicMock()
+    photo.file_id = "photo_timeout_1"
+
+    photo_msg = MagicMock()
+    photo_msg.chat_id = 301
+    photo_msg.message_thread_id = 1
+    photo_msg.message_id = 902
+    photo_msg.text = None
+    photo_msg.caption = "Photo caption"
+    photo_msg.document = None
+    photo_msg.photo = [photo]
+    photo_msg.voice = None
+    photo_msg.media_group_id = None
+    photo_msg.reply_to_message = reply_801
+
+    target_photo_path = (uploads_dir / "photo_photo_timeout_1.jpg").resolve()
+
+    async def hanging_photo_download(custom_path: Path):
+        custom_path.write_bytes(b"partial photo bytes")
+        await asyncio.sleep(1.0)
+
+    mock_photo_file = MagicMock()
+    mock_photo_file.download_to_drive = AsyncMock(side_effect=hanging_photo_download)
+    bot_hanging = MagicMock()
+    bot_hanging.get_file = AsyncMock(return_value=mock_photo_file)
+
+    with caplog.at_level(logging.WARNING):
+        await intake.handle_message(photo_msg, bot=bot_hanging)
+
+    on_ingested.assert_not_called()
+    assert not target_photo_path.exists()
+    assert any("timeout" in record.message.lower() for record in caplog.records)
+    caplog.clear()
+
+    voice = MagicMock()
+    voice.file_id = "voice_timeout_1"
+
+    voice_msg = MagicMock()
+    voice_msg.chat_id = 301
+    voice_msg.message_thread_id = 1
+    voice_msg.message_id = 903
+    voice_msg.text = None
+    voice_msg.caption = None
+    voice_msg.document = None
+    voice_msg.photo = None
+    voice_msg.voice = voice
+    voice_msg.media_group_id = None
+    voice_msg.reply_to_message = reply_801
+    voice_msg.reply_text = AsyncMock()
+
+    target_voice_path = (uploads_dir / "voice_voice_timeout_1.oga").resolve()
+    target_voice_path.write_bytes(b"partial voice bytes")
+    assert target_voice_path.exists()
+
+    bot_voice_timeout = MagicMock()
+    bot_voice_timeout.get_file = AsyncMock(side_effect=asyncio.TimeoutError("Voice timeout"))
+
+    with caplog.at_level(logging.WARNING):
+        await intake.handle_message(voice_msg, bot=bot_voice_timeout)
+
+    on_ingested.assert_not_called()
+    assert not target_voice_path.exists()
+    assert any("timeout" in record.message.lower() for record in caplog.records)
+    caplog.clear()
+
+    doc_nobot_msg = MagicMock()
+    doc_nobot_msg.chat_id = 301
+    doc_nobot_msg.message_thread_id = 1
+    doc_nobot_msg.message_id = 904
+    doc_nobot_msg.text = None
+    doc_nobot_msg.caption = "No bot doc"
+    doc_nobot_msg.document = doc
+    doc_nobot_msg.photo = None
+    doc_nobot_msg.voice = None
+    doc_nobot_msg.media_group_id = None
+    doc_nobot_msg.reply_to_message = reply_801
+    doc_nobot_msg.bot = None
+    doc_nobot_msg.get_bot = MagicMock(return_value=None)
+
+    with caplog.at_level(logging.ERROR):
+        await intake.handle_message(doc_nobot_msg, bot=None)
+
+    on_ingested.assert_not_called()
+    assert any("no bot" in record.message.lower() for record in caplog.records)
+    caplog.clear()
+
+    # Also verify _download_and_dispatch_single directly unlinks target_path when tg_bot is None
+    leftover_path = (uploads_dir / "leftover_partial.bin").resolve()
+    leftover_path.write_bytes(b"leftover bytes")
+    assert leftover_path.exists()
+
+    with caplog.at_level(logging.ERROR):
+        await intake._download_and_dispatch_single(
+            file_id="leftover_1",
+            target_path=leftover_path,
+            item_type="document",
+            caption_raw=None,
+            chat_id=301,
+            thread_id=1,
+            user_message_id=905,
+            tg_bot=None,
+        )
+
+    on_ingested.assert_not_called()
+    assert not leftover_path.exists()
+    assert any("no bot" in record.message.lower() for record in caplog.records)
+
 
 

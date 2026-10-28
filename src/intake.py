@@ -356,8 +356,13 @@ def resolve_reply_context(
         if mid is None and isinstance(reply_msg, dict):
             mid = reply_msg.get("message_id")
         if mid is None or not isinstance(mid, (int, str)):
+            logger.debug(
+                "Malformed or partial reply_to_message: message_id is missing or invalid (%r)",
+                mid,
+            )
             return None
         if isinstance(mid, str) and not mid.strip():
+            logger.debug("Malformed or partial reply_to_message: message_id is empty string")
             return None
 
         active_bot_id = bot_id
@@ -501,6 +506,9 @@ def resolve_reply_context(
             body_text = clean_text
 
         return format_reply_context(message_id=mid, sender=sender, text=body_text)
+    except AttributeError as exc:
+        logger.debug("AttributeError while extracting reply context: %s", exc, exc_info=True)
+        return None
     except Exception:
         logger.debug("Failed to extract reply context from message", exc_info=True)
         return None
@@ -533,14 +541,14 @@ async def resolve_context_envelope(
     if not topic_val:
         reply_to = getattr(message, "reply_to_message", None)
         if reply_to:
-            ftc = getattr(reply_to, "forum_topic_created", None)
+            ftc = _get_message_attr(reply_to, "forum_topic_created")
             if ftc and isinstance(getattr(ftc, "name", None), str):
                 name_str = ftc.name.strip()
                 if name_str:
                     topic_val = name_str
 
     if not topic_val:
-        ftc = getattr(message, "forum_topic_created", None)
+        ftc = _get_message_attr(message, "forum_topic_created")
         if ftc and isinstance(getattr(ftc, "name", None), str):
             name_str = ftc.name.strip()
             if name_str:
@@ -1017,13 +1025,42 @@ class MessageIntake:
     ) -> None:
         if not tg_bot:
             logger.error("No bot available to download %s %s", item_type, file_id)
+            if target_path and target_path.exists():
+                try:
+                    target_path.unlink()
+                except OSError:
+                    pass
             return
 
-        file = await tg_bot.get_file(file_id)
-        await asyncio.wait_for(
-            file.download_to_drive(custom_path=target_path),
-            timeout=self.download_timeout,
-        )
+        try:
+            file = await asyncio.wait_for(
+                tg_bot.get_file(file_id),
+                timeout=self.download_timeout,
+            )
+            await asyncio.wait_for(
+                file.download_to_drive(custom_path=target_path),
+                timeout=self.download_timeout,
+            )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            logger.warning(
+                "Timeout downloading %s %s: %s", item_type, file_id, exc
+            )
+            if target_path and target_path.exists():
+                try:
+                    target_path.unlink()
+                except OSError:
+                    pass
+            return
+        except Exception as exc:
+            logger.error(
+                "Failed to download %s %s: %s", item_type, file_id, exc
+            )
+            if target_path and target_path.exists():
+                try:
+                    target_path.unlink()
+                except OSError:
+                    pass
+            return
 
         if self.storage.prune_if_empty(target_path):
             logger.warning("Rejected/pruned 0-byte %s: %s", item_type, target_path)
@@ -1112,8 +1149,14 @@ class MessageIntake:
                     logger.error("No bot available to download voice note %s", voice_file_id)
                     return
 
-                file = await tg_bot.get_file(voice_file_id)
-                await file.download_to_drive(custom_path=voice_path)
+                file = await asyncio.wait_for(
+                    tg_bot.get_file(voice_file_id),
+                    timeout=self.download_timeout,
+                )
+                await asyncio.wait_for(
+                    file.download_to_drive(custom_path=voice_path),
+                    timeout=self.download_timeout,
+                )
 
                 if self.storage.prune_if_empty(voice_path):
                     logger.warning("Rejected/pruned 0-byte voice note: %s", voice_path)
@@ -1155,6 +1198,15 @@ class MessageIntake:
                     bot=tg_bot,
                 )
                 await self.on_ingested(ingested)
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                logger.warning(
+                    "Timeout downloading voice note %s: %s", voice_file_id, exc
+                )
+                error_msg = "❌ Failed to download audio (timeout)."
+                if status_msg:
+                    await self._safe_edit_text(status_msg, error_msg)
+                else:
+                    await self._safe_reply_text(message, error_msg)
             except Exception as exc:
                 logger.error("Failed to transcribe voice: %s", exc)
                 error_msg = f"❌ Failed to transcribe audio: `{exc}`"
@@ -1231,7 +1283,14 @@ class MessageIntake:
             if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
                 raw_bot_id = getattr(tg_bot, "id", None)
                 bot_id = raw_bot_id if isinstance(raw_bot_id, (int, str)) else None
-                reply_ctx = resolve_reply_context(message, bot_id=bot_id)
+                try:
+                    reply_ctx = resolve_reply_context(message, bot_id=bot_id)
+                except AttributeError as exc:
+                    logger.debug("AttributeError extracting reply context: %s", exc, exc_info=True)
+                    reply_ctx = None
+                except Exception as exc:
+                    logger.debug("Failed extracting reply context: %s", exc, exc_info=True)
+                    reply_ctx = None
 
             components: list[str] = []
             if envelope:
