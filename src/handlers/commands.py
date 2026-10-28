@@ -1,5 +1,5 @@
 import psutil
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from telegram.constants import ParseMode
 from telegram import error as tg_error
@@ -446,31 +446,62 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     topic = await db.get_topic(chat_id, thread_id)
     topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"
-    conv_id = topic.get("conversation_id") if topic else None
 
-    # Cancel active Turn if any and drain pending turns
-    await topic_queue.drain(thread_id, chat_id=chat_id)
+    keyboard = [
+        [
+            InlineKeyboardButton("🗑️ Ya, Hapus", callback_data=f"delete_confirm:{thread_id}"),
+            InlineKeyboardButton("❌ Batal", callback_data=f"delete_cancel:{thread_id}"),
+        ]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    confirm_msg = f"⚠️ Apakah Anda yakin ingin menghapus topik {topic_name} dan seluruh memori sesinya?"
+    await safe_reply(update.message, confirm_msg, reply_markup=reply_markup)
 
-    # Delete conversation from disk if present
-    if conv_id:
+
+async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    await query.answer()
+    if not check_auth(update):
+        return
+
+    data = query.data
+    if data.startswith("delete_confirm:"):
         try:
-            await agentapi.delete_conversation(conv_id)
+            thread_id = int(data.split(":", 1)[1])
+        except (IndexError, ValueError):
+            return
+
+        chat_id = (
+            update.effective_chat.id
+            if update.effective_chat
+            else (query.message.chat_id if query.message else 0)
+        )
+
+        topic = await db.get_topic(chat_id, thread_id)
+        topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"
+        conv_id = topic.get("conversation_id") if topic else None
+
+        await topic_queue.drain(thread_id, chat_id=chat_id)
+
+        if conv_id:
+            try:
+                await agentapi.delete_conversation(conv_id)
+            except Exception as e:
+                config.logger.warning("Failed to delete conversation %s: %s", conv_id, e)
+
+        await db.delete_topic(chat_id, thread_id)
+
+        try:
+            await context.bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
         except Exception as e:
-            config.logger.warning("Failed to delete conversation %s: %s", conv_id, e)
+            config.logger.warning("Failed to delete_forum_topic %d on Telegram: %s", thread_id, e)
 
-    # Delete topic from database
-    await db.delete_topic(chat_id, thread_id)
-
-    # Delete forum topic from Telegram DM
-    try:
-        await context.bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
-    except Exception as e:
-        config.logger.warning("Failed to delete_forum_topic %d on Telegram: %s", thread_id, e)
-
-    # Inform user in General
-    safe_topic_name = topic_name.replace("`", "")
-    del_msg = f"🗑️ Topic `{safe_topic_name}` (ID: `{thread_id}`) and its active Session trajectory have been permanently deleted."
-    await deliver_text(context.bot, chat_id, 0, del_msg)
+        safe_topic_name = topic_name.replace("`", "")
+        del_msg = f"🗑️ Topic `{safe_topic_name}` (ID: `{thread_id}`) and its active Session trajectory have been permanently deleted."
+        await deliver_text(context.bot, chat_id, 0, del_msg)
 
 
 async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -583,3 +614,50 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
     await safe_reply(update.message, msg)
+
+
+async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not check_auth(update) or not update.message:
+        return
+
+    chat_id = update.effective_chat.id if update.effective_chat else 0
+    thread_id = update.message.message_thread_id or 0
+
+    args = context.args
+    if args:
+        new_title = " ".join(args).strip()
+    elif update.message.text:
+        parts = update.message.text.split(maxsplit=1)
+        new_title = parts[1].strip() if len(parts) > 1 else ""
+    else:
+        new_title = ""
+
+    if not new_title:
+        await safe_reply(
+            update.message,
+            "Please provide a new title for this topic:",
+            reply_markup=ForceReply(selective=True),
+        )
+        return
+
+    topic = await db.get_topic(chat_id, thread_id)
+    if topic:
+        await db.update_topic_name(chat_id, thread_id, new_title)
+    else:
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=new_title,
+        )
+
+    if thread_id > 0:
+        await context.bot.edit_forum_topic(chat_id, thread_id, name=new_title)
+
+    safe_title = new_title.replace("`", "")
+    await safe_reply(
+        update.message,
+        f"🏷️ Topic title updated to `{safe_title}`.",
+    )
+
+
+rename_handler = title_handler

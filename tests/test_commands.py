@@ -456,12 +456,29 @@ async def test_delete_handler_with_underscores(tmp_db_path, monkeypatch):
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=404, text="/delete")
     await commands.delete_handler(update, context)
 
+    # Confirmation prompt presented, topic not deleted yet
+    saved = await db.get_topic(777, 404, db_path=tmp_db_path)
+    assert saved is not None
+
+    cb_update = MagicMock(spec=Update)
+    cb_update.effective_user = MagicMock(spec=User, id=123)
+    cb_update.effective_chat = MagicMock(spec=Chat, id=777)
+    cb_query = MagicMock()
+    cb_query.data = "delete_confirm:404"
+    cb_query.message = MagicMock(spec=Message)
+    cb_query.message.message_thread_id = 404
+    cb_query.answer = AsyncMock()
+    cb_update.callback_query = cb_query
+
+    await commands.delete_callback_handler(cb_update, context)
+
     saved = await db.get_topic(777, 404, db_path=tmp_db_path)
     assert saved is None
     context.bot.send_message.assert_called_once()
     msg_text = context.bot.send_message.call_args[1]["text"]
     assert "<code>feat_payment_gateway</code>" in msg_text
     assert context.bot.send_message.call_args[1]["parse_mode"] == ParseMode.HTML
+
 
 
 @pytest.mark.asyncio
@@ -1094,7 +1111,7 @@ async def test_new_handler_flat_fallback_cleans_old_conversation_and_preserves_m
 
 @pytest.mark.asyncio
 async def test_delete_handler_cancels_and_drains_tasks(tmp_db_path, monkeypatch):
-    """Verifies /delete on thread_id > 0 drains active and pending Turns with chat_id."""
+    """Verifies /delete confirmation on thread_id > 0 drains active and pending Turns with chat_id."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1110,11 +1127,26 @@ async def test_delete_handler_cancels_and_drains_tasks(tmp_db_path, monkeypatch)
 
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=50, text="/delete")
 
+    cb_update = MagicMock(spec=Update)
+    cb_update.effective_user = MagicMock(spec=User, id=123)
+    cb_update.effective_chat = MagicMock(spec=Chat, id=777)
+    cb_query = MagicMock()
+    cb_query.data = "delete_confirm:50"
+    cb_query.message = MagicMock(spec=Message)
+    cb_query.message.message_thread_id = 50
+    cb_query.answer = AsyncMock()
+    cb_update.callback_query = cb_query
+
     with patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=2)) as mock_drain, \
          patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del:
         await commands.delete_handler(update, context)
+        mock_drain.assert_not_called()
+        mock_del.assert_not_called()
+
+        await commands.delete_callback_handler(cb_update, context)
         mock_drain.assert_awaited_once_with(50, chat_id=777)
         mock_del.assert_awaited_once_with("conv-to-del")
+
 
 
 @pytest.mark.asyncio
@@ -1398,7 +1430,7 @@ async def test_commands_canonical_terminology_in_replies(tmp_db_path, monkeypatc
 
 @pytest.mark.asyncio
 async def test_delete_handler_delivers_confirmation_via_deliver_text(tmp_db_path, monkeypatch):
-    """Verifies that delete_handler delivers its confirmation message via deliver_text to thread_id=0."""
+    """Verifies that deletion delivers its summary message via deliver_text to thread_id=0."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1413,8 +1445,22 @@ async def test_delete_handler_delivers_confirmation_via_deliver_text(tmp_db_path
     )
 
     update, context = make_mock_update(user_id=123, chat_id=777, thread_id=404, text="/delete")
+
+    cb_update = MagicMock(spec=Update)
+    cb_update.effective_user = MagicMock(spec=User, id=123)
+    cb_update.effective_chat = MagicMock(spec=Chat, id=777)
+    cb_query = MagicMock()
+    cb_query.data = "delete_confirm:404"
+    cb_query.message = MagicMock(spec=Message)
+    cb_query.message.message_thread_id = 404
+    cb_query.answer = AsyncMock()
+    cb_update.callback_query = cb_query
+
     with patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver:
         await commands.delete_handler(update, context)
+        mock_deliver.assert_not_called()
+
+        await commands.delete_callback_handler(cb_update, context)
         mock_deliver.assert_awaited_once()
         call_args = mock_deliver.call_args[0]
         assert call_args[0] == context.bot
@@ -1488,8 +1534,189 @@ async def test_status_handler_topic_queue_metrics_variations(tmp_db_path, monkey
         assert "• Topic Queue: Idle (2 queued)" in reply
 
 
+@pytest.mark.asyncio
+async def test_title_handler_ttl_01_topic_title_sync(tmp_db_path, monkeypatch):
+    """Scenario [TTL-01]: Topic Title Updated in SQLite Database and Telegram Forum Topic API."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Old Topic Title",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Database Migration Task",
+        args=["Database", "Migration", "Task"],
+    )
+
+    await commands.title_handler(update, context)
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Database Migration Task"
+
+    context.bot.edit_forum_topic.assert_called_once_with(777, 42, name="Database Migration Task")
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Database Migration Task" in reply_text
 
 
+@pytest.mark.asyncio
+async def test_title_handler_ttl_02_empty_arguments_emits_force_reply(tmp_db_path, monkeypatch):
+    """Scenario [TTL-02]: Empty Title Command Invocation Emits ForceReply Prompt."""
+    from telegram import ForceReply
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title",
+        args=[],
+    )
+
+    await commands.title_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_kwargs = update.message.reply_text.call_args[1]
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "title" in reply_text.lower()
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Original Name"
+
+    context.bot.edit_forum_topic.assert_not_called()
 
 
+setattr(test_title_handler_ttl_01_topic_title_sync, "TTL-01", True)
+setattr(test_title_handler_ttl_02_empty_arguments_emits_force_reply, "TTL-02", True)
+
+
+@pytest.mark.asyncio
+async def test_delete_handler_del_01_confirmation_keyboard(tmp_db_path, monkeypatch):
+    """Scenario [DEL-01]: Delete Command in Specific Topic Presents Confirmation Inline Keyboard."""
+    from telegram import InlineKeyboardMarkup
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(user_id=123, chat_id=777, thread_id=77, text="/delete")
+
+    with patch("src.tasks.topic_queue.drain", new=AsyncMock()) as mock_drain, \
+         patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv:
+        await commands.delete_handler(update, context)
+
+        mock_drain.assert_not_called()
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_not_called()
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is not None
+        assert saved["topic_name"] == "Auth Spike"
+
+        update.message.reply_text.assert_called_once()
+        call_args, call_kwargs = update.message.reply_text.call_args
+        reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+        assert "⚠️ Apakah Anda yakin ingin menghapus topik Auth Spike dan seluruh memori sesinya?" in reply_text
+
+        reply_markup = call_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, InlineKeyboardMarkup)
+        buttons = [btn for row in reply_markup.inline_keyboard for btn in row]
+        confirm_btn = next((b for b in buttons if b.callback_data == "delete_confirm:77"), None)
+        cancel_btn = next((b for b in buttons if b.callback_data == "delete_cancel:77"), None)
+
+        assert confirm_btn is not None
+        assert "Ya, Hapus" in confirm_btn.text
+        assert cancel_btn is not None
+        assert "Batal" in cancel_btn.text
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_del_02_confirm_triggers_deletion(tmp_db_path, monkeypatch):
+    """Scenario [DEL-02]: Confirm Button Triggers Topic Drain, Conversation Purge, and Topic Deletion."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=77,
+        chat_id=777,
+        topic_name="Auth Spike",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_abc123",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:77"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 77
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock()
+
+    with patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=1)) as mock_drain, \
+         patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv, \
+         patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver:
+
+        await commands.delete_callback_handler(update, context)
+
+        query.answer.assert_awaited_once()
+        mock_drain.assert_awaited_once_with(77, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_abc123")
+
+        saved = await db.get_topic(777, 77, db_path=tmp_db_path)
+        assert saved is None
+
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=77)
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "Auth Spike" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
+setattr(test_delete_handler_del_01_confirmation_keyboard, "DEL-01", True)
+setattr(test_delete_callback_handler_del_02_confirm_triggers_deletion, "DEL-02", True)
 
