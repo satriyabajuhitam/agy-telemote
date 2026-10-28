@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 import pytest
 
@@ -139,15 +138,31 @@ async def test_turn_runner_periodic_heartbeats(mock_process_factory):
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_detects_and_forwards_artifacts_with_mime_type(mock_process_factory):
+async def test_turn_runner_detects_and_forwards_artifacts_with_mime_type(mock_process_factory, tmp_path):
     sink = InMemoryProgressSink()
+    out_file = tmp_path / "output.json"
+    out_file.write_text('{"status": "ok"}')
 
+    import json
     stream = [
-        b'{"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "write_to_file", "tool_info": {"parameters": {"TargetFile": "/tmp/test_ws/output.json"}}, "state": "ACTIVE"}}\n',
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_to_file",
+                "tool_info": {
+                    "parameters": {
+                        "TargetFile": str(out_file),
+                        "ArtifactMetadata": {"Summary": "Output data"},
+                    }
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
         b'{"event": "result", "result": {"response": "Finished generating artifacts", "status": "SUCCESS"}}\n',
     ]
     runner = TurnRunner(process_launcher=mock_process_factory(stream))
-    session = TurnSession(chat_id=1, thread_id=2, workspace_path="/tmp/test_ws")
+    session = TurnSession(chat_id=1, thread_id=2, workspace_path=str(tmp_path))
 
     await runner.run_turn(prompt="Generate files", session=session, sink=sink)
 
@@ -155,14 +170,14 @@ async def test_turn_runner_detects_and_forwards_artifacts_with_mime_type(mock_pr
     paths = [p for p, _ in sink.artifacts]
     mimes = [m for _, m in sink.artifacts]
 
-    assert Path("/tmp/test_ws/output.json") in paths
+    assert out_file in paths
 
-    idx_json = paths.index(Path("/tmp/test_ws/output.json"))
+    idx_json = paths.index(out_file)
     assert mimes[idx_json] == "application/json"
 
     # Check results
     assert len(sink.completed_artifacts) == 1
-    assert sink.completed_artifacts[0] == "/tmp/test_ws/output.json"
+    assert sink.completed_artifacts[0] == str(out_file)
 
 
 @pytest.mark.asyncio
@@ -702,5 +717,203 @@ async def test_turn_runner_milestone_deduplication_collapses_excess_newlines(moc
     assert sink.milestones == ["Middle Section"]
     assert result.final_text == "Top Section\n\nBottom Section"
     assert sink.completed_text == "Top Section\n\nBottom Section"
+
+
+@pytest.mark.asyncio
+async def test_artifact_tool_detection_art_01_write_file_and_write_to_file_triggers_upload(
+    mock_process_factory, tmp_path
+):
+    """[ART-01] write_file and write_to_file with ArtifactMetadata or .scratch/.gemini delivers document."""
+    import json
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    plan_file = scratch_dir / "plan.md"
+    plan_file.write_text("# Implementation Plan")
+
+    brain_dir = tmp_path / ".gemini" / "antigravity" / "brain" / "session1"
+    brain_dir.mkdir(parents=True, exist_ok=True)
+    brain_file = brain_dir / "deliverable.md"
+    brain_file.write_text("# Deliverable Document")
+
+    custom_dir = tmp_path / "reports"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    report_file = custom_dir / "summary.pdf"
+    report_file.write_text("%PDF-1.4 dummy pdf content")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {
+                        "Path": str(report_file),
+                        "ArtifactMetadata": {"Summary": "Executive summary"},
+                    },
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_to_file",
+                "tool_info": {
+                    "name": "write_to_file",
+                    "parameters": {"TargetFile": str(plan_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"path": str(brain_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "All deliverables written", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    result = await runner.run_turn(prompt="Write deliverables", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert str(report_file) in result.artifacts
+    assert str(plan_file) in result.artifacts
+    assert str(brain_file) in result.artifacts
+
+    assert mock_bot.send_document.call_count == 3
+    called_captions = [call.kwargs.get("caption", "") for call in mock_bot.send_document.call_args_list]
+    assert any("summary.pdf" in c for c in called_captions)
+    assert any("plan.md" in c for c in called_captions)
+    assert any("deliverable.md" in c for c in called_captions)
+
+
+@pytest.mark.asyncio
+async def test_artifact_tool_detection_art_02_source_code_edit_omitted(
+    mock_process_factory, tmp_path
+):
+    """[ART-02] edit_file and write_file modifying source code without ArtifactMetadata omitted from forwarding."""
+    import json
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    py_file = src_dir / "runner.py"
+    py_file.write_text("print('hello')")
+
+    ts_file = src_dir / "index.ts"
+    ts_file.write_text("export const x = 1;")
+
+    js_file = src_dir / "bundle.js"
+    js_file.write_text("console.log('js');")
+
+    json_file = tmp_path / "package.json"
+    json_file.write_text('{"name": "test"}')
+
+    doc_file = tmp_path / "spec.md"
+    doc_file.write_text("# Spec")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "edit_file",
+                "tool_info": {
+                    "name": "edit_file",
+                    "parameters": {"Path": str(py_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"file_path": str(ts_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"TargetFile": str(js_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "edit_file",
+                "tool_info": {
+                    "name": "edit_file",
+                    "parameters": {"path": str(json_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "edit_file",
+                "tool_info": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "Path": str(doc_file),
+                        "ArtifactMetadata": {"Summary": "Updated spec"},
+                    },
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Code and doc edits finished", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    result = await runner.run_turn(prompt="Edit code and spec", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert str(py_file) not in result.artifacts
+    assert str(ts_file) not in result.artifacts
+    assert str(js_file) not in result.artifacts
+    assert str(json_file) not in result.artifacts
+
+    assert str(doc_file) in result.artifacts
+
+    assert mock_bot.send_document.call_count == 1
+    call_caption = mock_bot.send_document.call_args.kwargs.get("caption", "")
+    assert "spec.md" in call_caption
+    assert "runner.py" not in call_caption
+    assert "index.ts" not in call_caption
+
 
 

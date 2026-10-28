@@ -97,6 +97,63 @@ def _preexec_setup():
     except Exception:
         pass
 
+ARTIFACT_TOOLS = frozenset({"write_to_file", "write_file", "edit_file"})
+DELIVERABLE_EXTENSIONS = frozenset({
+    ".md",
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".svg",
+    ".html",
+    ".csv",
+    ".json",
+})
+SOURCE_CODE_EXTENSIONS = frozenset({
+    ".py",
+    ".ts",
+    ".js",
+    ".json",
+    ".tsx",
+    ".jsx",
+})
+
+
+def extract_artifact_candidate_path(parameters: dict[str, Any]) -> str | None:
+    for key in ("Path", "TargetFile", "path", "file_path"):
+        val = parameters.get(key)
+        if val and isinstance(val, (str, Path)):
+            s = str(val).strip()
+            if s:
+                return s
+    return None
+
+
+def is_deliverable_artifact(
+    file_path: str | Path,
+    parameters: dict[str, Any] | None = None,
+) -> bool:
+    params = parameters or {}
+    if params.get("ArtifactMetadata"):
+        return True
+
+    p = Path(file_path)
+    ext = p.suffix.lower()
+    parts = p.parts
+    is_artifact_dir = ".scratch" in parts or (".gemini" in parts and "brain" in parts)
+
+    if ext in SOURCE_CODE_EXTENSIONS:
+        if not is_artifact_dir:
+            return False
+        if ext in {".py", ".ts", ".js", ".tsx", ".jsx"}:
+            return False
+
+    if ext in DELIVERABLE_EXTENSIONS:
+        return True
+
+    return False
+
+
 class TurnRunner:
     def __init__(
         self,
@@ -291,13 +348,25 @@ class TurnRunner:
                     state = su.get("state")
                     tool_name = su.get("tool_name", "") or ""
                     tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
-
-                    if tool_name == "write_to_file" or tool_info.get("name") == "write_to_file":
-                        params = tool_info.get("parameters") if isinstance(tool_info.get("parameters"), dict) else {}
-                        target_file = params.get("TargetFile")
-                        if target_file:
-                            collected_artifacts.add(target_file)
-                            await _forward_artifact(target_file)
+                    effective_tool = tool_name or tool_info.get("name") or ""
+                    if effective_tool in ARTIFACT_TOOLS and state in ("DONE", None):
+                        params = (
+                            tool_info.get("parameters")
+                            if isinstance(tool_info.get("parameters"), dict)
+                            else (su.get("parameters") if isinstance(su.get("parameters"), dict) else {})
+                        )
+                        candidate_str = extract_artifact_candidate_path(params)
+                        if candidate_str and is_deliverable_artifact(candidate_str, params):
+                            candidate_file = Path(candidate_str)
+                            resolved_file = (
+                                (Path(working_dir) / candidate_file).resolve()
+                                if not candidate_file.is_absolute()
+                                else candidate_file.resolve()
+                            )
+                            if resolved_file.is_file():
+                                str_resolved = str(resolved_file)
+                                collected_artifacts.add(str_resolved)
+                                await _forward_artifact(resolved_file)
 
                     if step_type == "tool" and state == "ACTIVE":
                         display_name = agentapi.TOOL_NAME_MAP.get(tool_name, tool_name or "Working")
