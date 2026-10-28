@@ -529,3 +529,70 @@ async def test_post_init_threaded_mode_introspection_error(caplog):
 
     assert "Failed to introspect bot capabilities during post_init: Network connection reset" in caplog.text
 
+
+def test_build_application_registers_directive_commands_reg_01():
+    """Scenario [REG-01]: Bot Application Registers Directive Commands and Canonical Aliases.
+
+    GIVEN the application builder in src/bot.py,
+    WHEN build_application configures handler routing,
+    THEN CommandHandler entries MUST be registered for plan, boost, goal, grill_me,
+    grill-me, teamwork, teamwork-preview, and learn routing to commands.directive_handler.
+    """
+    app = bot.build_application("123456:dummy_test_token")
+    command_to_callback = {}
+    for handler in app.handlers[0]:
+        if isinstance(handler, CommandHandler):
+            for cmd in handler.commands:
+                command_to_callback[cmd] = handler.callback
+
+    expected_directives = [
+        "plan",
+        "boost",
+        "goal",
+        "grill_me",
+        "grill-me",
+        "teamwork",
+        "teamwork-preview",
+        "learn",
+    ]
+    for cmd in expected_directives:
+        assert cmd in command_to_callback, f"Command /{cmd} not registered"
+        assert (
+            command_to_callback[cmd] == commands.directive_handler
+        ), f"Command /{cmd} does not route to commands.directive_handler"
+
+
+def test_build_application_registers_title_commands_reg_02():
+    """Scenario [REG-02]: Bot Application Registers Title and Rename Commands.
+
+    GIVEN the application builder in src/bot.py,
+    WHEN build_application configures command handlers,
+    THEN CommandHandler entries MUST be registered for title and rename
+    routing to commands.title_handler.
+    """
+    app = bot.build_application("123456:dummy_test_token")
+    command_to_callback = {}
+    for handler in app.handlers[0]:
+        if isinstance(handler, CommandHandler):
+            for cmd in handler.commands:
+                command_to_callback[cmd] = handler.callback
+
+    expected_title_commands = ["title", "rename"]
+    for cmd in expected_title_commands:
+        assert cmd in command_to_callback, f"Command /{cmd} not registered"
+        assert (
+            command_to_callback[cmd] == commands.title_handler
+        ), f"Command /{cmd} does not route to commands.title_handler"
+
+
+setattr(
+    test_build_application_registers_directive_commands_reg_01,
+    "REG-01",
+    True,
+)
+setattr(
+    test_build_application_registers_title_commands_reg_02,
+    "REG-02",
+    True,
+)
+
