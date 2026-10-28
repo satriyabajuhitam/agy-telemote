@@ -27,6 +27,7 @@ from typing import (
 )
 
 from . import config, stt
+from .presentation import truncate_topic_title
 
 logger = logging.getLogger(__name__)
 
@@ -1549,6 +1550,7 @@ class MessageIntake:
             return
 
         self.directive_tracker.prune_expired()
+        self.action_tracker.prune_expired()
 
         raw_chat = getattr(message, "chat_id", None)
         if not isinstance(raw_chat, int) and hasattr(message, "chat") and message.chat:
@@ -1561,6 +1563,70 @@ class MessageIntake:
         raw_mid = getattr(message, "message_id", None)
         user_message_id = raw_mid if isinstance(raw_mid, int) else None
         tg_bot = bot or getattr(message, "get_bot", lambda: None)() or getattr(message, "bot", None)
+
+        if self.action_tracker.get_pending(chat_id, thread_id) == PENDING_TITLE_RENAME:
+            raw_text = getattr(message, "text", None)
+            if raw_text is None:
+                raw_text = getattr(message, "caption", None)
+            if raw_text is not None:
+                clean_title = " ".join(str(raw_text).replace("\n", " ").split()).strip()
+                sanitized_title = truncate_topic_title(clean_title).strip()
+                if sanitized_title:
+                    self.action_tracker.clear_pending(chat_id, thread_id)
+                    from . import db
+
+                    topic = await db.get_topic(chat_id, thread_id)
+                    if topic:
+                        await db.save_topic(
+                            chat_id=chat_id,
+                            thread_id=thread_id,
+                            topic_name=sanitized_title,
+                            workspace_path=topic.get("workspace_path"),
+                            conversation_id=topic.get("conversation_id"),
+                            model=topic.get("model", config.DEFAULT_MODEL),
+                            last_synced_step_index=topic.get("last_synced_step_index"),
+                            effort=topic.get("effort"),
+                        )
+                    else:
+                        await db.save_topic(
+                            chat_id=chat_id,
+                            thread_id=thread_id,
+                            topic_name=sanitized_title,
+                            model=config.DEFAULT_MODEL,
+                        )
+
+                    if thread_id > 0 and tg_bot:
+                        try:
+                            edit_fn = getattr(tg_bot, "edit_forum_topic", None)
+                            if callable(edit_fn):
+                                res = edit_fn(chat_id, thread_id, name=sanitized_title)
+                                if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                                    await res
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to edit forum topic %d in chat %d: %s",
+                                thread_id,
+                                chat_id,
+                                exc,
+                            )
+
+                    await self._safe_reply_text(
+                        message,
+                        f"🏷️ Topic title updated to {sanitized_title}",
+                    )
+                    return
+                else:
+                    await self._safe_reply_text(
+                        message,
+                        "Please provide a valid title for this topic:",
+                    )
+                    return
+            else:
+                await self._safe_reply_text(
+                    message,
+                    "Please provide a text title for this topic:",
+                )
+                return
 
         # 1. Media groups (albums)
         raw_mg_id = getattr(message, "media_group_id", None)

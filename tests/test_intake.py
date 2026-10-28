@@ -6146,3 +6146,288 @@ def test_message_intake_action_tracker_property(tmp_path: Path):
     intake.action_tracker = custom_tracker
     assert intake.action_tracker is custom_tracker
 
+
+@pytest.mark.asyncio
+async def test_message_intake_title_interception_ttl_04(tmp_path: Path, monkeypatch):
+    """Scenario [TTL-04]: Reply to Title Prompt Intercepted to Update Database and Telegram Tab with Zero LLM Tokens."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 42
+    msg.message_id = 701
+    msg.text = "Refactor Engine Architecture"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    # 1. Intercepted before prompt assembly or queue dispatch
+    on_ingested.assert_not_called()
+
+    # 2. SQLite topic_name updated to "Refactor Engine Architecture"
+    updated_topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert updated_topic is not None
+    assert updated_topic["topic_name"] == "Refactor Engine Architecture"
+
+    # 3. Invoked Telegram API bot.edit_forum_topic(1001, 42, name="Refactor Engine Architecture")
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name="Refactor Engine Architecture")
+
+    # 4. Delivered confirmation message
+    msg.reply_text.assert_awaited_once()
+    reply_args = msg.reply_text.call_args[0]
+    assert "🏷️ Topic title updated to Refactor Engine Architecture" in reply_args[0]
+
+    # 5. Cleared pending action from PendingActionTracker
+    assert tracker.get_pending(1001, 42) is None
+
+
+@pytest.mark.asyncio
+async def test_message_intake_title_interception_general_thread_zero(tmp_path: Path, monkeypatch):
+    """General thread (thread_id=0) title rename updates SQLite database without calling edit_forum_topic."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=0, topic_name="Original General", db_path=tmp_db)
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 0, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 0
+    msg.message_id = 702
+    msg.text = "Main Workspace Hub"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_not_called()
+    updated_topic = await db.get_topic(1001, 0, db_path=tmp_db)
+    assert updated_topic is not None
+    assert updated_topic["topic_name"] == "Main Workspace Hub"
+    bot.edit_forum_topic.assert_not_called()
+    msg.reply_text.assert_awaited_once()
+    assert "Main Workspace Hub" in msg.reply_text.call_args[0][0]
+    assert tracker.get_pending(1001, 0) is None
+
+
+@pytest.mark.asyncio
+async def test_message_intake_title_interception_edit_error_resilience(tmp_path: Path, monkeypatch):
+    """Failure in Telegram API edit_forum_topic is caught gracefully, keeping DB updated and pending cleared."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 42
+    msg.message_id = 703
+    msg.text = "Resilient Rename"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock(side_effect=RuntimeError("Telegram API timeout"))
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_not_called()
+    updated_topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert updated_topic is not None
+    assert updated_topic["topic_name"] == "Resilient Rename"
+    assert tracker.get_pending(1001, 42) is None
+    msg.reply_text.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_title_interception_truncation(tmp_path: Path, monkeypatch):
+    """Title reply is sanitized and safely truncated under 128 UTF-16 units before DB and API updates."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original", db_path=tmp_db)
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    raw_input = "Line1\nLine2\r\n" + "A" * 150
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 42
+    msg.message_id = 704
+    msg.text = raw_input
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_not_called()
+    updated_topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert updated_topic is not None
+    saved_title = updated_topic["topic_name"]
+    assert len(saved_title) <= 128
+    assert "\n" not in saved_title
+    assert "\r" not in saved_title
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name=saved_title)
+
+
+@pytest.mark.asyncio
+async def test_bare_new_command_and_title_interception_ttl_05(tmp_path: Path, monkeypatch):
+    """Scenario [TTL-05]: Bare /new sets pending state and initial reply in new thread is intercepted."""
+    from telegram import ForceReply
+    from src import config, db
+    from src.handlers import commands
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db)
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+
+    # Step 1: User sends bare /new in General thread (thread_id=0)
+    from tests.test_commands import make_mock_update
+    update, context = make_mock_update(user_id=123, chat_id=1001, thread_id=0, text="/new", args=[])
+    context.bot_data = {"action_tracker": tracker}
+
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 99
+    context.bot.create_forum_topic = AsyncMock(return_value=mock_topic)
+
+    await commands.new_handler(update, context)
+
+    # Forum topic created with fallback name
+    expected_fallback = f"{config.PROJECT_DIR.name} (New Session)"
+    context.bot.create_forum_topic.assert_awaited_once_with(chat_id=1001, name=expected_fallback)
+
+    # PENDING_TITLE_RENAME registered for (1001, 99)
+    assert tracker.get_pending(1001, 99) == PENDING_TITLE_RENAME
+
+    # Prompted user for topic title
+    prompt_found = False
+    for call in context.bot.send_message.call_args_list:
+        kwargs = call[1] if len(call) > 1 else {}
+        if kwargs.get("message_thread_id") == 99 and "title" in str(kwargs.get("text", "")).lower():
+            assert isinstance(kwargs.get("reply_markup"), ForceReply)
+            prompt_found = True
+            break
+    assert prompt_found, "Bot did not prompt for topic title with ForceReply in new thread"
+
+    # Step 2: User sends initial reply in the newly created thread
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    reply_msg = MagicMock()
+    reply_msg.chat_id = 1001
+    reply_msg.message_thread_id = 99
+    reply_msg.message_id = 801
+    reply_msg.text = "Build High Performance Pipeline"
+    reply_msg.caption = None
+    reply_msg.document = None
+    reply_msg.photo = None
+    reply_msg.voice = None
+    reply_msg.media_group_id = None
+    reply_msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(reply_msg, bot=bot)
+
+    # Initial reply is intercepted, 0 LLM turn tokens consumed
+    on_ingested.assert_not_called()
+    saved = await db.get_topic(1001, 99, db_path=tmp_db)
+    assert saved is not None
+    assert saved["topic_name"] == "Build High Performance Pipeline"
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 99, name="Build High Performance Pipeline")
+    assert tracker.get_pending(1001, 99) is None
+
+
+setattr(test_message_intake_title_interception_ttl_04, "TTL-04", True)
+setattr(test_bare_new_command_and_title_interception_ttl_05, "TTL-05", True)
+
+

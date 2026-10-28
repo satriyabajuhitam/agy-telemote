@@ -120,6 +120,11 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     args = context.args or []
     custom_title = " ".join(args).strip() if args else ""
+
+    action_tracker: PendingActionTracker | None = None
+    if context is not None and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+        action_tracker = context.bot_data.get("action_tracker")
+    tracker = action_tracker or PendingActionTracker
     raw_title = custom_title if custom_title else f"{config.PROJECT_DIR.name} (New Session)"
     clean_title = " ".join(raw_title.replace("\n", " ").split()).strip()
     default_name = truncate_topic_title(
@@ -245,6 +250,20 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         if origin_thread != thread_id:
             await safe_reply(update.message, confirm_msg)
+
+        if not custom_title:
+            tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    message_thread_id=thread_id,
+                    text="Please provide a title for this topic:",
+                    reply_markup=ForceReply(selective=True),
+                )
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to send ForceReply prompt in new topic %d: %s", thread_id, e
+                )
     else:
         status_msg = (
             f"✅ New Topic Session for Target Project `{project_name}` active in this thread!\n"
