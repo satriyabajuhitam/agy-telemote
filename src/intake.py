@@ -105,24 +105,27 @@ class PendingDirectiveTracker:
     ) -> None:
         if not directive or not isinstance(directive, str):
             return
-        sanitized = directive.replace("\x00", "").replace("\r", "").replace("\n", "").strip()
+        sanitized = directive.replace("\x00", "")
+        sanitized = re.sub(r"[\r\n]+", " ", sanitized).strip()
         tokens = sanitized.split()
         if not tokens:
             return
-        command_name = tokens[0].lstrip("/")
+        first_tok = re.sub(r"^/+", "/", tokens[0])
+        command_name = first_tok.lstrip("/")
+        command_name = re.sub(r"[\r\n\x00]", "", command_name)
         if not command_name:
             return
         clean_dir = normalize_command(f"/{command_name}")
         t_id = thread_id if isinstance(thread_id, int) else 0
-        now = self.clock_fn()
         with self._lock:
+            now = self.clock_fn()
             self._entries[(chat_id, t_id)] = (clean_dir, now)
 
     @_HybridTrackerMethod
     def get_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
         t_id = thread_id if isinstance(thread_id, int) else 0
-        now = self.clock_fn()
         with self._lock:
+            now = self.clock_fn()
             entry = self._entries.get((chat_id, t_id))
             if not entry:
                 return None
@@ -135,8 +138,8 @@ class PendingDirectiveTracker:
     @_HybridTrackerMethod
     def consume_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
         t_id = thread_id if isinstance(thread_id, int) else 0
-        now = self.clock_fn()
         with self._lock:
+            now = self.clock_fn()
             entry = self._entries.pop((chat_id, t_id), None)
             if not entry:
                 return None
@@ -153,8 +156,8 @@ class PendingDirectiveTracker:
 
     @_HybridTrackerMethod
     def prune_expired(self) -> int:
-        now = self.clock_fn()
         with self._lock:
+            now = self.clock_fn()
             pruned = 0
             for k in list(self._entries.keys()):
                 entry = self._entries.get(k)
@@ -276,12 +279,18 @@ def normalize_command(text: str) -> str:
     - /grill_me -> /grill-me
     - /teamwork -> /teamwork-preview
     - Strips Telegram @bot mentions (e.g. /plan@my_bot -> /plan)
+    - Strips null bytes and collapses multiple leading slashes safely
     """
     if not text:
         return ""
-    stripped = text.strip()
+    if not isinstance(text, str):
+        text = str(text)
+    cleaned = text.replace("\x00", "")
+    stripped = cleaned.strip()
     if not stripped.startswith("/"):
         return stripped
+
+    stripped = re.sub(r"^/+", "/", stripped)
 
     parts = stripped.split(maxsplit=1)
     cmd_token = parts[0]
@@ -672,16 +681,31 @@ def _assemble_prompt(
     """Assembles prompt with envelope header, optional reply context, and body instruction."""
     norm_directive: Optional[str] = None
     if directive and isinstance(directive, str):
-        sanitized = directive.replace("\x00", "").replace("\r", "").replace("\n", "").strip()
+        sanitized = directive.replace("\x00", "")
+        sanitized = re.sub(r"[\r\n]+", " ", sanitized).strip()
         tokens = sanitized.split()
         if tokens:
-            command_name = tokens[0].lstrip("/")
+            first_tok = re.sub(r"^/+", "/", tokens[0])
+            command_name = first_tok.lstrip("/")
+            command_name = re.sub(r"[\r\n\x00]", "", command_name)
             if command_name:
                 norm_directive = normalize_command(f"/{command_name}")
 
-    clean_env = envelope.strip() if envelope and envelope.strip() else None
-    clean_reply = reply_ctx.strip() if reply_ctx and reply_ctx.strip() else None
-    clean_body = body.strip() if body and body.strip() else ""
+    clean_env = (
+        envelope.replace("\x00", "").strip()
+        if envelope and isinstance(envelope, str) and envelope.replace("\x00", "").strip()
+        else None
+    )
+    clean_reply = (
+        reply_ctx.replace("\x00", "").strip()
+        if reply_ctx and isinstance(reply_ctx, str) and reply_ctx.replace("\x00", "").strip()
+        else None
+    )
+    clean_body = (
+        body.replace("\x00", "").strip()
+        if body and isinstance(body, str)
+        else ""
+    )
 
     if norm_directive:
         first_line = f"{norm_directive} {clean_env}" if clean_env else norm_directive
