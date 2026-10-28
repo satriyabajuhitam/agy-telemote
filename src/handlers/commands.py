@@ -1,3 +1,4 @@
+import re
 import psutil
 from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -35,9 +36,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     profile = parse_agent_profile(config.PROJECT_DIR)
     safe_agent_name = profile.name.replace("`", "").replace("*", "")
     safe_archetype = (
-        f" ({profile.archetype.replace('`', '').replace('*', '')})"
-        if profile.archetype
-        else ""
+        f" ({profile.archetype.replace('`', '').replace('*', '')})" if profile.archetype else ""
     )
 
     project_name, project_path = _get_project_display_info()
@@ -97,7 +96,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     origin_thread = update.message.message_thread_id or 0
 
     current_topic = await db.get_topic(chat_id, origin_thread)
@@ -266,7 +265,7 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
 
     topic = await db.get_topic(chat_id, thread_id)
@@ -332,7 +331,7 @@ async def model_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     data = query.data
     if data.startswith("model_select:"):
         selected_model = data.split(":", 1)[1]
-        chat_id = update.effective_chat.id
+        chat_id = update.effective_chat.id if update.effective_chat else 0
         thread_id = query.message.message_thread_id or 0
 
         topic = await db.get_topic(chat_id, thread_id)
@@ -360,7 +359,7 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
     was_active = topic_queue.is_active(thread_id, chat_id=chat_id)
     drained = await topic_queue.drain(thread_id, chat_id=chat_id)
@@ -391,7 +390,7 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
 
     await topic_queue.drain(thread_id, chat_id=chat_id)
@@ -428,7 +427,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
 
     if thread_id == 0:
@@ -440,7 +439,7 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         else:
             await safe_reply(
                 update.message,
-                "⚠️ The General thread cannot be deleted. Use `/delete` inside the specific topic you want to remove.",
+                "⚠️ The General thread cannot be deleted. Use `/clear` to reset active Session trajectory, or use `/delete` inside the specific topic you want to remove.",
             )
         return
 
@@ -454,7 +453,9 @@ async def delete_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         ]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    confirm_msg = f"⚠️ Apakah Anda yakin ingin menghapus topik {topic_name} dan seluruh memori sesinya?"
+    confirm_msg = (
+        f"⚠️ Apakah Anda yakin ingin menghapus topik {topic_name} dan seluruh memori sesinya?"
+    )
     await safe_reply(update.message, confirm_msg, reply_markup=reply_markup)
 
 
@@ -463,12 +464,35 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     if not query or not query.data:
         return
 
-    await query.answer()
     if not check_auth(update):
+        await query.answer()
         return
 
     data = query.data
+    if data.startswith("delete_cancel:") or data == "delete_cancel":
+        await query.answer("Penghapusan dibatalkan.")
+        if query.message:
+            try:
+                if hasattr(query.message, "delete") and callable(query.message.delete):
+                    await query.message.delete()
+                elif (
+                    hasattr(context, "bot") and context.bot and hasattr(query.message, "message_id")
+                ):
+                    msg_chat_id = (
+                        getattr(query.message, "chat_id", None)
+                        or (query.message.chat.id if getattr(query.message, "chat", None) else None)
+                        or (update.effective_chat.id if update.effective_chat else None)
+                    )
+                    if msg_chat_id:
+                        await context.bot.delete_message(
+                            chat_id=msg_chat_id, message_id=query.message.message_id
+                        )
+            except Exception as e:
+                config.logger.warning("Failed to delete confirmation message: %s", e)
+        return
+
     if data.startswith("delete_confirm:"):
+        await query.answer()
         try:
             thread_id = int(data.split(":", 1)[1])
         except (IndexError, ValueError):
@@ -523,7 +547,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not check_auth(update) or not update.message:
         return
 
-    chat_id = update.effective_chat.id
+    chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
 
     project_name, project_path = _get_project_display_info()
@@ -582,9 +606,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     safe_profile_name = profile.name.replace("`", "")
     safe_profile_source = profile.source.replace("`", "")
     profile_archetype_line = (
-        f"• Archetype: `{profile.archetype.replace('`', '')}`\n"
-        if profile.archetype
-        else ""
+        f"• Archetype: `{profile.archetype.replace('`', '')}`\n" if profile.archetype else ""
     )
 
     msg = (
@@ -625,14 +647,18 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     args = context.args
     if args:
-        new_title = " ".join(args).strip()
+        raw_title = " ".join(args).strip()
     elif update.message.text:
         parts = update.message.text.split(maxsplit=1)
-        new_title = parts[1].strip() if len(parts) > 1 else ""
+        raw_title = parts[1].strip() if len(parts) > 1 else ""
     else:
-        new_title = ""
+        raw_title = ""
 
-    if not new_title:
+    clean_title = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", raw_title)
+    clean_title = " ".join(clean_title.split()).strip()
+    sanitized_title = truncate_topic_title(clean_title).strip()
+
+    if not sanitized_title:
         await safe_reply(
             update.message,
             "Please provide a new title for this topic:",
@@ -642,18 +668,26 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     topic = await db.get_topic(chat_id, thread_id)
     if topic:
-        await db.update_topic_name(chat_id, thread_id, new_title)
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=sanitized_title,
+            workspace_path=topic.get("workspace_path"),
+            conversation_id=topic.get("conversation_id"),
+            model=topic.get("model", config.DEFAULT_MODEL),
+            last_synced_step_index=topic.get("last_synced_step_index"),
+        )
     else:
         await db.save_topic(
             chat_id=chat_id,
             thread_id=thread_id,
-            topic_name=new_title,
+            topic_name=sanitized_title,
         )
 
     if thread_id > 0:
-        await context.bot.edit_forum_topic(chat_id, thread_id, name=new_title)
+        await context.bot.edit_forum_topic(chat_id, thread_id, name=sanitized_title)
 
-    safe_title = new_title.replace("`", "")
+    safe_title = sanitized_title.replace("`", "")
     await safe_reply(
         update.message,
         f"🏷️ Topic title updated to `{safe_title}`.",
