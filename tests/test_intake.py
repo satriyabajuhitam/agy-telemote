@@ -4957,3 +4957,60 @@ def test_pending_directive_tracker_normalizes_directive_aliases_ASM_04():
     assert tracker.get_pending(1001, 5) == "/plan"
 
 
+@getattr(pytest.mark, "EDGE-04")
+def test_assemble_prompt_whitespace_body_with_directive_and_envelope_EDGE_04():
+    """[EDGE-04] GIVEN an assembled prompt where the body consists solely of whitespace,
+    WHEN _assemble_prompt is invoked with directive '/plan' and an active envelope,
+    THEN the function MUST return the directive and envelope components without dangling empty payload blocks.
+    """
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="100" />'
+
+    prompt_spaces = _assemble_prompt(body="   ", envelope=envelope, directive="/plan")
+    assert prompt_spaces == f"/plan {envelope}"
+    assert not prompt_spaces.endswith("\n")
+    assert "\n\n" not in prompt_spaces
+    assert prompt_spaces.splitlines() == [f"/plan {envelope}"]
+
+    prompt_newlines = _assemble_prompt(body=" \n\t \r\n ", envelope=envelope, directive="/plan")
+    assert prompt_newlines == f"/plan {envelope}"
+    assert prompt_newlines.splitlines() == [f"/plan {envelope}"]
+
+    prompt_empty = _assemble_prompt(body="", envelope=envelope, directive="/plan")
+    assert prompt_empty == f"/plan {envelope}"
+
+    reply_ctx = '<reply_context sender="@bob" message_id="99">Context text</reply_context>'
+    prompt_with_reply = _assemble_prompt(body="   ", envelope=envelope, reply_ctx=reply_ctx, directive="/plan")
+    assert prompt_with_reply == f"/plan {envelope}\n{reply_ctx}"
+    assert prompt_with_reply.splitlines() == [f"/plan {envelope}", reply_ctx]
+
+
+@getattr(pytest.mark, "EDGE-10")
+def test_normalize_command_mixed_case_and_multiple_at_mentions_EDGE_10():
+    """[EDGE-10] GIVEN raw user input containing '/GRILL_ME@first_bot@second_bot Check security boundaries',
+    WHEN normalize_command processes the command,
+    THEN all @bot mentions MUST be stripped and the command name MUST normalize case-insensitively to '/grill-me Check security boundaries'.
+    """
+    input_text = "/GRILL_ME@first_bot@second_bot Check security boundaries"
+    assert normalize_command(input_text) == "/grill-me Check security boundaries"
+
+    assert normalize_command("/GRILL_ME@first_bot@second_bot") == "/grill-me"
+    assert normalize_command("/Grill_Me@First_Bot@Second_Bot Check security boundaries") == "/grill-me Check security boundaries"
+    assert normalize_command("/TEAMWORK@bot_1@bot_2 Run parallel audit") == "/teamwork-preview Run parallel audit"
+    assert normalize_command("/TeamWork@bot_1@bot_2") == "/teamwork-preview"
+    assert normalize_command("/PLAN@first_bot@second_bot Design auth") == "/plan Design auth"
+    assert normalize_command("/Plan@first_bot@second_bot") == "/plan"
+
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="101" />'
+    prompt_with_body = _assemble_prompt(
+        body="Check security boundaries",
+        envelope=envelope,
+        directive="/GRILL_ME@first_bot@second_bot",
+    )
+    assert prompt_with_body == f"/grill-me {envelope}\nCheck security boundaries"
+
+    prompt_empty_body = _assemble_prompt(
+        body="   ",
+        envelope=envelope,
+        directive="/GRILL_ME@first_bot@second_bot",
+    )
+    assert prompt_empty_body == f"/grill-me {envelope}"
