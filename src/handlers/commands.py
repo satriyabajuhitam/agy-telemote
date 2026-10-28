@@ -580,6 +580,12 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
             try:
                 await context.bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
+            except (Forbidden, tg_error.BadRequest) as e:
+                config.logger.warning(
+                    "Failed to delete_forum_topic %d on Telegram due to permissions or API error: %s",
+                    thread_id,
+                    e,
+                )
             except Exception as e:
                 config.logger.warning(
                     "Failed to delete_forum_topic %d on Telegram: %s", thread_id, e
@@ -782,6 +788,18 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await safe_reply(
                 update.message,
                 f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
+            )
+            return
+        except (NetworkError, TimedOut) as e:
+            config.logger.warning(
+                "Network error or timeout renaming forum topic %d in chat %d: %s",
+                thread_id,
+                chat_id,
+                e,
+            )
+            await safe_reply(
+                update.message,
+                f"⚠️ Local topic title saved locally as `{safe_title}`, but Telegram API synchronization timed out.",
             )
             return
 

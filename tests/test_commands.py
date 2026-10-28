@@ -2035,6 +2035,177 @@ setattr(test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitizati
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_instance",
+    [
+        NetworkError("Telegram connection reset"),
+        TimedOut("Request timed out"),
+    ],
+)
+async def test_title_handler_err_12_network_and_timeout_preserve_local_consistency(
+    error_instance, tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-12]: Telegram API NetworkError or TimedOut During Topic Rename Preserves Local Consistency."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Critical Hotfix",
+        args=["Critical", "Hotfix"],
+    )
+    context.bot.edit_forum_topic.side_effect = error_instance
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    context.bot.edit_forum_topic.assert_awaited_once_with(
+        777, 42, name="Critical Hotfix"
+    )
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Critical Hotfix"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Critical Hotfix" in reply_text
+    assert "saved locally" in reply_text.lower()
+    assert "local topic title" in reply_text.lower()
+    assert "timed out" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_handler_err_12_network_error_backtick_sanitized(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-12]: NetworkError advisory notice strips backticks in safe_title and updates SQLite."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title `Critical` `Hotfix`",
+        args=["`Critical`", "`Hotfix`"],
+    )
+    context.bot.edit_forum_topic.side_effect = NetworkError("Connection reset by peer")
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "`Critical` `Hotfix`"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "`Critical Hotfix`" in reply_text
+    assert "saved locally" in reply_text.lower()
+    assert "timed out" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_handler_err_12_existing_metadata_preserved_under_network_error(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-12]: Topic metadata preserved in SQLite when Telegram edit raises NetworkError."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=88,
+        topic_name="Old Architecture",
+        workspace_path="/workspace/alpha",
+        conversation_id="conv_persist_456",
+        model="claude-3-5-sonnet",
+        last_synced_step_index=42,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=88,
+        text="/title New Resilient Seam",
+        args=["New", "Resilient", "Seam"],
+    )
+    context.bot.edit_forum_topic.side_effect = NetworkError("Host unreachable")
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 88, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "New Resilient Seam"
+    assert topic["workspace_path"] == "/workspace/alpha"
+    assert topic["conversation_id"] == "conv_persist_456"
+    assert topic["model"] == "claude-3-5-sonnet"
+    assert topic["last_synced_step_index"] == 42
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "saved locally" in reply_text.lower()
+    assert "New Resilient Seam" in reply_text
+    assert "timed out" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_handler_err_12_text_fallback_timed_out(tmp_db_path, monkeypatch):
+    """Scenario [ERR-12]: Empty context.args falls back to message text under TimedOut."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=99,
+        text="/title Fallback Title",
+        args=None,
+    )
+    context.args = None
+    context.bot.edit_forum_topic.side_effect = TimedOut("Socket timeout")
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 99, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Fallback Title"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Fallback Title" in reply_text
+    assert "saved locally" in reply_text.lower()
+    assert "timed out" in reply_text.lower()
+
+
+setattr(test_title_handler_err_12_network_and_timeout_preserve_local_consistency, "ERR-12", True)
+setattr(test_title_handler_err_12_network_error_backtick_sanitized, "ERR-12", True)
+setattr(test_title_handler_err_12_existing_metadata_preserved_under_network_error, "ERR-12", True)
+setattr(test_title_handler_err_12_text_fallback_timed_out, "ERR-12", True)
+
+
+@pytest.mark.asyncio
 async def test_delete_handler_del_01_confirmation_keyboard(tmp_db_path, monkeypatch):
     """Scenario [DEL-01]: Delete Command in Specific Topic Presents Confirmation Inline Keyboard."""
     from telegram import InlineKeyboardMarkup
@@ -3102,6 +3273,134 @@ async def test_delete_callback_handler_err_13_deliver_text_failure_resilience(
         assert any("Failed to deliver topic deletion notification" in str(args) for args in warning_calls)
 
 
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_14_bad_request_retains_db_deletion_and_notice(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-14]: Telegram API BadRequest during delete_forum_topic is caught, warning logged, SQLite cleared, notice delivered."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=141,
+        chat_id=777,
+        topic_name="Bad Request Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_bad_req",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:141"
+    query.message = MagicMock(spec=Message, message_thread_id=141)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock(side_effect=BadRequest("Chat not found"))
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=1)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(141, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_bad_req")
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=141)
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any(
+            "Failed to delete_forum_topic" in str(args)
+            and "permissions or API error" in str(args)
+            for args in warning_calls
+        )
+
+        saved = await db.get_topic(777, 141, db_path=tmp_db_path)
+        assert saved is None
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "Bad Request Topic" in del_args[3]
+        assert "141" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_14_forbidden_retains_db_deletion_and_notice(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-14]: Telegram API Forbidden during delete_forum_topic is caught, warning logged, SQLite cleared, notice delivered."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=142,
+        chat_id=777,
+        topic_name="Forbidden Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv_forbidden",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:142"
+    query.message = MagicMock(spec=Message, message_thread_id=142)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock(
+        side_effect=Forbidden("Forbidden: bot lacks delete permissions")
+    )
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(142, chat_id=777)
+        mock_del_conv.assert_awaited_once_with("conv_forbidden")
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=142)
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any(
+            "Failed to delete_forum_topic" in str(args)
+            and "permissions or API error" in str(args)
+            for args in warning_calls
+        )
+
+        saved = await db.get_topic(777, 142, db_path=tmp_db_path)
+        assert saved is None
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "Forbidden Topic" in del_args[3]
+        assert "142" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
 setattr(
     test_delete_callback_handler_err_06_missing_topic_handled_gracefully,
     "ERR-06",
@@ -3140,5 +3439,15 @@ setattr(
 setattr(
     test_delete_callback_handler_err_13_deliver_text_failure_resilience,
     "ERR-13",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_14_bad_request_retains_db_deletion_and_notice,
+    "ERR-14",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_14_forbidden_retains_db_deletion_and_notice,
+    "ERR-14",
     True,
 )
