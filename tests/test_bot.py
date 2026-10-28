@@ -1,11 +1,12 @@
 import datetime
+import logging
 from pathlib import Path
 import re
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import psutil
 from telegram import CallbackQuery, Chat, Message, Update, User
-from telegram.error import NetworkError
+from telegram.error import NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -746,5 +747,106 @@ setattr(
     "REG-04",
     True,
 )
+
+
+def test_unregistered_command_prefix_routes_to_standard_processing_err_07():
+    """Scenario [ERR-07]: Unrecognized Command Prefix Does Not Trigger Directive Routing.
+
+    GIVEN an incoming message containing an unregistered command '/unknown_directive test',
+    WHEN the bot evaluates application handlers,
+    THEN directive handlers MUST NOT match
+    AND the message MUST route to standard message processing or be ignored without error.
+    """
+    app = bot.build_application("123456:dummy_test_token")
+    dummy_user = User(id=12345, first_name="Test", is_bot=False, username="tester")
+    dummy_chat = Chat(id=12345, type="private")
+
+    for raw_command_text in ("/unknown_directive test", "/unknown_directive", "/not_a_directive extra arg"):
+        message = Message(
+            message_id=101,
+            date=datetime.datetime.now(datetime.timezone.utc),
+            chat=dummy_chat,
+            from_user=dummy_user,
+            text=raw_command_text,
+        )
+        update = Update(update_id=201, message=message)
+
+        for handler in app.handlers[0]:
+            if getattr(handler, "callback", None) == commands.directive_handler:
+                assert not handler.check_update(update), (
+                    f"Directive handler {handler} unexpectedly matched unregistered command '{raw_command_text}'"
+                )
+
+        for handler in app.handlers[0]:
+            if isinstance(handler, (CommandHandler, bot.DirectiveCommandHandler)):
+                assert not handler.check_update(update), (
+                    f"Command handler {handler} unexpectedly matched unregistered command '{raw_command_text}'"
+                )
+
+        matched_handlers = [
+            handler
+            for handler in app.handlers[0]
+            if handler.check_update(update)
+        ]
+        assert len(matched_handlers) == 1, (
+            f"Expected exactly 1 handler to match '{raw_command_text}', but matched {len(matched_handlers)}"
+        )
+        assert matched_handlers[0].callback == messages.message_router, (
+            f"Expected message router to handle '{raw_command_text}', but got {matched_handlers[0].callback}"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "telegram_exc",
+    [
+        TelegramError("Transient Telegram API gateway outage"),
+        TimedOut("Request timed out during set_my_commands"),
+    ],
+)
+async def test_post_init_set_my_commands_telegram_outage_resilience_err_15(
+    telegram_exc, tmp_path, monkeypatch, caplog
+):
+    """Scenario [ERR-15]: Post-Init SetMyCommands Telegram Failure Logs Warning Without Crashing Startup.
+
+    GIVEN post_init executing during a transient Telegram API outage,
+    WHEN application.bot.set_my_commands raises TelegramError or TimedOut,
+    THEN post_init MUST catch the exception, log an error,
+    AND MUST NOT crash the bot application initialization.
+    """
+    mock_app = _make_mock_app()
+    mock_app.bot.set_my_commands = AsyncMock(side_effect=telegram_exc)
+
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", tmp_path / ".gateway" / "uploads")
+    monkeypatch.setattr(db, "init_db", AsyncMock())
+    monkeypatch.setattr(db, "sync_all_topics_workspace", AsyncMock())
+    monkeypatch.setattr(psutil, "cpu_percent", MagicMock(return_value=15.0))
+
+    with caplog.at_level(logging.ERROR):
+        await bot.post_init(mock_app)
+
+    assert "Failed to register bot commands" in caplog.text
+    error_records = [
+        rec
+        for rec in caplog.records
+        if rec.levelno == logging.ERROR and "Failed to register bot commands" in rec.message
+    ]
+    assert len(error_records) >= 1
+    assert str(telegram_exc) in error_records[0].message
+
+
+setattr(
+    test_unregistered_command_prefix_routes_to_standard_processing_err_07,
+    "ERR-07",
+    True,
+)
+setattr(
+    test_post_init_set_my_commands_telegram_outage_resilience_err_15,
+    "ERR-15",
+    True,
+)
+
 
 

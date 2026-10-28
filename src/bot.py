@@ -4,7 +4,7 @@ from typing import Any, Callable, Optional, Sequence
 import httpx
 import psutil
 from telegram import BotCommand, Update
-from telegram.error import NetworkError, TimedOut
+from telegram.error import NetworkError, TelegramError, TimedOut
 from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
@@ -88,6 +88,8 @@ async def post_init(application: Application) -> None:
     try:
         await application.bot.set_my_commands(commands_list)
         config.logger.info("Bot commands successfully registered.")
+    except (TelegramError, TimedOut) as e:
+        config.logger.error("Failed to register bot commands: %s", e)
     except Exception as e:
         config.logger.error("Failed to register bot commands: %s", e)
 
@@ -250,12 +252,12 @@ def build_application(token: Optional[str] = None) -> Application:
         )
     )
 
-    # Message Router (Text, Voice, Photos, Documents) - Excludes commands and status updates
+    # Fallback Message Router (Text, Voice, Photos, Documents)
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.VOICE | filters.PHOTO | filters.Document.ALL)
             & ~filters.StatusUpdate.ALL,
-            messages.message_router
+            messages.message_router,
         )
     )
 
