@@ -174,11 +174,13 @@ class PendingDirectiveTracker:
     def prune_expired(self) -> int:
         with self._lock:
             now = self.clock_fn()
+            expired_keys = [
+                k for k, (_, timestamp) in list(self._entries.items())
+                if (now - timestamp) > self.ttl
+            ]
             pruned = 0
-            for k in list(self._entries.keys()):
-                entry = self._entries.get(k)
-                if entry and (now - entry[1]) > self.ttl:
-                    self._entries.pop(k, None)
+            for k in expired_keys:
+                if self._entries.pop(k, None) is not None:
                     pruned += 1
             return pruned
 
@@ -1363,6 +1365,8 @@ class MessageIntake:
         """
         if not message:
             return
+
+        self.directive_tracker.prune_expired()
 
         raw_chat = getattr(message, "chat_id", None)
         if not isinstance(raw_chat, int) and hasattr(message, "chat") and message.chat:

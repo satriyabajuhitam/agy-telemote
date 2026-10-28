@@ -5843,3 +5843,169 @@ async def test_message_intake_pending_directive_consumed_by_photo_no_envelope_ED
     assert ingested.prompt.startswith("/learn ")
     assert str(expected_path) in ingested.prompt
 
+
+@getattr(pytest.mark, "ERR-02")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_topic_isolation_ERR_02(tmp_path: Path):
+    """[ERR-02] Topic isolation prevents pending directive leakage across threads."""
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker(ttl=300.0)
+    tracker.set_pending(1001, 10, "/plan")
+
+    assert tracker.get_pending(1001, 20) is None
+
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 20
+    msg.message_id = 501
+    msg.text = "Hello in thread 20"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    bot = MagicMock()
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    ingested: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert "/plan" not in ingested.prompt
+    assert "Hello in thread 20" in ingested.prompt
+    assert tracker.get_pending(1001, 10) == "/plan"
+
+
+@getattr(pytest.mark, "ERR-02")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_class_level_topic_isolation_ERR_02(tmp_path: Path):
+    """[ERR-02] Class-level default tracker enforces thread isolation between topics."""
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 10, "/plan")
+        assert PendingDirectiveTracker.get_pending(1001, 20) is None
+        assert PendingDirectiveTracker.consume_pending(1001, 20) is None
+
+        uploads_dir = tmp_path / ".gateway" / "uploads"
+        on_ingested = AsyncMock()
+        intake = MessageIntake(
+            uploads_dir=uploads_dir,
+            on_ingested=on_ingested,
+        )
+
+        msg = MagicMock()
+        msg.chat_id = 1001
+        msg.message_thread_id = 20
+        msg.message_id = 502
+        msg.text = "Class tracker thread 20 message"
+        msg.caption = None
+        msg.document = None
+        msg.photo = None
+        msg.voice = None
+        msg.media_group_id = None
+
+        bot = MagicMock()
+        await intake.handle_message(msg, bot=bot)
+
+        on_ingested.assert_awaited_once()
+        ingested: IngestedPrompt = on_ingested.await_args[0][0]
+        assert "/plan" not in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(1001, 10) == "/plan"
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
+@getattr(pytest.mark, "ERR-09")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_prune_expired_during_intake_event_ERR_09(tmp_path: Path):
+    """[ERR-09] Prune expired executes safely during intake event without dictionary mutation errors."""
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    for i in range(500):
+        tracker._entries[(2000 + i, 10)] = ("/plan", 600.0)
+
+    tracker._entries[(1001, 10)] = ("/plan", 950.0)
+    tracker._entries[(1001, 20)] = ("/boost", 980.0)
+
+    assert len(tracker._entries) == 502
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    msg = MagicMock()
+    msg.chat_id = 9999
+    msg.message_thread_id = 1
+    msg.message_id = 601
+    msg.text = "Trigger intake event"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    bot = MagicMock()
+    await intake.handle_message(msg, bot=bot)
+
+    assert len(tracker._entries) == 2
+    assert tracker.get_pending(1001, 10) == "/plan"
+    assert tracker.get_pending(1001, 20) == "/boost"
+
+
+@getattr(pytest.mark, "ERR-09")
+def test_pending_directive_tracker_prune_expired_background_cycle_safe_iteration_ERR_09():
+    """[ERR-09] Safe pruning of 500 expired entries during background cycle without dict mutation error."""
+    current_time = 2000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    for i in range(500):
+        tracker._entries[(3000 + i, i)] = (f"/cmd{i}", 1500.0)
+
+    tracker._entries[(9999, 1)] = ("/plan", 1950.0)
+    tracker._entries[(9999, 2)] = ("/boost", 1900.0)
+
+    assert len(tracker._entries) == 502
+
+    pruned = tracker.prune_expired()
+
+    assert pruned == 500
+    assert len(tracker._entries) == 2
+    assert tracker.get_pending(9999, 1) == "/plan"
+    assert tracker.get_pending(9999, 2) == "/boost"
+
+
+@getattr(pytest.mark, "ERR-09")
+def test_pending_directive_tracker_class_level_prune_expired_ERR_09():
+    """[ERR-09] Class-level prune_expired safely removes expired entries on default singleton."""
+    PendingDirectiveTracker.reset_default()
+    try:
+        current_time = 5000.0
+        default_tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+        with PendingDirectiveTracker._default_lock:
+            PendingDirectiveTracker._default = default_tracker
+
+        for i in range(500):
+            default_tracker._entries[(4000 + i, 1)] = ("/plan", 4500.0)
+
+        default_tracker._entries[(8888, 1)] = ("/review", 4950.0)
+        assert len(default_tracker._entries) == 501
+
+        pruned = PendingDirectiveTracker.prune_expired()
+        assert pruned == 500
+        assert len(default_tracker._entries) == 1
+        assert PendingDirectiveTracker.get_pending(8888, 1) == "/review"
+    finally:
+        PendingDirectiveTracker.reset_default()
+
