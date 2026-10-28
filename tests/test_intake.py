@@ -10,8 +10,10 @@ from src.intake import (
     IngestedPrompt,
     MessageIntake,
     PathTraversalError,
+    PendingDirectiveTracker,
     UploadStorage,
     _MediaGroupBuffer,
+    _assemble_prompt,
     format_context_envelope,
     format_reply_context,
     normalize_command,
@@ -4161,6 +4163,290 @@ async def test_universal_intake_and_album_reply_edge_09_heterogeneous_album_meta
     assert "mallory" not in prompt.prompt
     assert "Divergent injection" not in prompt.prompt
 
+@getattr(pytest.mark, "TRK-01")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_text_message_trk_01(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    tracker.set_pending(1001, 5, "/plan")
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 101
+    msg.text = "Implement OAuth2 login flow"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.startswith("/plan")
+    assert prompt.prompt.split()[0] == "/plan"
+    assert "Implement OAuth2 login flow" in prompt.prompt
 
 
+@getattr(pytest.mark, "TRK-01")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_via_default_singleton_trk_01(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    PendingDirectiveTracker.reset_default()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+    )
 
+    PendingDirectiveTracker.set_pending(1001, 5, "/plan")
+    assert PendingDirectiveTracker.get_pending(1001, 5) == "/plan"
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 101
+    msg.text = "Implement OAuth2 login flow"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    assert PendingDirectiveTracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.split()[0] == "/plan"
+
+
+@getattr(pytest.mark, "TRK-01")
+def test_pending_directive_tracker_thread_id_normalization():
+    tracker = PendingDirectiveTracker()
+    tracker.set_pending(1001, None, "/plan")
+    assert tracker.get_pending(1001, 0) == "/plan"
+    assert tracker.consume_pending(1001, 0) == "/plan"
+    assert tracker.get_pending(1001, 0) is None
+
+    tracker.set_pending(1001, 0, "/boost")
+    assert tracker.get_pending(1001, None) == "/boost"
+    assert tracker.consume_pending(1001, None) == "/boost"
+    assert tracker.get_pending(1001, None) is None
+
+
+@getattr(pytest.mark, "TRK-01")
+def test_pending_directive_tracker_invalid_directive_rejected():
+    tracker = PendingDirectiveTracker()
+    tracker.set_pending(1001, 5, "   ")
+    assert tracker.get_pending(1001, 5) is None
+
+    tracker.set_pending(1001, 5, "///")
+    assert tracker.get_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "TRK-01")
+def test_pending_directive_tracker_thread_isolation():
+    tracker = PendingDirectiveTracker()
+    tracker.set_pending(1001, 5, "/plan")
+    assert tracker.get_pending(1001, 10) is None
+    assert tracker.get_pending(2002, 5) is None
+    assert tracker.consume_pending(1001, 10) is None
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+
+@getattr(pytest.mark, "TRK-01")
+def test_pending_directive_tracker_ttl_expiry():
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(1001, 5, "/plan")
+
+    current_time = 1300.0
+    assert tracker.get_pending(1001, 5) == "/plan"
+
+    current_time = 1301.0
+    assert tracker.get_pending(1001, 5) is None
+    assert tracker.consume_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "TRK-02")
+@pytest.mark.asyncio
+async def test_pending_directive_tracker_consumed_by_voice_note_trk_02(tmp_path: Path, monkeypatch):
+    from src import config
+
+    monkeypatch.setattr(config, "ENABLE_VOICE", True)
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+
+    async def fake_transcriber(audio_path: Path) -> str:
+        return "Analyze performance bottleneck"
+
+    mock_transcriber = AsyncMock(side_effect=fake_transcriber)
+    tracker = PendingDirectiveTracker()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        transcriber=mock_transcriber,
+        directive_tracker=tracker,
+    )
+
+    tracker.set_pending(1001, 5, "/boost")
+    assert tracker.get_pending(1001, 5) == "/boost"
+
+    voice = MagicMock()
+    voice.file_id = "v_boost_123"
+
+    status_msg = MagicMock()
+    status_msg.edit_text = AsyncMock()
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 102
+    msg.text = None
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = voice
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock(return_value=status_msg)
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"mock_ogg_audio_bytes")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(1001, 5) is None
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == 1001
+    assert prompt.thread_id == 5
+    assert prompt.prompt.startswith("/boost")
+    assert prompt.prompt.split()[0] == "/boost"
+    assert "Analyze performance bottleneck" in prompt.prompt
+
+
+@getattr(pytest.mark, "ASM-01")
+def test_assemble_prompt_with_directive_and_envelope_ASM_01():
+    """[ASM-01] GIVEN an incoming instruction 'Create unit tests' with active directive '/plan'
+    and an active Context Envelope, WHEN _assemble_prompt generates the final prompt string,
+    THEN the prompt string MUST begin with '/plan <context ' at character index 0 and the
+    Context Envelope MUST reside on the first line immediately following the directive.
+    """
+    envelope = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" '
+        'topic="Feature" message_id="101" />'
+    )
+    instruction = "Create unit tests"
+    directive = "/plan"
+
+    prompt = _assemble_prompt(
+        body=instruction,
+        envelope=envelope,
+        directive=directive,
+    )
+
+    assert prompt.startswith("/plan <context ")
+    lines = prompt.splitlines()
+    assert lines[0] == f"/plan {envelope}"
+    assert instruction in prompt
+
+
+@getattr(pytest.mark, "ASM-01")
+def test_assemble_prompt_leading_token_variations_ASM_01():
+    envelope = '<context source="telegram" sender="@alice" chat_type="supergroup" topic="Feature" message_id="101" />'
+    instruction = "Line 1\nLine 2"
+
+    prompt_bare = _assemble_prompt(body=instruction, envelope=envelope, directive="plan")
+    assert prompt_bare.startswith(f"/plan {envelope}\nLine 1\nLine 2")
+
+    prompt_slashes = _assemble_prompt(body=instruction, envelope=envelope, directive="///plan")
+    assert prompt_slashes.startswith(f"/plan {envelope}\nLine 1\nLine 2")
+
+    prompt_ws = _assemble_prompt(body=instruction, envelope=envelope, directive="  /plan   ")
+    assert prompt_ws.startswith(f"/plan {envelope}\nLine 1\nLine 2")
+
+    prompt_multi_tok = _assemble_prompt(body=instruction, envelope=envelope, directive="/plan extra_arg")
+    assert prompt_multi_tok.startswith(f"/plan {envelope}\nLine 1\nLine 2")
+
+    prompt_dirty_env = _assemble_prompt(body=instruction, envelope=f" \n {envelope} \n ", directive="/plan")
+    assert prompt_dirty_env.startswith(f"/plan {envelope}\nLine 1\nLine 2")
+
+    prompt_no_env = _assemble_prompt(body="Run test", envelope=None, directive="/plan")
+    assert prompt_no_env == "/plan Run test"
+
+    prompt_no_env_empty_body = _assemble_prompt(body="", envelope=None, directive="/plan")
+    assert prompt_no_env_empty_body == "/plan"
+
+
+@getattr(pytest.mark, "ASM-02")
+def test_assemble_prompt_with_directive_envelope_and_reply_context_ASM_02():
+    """[ASM-02] GIVEN an instruction 'Fix this test failure' with directive '/boost',
+    a Context Envelope, and a Reply Context block, WHEN _assemble_prompt generates the prompt,
+    THEN the prompt string MUST anchor '/boost <context ... />' at index 0 followed by
+    the reply context block and user payload.
+    """
+    envelope = '<context source="telegram" sender="@bob" chat_type="supergroup" topic="Feature" message_id="102" />'
+    reply_ctx = '<reply_context id="99" sender="assistant">AssertionError: expected 1 got 0</reply_context>'
+    instruction = "Fix this test failure"
+    directive = "/boost"
+
+    prompt = _assemble_prompt(
+        body=instruction,
+        envelope=envelope,
+        reply_ctx=reply_ctx,
+        directive=directive,
+    )
+
+    assert prompt.startswith(f"/boost {envelope}")
+    lines = [line for line in prompt.splitlines() if line.strip()]
+    assert lines[0] == f"/boost {envelope}"
+    assert lines[1] == reply_ctx
+    assert lines[2] == instruction
+    assert prompt == f"/boost {envelope}\n{reply_ctx}\n{instruction}"
+
+
+@getattr(pytest.mark, "ASM-02")
+def test_assemble_prompt_multiline_reply_and_ordering_ASM_02():
+    envelope = '<context source="telegram" sender="@bob" chat_type="supergroup" topic="Feature" message_id="102" />'
+    reply_ctx = '<reply_context id="99" sender="assistant">\nTraceback line 1\nTraceback line 2\n</reply_context>'
+    instruction = "Fix this test failure\nCheck edge cases"
+    directive = "boost"
+
+    prompt = _assemble_prompt(
+        body=instruction,
+        envelope=envelope,
+        reply_ctx=reply_ctx,
+        directive=directive,
+    )
+
+    clean_reply = reply_ctx.strip()
+    assert prompt.startswith(f"/boost {envelope}\n{clean_reply}\n{instruction}")
+
+    prompt_no_env = _assemble_prompt(
+        body="Fix this",
+        envelope=None,
+        reply_ctx='<reply_context id="99">Error</reply_context>',
+        directive="/boost",
+    )
+    assert prompt_no_env == '/boost\n<reply_context id="99">Error</reply_context>\nFix this'

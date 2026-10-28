@@ -11,8 +11,18 @@ import html
 import logging
 from pathlib import Path
 import re
+import threading
 import time
-from typing import Any, Awaitable, Callable, Optional, Set
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Generic,
+    Optional,
+    ParamSpec,
+    Set,
+    TypeVar,
+)
 
 from . import config, stt
 
@@ -34,6 +44,119 @@ class IngestedPrompt:
 
 class PathTraversalError(ValueError):
     """Raised when an uploaded file path attempts to escape uploads_dir."""
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _HybridTrackerMethod(Generic[_P, _R]):
+    def __init__(self, fn: Callable[..., _R]) -> None:
+        self.fn = fn
+
+    def __get__(
+        self,
+        obj: Optional[PendingDirectiveTracker],
+        cls: Optional[type[PendingDirectiveTracker]] = None,
+    ) -> Callable[_P, _R]:
+        if obj is None and cls is not None:
+            def class_wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+                default_inst = cls.get_default()
+                return self.fn(default_inst, *args, **kwargs)
+
+            return class_wrapper
+        return self.fn.__get__(obj, cls)
+
+
+class PendingDirectiveTracker:
+    """In-memory ephemeral pending directive tracker bound to (chat_id, thread_id) with 5-minute TTL."""
+
+    _default: Optional[PendingDirectiveTracker] = None
+    _default_lock: threading.Lock = threading.Lock()
+
+    def __init__(
+        self,
+        ttl: float = 300.0,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.ttl = ttl
+        self.clock_fn = clock_fn
+        self._entries: dict[tuple[int, int], tuple[str, float]] = {}
+        self._lock = threading.RLock()
+
+    @classmethod
+    def get_default(cls) -> PendingDirectiveTracker:
+        with cls._default_lock:
+            if cls._default is None:
+                cls._default = PendingDirectiveTracker()
+            return cls._default
+
+    @classmethod
+    def reset_default(cls) -> None:
+        with cls._default_lock:
+            cls._default = None
+
+    @_HybridTrackerMethod
+    def set_pending(
+        self,
+        chat_id: int,
+        thread_id: Optional[int],
+        directive: str,
+    ) -> None:
+        sanitized = directive.replace("\x00", "").replace("\r", "").replace("\n", "").strip()
+        command_name = sanitized.lstrip("/")
+        if not command_name:
+            return
+        clean_dir = f"/{command_name}"
+        t_id = thread_id if isinstance(thread_id, int) else 0
+        now = self.clock_fn()
+        with self._lock:
+            self._entries[(chat_id, t_id)] = (clean_dir, now)
+
+    @_HybridTrackerMethod
+    def get_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
+        t_id = thread_id if isinstance(thread_id, int) else 0
+        now = self.clock_fn()
+        with self._lock:
+            entry = self._entries.get((chat_id, t_id))
+            if not entry:
+                return None
+            val, timestamp = entry
+            if (now - timestamp) > self.ttl:
+                self._entries.pop((chat_id, t_id), None)
+                return None
+            return val
+
+    @_HybridTrackerMethod
+    def consume_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
+        t_id = thread_id if isinstance(thread_id, int) else 0
+        now = self.clock_fn()
+        with self._lock:
+            entry = self._entries.pop((chat_id, t_id), None)
+            if not entry:
+                return None
+            val, timestamp = entry
+            if (now - timestamp) > self.ttl:
+                return None
+            return val
+
+    @_HybridTrackerMethod
+    def clear_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> None:
+        t_id = thread_id if isinstance(thread_id, int) else 0
+        with self._lock:
+            self._entries.pop((chat_id, t_id), None)
+
+    @_HybridTrackerMethod
+    def prune_expired(self) -> int:
+        now = self.clock_fn()
+        with self._lock:
+            pruned = 0
+            for k in list(self._entries.keys()):
+                entry = self._entries.get(k)
+                if entry and (now - entry[1]) > self.ttl:
+                    self._entries.pop(k, None)
+                    pruned += 1
+            return pruned
 
 
 class UploadStorage:
@@ -532,15 +655,40 @@ def _assemble_prompt(
     body: str,
     envelope: Optional[str] = None,
     reply_ctx: Optional[str] = None,
+    directive: Optional[str] = None,
 ) -> str:
     """Assembles prompt with envelope header, optional reply context, and body instruction."""
+    norm_directive: Optional[str] = None
+    if directive and isinstance(directive, str):
+        sanitized = directive.replace("\x00", "").replace("\r", "").replace("\n", "").strip()
+        tokens = sanitized.split()
+        if tokens:
+            command_name = tokens[0].lstrip("/")
+            if command_name:
+                norm_directive = f"/{command_name}"
+
+    clean_env = envelope.strip() if envelope and envelope.strip() else None
+    clean_reply = reply_ctx.strip() if reply_ctx and reply_ctx.strip() else None
+    clean_body = body.strip() if body and body.strip() else ""
+
+    if norm_directive:
+        first_line = f"{norm_directive} {clean_env}" if clean_env else norm_directive
+        if clean_body and not clean_env and not clean_reply:
+            return f"{norm_directive} {clean_body}"
+        components = [first_line]
+        if clean_reply:
+            components.append(clean_reply)
+        if clean_body:
+            components.append(clean_body)
+        return "\n".join(components)
+
     components: list[str] = []
-    if envelope:
-        components.append(envelope)
-    if reply_ctx:
-        components.append(reply_ctx)
-    if body:
-        components.append(body)
+    if clean_env:
+        components.append(clean_env)
+    if clean_reply:
+        components.append(clean_reply)
+    if clean_body:
+        components.append(clean_body)
     return "\n".join(components)
 
 
@@ -965,6 +1113,7 @@ class MessageIntake:
         clock_fn: Callable[[], float] = time.monotonic,
         enable_voice: Optional[bool] = None,
         download_timeout: float = 30.0,
+        directive_tracker: Optional[PendingDirectiveTracker] = None,
     ) -> None:
         self._uploads_dir = Path(uploads_dir).resolve()
         self.storage = UploadStorage(self._uploads_dir)
@@ -975,6 +1124,7 @@ class MessageIntake:
         self.clock_fn = clock_fn
         self.enable_voice = enable_voice
         self.download_timeout = download_timeout
+        self._directive_tracker = directive_tracker
         self.album_debouncer = AlbumDebouncer(
             storage=self.storage,
             on_ingested=self.on_ingested,
@@ -983,6 +1133,16 @@ class MessageIntake:
             sleep_fn=self.sleep_fn,
             clock_fn=self.clock_fn,
         )
+
+    @property
+    def directive_tracker(self) -> PendingDirectiveTracker:
+        if self._directive_tracker is not None:
+            return self._directive_tracker
+        return PendingDirectiveTracker.get_default()
+
+    @directive_tracker.setter
+    def directive_tracker(self, value: Optional[PendingDirectiveTracker]) -> None:
+        self._directive_tracker = value
 
     @property
     def uploads_dir(self) -> Path:
@@ -1223,10 +1383,12 @@ class MessageIntake:
                 if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
                     reply_ctx = _extract_reply_context_safe(message, tg_bot)
 
+                directive = self.directive_tracker.consume_pending(chat_id, thread_id)
                 prompt = _assemble_prompt(
                     transcribed_text,
                     envelope=envelope,
                     reply_ctx=reply_ctx,
+                    directive=directive,
                 )
 
                 ingested = IngestedPrompt(
@@ -1323,7 +1485,8 @@ class MessageIntake:
             if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
                 reply_ctx = _extract_reply_context_safe(message, tg_bot)
 
-            prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx)
+            directive = self.directive_tracker.consume_pending(chat_id, thread_id)
+            prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx, directive=directive)
 
             ingested = IngestedPrompt(
                 chat_id=chat_id,
