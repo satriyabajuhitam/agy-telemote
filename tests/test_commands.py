@@ -4282,3 +4282,234 @@ async def test_directive_handler_dir_04_bot_mention_case_insensitive_stripping(
 
 
 setattr(test_directive_handler_dir_04_bot_mention_case_insensitive_stripping, "DIR-04", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_01_bare_directive_with_whitespace_and_newlines_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-01]: Bare Directive with Whitespace Only Triggers ForceReply."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/goal   \n\n\t  \n",
+        args=[],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_args, reply_kwargs = update.message.reply_text.call_args
+        assert reply_args[0] == "Please describe the goal to achieve:"
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/goal"
+
+
+setattr(
+    test_directive_handler_edge_01_bare_directive_with_whitespace_and_newlines_triggers_force_reply,
+    "EDGE-01",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_01_whitespace_only_args_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-01]: Directive with whitespace-only arguments in context.args triggers ForceReply."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/goal",
+        args=["   ", "\n", "\t  "],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_args, reply_kwargs = update.message.reply_text.call_args
+        assert reply_args[0] == "Please describe the goal to achieve:"
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/goal"
+
+
+setattr(
+    test_directive_handler_edge_01_whitespace_only_args_triggers_force_reply,
+    "EDGE-01",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_07_reply_to_sticker_only_message_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-07]: Replying to message containing only a sticker without caption triggers ForceReply fallback."""
+    from telegram import ForceReply, Sticker
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = None
+    replied_message.caption = None
+    replied_message.sticker = MagicMock(spec=Sticker)
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_args, reply_kwargs = update.message.reply_text.call_args
+        assert reply_args[0] == "Please provide your instructions for the plan:"
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/plan"
+
+
+setattr(
+    test_directive_handler_edge_07_reply_to_sticker_only_message_triggers_force_reply,
+    "EDGE-07",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_07_reply_to_media_without_caption_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-07]: Replying to message containing media with whitespace/empty caption triggers ForceReply fallback."""
+    from telegram import ForceReply, PhotoSize
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan   \n  ",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = None
+    replied_message.caption = "   \n\t  "
+    replied_message.photo = [MagicMock(spec=PhotoSize)]
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_args, reply_kwargs = update.message.reply_text.call_args
+        assert reply_args[0] == "Please provide your instructions for the plan:"
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/plan"
+
+
+setattr(
+    test_directive_handler_edge_07_reply_to_media_without_caption_triggers_force_reply,
+    "EDGE-07",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_07_reply_to_whitespace_only_text_message_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-07]: Replying to message containing only whitespace text triggers ForceReply fallback."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "   \n\t  \r\n  "
+    replied_message.caption = None
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_args, reply_kwargs = update.message.reply_text.call_args
+        assert reply_args[0] == "Please provide your instructions for the plan:"
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/plan"
+
+
+setattr(
+    test_directive_handler_edge_07_reply_to_whitespace_only_text_message_triggers_force_reply,
+    "EDGE-07",
+    True,
+)
+
+
