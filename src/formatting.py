@@ -45,7 +45,10 @@ RE_INTERNAL_TAGS = [
     re.compile(r"<thinking(?:\s+[^>]*)?>[\s\S]*?(?:</thinking>|$)", re.IGNORECASE),
     re.compile(r"<thought(?:\s+[^>]*)?>[\s\S]*?(?:</thought>|$)", re.IGNORECASE),
     re.compile(r"<think(?:\s+[^>]*)?>[\s\S]*?(?:</think>|$)", re.IGNORECASE),
-    re.compile(r"<context(?:\s+[^>]*)?>[\s\S]*?</\s*context\s*>", re.IGNORECASE),
+    re.compile(
+        r"<context(?:\s+(?:(?!/\s*>)[^>])*)?>(?:(?!<context(?=[\s/>]|$))[\s\S])*?</\s*context\s*>",
+        re.IGNORECASE,
+    ),
     re.compile(r"<context(?=[\s/>]|$)[^>]*>", re.IGNORECASE),
     re.compile(
         r"<context(?=[\s/>]|$)[^\n>]*?(?:\n[ \t]+[a-zA-Z0-9_\-]+(?:\s*[:=][^\n>]*)?)*[^\n>]*?(?:\n|$)",
@@ -60,7 +63,7 @@ RE_INTERNAL_TAGS = [
 
 RE_CONTEXT_STRAY_CLOSING = re.compile(r"([ \t]*</\s*context\s*>[ \t]*)+", re.IGNORECASE)
 RE_REPLY_CONTEXT_BLOCK = re.compile(
-    r"<reply_context(?:\s+[^>]*)?>(?:(?!<reply_context(?=[\s/>]|$))[\s\S])*?</\s*reply_context\s*>",
+    r"<reply_context(?:\s+(?:(?!/\s*>)[^>])*)?>(?:(?!<reply_context(?=[\s/>]|$))[\s\S])*?</\s*reply_context\s*>",
     re.IGNORECASE,
 )
 RE_REPLY_CONTEXT_OPENING = re.compile(

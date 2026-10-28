@@ -980,6 +980,125 @@ def test_clean_agent_response_ERR_06_idempotency_and_repeated_passes():
     assert clean_agent_response(clean_agent_response("   \n\n  \t")) == ""
 
 
+def test_compound_sanitization_idempotency():
+    # Scenario: [ERR-10] Mixed Multi-Tag Reflection and Multi-Pass Sanitization Idempotency
+    compound_payload = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        '<reply_context id="101" sender="@alice">\n'
+        "def calculate_total(): return items[0]\n"
+        "</reply_context>\n"
+        "<thinking>\n"
+        "1. Understand user instruction.\n"
+        "2. Formulate code block demonstrating reply_context.\n"
+        "</thinking>\n"
+        "```python\n"
+        "# Legitimate reply_context documentation block:\n"
+        '<reply_context id="101" sender="@alice">\n'
+        "def calculate_total(): return items[0]\n"
+        "</reply_context>\n"
+        "```\n\n"
+        "Task complete."
+    )
+
+    expected_output = (
+        "```python\n"
+        "# Legitimate reply_context documentation block:\n"
+        '<reply_context id="101" sender="@alice">\n'
+        "def calculate_total(): return items[0]\n"
+        "</reply_context>\n"
+        "```\n\n"
+        "Task complete."
+    )
+
+    pass1 = clean_agent_response(compound_payload)
+    assert pass1 == expected_output
+
+    pass2 = clean_agent_response(pass1)
+    assert pass2 == pass1
+
+    pass3 = clean_agent_response(pass2)
+    assert pass3 == pass1
+    assert clean_agent_response(clean_agent_response(clean_agent_response(compound_payload))) == expected_output
+
+    compound_with_strays = (
+        '<context source="telegram" sender="@alice" chat_type="supergroup" topic="General" message_id="101" />\n'
+        "</reply_context>\n"
+        '<reply_context id="101" sender="@alice">\n'
+        "echoed reply content\n"
+        "</reply_context>\n"
+        "<thinking>\n"
+        "Internal thinking trace\n"
+        "</thinking>\n"
+        "```python\n"
+        '<reply_context id="101" sender="@alice">\n'
+        "code_block_content = 42\n"
+        "</reply_context>\n"
+        "```\n"
+        "</context>\n\n"
+        "Task complete.\n"
+        '<reply_context id="102"\n'
+    )
+
+    expected_with_strays = (
+        "```python\n"
+        '<reply_context id="101" sender="@alice">\n'
+        "code_block_content = 42\n"
+        "</reply_context>\n"
+        "```\n\n"
+        "Task complete."
+    )
+
+    stray_pass1 = clean_agent_response(compound_with_strays)
+    assert stray_pass1 == expected_with_strays
+    stray_pass2 = clean_agent_response(stray_pass1)
+    assert stray_pass2 == stray_pass1
+    stray_pass3 = clean_agent_response(stray_pass2)
+    assert stray_pass3 == stray_pass1
+
+    interleaved_payload = (
+        '<context source="telegram" sender="@alice" />\n'
+        "<thought>Evaluate query parameters</thought>\n"
+        "Preliminary observation.\n\n"
+        '<reply_context id="50">\n'
+        "prior quote\n"
+        "</reply_context>\n"
+        "~~~bash\n"
+        "# Shell script snippet with reply tag:\n"
+        'echo "<reply_context>sample</reply_context>"\n'
+        "~~~\n\n"
+        "<think>Sanitize remaining tokens</think>\n"
+        "Task complete."
+    )
+
+    expected_interleaved = (
+        "Preliminary observation.\n\n"
+        "~~~bash\n"
+        "# Shell script snippet with reply tag:\n"
+        'echo "<reply_context>sample</reply_context>"\n'
+        "~~~\n\n"
+        "Task complete."
+    )
+
+    inter_pass1 = clean_agent_response(interleaved_payload)
+    assert inter_pass1 == expected_interleaved
+    assert clean_agent_response(inter_pass1) == inter_pass1
+    assert clean_agent_response(clean_agent_response(inter_pass1)) == inter_pass1
+
+    pure_compound = (
+        '<context source="telegram" sender="@alice" />\n'
+        '<reply_context id="101" sender="@alice">\n'
+        "echoed text\n"
+        "</reply_context>\n"
+        "<thinking>\n"
+        "thought trace\n"
+        "</thinking>\n"
+        "</reply_context>\n"
+        "</context>"
+    )
+    assert clean_agent_response(pure_compound) == ""
+    assert clean_agent_response(clean_agent_response(pure_compound)) == ""
+
+
 def test_repair_telegram_html():
     # 1. Overlapping mismatched tags (e.g. <b><i></b></i>)
     bad_nesting = "<b>bold <i>italic</b> still italic</i>"
