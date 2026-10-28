@@ -1,3 +1,4 @@
+import math
 import re
 import psutil
 from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -734,6 +735,8 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
+    safe_title = sanitized_title.replace("`", "")
+
     topic = await db.get_topic(chat_id, thread_id)
     if topic:
         await db.save_topic(
@@ -750,23 +753,23 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             chat_id=chat_id,
             thread_id=thread_id,
             topic_name=sanitized_title,
+            model=config.DEFAULT_MODEL,
         )
 
     if thread_id > 0:
         try:
             await context.bot.edit_forum_topic(chat_id, thread_id, name=sanitized_title)
         except RetryAfter as e:
+            delay = max(1, int(math.ceil(get_retry_delay(e))))
             config.logger.warning(
-                "Rate-limited editing forum topic %d in chat %d: retry in %ss",
+                "Rate-limited editing forum topic %d in chat %d: retry in %ds",
                 thread_id,
                 chat_id,
-                e.retry_after,
+                delay,
             )
-            s = max(1, int(get_retry_delay(e)))
-            safe_title = sanitized_title.replace("`", "")
             await safe_reply(
                 update.message,
-                f"⏳ Telegram rate limit reached. Local topic title updated to `{safe_title}`, but please wait {s}s before updating Telegram tab visual title again.",
+                f"⏳ Telegram rate limit reached. Local topic title updated to `{safe_title}`, but please wait {delay}s before updating Telegram tab visual title again.",
             )
             return
         except (Forbidden, tg_error.BadRequest) as e:
@@ -776,29 +779,12 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 chat_id,
                 e,
             )
-            safe_title = sanitized_title.replace("`", "")
-            await safe_reply(
-                update.message,
-                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
-            )
-            return
-        except tg_error.TelegramError as e:
-            if isinstance(e, (TimedOut, NetworkError)):
-                raise
-            config.logger.warning(
-                "Failed to rename forum topic %d in chat %d due to permissions: %s",
-                thread_id,
-                chat_id,
-                e,
-            )
-            safe_title = sanitized_title.replace("`", "")
             await safe_reply(
                 update.message,
                 f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
             )
             return
 
-    safe_title = sanitized_title.replace("`", "")
     await safe_reply(
         update.message,
         f"🏷️ Topic title updated to `{safe_title}`.",

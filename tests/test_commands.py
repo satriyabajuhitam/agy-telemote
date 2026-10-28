@@ -1890,6 +1890,10 @@ async def test_title_handler_err_04_permissions_handled_gracefully(
         await commands.title_handler(update, context)
         mock_warning.assert_called_once()
 
+    context.bot.edit_forum_topic.assert_awaited_once_with(
+        777, 42, name="New Permission Title"
+    )
+
     topic = await db.get_topic(777, 42, db_path=tmp_db_path)
     assert topic is not None
     assert topic["topic_name"] == "New Permission Title"
@@ -1897,6 +1901,43 @@ async def test_title_handler_err_04_permissions_handled_gracefully(
     update.message.reply_text.assert_called_once()
     reply_text = update.message.reply_text.call_args[0][0]
     assert "New Permission Title" in reply_text
+    assert "permission" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_handler_err_04_permissions_new_topic_sqlite_created(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-04]: Permission error when topic row does not pre-exist in database still creates SQLite state."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=55,
+        text="/title Fresh Topic Without Preexisting Row",
+        args=["Fresh", "Topic", "Without", "Preexisting", "Row"],
+    )
+    context.bot.edit_forum_topic.side_effect = Forbidden("Bot lacks can_manage_topics permission")
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    context.bot.edit_forum_topic.assert_awaited_once_with(
+        777, 55, name="Fresh Topic Without Preexisting Row"
+    )
+
+    topic = await db.get_topic(777, 55, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Fresh Topic Without Preexisting Row"
+    assert topic["model"] == config.DEFAULT_MODEL
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Fresh Topic Without Preexisting Row" in reply_text
     assert "permission" in reply_text.lower()
 
 
@@ -1929,6 +1970,8 @@ async def test_title_handler_err_11_rate_limit_retry_after_handled_gracefully(
         await commands.title_handler(update, context)
         mock_warning.assert_called_once()
 
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="Rapid Update")
+
     topic = await db.get_topic(777, 42, db_path=tmp_db_path)
     assert topic is not None
     assert topic["topic_name"] == "Rapid Update"
@@ -1939,8 +1982,56 @@ async def test_title_handler_err_11_rate_limit_retry_after_handled_gracefully(
     assert "rate limit" in reply_text.lower()
 
 
+@pytest.mark.asyncio
+async def test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitization(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-11]: Floating rate limit delay rounds up and markdown backticks are stripped in advisory."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Prior Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Feature `Kernel` Hotfix",
+        args=["Feature", "`Kernel`", "Hotfix"],
+    )
+    context.bot.edit_forum_topic.side_effect = RetryAfter(15.2)
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+        warning_msg = mock_warning.call_args[0][0] % mock_warning.call_args[0][1:]
+        assert "16s" in warning_msg
+
+    context.bot.edit_forum_topic.assert_awaited_once_with(
+        777, 42, name="Feature `Kernel` Hotfix"
+    )
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Feature `Kernel` Hotfix"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "16s" in reply_text
+    assert "`Feature Kernel Hotfix`" in reply_text
+    assert "rate limit" in reply_text.lower()
+
+
 setattr(test_title_handler_err_04_permissions_handled_gracefully, "ERR-04", True)
+setattr(test_title_handler_err_04_permissions_new_topic_sqlite_created, "ERR-04", True)
 setattr(test_title_handler_err_11_rate_limit_retry_after_handled_gracefully, "ERR-11", True)
+setattr(test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitization, "ERR-11", True)
 
 
 @pytest.mark.asyncio
