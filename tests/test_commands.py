@@ -1891,9 +1891,7 @@ async def test_title_handler_err_04_permissions_handled_gracefully(
         await commands.title_handler(update, context)
         mock_warning.assert_called_once()
 
-    context.bot.edit_forum_topic.assert_awaited_once_with(
-        777, 42, name="New Permission Title"
-    )
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="New Permission Title")
 
     topic = await db.get_topic(777, 42, db_path=tmp_db_path)
     assert topic is not None
@@ -1906,9 +1904,7 @@ async def test_title_handler_err_04_permissions_handled_gracefully(
 
 
 @pytest.mark.asyncio
-async def test_title_handler_err_04_permissions_new_topic_sqlite_created(
-    tmp_db_path, monkeypatch
-):
+async def test_title_handler_err_04_permissions_new_topic_sqlite_created(tmp_db_path, monkeypatch):
     """Scenario [ERR-04]: Permission error when topic row does not pre-exist in database still creates SQLite state."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -2014,9 +2010,7 @@ async def test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitiza
         warning_msg = mock_warning.call_args[0][0] % mock_warning.call_args[0][1:]
         assert "16s" in warning_msg
 
-    context.bot.edit_forum_topic.assert_awaited_once_with(
-        777, 42, name="Feature `Kernel` Hotfix"
-    )
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="Feature `Kernel` Hotfix")
 
     topic = await db.get_topic(777, 42, db_path=tmp_db_path)
     assert topic is not None
@@ -2071,9 +2065,7 @@ async def test_title_handler_err_12_network_and_timeout_preserve_local_consisten
         await commands.title_handler(update, context)
         mock_warning.assert_called_once()
 
-    context.bot.edit_forum_topic.assert_awaited_once_with(
-        777, 42, name="Critical Hotfix"
-    )
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="Critical Hotfix")
 
     topic = await db.get_topic(777, 42, db_path=tmp_db_path)
     assert topic is not None
@@ -2088,9 +2080,7 @@ async def test_title_handler_err_12_network_and_timeout_preserve_local_consisten
 
 
 @pytest.mark.asyncio
-async def test_title_handler_err_12_network_error_backtick_sanitized(
-    tmp_db_path, monkeypatch
-):
+async def test_title_handler_err_12_network_error_backtick_sanitized(tmp_db_path, monkeypatch):
     """Scenario [ERR-12]: NetworkError advisory notice strips backticks in safe_title and updates SQLite."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -3271,7 +3261,9 @@ async def test_delete_callback_handler_err_13_deliver_text_failure_resilience(
 
         warning_calls = [call.args for call in mock_logger_warning.call_args_list]
         assert any("Failed to delete conversation" in str(args) for args in warning_calls)
-        assert any("Failed to deliver topic deletion notification" in str(args) for args in warning_calls)
+        assert any(
+            "Failed to deliver topic deletion notification" in str(args) for args in warning_calls
+        )
 
 
 @pytest.mark.asyncio
@@ -3319,8 +3311,7 @@ async def test_delete_callback_handler_err_14_bad_request_retains_db_deletion_an
 
         warning_calls = [call.args for call in mock_logger_warning.call_args_list]
         assert any(
-            "Failed to delete_forum_topic" in str(args)
-            and "permissions or API error" in str(args)
+            "Failed to delete_forum_topic" in str(args) and "permissions or API error" in str(args)
             for args in warning_calls
         )
 
@@ -3385,8 +3376,7 @@ async def test_delete_callback_handler_err_14_forbidden_retains_db_deletion_and_
 
         warning_calls = [call.args for call in mock_logger_warning.call_args_list]
         assert any(
-            "Failed to delete_forum_topic" in str(args)
-            and "permissions or API error" in str(args)
+            "Failed to delete_forum_topic" in str(args) and "permissions or API error" in str(args)
             for args in warning_calls
         )
 
@@ -3451,8 +3441,7 @@ async def test_delete_callback_handler_err_14_backticks_and_none_conv_id_resilie
 
         warning_calls = [call.args for call in mock_logger_warning.call_args_list]
         assert any(
-            "Failed to delete_forum_topic" in str(args)
-            and "permissions or API error" in str(args)
+            "Failed to delete_forum_topic" in str(args) and "permissions or API error" in str(args)
             for args in warning_calls
         )
 
@@ -3571,7 +3560,9 @@ async def test_directive_handler_dir_01_bare_plan_emits_force_reply(tmp_db_path,
 
 
 @pytest.mark.asyncio
-async def test_directive_handler_dir_02_inline_argument_dispatches_immediately(tmp_db_path, monkeypatch):
+async def test_directive_handler_dir_02_inline_argument_dispatches_immediately(
+    tmp_db_path, monkeypatch
+):
     """Scenario [DIR-02]: Inline Argument Directive Executes Immediately Without ForceReply.
 
     GIVEN an authorized Telegram user in an active forum topic,
@@ -3684,7 +3675,9 @@ setattr(test_directive_handler_dir_02_inline_boost_directive, "DIR-02", True)
 
 
 @pytest.mark.asyncio
-async def test_directive_handler_dir_02_multiline_inline_arguments_preserve_newlines(tmp_db_path, monkeypatch):
+async def test_directive_handler_dir_02_multiline_inline_arguments_preserve_newlines(
+    tmp_db_path, monkeypatch
+):
     """Scenario [DIR-02]: Inline multiline argument preserves newlines and indentation."""
     from src.intake import IngestedPrompt, PendingDirectiveTracker
 
@@ -3716,7 +3709,9 @@ setattr(test_directive_handler_dir_02_multiline_inline_arguments_preserve_newlin
 
 
 @pytest.mark.asyncio
-async def test_directive_handler_dir_01_slash_only_does_not_register_pending(tmp_db_path, monkeypatch):
+async def test_directive_handler_dir_01_slash_only_does_not_register_pending(
+    tmp_db_path, monkeypatch
+):
     """Scenario [DIR-01]: Lone slash without command token is ignored and does not set pending state."""
     from src.intake import PendingDirectiveTracker
 
@@ -3808,3 +3803,482 @@ async def test_directive_handler_dir_02_clears_prior_pending_directive(tmp_db_pa
 setattr(test_directive_handler_dir_02_clears_prior_pending_directive, "DIR-02", True)
 
 
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_coupled_bare_directive_dispatches_immediately(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03]: Reply-Coupled Bare Directive Dispatches Replied Message Content Immediately.
+
+    GIVEN an authorized Telegram user replying to a message containing 'Refactor the user model',
+    WHEN the user sends a bare '/boost' command as the reply,
+    THEN the bot MUST NOT send ForceReply,
+    AND the replied message content MUST be extracted as prompt payload,
+    AND dispatched immediately to the Topic Queue with directive '/boost' anchored at index 0.
+    """
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "Refactor the user model"
+    replied_message.caption = None
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/boost")
+        assert "Refactor the user model" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(
+    test_directive_handler_dir_03_reply_coupled_bare_directive_dispatches_immediately,
+    "DIR-03",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_coupled_caption_payload_dispatches_immediately(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03]: Bare directive replying to message with caption dispatches caption as payload."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = None
+    replied_message.caption = "Refactor the user model from caption"
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/boost")
+        assert "Refactor the user model from caption" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(
+    test_directive_handler_dir_03_reply_coupled_caption_payload_dispatches_immediately,
+    "DIR-03",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_04_bot_mention_stripped_and_payload_dispatched(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-04]: Directive with Bot Mention Strips Mention and Handles Payload.
+
+    GIVEN an authorized Telegram user in a group chat,
+    WHEN the user sends '/plan@telemote_bot Refactor the intake debouncer',
+    THEN the bot mention '@telemote_bot' MUST be stripped,
+    AND the prompt payload MUST be dispatched immediately with normalized directive '/plan'.
+    """
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=-1001234567890,
+        thread_id=42,
+        text="/plan@telemote_bot Refactor the intake debouncer",
+        args=["Refactor", "the", "intake", "debouncer"],
+    )
+    update.effective_chat.type = "supergroup"
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == -1001234567890
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/plan")
+        assert "@telemote_bot" not in ingested.prompt
+        assert "Refactor the intake debouncer" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(-1001234567890, 42) is None
+
+
+setattr(test_directive_handler_dir_04_bot_mention_stripped_and_payload_dispatched, "DIR-04", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_04_bot_mention_with_alias_normalized_and_dispatched(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-04]: Bot mention stripped with command alias normalized (e.g. /grill_me -> /grill-me)."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=-1001234567890,
+        thread_id=42,
+        text="/grill_me@telemote_bot Review the schema",
+        args=["Review", "the", "schema"],
+    )
+    update.effective_chat.type = "supergroup"
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/grill-me")
+        assert "@telemote_bot" not in ingested.prompt
+        assert "Review the schema" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(-1001234567890, 42) is None
+
+
+setattr(
+    test_directive_handler_dir_04_bot_mention_with_alias_normalized_and_dispatched, "DIR-04", True
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_coupled_quote_dispatches_quoted_text(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03]: Bare directive replying with a quote dispatches the quoted excerpt as payload."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "Long message body where only part is quoted"
+    update.message.reply_to_message = replied_message
+    quote_mock = MagicMock()
+    quote_mock.text = "only part is quoted"
+    update.message.quote = quote_mock
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/boost")
+        assert "only part is quoted" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(test_directive_handler_dir_03_reply_coupled_quote_dispatches_quoted_text, "DIR-03", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_coupled_with_bot_mention_dispatches_cleanly(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03] & [DIR-04]: Bare directive with bot mention replying to a message strips mention and dispatches."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=-1001234567890,
+        thread_id=15,
+        text="/boost@telemote_bot",
+        args=[],
+    )
+    update.effective_chat.type = "supergroup"
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "Refactor the user model"
+    replied_message.caption = None
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/boost")
+        assert "@telemote_bot" not in ingested.prompt
+        assert "Refactor the user model" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(-1001234567890, 15) is None
+
+
+setattr(
+    test_directive_handler_dir_03_reply_coupled_with_bot_mention_dispatches_cleanly, "DIR-03", True
+)
+setattr(
+    test_directive_handler_dir_03_reply_coupled_with_bot_mention_dispatches_cleanly, "DIR-04", True
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_07_bare_reply_to_empty_or_non_text_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-07]: Bare Directive Replying to Empty or Non-Text Message Triggers ForceReply Fallback."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = None
+    replied_message.caption = None
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_kwargs = update.message.reply_text.call_args[1]
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/plan"
+
+
+setattr(
+    test_directive_handler_edge_07_bare_reply_to_empty_or_non_text_triggers_force_reply,
+    "EDGE-07",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_coupled_str_quote_dispatches_cleanly(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03]: Bare directive replying with quote provided as a string extracts and dispatches quoted text."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "Full message that is not quoted"
+    update.message.reply_to_message = replied_message
+    update.message.quote = "only part is quoted as string"
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/boost")
+        assert "only part is quoted as string" in ingested.prompt
+        assert "Full message that is not quoted" not in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(test_directive_handler_dir_03_reply_coupled_str_quote_dispatches_cleanly, "DIR-03", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_03_reply_to_str_message_dispatches_cleanly(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-03]: Bare directive replying to message provided as direct string dispatches payload."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost",
+        args=[],
+    )
+    update.message.reply_to_message = "Refactor the user model as string"
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/boost")
+        assert "Refactor the user model as string" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(777, 42) is None
+
+
+setattr(test_directive_handler_dir_03_reply_to_str_message_dispatches_cleanly, "DIR-03", True)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_edge_07_null_bytes_in_replied_message_triggers_force_reply(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-07]: Bare directive replying to message containing only null bytes triggers ForceReply."""
+    from telegram import ForceReply
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan",
+        args=[],
+    )
+    replied_message = MagicMock(spec=Message)
+    replied_message.text = "  \x00\x00  "
+    replied_message.caption = None
+    update.message.reply_to_message = replied_message
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_called_once()
+        reply_kwargs = update.message.reply_text.call_args[1]
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        mock_dispatch.assert_not_called()
+        pending = PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42)
+        assert pending == "/plan"
+
+
+setattr(
+    test_directive_handler_edge_07_null_bytes_in_replied_message_triggers_force_reply,
+    "EDGE-07",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_dir_04_bot_mention_case_insensitive_stripping(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [DIR-04]: Bot mention with mixed-case username in supergroup is cleanly stripped."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=-1001234567890,
+        thread_id=42,
+        text="/PLAN@Telemote_Bot Refactor the intake debouncer",
+        args=["Refactor", "the", "intake", "debouncer"],
+    )
+    update.effective_chat.type = "supergroup"
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.prompt.startswith("/plan")
+        assert "@Telemote_Bot" not in ingested.prompt
+        assert "@telemote_bot" not in ingested.prompt
+        assert "Refactor the intake debouncer" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(-1001234567890, 42) is None
+
+
+setattr(test_directive_handler_dir_04_bot_mention_case_insensitive_stripping, "DIR-04", True)

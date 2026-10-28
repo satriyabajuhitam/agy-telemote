@@ -849,7 +849,9 @@ async def directive_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     thread_id = update.message.message_thread_id or 0
     user_message_id = update.message.message_id
 
-    raw_text = update.message.text or getattr(update.message, "caption", "") or ""
+    raw_text = (update.message.text or getattr(update.message, "caption", "") or "").replace(
+        "\x00", ""
+    )
     parts = raw_text.strip().split(maxsplit=1)
     cmd_raw = parts[0] if parts else ""
     if not cmd_raw:
@@ -866,19 +868,47 @@ async def directive_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if len(parts) > 1 and parts[1].strip():
         inline_args = parts[1].strip()
     elif args:
-        inline_args = " ".join(args).strip()
+        raw_args = " ".join(str(a) for a in args).replace("\x00", "").strip()
+        inline_args = raw_args if raw_args else ""
     else:
         inline_args = ""
 
     replied_payload = ""
     reply_to = getattr(update.message, "reply_to_message", None)
-    if not inline_args and reply_to:
-        text_val = getattr(reply_to, "text", None)
-        caption_val = getattr(reply_to, "caption", None)
-        if isinstance(text_val, str) and text_val.strip():
-            replied_payload = text_val.strip()
-        elif isinstance(caption_val, str) and caption_val.strip():
-            replied_payload = caption_val.strip()
+    quote_obj = getattr(update.message, "quote", None) or (
+        getattr(reply_to, "quote", None) if reply_to is not None else None
+    )
+    if not inline_args:
+        if quote_obj is not None:
+            if isinstance(quote_obj, str):
+                q_text = quote_obj
+            elif isinstance(quote_obj, dict):
+                q_text = quote_obj.get("text")
+            else:
+                q_text = getattr(quote_obj, "text", None)
+            clean_q = q_text.replace("\x00", "").strip() if isinstance(q_text, str) else ""
+            if clean_q:
+                replied_payload = clean_q
+
+        if not replied_payload and reply_to is not None:
+            if isinstance(reply_to, str):
+                text_val = reply_to
+                caption_val = None
+            elif isinstance(reply_to, dict):
+                text_val = reply_to.get("text")
+                caption_val = reply_to.get("caption")
+            else:
+                text_val = getattr(reply_to, "text", None)
+                caption_val = getattr(reply_to, "caption", None)
+
+            clean_text = text_val.replace("\x00", "").strip() if isinstance(text_val, str) else ""
+            clean_caption = (
+                caption_val.replace("\x00", "").strip() if isinstance(caption_val, str) else ""
+            )
+            if clean_text:
+                replied_payload = clean_text
+            elif clean_caption:
+                replied_payload = clean_caption
 
     payload = inline_args or replied_payload
 
@@ -911,7 +941,7 @@ async def directive_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         user_message_id=user_message_id,
     )
     reply_ctx: str | None = None
-    if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
+    if inline_args and envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
         reply_ctx = _extract_reply_context_safe(update.message, context.bot)
 
     assembled_prompt = _assemble_prompt(
