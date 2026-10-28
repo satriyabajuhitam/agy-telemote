@@ -4513,3 +4513,208 @@ setattr(
 )
 
 
+@pytest.mark.asyncio
+async def test_directive_handler_err_01_unauthorized_user_directive_rejected_silently(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-01]: Unauthorized User Directive Invocation Rejected Silently.
+
+    GIVEN an incoming Telegram update containing '/plan Design schema',
+    WHEN check_auth evaluates the sender and returns False,
+    THEN the command handler MUST immediately terminate without replying,
+    AND NO message MUST be dispatched to the Topic Queue.
+    """
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=999,
+        chat_id=777,
+        thread_id=42,
+        text="/plan Design schema",
+        args=["Design", "schema"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        context.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_err_01_check_auth_evaluates_false_terminates_immediately(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-01]: check_auth returning False terminates immediately without replies or dispatch."""
+    from src.intake import PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr("src.handlers.commands.check_auth", lambda update: False)
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan Design schema",
+        args=["Design", "schema"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        context.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_err_08_plan_punctuation_arguments_preserved_and_dispatched(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-08]: Directive Invoked with Only Punctuation or Delimiters Safely Sanitized.
+
+    GIVEN an authorized Telegram user sending '/plan ???' or '/boost ...',
+    WHEN directive_handler processes the arguments,
+    THEN the handler MUST preserve the argument string without crashing,
+    AND MUST dispatch the instruction to the Topic Queue with the directive anchored at index 0.
+    """
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/plan ???",
+        args=["???"],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/plan")
+        assert "???" in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_err_08_boost_ellipsis_arguments_preserved_and_dispatched(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-08]: Directive '/boost ...' preserves ellipsis arguments and dispatches immediately."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/boost ...",
+        args=["..."],
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/boost")
+        assert "..." in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+@pytest.mark.asyncio
+async def test_directive_handler_err_08_delimiters_and_symbols_preserved(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-08]: Directive with delimiters and symbols preserves characters without crashing."""
+    from src.intake import IngestedPrompt, PendingDirectiveTracker
+
+    PendingDirectiveTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    delimiters = "::: --- !!! ??? ###"
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text=f"/plan {delimiters}",
+        args=delimiters.split(),
+    )
+
+    with patch("src.handlers.commands.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await commands.directive_handler(update, context)
+
+        update.message.reply_text.assert_not_called()
+        mock_dispatch.assert_called_once()
+
+        ingested = mock_dispatch.call_args[0][0]
+        assert isinstance(ingested, IngestedPrompt)
+        assert ingested.chat_id == 777
+        assert ingested.thread_id == 42
+        assert ingested.prompt.startswith("/plan")
+        assert delimiters in ingested.prompt
+        assert PendingDirectiveTracker.get_pending(chat_id=777, thread_id=42) is None
+
+
+setattr(
+    test_directive_handler_err_01_unauthorized_user_directive_rejected_silently,
+    "ERR-01",
+    True,
+)
+setattr(
+    test_directive_handler_err_01_check_auth_evaluates_false_terminates_immediately,
+    "ERR-01",
+    True,
+)
+setattr(
+    test_directive_handler_err_08_plan_punctuation_arguments_preserved_and_dispatched,
+    "ERR-08",
+    True,
+)
+setattr(
+    test_directive_handler_err_08_boost_ellipsis_arguments_preserved_and_dispatched,
+    "ERR-08",
+    True,
+)
+setattr(
+    test_directive_handler_err_08_delimiters_and_symbols_preserved,
+    "ERR-08",
+    True,
+)
+
+
+
