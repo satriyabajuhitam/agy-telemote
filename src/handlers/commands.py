@@ -18,8 +18,13 @@ from .. import projects
 from .. import stt
 from ..auth import check_auth
 from ..identity import parse_agent_profile
+from ..intake import PendingDirectiveTracker
 from ..presentation import deliver_text, get_retry_delay, safe_reply, truncate_topic_title
 from ..tasks import topic_queue
+
+
+_deleting_topics: set[tuple[int, int]] = set()
+
 
 
 def _get_project_display_info() -> tuple[str, str]:
@@ -361,6 +366,7 @@ async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
+    PendingDirectiveTracker.clear_pending(chat_id, thread_id)
     was_active = topic_queue.is_active(thread_id, chat_id=chat_id)
     drained = await topic_queue.drain(thread_id, chat_id=chat_id)
 
@@ -392,6 +398,7 @@ async def clear_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
+    PendingDirectiveTracker.clear_pending(chat_id, thread_id)
 
     await topic_queue.drain(thread_id, chat_id=chat_id)
 
@@ -465,7 +472,10 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         return
 
     if not check_auth(update):
-        await query.answer()
+        if query.data.startswith("delete_confirm:"):
+            await query.answer("Akses ditolak: Anda tidak memiliki izin untuk menghapus topik ini.", show_alert=True)
+        else:
+            await query.answer()
         return
 
     data = query.data
@@ -492,40 +502,52 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         return
 
     if data.startswith("delete_confirm:"):
-        await query.answer()
         try:
             thread_id = int(data.split(":", 1)[1])
         except (IndexError, ValueError):
+            await query.answer()
             return
 
         chat_id = (
             update.effective_chat.id
             if update.effective_chat
             else (query.message.chat_id if query.message else 0)
-        )
+        ) or 0
 
-        topic = await db.get_topic(chat_id, thread_id)
-        topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"
-        conv_id = topic.get("conversation_id") if topic else None
+        topic_key = (chat_id, thread_id)
+        if topic_key in _deleting_topics:
+            await query.answer("Penghapusan topik sedang diproses...")
+            return
 
-        await topic_queue.drain(thread_id, chat_id=chat_id)
-
-        if conv_id:
-            try:
-                await agentapi.delete_conversation(conv_id)
-            except Exception as e:
-                config.logger.warning("Failed to delete conversation %s: %s", conv_id, e)
-
-        await db.delete_topic(chat_id, thread_id)
-
+        _deleting_topics.add(topic_key)
         try:
-            await context.bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
-        except Exception as e:
-            config.logger.warning("Failed to delete_forum_topic %d on Telegram: %s", thread_id, e)
+            await query.answer()
 
-        safe_topic_name = topic_name.replace("`", "")
-        del_msg = f"🗑️ Topic `{safe_topic_name}` (ID: `{thread_id}`) and its active Session trajectory have been permanently deleted."
-        await deliver_text(context.bot, chat_id, 0, del_msg)
+            topic = await db.get_topic(chat_id, thread_id)
+            topic_name = topic["topic_name"] if topic else f"Topic {thread_id}"
+            conv_id = topic.get("conversation_id") if topic else None
+
+            await topic_queue.drain(thread_id, chat_id=chat_id)
+            PendingDirectiveTracker.clear_pending(chat_id, thread_id)
+
+            if conv_id:
+                try:
+                    await agentapi.delete_conversation(conv_id)
+                except Exception as e:
+                    config.logger.warning("Failed to delete conversation %s: %s", conv_id, e)
+
+            await db.delete_topic(chat_id, thread_id)
+
+            try:
+                await context.bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
+            except Exception as e:
+                config.logger.warning("Failed to delete_forum_topic %d on Telegram: %s", thread_id, e)
+
+            safe_topic_name = topic_name.replace("`", "")
+            del_msg = f"🗑️ Topic `{safe_topic_name}` (ID: `{thread_id}`) and its active Session trajectory have been permanently deleted."
+            await deliver_text(context.bot, chat_id, 0, del_msg)
+        finally:
+            _deleting_topics.discard(topic_key)
 
 
 async def list_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 import xml.etree.ElementTree as ET
 import pytest
 
@@ -5014,3 +5014,236 @@ def test_normalize_command_mixed_case_and_multiple_at_mentions_EDGE_10():
         directive="/GRILL_ME@first_bot@second_bot",
     )
     assert prompt_empty_body == f"/grill-me {envelope}"
+
+
+@getattr(pytest.mark, "EDGE-02")
+def test_pending_directive_tracker_ttl_expiry_and_prune_EDGE_02():
+    """[EDGE-02] GIVEN a pending directive '/goal' registered at timestamp T0,
+    WHEN an incoming message arrives at timestamp T0 + 301 seconds,
+    THEN PendingDirectiveTracker MUST identify the pending directive as expired,
+    prune the entry, return None, and process the incoming message as a standard prompt without directive.
+    """
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(1001, 5, "/goal")
+
+    assert tracker.get_pending(1001, 5) == "/goal"
+    assert (1001, 5) in tracker._entries
+
+    current_time = 1300.0
+    assert tracker.get_pending(1001, 5) == "/goal"
+
+    current_time = 1301.0
+    assert tracker.get_pending(1001, 5) is None
+    assert (1001, 5) not in tracker._entries
+    assert tracker.consume_pending(1001, 5) is None
+
+
+@getattr(pytest.mark, "EDGE-02")
+@pytest.mark.asyncio
+async def test_message_intake_expired_pending_directive_processed_as_standard_prompt_EDGE_02(tmp_path: Path):
+    """[EDGE-02] GIVEN a pending directive '/goal' registered at timestamp T0,
+    WHEN an incoming message arrives at timestamp T0 + 301 seconds,
+    THEN PendingDirectiveTracker MUST identify the pending directive as expired,
+    prune the entry, return None, and MessageIntake MUST process the incoming message
+    as a standard prompt without directive.
+    """
+    current_time = 1000.0
+    tracker = PendingDirectiveTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(1001, 5, "/goal")
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        directive_tracker=tracker,
+    )
+
+    current_time = 1301.0
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 5
+    msg.message_id = 102
+    msg.text = "Write unit tests for authentication"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    assert tracker.get_pending(1001, 5) is None
+    assert (1001, 5) not in tracker._entries
+
+    on_ingested.assert_awaited_once()
+    ingested_prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert ingested_prompt.chat_id == 1001
+    assert ingested_prompt.thread_id == 5
+    assert not ingested_prompt.prompt.startswith("/goal")
+    assert "/goal" not in ingested_prompt.prompt
+    assert "Write unit tests for authentication" in ingested_prompt.prompt
+
+
+@getattr(pytest.mark, "EDGE-03")
+def test_pending_directive_tracker_clear_pending_unit_EDGE_03():
+    """[EDGE-03] GIVEN a pending directive registered for (chat_id=1001, thread_id=5),
+    WHEN PendingDirectiveTracker.clear_pending(1001, 5) is called,
+    THEN the pending entry MUST be pruned and subsequent get/consume calls MUST return None.
+    """
+    tracker = PendingDirectiveTracker()
+    tracker.set_pending(1001, 5, "/goal")
+    assert tracker.get_pending(1001, 5) == "/goal"
+    assert (1001, 5) in tracker._entries
+
+    tracker.clear_pending(1001, 5)
+    assert tracker.get_pending(1001, 5) is None
+    assert (1001, 5) not in tracker._entries
+    assert tracker.consume_pending(1001, 5) is None
+
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/plan")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/plan"
+        PendingDirectiveTracker.clear_pending(1001, 5)
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+        assert PendingDirectiveTracker.consume_pending(1001, 5) is None
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
+@getattr(pytest.mark, "EDGE-03")
+@pytest.mark.asyncio
+async def test_stop_command_purges_pending_directive_and_subsequent_message_unadorned_EDGE_03(tmp_path: Path, monkeypatch):
+    """[EDGE-03] GIVEN a pending directive registered for (chat_id=1001, thread_id=5),
+    WHEN the user invokes '/stop' in that topic,
+    THEN PendingDirectiveTracker.clear_pending(1001, 5) MUST be called
+    and subsequent incoming messages MUST NOT inherit any previous directive.
+    """
+    from telegram import Chat, Message, Update, User
+    from src import config
+    from src.handlers import commands
+
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/plan")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/plan"
+
+        update = MagicMock(spec=Update)
+        update.effective_user = MagicMock(spec=User, id=123)
+        update.effective_chat = MagicMock(spec=Chat, id=1001)
+        msg = MagicMock(spec=Message)
+        msg.message_thread_id = 5
+        msg.text = "/stop"
+        msg.reply_text = AsyncMock()
+        update.message = msg
+
+        context = MagicMock()
+
+        with (
+            patch("src.tasks.topic_queue.is_active", return_value=True),
+            patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=1)),
+            patch.object(PendingDirectiveTracker, "clear_pending", wraps=PendingDirectiveTracker.clear_pending) as spy_clear,
+        ):
+            await commands.stop_handler(update, context)
+            spy_clear.assert_called_once_with(1001, 5)
+
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+
+        uploads_dir = tmp_path / ".gateway" / "uploads"
+        on_ingested = AsyncMock()
+        intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+        next_msg = MagicMock()
+        next_msg.chat_id = 1001
+        next_msg.message_thread_id = 5
+        next_msg.message_id = 103
+        next_msg.text = "Regular message after stop"
+        next_msg.caption = None
+        next_msg.document = None
+        next_msg.photo = None
+        next_msg.voice = None
+        next_msg.media_group_id = None
+
+        await intake.handle_message(next_msg, bot=MagicMock())
+
+        on_ingested.assert_awaited_once()
+        prompt: IngestedPrompt = on_ingested.await_args[0][0]
+        assert not prompt.prompt.startswith("/plan")
+        assert "/plan" not in prompt.prompt
+        assert "Regular message after stop" in prompt.prompt
+    finally:
+        PendingDirectiveTracker.reset_default()
+
+
+@getattr(pytest.mark, "EDGE-03")
+@pytest.mark.asyncio
+async def test_clear_command_purges_pending_directive_and_subsequent_message_unadorned_EDGE_03(tmp_path: Path, monkeypatch):
+    """[EDGE-03] GIVEN a pending directive registered for (chat_id=1001, thread_id=5),
+    WHEN the user invokes '/clear' in that topic,
+    THEN PendingDirectiveTracker.clear_pending(1001, 5) MUST be called
+    and subsequent incoming messages MUST NOT inherit any previous directive.
+    """
+    from telegram import Chat, Message, Update, User
+    from src import config, db
+    from src.handlers import commands
+
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    tmp_db = tmp_path / "test_clear.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+
+    PendingDirectiveTracker.reset_default()
+    try:
+        PendingDirectiveTracker.set_pending(1001, 5, "/goal")
+        assert PendingDirectiveTracker.get_pending(1001, 5) == "/goal"
+
+        update = MagicMock(spec=Update)
+        update.effective_user = MagicMock(spec=User, id=123)
+        update.effective_chat = MagicMock(spec=Chat, id=1001)
+        msg = MagicMock(spec=Message)
+        msg.message_thread_id = 5
+        msg.text = "/clear"
+        msg.reply_text = AsyncMock()
+        update.message = msg
+
+        context = MagicMock()
+
+        with (
+            patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)),
+            patch.object(PendingDirectiveTracker, "clear_pending", wraps=PendingDirectiveTracker.clear_pending) as spy_clear,
+        ):
+            await commands.clear_handler(update, context)
+            spy_clear.assert_called_once_with(1001, 5)
+
+        assert PendingDirectiveTracker.get_pending(1001, 5) is None
+
+        uploads_dir = tmp_path / ".gateway" / "uploads"
+        on_ingested = AsyncMock()
+        intake = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested)
+
+        next_msg = MagicMock()
+        next_msg.chat_id = 1001
+        next_msg.message_thread_id = 5
+        next_msg.message_id = 104
+        next_msg.text = "Regular message after clear"
+        next_msg.caption = None
+        next_msg.document = None
+        next_msg.photo = None
+        next_msg.voice = None
+        next_msg.media_group_id = None
+
+        await intake.handle_message(next_msg, bot=MagicMock())
+
+        on_ingested.assert_awaited_once()
+        prompt: IngestedPrompt = on_ingested.await_args[0][0]
+        assert not prompt.prompt.startswith("/goal")
+        assert "/goal" not in prompt.prompt
+        assert "Regular message after clear" in prompt.prompt
+    finally:
+        PendingDirectiveTracker.reset_default()
+
