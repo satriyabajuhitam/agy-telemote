@@ -251,6 +251,157 @@ def format_reply_context(
     return f'<reply_context id="{safe_id}" sender="{safe_sender}">{safe_text}</reply_context>'
 
 
+def resolve_reply_context(
+    message: Any,
+    bot_id: Optional[int | str] = None,
+) -> Optional[str]:
+    """Extracts and formats replied or quoted message context with bot disambiguation and length truncation."""
+    try:
+        if message is None:
+            return None
+
+        reply_msg = getattr(message, "reply_to_message", None)
+        quote_obj = getattr(message, "quote", None)
+        if reply_msg is None and isinstance(message, dict):
+            reply_msg = message.get("reply_to_message")
+            if quote_obj is None:
+                quote_obj = message.get("quote")
+
+        if reply_msg is None:
+            return None
+
+        mid = getattr(reply_msg, "message_id", None)
+        if mid is None and isinstance(reply_msg, dict):
+            mid = reply_msg.get("message_id")
+        if mid is None:
+            return None
+
+        active_bot_id = bot_id
+        if active_bot_id is None:
+            bot_obj = getattr(message, "bot", None) or getattr(message, "_bot", None)
+            if bot_obj is None and hasattr(message, "get_bot"):
+                try:
+                    bot_obj = message.get_bot()
+                except Exception:
+                    pass
+            if bot_obj is not None:
+                active_bot_id = getattr(bot_obj, "id", None)
+        if active_bot_id is None:
+            token = getattr(config, "TELEGRAM_BOT_TOKEN", "")
+            if token and ":" in token:
+                try:
+                    active_bot_id = token.split(":", 1)[0]
+                except Exception:
+                    pass
+
+        from_user = getattr(reply_msg, "from_user", None)
+        if from_user is None and isinstance(reply_msg, dict):
+            from_user = reply_msg.get("from_user") or reply_msg.get("from")
+
+        is_bot = False
+        sender_id = None
+        if from_user is not None:
+            raw_is_bot = (
+                getattr(from_user, "is_bot", False)
+                if not isinstance(from_user, dict)
+                else from_user.get("is_bot", False)
+            )
+            is_bot = (
+                raw_is_bot is True
+                or raw_is_bot == 1
+                or (isinstance(raw_is_bot, str) and raw_is_bot.lower() in ("true", "1"))
+            )
+            sender_id = (
+                getattr(from_user, "id", None)
+                if not isinstance(from_user, dict)
+                else from_user.get("id")
+            )
+
+        if is_bot or (
+            active_bot_id is not None
+            and sender_id is not None
+            and str(sender_id) == str(active_bot_id)
+        ):
+            sender: str = "assistant"
+        else:
+            sender = resolve_sender(from_user=from_user)
+            if sender == "unknown":
+                raw_sender = getattr(reply_msg, "sender", None)
+                if raw_sender is None and isinstance(reply_msg, dict):
+                    raw_sender = reply_msg.get("sender")
+                if raw_sender is not None:
+                    sender = resolve_sender(sender=raw_sender)
+
+            if sender == "unknown":
+                sender_chat = getattr(reply_msg, "sender_chat", None)
+                if sender_chat is None and isinstance(reply_msg, dict):
+                    sender_chat = reply_msg.get("sender_chat")
+                if sender_chat is not None:
+                    chat_username = (
+                        getattr(sender_chat, "username", None)
+                        if not isinstance(sender_chat, dict)
+                        else sender_chat.get("username")
+                    )
+                    chat_title = (
+                        getattr(sender_chat, "title", None)
+                        if not isinstance(sender_chat, dict)
+                        else sender_chat.get("title")
+                    )
+                    if chat_username and str(chat_username).strip():
+                        sender = f"@{str(chat_username).strip().lstrip('@')}"
+                    elif chat_title and str(chat_title).strip():
+                        sender = str(chat_title).strip()
+
+        raw_text: Optional[str] = None
+        if quote_obj is not None:
+            q_text = (
+                quote_obj
+                if isinstance(quote_obj, str)
+                else (
+                    quote_obj.get("text")
+                    if isinstance(quote_obj, dict)
+                    else getattr(quote_obj, "text", None)
+                )
+            )
+            if q_text is not None:
+                if not str(q_text).strip():
+                    return None
+                raw_text = str(q_text)
+
+        if raw_text is None:
+            t = (
+                getattr(reply_msg, "text", None)
+                if not isinstance(reply_msg, dict)
+                else reply_msg.get("text")
+            )
+            if t is not None and str(t).strip():
+                raw_text = str(t)
+            else:
+                c = (
+                    getattr(reply_msg, "caption", None)
+                    if not isinstance(reply_msg, dict)
+                    else reply_msg.get("caption")
+                )
+                if c is not None and str(c).strip():
+                    raw_text = str(c)
+
+        if raw_text is None:
+            return None
+
+        clean_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw_text)
+        max_reply_length = 1000
+        truncation_suffix = "\n... [teks terpotong]"
+        if len(clean_text) > max_reply_length:
+            body_text = clean_text[:max_reply_length] + truncation_suffix
+        else:
+            body_text = clean_text
+
+        return format_reply_context(message_id=mid, sender=sender, text=body_text)
+    except Exception:
+        logger.debug("Failed to extract reply context from message", exc_info=True)
+        return None
+
+
 async def resolve_context_envelope(
     message: Any,
     chat_id: int,

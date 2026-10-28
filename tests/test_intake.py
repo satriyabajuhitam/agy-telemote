@@ -14,6 +14,7 @@ from src.intake import (
     format_context_envelope,
     format_reply_context,
     normalize_command,
+    resolve_reply_context,
 )
 
 
@@ -1909,6 +1910,263 @@ def test_format_reply_context_edge_cases_and_non_xml_control_characters():
     root_injected = ET.fromstring(res_injected_mid)
     assert root_injected.attrib["id"] == '701" injected="true'
     assert "injected" not in root_injected.attrib or len(root_injected.attrib) == 2
+
+
+def test_reply_sender_or_truncation_rep_04_bot_disambiguation():
+    bot_user = MagicMock()
+    bot_user.is_bot = True
+    bot_user.id = 9999
+    bot_user.username = "test_bot"
+    bot_user.first_name = "Test Bot"
+
+    replied_msg_bot = MagicMock()
+    replied_msg_bot.message_id = 404
+    replied_msg_bot.from_user = bot_user
+    replied_msg_bot.text = "I have updated src/auth.py with JWT verification."
+
+    incoming_bot_reply = MagicMock()
+    incoming_bot_reply.reply_to_message = replied_msg_bot
+    incoming_bot_reply.quote = None
+
+    result_bot = resolve_reply_context(incoming_bot_reply)
+    assert result_bot is not None
+    assert result_bot == (
+        '<reply_context id="404" sender="assistant">'
+        'I have updated src/auth.py with JWT verification.'
+        '</reply_context>'
+    )
+    root_bot = ET.fromstring(result_bot)
+    assert root_bot.attrib["id"] == "404"
+    assert root_bot.attrib["sender"] == "assistant"
+    assert root_bot.text == "I have updated src/auth.py with JWT verification."
+
+    bot_user_by_id = MagicMock()
+    bot_user_by_id.is_bot = False
+    bot_user_by_id.id = 7777
+    replied_msg_bot_id = MagicMock()
+    replied_msg_bot_id.message_id = 404
+    replied_msg_bot_id.from_user = bot_user_by_id
+    replied_msg_bot_id.text = "I have updated src/auth.py with JWT verification."
+    incoming_bot_id_reply = MagicMock()
+    incoming_bot_id_reply.reply_to_message = replied_msg_bot_id
+    incoming_bot_id_reply.quote = None
+
+    result_bot_id = resolve_reply_context(incoming_bot_id_reply, bot_id=7777)
+    assert result_bot_id is not None
+    root_bot_id = ET.fromstring(result_bot_id)
+    assert root_bot_id.attrib["sender"] == "assistant"
+
+    # String sender ID matched against integer bot_id parameter
+    dict_bot_str_id = {
+        "reply_to_message": {
+            "message_id": 404,
+            "from_user": {"is_bot": False, "id": "7777"},
+            "text": "Bot reply with string ID",
+        }
+    }
+    result_bot_str_id = resolve_reply_context(dict_bot_str_id, bot_id=7777)
+    assert result_bot_str_id is not None
+    root_bot_str_id = ET.fromstring(result_bot_str_id)
+    assert root_bot_str_id.attrib["sender"] == "assistant"
+
+    # Telegram webhook JSON payloads use "from" rather than "from_user"
+    dict_raw_webhook_bot = {
+        "reply_to_message": {
+            "message_id": 404,
+            "from": {"is_bot": True, "id": 888},
+            "text": "Bot response from webhook payload",
+        }
+    }
+    res_webhook_bot = resolve_reply_context(dict_raw_webhook_bot)
+    assert res_webhook_bot is not None
+    root_webhook_bot = ET.fromstring(res_webhook_bot)
+    assert root_webhook_bot.attrib["sender"] == "assistant"
+
+    dict_raw_webhook_human = {
+        "reply_to_message": {
+            "message_id": 404,
+            "from": {"username": "dave", "first_name": "Dave"},
+            "text": "Human response from webhook payload",
+        }
+    }
+    res_webhook_human = resolve_reply_context(dict_raw_webhook_human)
+    assert res_webhook_human is not None
+    root_webhook_human = ET.fromstring(res_webhook_human)
+    assert root_webhook_human.attrib["sender"] == "@dave"
+
+    human_user_with_username = MagicMock()
+    human_user_with_username.is_bot = False
+    human_user_with_username.id = 1234
+    human_user_with_username.username = "alice"
+    human_user_with_username.first_name = "Alice"
+    replied_msg_alice = MagicMock()
+    replied_msg_alice.message_id = 404
+    replied_msg_alice.from_user = human_user_with_username
+    replied_msg_alice.text = "Hello from Alice"
+    incoming_human_reply = MagicMock()
+    incoming_human_reply.reply_to_message = replied_msg_alice
+    incoming_human_reply.quote = None
+
+    result_human = resolve_reply_context(incoming_human_reply, bot_id=9999)
+    assert result_human is not None
+    root_human = ET.fromstring(result_human)
+    assert root_human.attrib["sender"] == "@alice"
+
+    human_user_no_username = MagicMock()
+    human_user_no_username.is_bot = False
+    human_user_no_username.id = 5678
+    human_user_no_username.username = None
+    human_user_no_username.first_name = "Bob"
+    replied_msg_bob = MagicMock()
+    replied_msg_bob.message_id = 404
+    replied_msg_bob.from_user = human_user_no_username
+    replied_msg_bob.text = "Hello from Bob"
+    incoming_bob_reply = MagicMock()
+    incoming_bob_reply.reply_to_message = replied_msg_bob
+    incoming_bob_reply.quote = None
+
+    result_bob = resolve_reply_context(incoming_bob_reply, bot_id=9999)
+    assert result_bob is not None
+    root_bob = ET.fromstring(result_bob)
+    assert root_bob.attrib["sender"] == "Bob"
+
+    channel_post_reply = {
+        "reply_to_message": {
+            "message_id": 405,
+            "sender_chat": {"username": "tech_channel", "title": "Tech Channel"},
+            "text": "Channel broadcast",
+        }
+    }
+    result_channel = resolve_reply_context(channel_post_reply)
+    assert result_channel is not None
+    root_channel = ET.fromstring(result_channel)
+    assert root_channel.attrib["sender"] == "@tech_channel"
+
+
+def test_reply_sender_or_truncation_rep_05_length_truncation():
+    human_user = MagicMock()
+    human_user.is_bot = False
+    human_user.id = 1111
+    human_user.username = "charlie"
+
+    long_payload_2500 = "x" * 2500
+    replied_msg_long = MagicMock()
+    replied_msg_long.message_id = 505
+    replied_msg_long.from_user = human_user
+    replied_msg_long.text = long_payload_2500
+
+    incoming_long_reply = MagicMock()
+    incoming_long_reply.reply_to_message = replied_msg_long
+    incoming_long_reply.quote = None
+
+    result_long = resolve_reply_context(incoming_long_reply)
+    assert result_long is not None
+
+    root_long = ET.fromstring(result_long)
+    assert root_long.attrib["id"] == "505"
+    assert root_long.attrib["sender"] == "@charlie"
+    expected_truncated_text = ("x" * 1000) + "\n... [teks terpotong]"
+    assert root_long.text == expected_truncated_text
+    assert len(root_long.text) == 1000 + len("\n... [teks terpotong]")
+
+    payload_1000 = "y" * 1000
+    replied_msg_1000 = MagicMock()
+    replied_msg_1000.message_id = 506
+    replied_msg_1000.from_user = human_user
+    replied_msg_1000.text = payload_1000
+    incoming_1000_reply = MagicMock()
+    incoming_1000_reply.reply_to_message = replied_msg_1000
+    incoming_1000_reply.quote = None
+
+    result_1000 = resolve_reply_context(incoming_1000_reply)
+    assert result_1000 is not None
+    root_1000 = ET.fromstring(result_1000)
+    assert root_1000.text == payload_1000
+    assert "... [teks terpotong]" not in root_1000.text
+
+    payload_500 = "z" * 500
+    replied_msg_500 = MagicMock()
+    replied_msg_500.message_id = 507
+    replied_msg_500.from_user = human_user
+    replied_msg_500.text = payload_500
+    incoming_500_reply = MagicMock()
+    incoming_500_reply.reply_to_message = replied_msg_500
+    incoming_500_reply.quote = None
+
+    result_500 = resolve_reply_context(incoming_500_reply)
+    assert result_500 is not None
+    root_500 = ET.fromstring(result_500)
+    assert root_500.text == payload_500
+    assert "... [teks terpotong]" not in root_500.text
+
+    payload_1001 = ("a" * 1000) + "b"
+    replied_msg_1001 = MagicMock()
+    replied_msg_1001.message_id = 508
+    replied_msg_1001.from_user = human_user
+    replied_msg_1001.text = payload_1001
+    incoming_1001_reply = MagicMock()
+    incoming_1001_reply.reply_to_message = replied_msg_1001
+    incoming_1001_reply.quote = None
+
+    result_1001 = resolve_reply_context(incoming_1001_reply)
+    assert result_1001 is not None
+    root_1001 = ET.fromstring(result_1001)
+    assert root_1001.text == ("a" * 1000) + "\n... [teks terpotong]"
+
+
+def test_reply_sender_or_truncation_edge_cases_and_resilience():
+    assert resolve_reply_context(None) is None
+    assert resolve_reply_context(object()) is None
+    assert resolve_reply_context({"message_id": 100, "text": "Unreplied message"}) is None
+
+    no_reply_msg = MagicMock()
+    no_reply_msg.reply_to_message = None
+    assert resolve_reply_context(no_reply_msg) is None
+
+    no_mid_msg = MagicMock()
+    no_mid_msg.reply_to_message.message_id = None
+    no_mid_msg.reply_to_message.text = "Valid text"
+    assert resolve_reply_context(no_mid_msg) is None
+
+    empty_text_msg = MagicMock()
+    empty_text_msg.reply_to_message.message_id = 100
+    empty_text_msg.reply_to_message.text = "   "
+    empty_text_msg.reply_to_message.caption = None
+    empty_text_msg.quote = None
+    assert resolve_reply_context(empty_text_msg) is None
+
+    # Native Telegram quote containing only whitespace must omit context per EDGE-08
+    whitespace_quote_msg = MagicMock()
+    whitespace_quote_msg.reply_to_message.message_id = 101
+    whitespace_quote_msg.reply_to_message.text = "Existing replied text"
+    whitespace_quote_msg.quote.text = "   \t\n  "
+    assert resolve_reply_context(whitespace_quote_msg) is None
+
+    dict_payload = {
+        "reply_to_message": {
+            "message_id": 404,
+            "from_user": {"is_bot": True, "id": 888},
+            "text": "Bot response message",
+        }
+    }
+    dict_res = resolve_reply_context(dict_payload)
+    assert dict_res is not None
+    root_dict = ET.fromstring(dict_res)
+    assert root_dict.attrib["sender"] == "assistant"
+    assert root_dict.attrib["id"] == "404"
+    assert root_dict.text == "Bot response message"
+
+    msg_with_bot = MagicMock()
+    msg_with_bot.bot.id = 5555
+    msg_with_bot.reply_to_message.message_id = 404
+    msg_with_bot.reply_to_message.from_user.is_bot = False
+    msg_with_bot.reply_to_message.from_user.id = 5555
+    msg_with_bot.reply_to_message.text = "Bot response"
+    msg_with_bot.quote = None
+    res_inferred = resolve_reply_context(msg_with_bot)
+    assert res_inferred is not None
+    root_inferred = ET.fromstring(res_inferred)
+    assert root_inferred.attrib["sender"] == "assistant"
 
 
 
