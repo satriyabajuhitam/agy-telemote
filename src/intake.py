@@ -514,6 +514,36 @@ def resolve_reply_context(
         return None
 
 
+def _extract_reply_context_safe(message: Any, tg_bot: Any = None) -> Optional[str]:
+    """Extracts and formats reply context while catching attribute/runtime errors safely."""
+    raw_bot_id = getattr(tg_bot, "id", None)
+    bot_id = raw_bot_id if isinstance(raw_bot_id, (int, str)) else None
+    try:
+        return resolve_reply_context(message, bot_id=bot_id)
+    except AttributeError as exc:
+        logger.debug("AttributeError extracting reply context: %s", exc, exc_info=True)
+        return None
+    except Exception as exc:
+        logger.debug("Failed extracting reply context: %s", exc, exc_info=True)
+        return None
+
+
+def _assemble_prompt(
+    body: str,
+    envelope: Optional[str] = None,
+    reply_ctx: Optional[str] = None,
+) -> str:
+    """Assembles prompt with envelope header, optional reply context, and body instruction."""
+    components: list[str] = []
+    if envelope:
+        components.append(envelope)
+    if reply_ctx:
+        components.append(reply_ctx)
+    if body:
+        components.append(body)
+    return "\n".join(components)
+
+
 async def resolve_context_envelope(
     message: Any,
     chat_id: int,
@@ -743,8 +773,11 @@ class AlbumDebouncer:
             thread_id=buf.thread_id,
             user_message_id=buf.user_message_id,
         )
-        if envelope:
-            prompt = f"{envelope}\n{prompt}"
+        reply_ctx: Optional[str] = None
+        if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
+            reply_ctx = _extract_reply_context_safe(buf.leading_message, buf.bot)
+
+        prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx)
 
         ingested = IngestedPrompt(
             chat_id=buf.chat_id,
@@ -1077,8 +1110,11 @@ class MessageIntake:
                 user_message_id=user_message_id,
             )
 
-        if envelope:
-            prompt = f"{envelope}\n{prompt}"
+        reply_ctx: Optional[str] = None
+        if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True) and message is not None:
+            reply_ctx = _extract_reply_context_safe(message, tg_bot)
+
+        prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx)
 
         ingested = IngestedPrompt(
             chat_id=chat_id,
@@ -1183,10 +1219,14 @@ class MessageIntake:
                     thread_id=thread_id,
                     user_message_id=user_message_id,
                 )
-                prompt = (
-                    f"{envelope}\n{transcribed_text}"
-                    if envelope
-                    else transcribed_text
+                reply_ctx: Optional[str] = None
+                if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
+                    reply_ctx = _extract_reply_context_safe(message, tg_bot)
+
+                prompt = _assemble_prompt(
+                    transcribed_text,
+                    envelope=envelope,
+                    reply_ctx=reply_ctx,
                 )
 
                 ingested = IngestedPrompt(
@@ -1281,24 +1321,9 @@ class MessageIntake:
             )
             reply_ctx: Optional[str] = None
             if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
-                raw_bot_id = getattr(tg_bot, "id", None)
-                bot_id = raw_bot_id if isinstance(raw_bot_id, (int, str)) else None
-                try:
-                    reply_ctx = resolve_reply_context(message, bot_id=bot_id)
-                except AttributeError as exc:
-                    logger.debug("AttributeError extracting reply context: %s", exc, exc_info=True)
-                    reply_ctx = None
-                except Exception as exc:
-                    logger.debug("Failed extracting reply context: %s", exc, exc_info=True)
-                    reply_ctx = None
+                reply_ctx = _extract_reply_context_safe(message, tg_bot)
 
-            components: list[str] = []
-            if envelope:
-                components.append(envelope)
-            if reply_ctx:
-                components.append(reply_ctx)
-            components.append(prompt)
-            prompt = "\n".join(components)
+            prompt = _assemble_prompt(prompt, envelope=envelope, reply_ctx=reply_ctx)
 
             ingested = IngestedPrompt(
                 chat_id=chat_id,

@@ -3779,4 +3779,388 @@ async def test_reply_error_resilience_err_09_media_download_timeout_and_bot_none
     assert any("no bot" in record.message.lower() for record in caplog.records)
 
 
+@pytest.mark.asyncio
+async def test_universal_intake_and_album_reply_rep_06_channels(tmp_path: Path, monkeypatch):
+    from src import config
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+
+    # 1. Document upload with reply context
+    on_ingested_doc = AsyncMock()
+    intake_doc = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested_doc)
+
+    doc = MagicMock()
+    doc.file_id = "doc_rep_06"
+    doc.file_name = "spec.pdf"
+
+    reply_601 = MagicMock()
+    reply_601.message_id = 601
+    reply_601.from_user.username = "alice"
+    reply_601.from_user.first_name = "Alice"
+    reply_601.from_user.is_bot = False
+    reply_601.text = "Initial database schema"
+    reply_601.caption = None
+
+    doc_msg = MagicMock()
+    doc_msg.chat.type = "supergroup"
+    doc_msg.chat.id = -100123
+    doc_msg.message_thread_id = 10
+    doc_msg.message_id = 701
+    doc_msg.from_user.username = "bob"
+    doc_msg.from_user.first_name = "Bob"
+    doc_msg.topic = "Engineering"
+    doc_msg.text = None
+    doc_msg.caption = "Review schema document"
+    doc_msg.document = doc
+    doc_msg.photo = None
+    doc_msg.voice = None
+    doc_msg.media_group_id = None
+    doc_msg.reply_to_message = reply_601
+    doc_msg.quote = None
+
+    async def fake_doc_dl(custom_path: Path):
+        custom_path.write_text("PDF content", encoding="utf-8")
+
+    mock_doc_file = MagicMock()
+    mock_doc_file.download_to_drive = AsyncMock(side_effect=fake_doc_dl)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_doc_file)
+
+    await intake_doc.handle_message(doc_msg, bot=bot)
+    on_ingested_doc.assert_awaited_once()
+    doc_prompt: IngestedPrompt = on_ingested_doc.await_args[0][0]
+    expected_doc_env = (
+        '<context source="telegram" sender="@bob" chat_type="supergroup" '
+        'topic="Engineering" message_id="701" />'
+    )
+    expected_doc_reply = '<reply_context id="601" sender="@alice">Initial database schema</reply_context>'
+    target_doc_path = (uploads_dir / "spec.pdf").resolve()
+    expected_doc_instruction = f"User uploaded document to '{target_doc_path}'. Caption: Review schema document"
+    assert doc_prompt.prompt == f"{expected_doc_env}\n{expected_doc_reply}\n{expected_doc_instruction}"
+
+    # 2. Photo upload with reply context
+    on_ingested_photo = AsyncMock()
+    intake_photo = MessageIntake(uploads_dir=uploads_dir, on_ingested=on_ingested_photo)
+
+    photo_item = MagicMock()
+    photo_item.file_id = "photo_rep_06"
+
+    reply_602 = MagicMock()
+    reply_602.message_id = 602
+    reply_602.from_user.username = "alice"
+    reply_602.from_user.first_name = "Alice"
+    reply_602.from_user.is_bot = False
+    reply_602.text = "Architecture diagram v1"
+    reply_602.caption = None
+
+    photo_msg = MagicMock()
+    photo_msg.chat.type = "supergroup"
+    photo_msg.chat.id = -100123
+    photo_msg.message_thread_id = 10
+    photo_msg.message_id = 702
+    photo_msg.from_user.username = "bob"
+    photo_msg.from_user.first_name = "Bob"
+    photo_msg.topic = "Engineering"
+    photo_msg.text = None
+    photo_msg.caption = "Updated diagram"
+    photo_msg.document = None
+    photo_msg.photo = [photo_item]
+    photo_msg.voice = None
+    photo_msg.media_group_id = None
+    photo_msg.reply_to_message = reply_602
+    photo_msg.quote = None
+
+    async def fake_photo_dl(custom_path: Path):
+        custom_path.write_bytes(b"photo_bytes")
+
+    mock_photo_file = MagicMock()
+    mock_photo_file.download_to_drive = AsyncMock(side_effect=fake_photo_dl)
+    bot.get_file = AsyncMock(return_value=mock_photo_file)
+
+    await intake_photo.handle_message(photo_msg, bot=bot)
+    on_ingested_photo.assert_awaited_once()
+    photo_prompt: IngestedPrompt = on_ingested_photo.await_args[0][0]
+    expected_photo_env = (
+        '<context source="telegram" sender="@bob" chat_type="supergroup" '
+        'topic="Engineering" message_id="702" />'
+    )
+    expected_photo_reply = '<reply_context id="602" sender="@alice">Architecture diagram v1</reply_context>'
+    target_photo_path = (uploads_dir / "photo_photo_rep_06.jpg").resolve()
+    expected_photo_instruction = f"User uploaded photo to '{target_photo_path}'. Caption: Updated diagram"
+    assert photo_prompt.prompt == f"{expected_photo_env}\n{expected_photo_reply}\n{expected_photo_instruction}"
+
+    # 3. Voice note upload with reply context
+    on_ingested_voice = AsyncMock()
+    intake_voice = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested_voice,
+        transcriber=AsyncMock(return_value="execute migrations now"),
+    )
+
+    voice_item = MagicMock()
+    voice_item.file_id = "voice_rep_06"
+
+    reply_603 = MagicMock()
+    reply_603.message_id = 603
+    reply_603.from_user.username = "alice"
+    reply_603.from_user.first_name = "Alice"
+    reply_603.from_user.is_bot = False
+    reply_603.text = "Voice command instructions"
+    reply_603.caption = None
+
+    voice_msg = MagicMock()
+    voice_msg.chat.type = "supergroup"
+    voice_msg.chat.id = -100123
+    voice_msg.message_thread_id = 10
+    voice_msg.message_id = 703
+    voice_msg.from_user.username = "bob"
+    voice_msg.from_user.first_name = "Bob"
+    voice_msg.topic = "Engineering"
+    voice_msg.text = None
+    voice_msg.caption = None
+    voice_msg.document = None
+    voice_msg.photo = None
+    voice_msg.voice = voice_item
+    voice_msg.media_group_id = None
+    voice_msg.reply_to_message = reply_603
+    voice_msg.quote = None
+    voice_msg.reply_text = AsyncMock()
+
+    async def fake_voice_dl(custom_path: Path):
+        custom_path.write_bytes(b"voice_ogg_bytes")
+
+    mock_voice_file = MagicMock()
+    mock_voice_file.download_to_drive = AsyncMock(side_effect=fake_voice_dl)
+    bot.get_file = AsyncMock(return_value=mock_voice_file)
+
+    await intake_voice.handle_message(voice_msg, bot=bot)
+    on_ingested_voice.assert_awaited_once()
+    voice_prompt: IngestedPrompt = on_ingested_voice.await_args[0][0]
+    expected_voice_env = (
+        '<context source="telegram" sender="@bob" chat_type="supergroup" '
+        'topic="Engineering" message_id="703" />'
+    )
+    expected_voice_reply = '<reply_context id="603" sender="@alice">Voice command instructions</reply_context>'
+    assert voice_prompt.prompt == f"{expected_voice_env}\n{expected_voice_reply}\nexecute migrations now"
+
+    # 4. Media album batch whose leading message replies to 604
+    on_ingested_album = AsyncMock()
+    intake_album = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested_album,
+        debounce_window=0.03,
+    )
+
+    reply_604 = MagicMock()
+    reply_604.message_id = 604
+    reply_604.from_user.username = "alice"
+    reply_604.from_user.first_name = "Alice"
+    reply_604.from_user.is_bot = False
+    reply_604.text = "Album context"
+    reply_604.caption = None
+
+    album_p1 = MagicMock()
+    album_p1.file_id = "p_rep_604"
+    album_msg1 = MagicMock()
+    album_msg1.chat.type = "supergroup"
+    album_msg1.chat.id = -100123
+    album_msg1.chat_id = -100123
+    album_msg1.message_thread_id = 10
+    album_msg1.message_id = 704
+    album_msg1.from_user.username = "bob"
+    album_msg1.from_user.first_name = "Bob"
+    album_msg1.topic = "Engineering"
+    album_msg1.media_group_id = "album_rep_604"
+    album_msg1.text = None
+    album_msg1.caption = "Album leading caption"
+    album_msg1.document = None
+    album_msg1.photo = [album_p1]
+    album_msg1.voice = None
+    album_msg1.reply_to_message = reply_604
+    album_msg1.quote = None
+
+    album_doc2 = MagicMock()
+    album_doc2.file_id = "doc_rep_604"
+    album_doc2.file_name = "notes.txt"
+    album_msg2 = MagicMock()
+    album_msg2.chat.type = "supergroup"
+    album_msg2.chat.id = -100123
+    album_msg2.chat_id = -100123
+    album_msg2.message_thread_id = 10
+    album_msg2.message_id = 705
+    album_msg2.from_user.username = "bob"
+    album_msg2.from_user.first_name = "Bob"
+    album_msg2.topic = "Engineering"
+    album_msg2.media_group_id = "album_rep_604"
+    album_msg2.text = None
+    album_msg2.caption = None
+    album_msg2.document = album_doc2
+    album_msg2.photo = None
+    album_msg2.voice = None
+    album_msg2.reply_to_message = None
+    album_msg2.quote = None
+
+    async def fake_album_dl(custom_path: Path):
+        custom_path.write_bytes(b"album_item_content")
+
+    mock_album_file = MagicMock()
+    mock_album_file.download_to_drive = AsyncMock(side_effect=fake_album_dl)
+    bot.get_file = AsyncMock(return_value=mock_album_file)
+
+    await intake_album.handle_message(album_msg1, bot=bot)
+    await intake_album.handle_message(album_msg2, bot=bot)
+    await asyncio.sleep(0.08)
+
+    on_ingested_album.assert_awaited_once()
+    album_prompt: IngestedPrompt = on_ingested_album.await_args[0][0]
+    expected_album_env = (
+        '<context source="telegram" sender="@bob" chat_type="supergroup" '
+        'topic="Engineering" message_id="704" />'
+    )
+    expected_album_reply = '<reply_context id="604" sender="@alice">Album context</reply_context>'
+    assert album_prompt.prompt.startswith(f"{expected_album_env}\n{expected_album_reply}\n")
+    assert "Pengguna mengunggah 2 file ke workspace:" in album_prompt.prompt
+
+    # 5. INJECT_REPLY_CONTEXT=False: <reply_context> omitted while <context ... /> remains intact across channels
+    monkeypatch.setattr(config, "INJECT_REPLY_CONTEXT", False)
+    uploads_dir_5 = tmp_path / "uploads_5"
+    on_ingested_doc_no_reply = AsyncMock()
+    intake_doc_no_reply = MessageIntake(uploads_dir=uploads_dir_5, on_ingested=on_ingested_doc_no_reply)
+    bot.get_file = AsyncMock(return_value=mock_doc_file)
+    await intake_doc_no_reply.handle_message(doc_msg, bot=bot)
+    on_ingested_doc_no_reply.assert_awaited_once()
+    doc_p_no_reply: IngestedPrompt = on_ingested_doc_no_reply.await_args[0][0]
+    assert "<reply_context" not in doc_p_no_reply.prompt
+    assert doc_p_no_reply.prompt.startswith(f"{expected_doc_env}\n")
+
+    # 6. INJECT_ORIGIN_METADATA=False: both <context ... /> and <reply_context> omitted
+    monkeypatch.setattr(config, "INJECT_REPLY_CONTEXT", True)
+    monkeypatch.setattr(config, "INJECT_ORIGIN_METADATA", False)
+    uploads_dir_6 = tmp_path / "uploads_6"
+    on_ingested_doc_no_meta = AsyncMock()
+    intake_doc_no_meta = MessageIntake(uploads_dir=uploads_dir_6, on_ingested=on_ingested_doc_no_meta)
+    bot.get_file = AsyncMock(return_value=mock_doc_file)
+    await intake_doc_no_meta.handle_message(doc_msg, bot=bot)
+    on_ingested_doc_no_meta.assert_awaited_once()
+    doc_p_no_meta: IngestedPrompt = on_ingested_doc_no_meta.await_args[0][0]
+    assert "<context" not in doc_p_no_meta.prompt
+    assert "<reply_context" not in doc_p_no_meta.prompt
+    expected_doc_6_path = (uploads_dir_6 / "spec.pdf").resolve()
+    assert doc_p_no_meta.prompt == f"User uploaded document to '{expected_doc_6_path}'. Caption: Review schema document"
+
+
+@pytest.mark.asyncio
+async def test_universal_intake_and_album_reply_edge_09_heterogeneous_album_metadata(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        debounce_window=0.03,
+    )
+
+    reply_100 = MagicMock()
+    reply_100.message_id = 100
+    reply_100.from_user.username = "alice"
+    reply_100.from_user.first_name = "Alice"
+    reply_100.from_user.is_bot = False
+    reply_100.text = "Baseline diagram"
+    reply_100.caption = None
+
+    reply_divergent = MagicMock()
+    reply_divergent.message_id = 999
+    reply_divergent.from_user.username = "mallory"
+    reply_divergent.from_user.first_name = "Mallory"
+    reply_divergent.from_user.is_bot = False
+    reply_divergent.text = "Divergent injection"
+    reply_divergent.caption = None
+
+    # Message 1 (Leading: ID 901) replying to message 100
+    p1 = MagicMock()
+    p1.file_id = "album_p1_edge"
+    msg1 = MagicMock()
+    msg1.chat.type = "supergroup"
+    msg1.chat.id = -100999
+    msg1.chat_id = -100999
+    msg1.message_thread_id = 1
+    msg1.message_id = 901
+    msg1.from_user.username = "bob"
+    msg1.from_user.first_name = "Bob"
+    msg1.topic = "General"
+    msg1.media_group_id = "album_888"
+    msg1.text = None
+    msg1.caption = "Main architecture diagrams"
+    msg1.document = None
+    msg1.photo = [p1]
+    msg1.voice = None
+    msg1.reply_to_message = reply_100
+    msg1.quote = None
+
+    # Message 2 (ID 902): No reply
+    p2 = MagicMock()
+    p2.file_id = "album_p2_edge"
+    msg2 = MagicMock()
+    msg2.chat.type = "supergroup"
+    msg2.chat.id = -100999
+    msg2.chat_id = -100999
+    msg2.message_thread_id = 1
+    msg2.message_id = 902
+    msg2.from_user.username = "bob"
+    msg2.from_user.first_name = "Bob"
+    msg2.topic = "General"
+    msg2.media_group_id = "album_888"
+    msg2.text = None
+    msg2.caption = None
+    msg2.document = None
+    msg2.photo = [p2]
+    msg2.voice = None
+    msg2.reply_to_message = None
+    msg2.quote = None
+
+    # Message 3 (ID 903): Divergent reply
+    p3 = MagicMock()
+    p3.file_id = "album_p3_edge"
+    msg3 = MagicMock()
+    msg3.chat.type = "supergroup"
+    msg3.chat.id = -100999
+    msg3.chat_id = -100999
+    msg3.message_thread_id = 1
+    msg3.message_id = 903
+    msg3.from_user.username = "bob"
+    msg3.from_user.first_name = "Bob"
+    msg3.topic = "General"
+    msg3.media_group_id = "album_888"
+    msg3.text = None
+    msg3.caption = None
+    msg3.document = None
+    msg3.photo = [p3]
+    msg3.voice = None
+    msg3.reply_to_message = reply_divergent
+    msg3.quote = None
+
+    async def fake_download(custom_path: Path):
+        custom_path.write_bytes(b"edge_photo_bytes")
+
+    mock_file = MagicMock()
+    mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=mock_file)
+
+    await asyncio.gather(
+        intake.handle_message(msg1, bot=bot),
+        intake.handle_message(msg2, bot=bot),
+        intake.handle_message(msg3, bot=bot),
+    )
+    await asyncio.sleep(0.08)
+
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+
+    assert prompt.prompt.count("<reply_context") == 1
+    assert '<reply_context id="100" sender="@alice">Baseline diagram</reply_context>' in prompt.prompt
+    assert "999" not in prompt.prompt
+    assert "mallory" not in prompt.prompt
+    assert "Divergent injection" not in prompt.prompt
+
+
+
 

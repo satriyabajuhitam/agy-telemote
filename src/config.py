@@ -178,6 +178,12 @@ INJECT_ORIGIN_METADATA: bool = _parse_bool_env(
     var_name="INJECT_ORIGIN_METADATA",
 )
 
+INJECT_REPLY_CONTEXT: bool = _parse_bool_env(
+    os.getenv("INJECT_REPLY_CONTEXT"),
+    default=True,
+    var_name="INJECT_REPLY_CONTEXT",
+)
+
 
 class _ConfigModule(types.ModuleType):
     @property
