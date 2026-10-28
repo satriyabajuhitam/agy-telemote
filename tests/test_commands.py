@@ -3325,6 +3325,7 @@ async def test_delete_callback_handler_err_14_bad_request_retains_db_deletion_an
 
         saved = await db.get_topic(777, 141, db_path=tmp_db_path)
         assert saved is None
+        assert (777, 141) not in commands._deleting_topics
 
         mock_deliver.assert_awaited_once()
         del_args = mock_deliver.call_args[0]
@@ -3390,6 +3391,7 @@ async def test_delete_callback_handler_err_14_forbidden_retains_db_deletion_and_
 
         saved = await db.get_topic(777, 142, db_path=tmp_db_path)
         assert saved is None
+        assert (777, 142) not in commands._deleting_topics
 
         mock_deliver.assert_awaited_once()
         del_args = mock_deliver.call_args[0]
@@ -3398,6 +3400,73 @@ async def test_delete_callback_handler_err_14_forbidden_retains_db_deletion_and_
         assert del_args[2] == 0
         assert "Forbidden Topic" in del_args[3]
         assert "142" in del_args[3]
+        assert "permanently deleted" in del_args[3]
+
+
+@pytest.mark.asyncio
+async def test_delete_callback_handler_err_14_backticks_and_none_conv_id_resilience(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-14]: Telegram API error with backtick title and None conv_id sanitizes and frees lock."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        thread_id=143,
+        chat_id=777,
+        topic_name="Hotfix `v2.1` Critical",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id=None,
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "delete_confirm:143"
+    query.message = MagicMock(spec=Message, message_thread_id=143)
+    query.answer = AsyncMock()
+    update.callback_query = query
+
+    context = MagicMock()
+    context.bot = MagicMock()
+    context.bot.delete_forum_topic = AsyncMock(
+        side_effect=Forbidden("Forbidden: bot lacks rights to delete topic")
+    )
+
+    with (
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch("src.agentapi.delete_conversation", new=AsyncMock()) as mock_del_conv,
+        patch("src.handlers.commands.deliver_text", new=AsyncMock()) as mock_deliver,
+        patch("src.config.logger.warning") as mock_logger_warning,
+    ):
+        await commands.delete_callback_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(143, chat_id=777)
+        mock_del_conv.assert_not_called()
+        context.bot.delete_forum_topic.assert_awaited_once_with(chat_id=777, message_thread_id=143)
+
+        warning_calls = [call.args for call in mock_logger_warning.call_args_list]
+        assert any(
+            "Failed to delete_forum_topic" in str(args)
+            and "permissions or API error" in str(args)
+            for args in warning_calls
+        )
+
+        saved = await db.get_topic(777, 143, db_path=tmp_db_path)
+        assert saved is None
+        assert (777, 143) not in commands._deleting_topics
+
+        mock_deliver.assert_awaited_once()
+        del_args = mock_deliver.call_args[0]
+        assert del_args[0] == context.bot
+        assert del_args[1] == 777
+        assert del_args[2] == 0
+        assert "Hotfix v2.1 Critical" in del_args[3]
+        assert "`Hotfix `v2.1` Critical`" not in del_args[3]
+        assert "143" in del_args[3]
         assert "permanently deleted" in del_args[3]
 
 
@@ -3448,6 +3517,11 @@ setattr(
 )
 setattr(
     test_delete_callback_handler_err_14_forbidden_retains_db_deletion_and_notice,
+    "ERR-14",
+    True,
+)
+setattr(
+    test_delete_callback_handler_err_14_backticks_and_none_conv_id_resilience,
     "ERR-14",
     True,
 )
