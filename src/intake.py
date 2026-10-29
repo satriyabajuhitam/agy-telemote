@@ -11,6 +11,7 @@ import functools
 import html
 import logging
 from pathlib import Path
+import math
 import re
 import threading
 import time
@@ -26,8 +27,11 @@ from typing import (
     TypeVar,
 )
 
+from telegram import error as tg_error
+from telegram.error import Forbidden, NetworkError, RetryAfter, TimedOut
+
 from . import config, stt
-from .presentation import truncate_topic_title
+from .presentation import get_retry_delay, truncate_topic_title
 
 logger = logging.getLogger(__name__)
 
@@ -1582,50 +1586,99 @@ class MessageIntake:
                 )
                 return
 
-            if self.action_tracker.consume_pending(chat_id, thread_id) != PENDING_TITLE_RENAME:
-                return
-            from . import db
+            if self.action_tracker.consume_pending(chat_id, thread_id) == PENDING_TITLE_RENAME:
+                from . import db
 
-            topic = await db.get_topic(chat_id, thread_id)
-            if topic:
-                await db.save_topic(
-                    chat_id=chat_id,
-                    thread_id=thread_id,
-                    topic_name=sanitized_title,
-                    workspace_path=topic.get("workspace_path"),
-                    conversation_id=topic.get("conversation_id"),
-                    model=topic.get("model", config.DEFAULT_MODEL),
-                    last_synced_step_index=topic.get("last_synced_step_index"),
-                    effort=topic.get("effort"),
-                )
-            else:
-                await db.save_topic(
-                    chat_id=chat_id,
-                    thread_id=thread_id,
-                    topic_name=sanitized_title,
-                    model=config.DEFAULT_MODEL,
-                )
-
-            if thread_id > 0 and tg_bot:
-                try:
-                    edit_fn = getattr(tg_bot, "edit_forum_topic", None)
-                    if callable(edit_fn):
-                        res = edit_fn(chat_id, thread_id, name=sanitized_title)
-                        if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
-                            await res
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to edit forum topic %d in chat %d: %s",
-                        thread_id,
-                        chat_id,
-                        exc,
+                topic = await db.get_topic(chat_id, thread_id)
+                if topic:
+                    await db.save_topic(
+                        chat_id=chat_id,
+                        thread_id=thread_id,
+                        topic_name=sanitized_title,
+                        workspace_path=topic.get("workspace_path"),
+                        conversation_id=topic.get("conversation_id"),
+                        model=topic.get("model", config.DEFAULT_MODEL),
+                        last_synced_step_index=topic.get("last_synced_step_index"),
+                        effort=topic.get("effort"),
+                    )
+                else:
+                    await db.save_topic(
+                        chat_id=chat_id,
+                        thread_id=thread_id,
+                        topic_name=sanitized_title,
+                        model=config.DEFAULT_MODEL,
                     )
 
-            await self._safe_reply_text(
-                message,
-                f"🏷️ Topic title updated to {sanitized_title}",
-            )
-            return
+                safe_title = sanitized_title.replace("`", "")
+                if thread_id > 0 and tg_bot:
+                    try:
+                        edit_fn = getattr(tg_bot, "edit_forum_topic", None)
+                        if callable(edit_fn):
+                            res = edit_fn(chat_id, thread_id, name=sanitized_title)
+                            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                                await res
+                    except RetryAfter as exc:
+                        delay = max(1, int(math.ceil(get_retry_delay(exc))))
+                        logger.warning(
+                            "Rate-limited editing forum topic %d in chat %d: retry in %ds",
+                            thread_id,
+                            chat_id,
+                            delay,
+                        )
+                        await self._safe_reply_text(
+                            message,
+                            f"⏳ Telegram rate limit reached. Local topic title updated to `{safe_title}`, but please wait {delay}s before updating Telegram tab visual title again.",
+                        )
+                        return
+                    except (Forbidden, tg_error.BadRequest) as exc:
+                        logger.warning(
+                            "Failed to rename forum topic %d in chat %d due to permissions: %s",
+                            thread_id,
+                            chat_id,
+                            exc,
+                        )
+                        await self._safe_reply_text(
+                            message,
+                            f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
+                        )
+                        return
+                    except (NetworkError, TimedOut) as exc:
+                        logger.warning(
+                            "Network error or timeout renaming forum topic %d in chat %d: %s",
+                            thread_id,
+                            chat_id,
+                            exc,
+                        )
+                        await self._safe_reply_text(
+                            message,
+                            f"⚠️ Local topic title saved locally as `{safe_title}`, but Telegram API synchronization timed out.",
+                        )
+                        return
+                    except tg_error.TelegramError as exc:
+                        logger.warning(
+                            "Failed to rename forum topic %d in chat %d due to permissions: %s",
+                            thread_id,
+                            chat_id,
+                            exc,
+                        )
+                        await self._safe_reply_text(
+                            message,
+                            f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
+                        )
+                        return
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to edit forum topic %d in chat %d: %s",
+                            thread_id,
+                            chat_id,
+                            exc,
+                        )
+
+                await self._safe_reply_text(
+                    message,
+                    f"🏷️ Topic title updated to {sanitized_title}",
+                )
+                return
 
         # 1. Media groups (albums)
         raw_mg_id = getattr(message, "media_group_id", None)

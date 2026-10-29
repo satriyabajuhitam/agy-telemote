@@ -935,7 +935,7 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             model=config.DEFAULT_MODEL,
         )
 
-    if thread_id > 0:
+    if thread_id > 0 and context and getattr(context, "bot", None):
         try:
             await context.bot.edit_forum_topic(chat_id, thread_id, name=sanitized_title)
         except RetryAfter as e:

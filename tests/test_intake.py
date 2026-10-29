@@ -6660,4 +6660,215 @@ setattr(test_message_intake_title_empty_or_expired_rejection, "EDGE-TITLE-EMPTY"
 setattr(test_message_intake_title_empty_or_expired_ttl_fallthrough, "EDGE-TITLE-TTL-EXPIRED", True)
 
 
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-TITLE-CONCURRENT")
+async def test_message_intake_concurrent_duplicate_reply_edge_title_concurrent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scenario [EDGE-TITLE-CONCURRENT]: Concurrent duplicate replies consume pending title state idempotently."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg1 = MagicMock()
+    msg1.from_user = MagicMock(id=123)
+    msg1.chat_id = 1001
+    msg1.message_thread_id = 42
+    msg1.message_id = 911
+    msg1.text = "First Reply Title"
+    msg1.caption = None
+    msg1.document = None
+    msg1.photo = None
+    msg1.voice = None
+    msg1.media_group_id = None
+    msg1.reply_text = AsyncMock()
+
+    msg2 = MagicMock()
+    msg2.from_user = MagicMock(id=123)
+    msg2.chat_id = 1001
+    msg2.message_thread_id = 42
+    msg2.message_id = 912
+    msg2.text = "Second Reply Title"
+    msg2.caption = None
+    msg2.document = None
+    msg2.photo = None
+    msg2.voice = None
+    msg2.media_group_id = None
+    msg2.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    with patch.object(tracker, "consume_pending", wraps=tracker.consume_pending) as mock_consume:
+        await asyncio.gather(
+            intake.handle_message(msg1, bot=bot),
+            intake.handle_message(msg2, bot=bot),
+        )
+        mock_consume.assert_called()
+
+    assert tracker.get_pending(1001, 42) is None
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name="First Reply Title")
+
+    topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == "First Reply Title"
+
+    on_ingested.assert_called_once()
+    ingested_arg = on_ingested.call_args[0][0]
+    assert "Second Reply Title" in ingested_arg.prompt
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-TITLE-CONCURRENT")
+async def test_message_intake_concurrent_duplicate_reply_both_see_pending_edge_title_concurrent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario [EDGE-TITLE-CONCURRENT]: Both tasks observe pending state concurrently; atomic consume prevents duplicate rename and preserves second message."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg1 = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=1001,
+        message_thread_id=42,
+        message_id=911,
+        text="First Reply Title",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+    msg2 = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=1001,
+        message_thread_id=42,
+        message_id=912,
+        text="Second Query After Title",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    orig_get_pending = tracker.get_pending
+    calls = 0
+
+    def mock_get_pending(cid, tid):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return PENDING_TITLE_RENAME
+        return orig_get_pending(cid, tid)
+
+    monkeypatch.setattr(tracker, "get_pending", mock_get_pending)
+
+    await asyncio.gather(
+        intake.handle_message(msg1, bot=bot),
+        intake.handle_message(msg2, bot=bot),
+    )
+
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name="First Reply Title")
+    topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == "First Reply Title"
+
+    on_ingested.assert_called_once()
+    ingested_arg = on_ingested.call_args[0][0]
+    assert "Second Query After Title" in ingested_arg.prompt
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-04")
+async def test_message_intake_title_reply_permission_forbidden_err_04(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario [ERR-04]: Telegram Forbidden permission error during intake topic edit handled gracefully."""
+    from telegram.error import Forbidden
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=1001,
+        message_thread_id=42,
+        message_id=911,
+        text="New Title Forbidden",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock(side_effect=Forbidden("Bot lacks can_manage_topics"))
+
+    await intake.handle_message(msg, bot=bot)
+
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name="New Title Forbidden")
+    topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == "New Title Forbidden"
+
+    msg.reply_text.assert_awaited_once()
+    reply_text = msg.reply_text.call_args[0][0]
+    assert "New Title Forbidden" in reply_text
+    assert "permissions" in reply_text.lower()
+
+
+setattr(test_message_intake_concurrent_duplicate_reply_edge_title_concurrent, "EDGE-TITLE-CONCURRENT", True)
+setattr(test_message_intake_concurrent_duplicate_reply_both_see_pending_edge_title_concurrent, "EDGE-TITLE-CONCURRENT", True)
+setattr(test_message_intake_title_reply_permission_forbidden_err_04, "ERR-04", True)
+
+
 

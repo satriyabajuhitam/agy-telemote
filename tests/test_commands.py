@@ -2250,6 +2250,60 @@ async def test_title_permissions_concurrent_duplicate_reply_edge_title_concurren
     assert topic is not None
     assert topic["topic_name"] == "First Reply Title"
 
+    on_ingested.assert_called_once()
+    ingested_arg = on_ingested.call_args[0][0]
+    assert "Second Reply Title" in ingested_arg.prompt
+
+
+@pytest.mark.asyncio
+async def test_title_permissions_err_04_preserves_effort_and_existing_metadata(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-04]: Permission error retains all existing topic attributes and effort settings in SQLite."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Original Name",
+        workspace_path="/workspace/project",
+        conversation_id="conv-12345",
+        model="claude-3-opus",
+        last_synced_step_index=7,
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Updated Name Forbidden",
+        args=["Updated", "Name", "Forbidden"],
+    )
+    context.bot.edit_forum_topic.side_effect = Forbidden("Bot lacks can_manage_topics permission")
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="Updated Name Forbidden")
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Updated Name Forbidden"
+    assert topic["effort"] == "high"
+    assert topic["model"] == "claude-3-opus"
+    assert topic["workspace_path"] == "/workspace/project"
+    assert topic["conversation_id"] == "conv-12345"
+    assert topic["last_synced_step_index"] == 7
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Updated Name Forbidden" in reply_text
+    assert "permission" in reply_text.lower()
+
 
 test_title_handler_err_04_permissions_handled_gracefully = (
     test_title_permissions_err_04_handled_gracefully
@@ -2260,6 +2314,7 @@ test_title_handler_err_04_permissions_new_topic_sqlite_created = (
 setattr(test_title_permissions_err_04_handled_gracefully, "ERR-04", True)
 setattr(test_title_permissions_err_04_new_topic_sqlite_created, "ERR-04", True)
 setattr(test_title_permissions_err_04_base_telegram_error, "ERR-04", True)
+setattr(test_title_permissions_err_04_preserves_effort_and_existing_metadata, "ERR-04", True)
 setattr(
     test_title_permissions_concurrent_duplicate_reply_edge_title_concurrent,
     "EDGE-TITLE-CONCURRENT",
