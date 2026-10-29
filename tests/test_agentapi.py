@@ -5,12 +5,29 @@ from src import agentapi, config
 
 
 def test_map_model():
-    assert agentapi.map_model("flash") == "gemini-3.8-flash-medium"
-    assert agentapi.map_model("flash_lite") == "gemini-3.8-flash-low"
-    assert agentapi.map_model("pro") == "gemini-3.1-pro-low"
-    assert agentapi.map_model(None) == agentapi.MODEL_CLI_MAP.get(config.DEFAULT_MODEL)
+    assert agentapi.map_model("flash") == "gemini-3.8-flash"
+    assert agentapi.map_model("flash_lite") == "gemini-3.8-flash"
+    assert agentapi.map_model("pro") == "gemini-3.8-flash"
+    assert agentapi.map_model(None) == "gemini-3.8-flash"
+    # Strips conflicting effort suffixes from gemini-3.8-flash
+    assert agentapi.map_model("gemini-3.8-flash-medium") == "gemini-3.8-flash"
+    assert agentapi.map_model("gemini-3.8-flash-low") == "gemini-3.8-flash"
+    assert agentapi.map_model("gemini-3.8-flash-high") == "gemini-3.8-flash"
     # Custom model pass-through
     assert agentapi.map_model("claude-3-5-sonnet") == "claude-3-5-sonnet"
+    assert agentapi.map_model("claude-sonnet-4-6") == "claude-sonnet-4-6"
+    assert agentapi.map_model("gpt-oss-120b-medium") == "gpt-oss-120b-medium"
+
+
+def test_model_supports_effort():
+    assert agentapi.model_supports_effort("gemini-3.8-flash") is True
+    assert agentapi.model_supports_effort("gemini-3.8-flash-medium") is True
+    assert agentapi.model_supports_effort(None) is True
+    assert agentapi.model_supports_effort("claude-sonnet-4-6") is False
+    assert agentapi.model_supports_effort("claude-opus-4-6-thinking") is False
+    assert agentapi.model_supports_effort("claude-3-5-sonnet") is False
+    assert agentapi.model_supports_effort("gpt-oss-120b-medium") is False
+    assert agentapi.model_supports_effort("gpt-oss-120b") is False
 
 
 def test_clean_user_prompt():

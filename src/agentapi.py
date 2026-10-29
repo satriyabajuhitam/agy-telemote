@@ -31,9 +31,9 @@ def _preexec_setup():
 
 
 MODEL_CLI_MAP = {
-    "flash_lite": "gemini-3.8-flash-low",
-    "flash": "gemini-3.8-flash-medium",
-    "pro": "gemini-3.1-pro-low",
+    "flash_lite": "gemini-3.8-flash",
+    "flash": "gemini-3.8-flash",
+    "pro": "gemini-3.8-flash",
 }
 
 TOOL_NAME_MAP = {
@@ -54,12 +54,27 @@ TOOL_NAME_MAP = {
 def map_model(model: Optional[str]) -> str:
     """Maps user-facing model tiers to agy CLI model flags."""
     if not model:
-        return MODEL_CLI_MAP.get(config.DEFAULT_MODEL, "gemini-3.8-flash-medium")
-    m_clean = str(model).strip().lower()
-    if m_clean in MODEL_CLI_MAP:
-        return MODEL_CLI_MAP[m_clean]
-    # If already a valid model identifier (e.g. gemini-3.8-flash-low, claude-...), use as is
-    return str(model).strip()
+        raw_model = MODEL_CLI_MAP.get(config.DEFAULT_MODEL, "gemini-3.8-flash")
+    else:
+        m_clean = str(model).strip().lower()
+        raw_model = MODEL_CLI_MAP.get(m_clean, str(model).strip())
+
+    # agy CLI rejects effort suffixes like -medium when combined with the top-level --effort flag.
+    m_lower = raw_model.lower()
+    if m_lower.startswith("gemini-3.8-flash-"):
+        suffix = m_lower[len("gemini-3.8-flash-"):]
+        if suffix in ("low", "medium", "high"):
+            return "gemini-3.8-flash"
+    return raw_model
+
+def model_supports_effort(model: Optional[str]) -> bool:
+    """Returns True if the given model supports the --effort CLI flag."""
+    if not model:
+        return True
+    m = model.strip().lower()
+    if "claude" in m or "gpt-oss" in m:
+        return False
+    return True
 
 def get_antigravity_env(workspace_path: str | Path | None = None) -> dict:
     """

@@ -1854,6 +1854,8 @@ async def test_turn_runner_effort_flag_eff_03_high_setting_from_sqlite(
     assert "--effort" in cmd
     effort_idx = cmd.index("--effort")
     assert cmd[effort_idx + 1] == "high"
+    assert "--model" in cmd
+    assert cmd[cmd.index("--model") + 1] == "gemini-3.8-flash"
 
 
 @pytest.mark.asyncio
@@ -1984,6 +1986,8 @@ async def test_turn_runner_effort_flag_from_session_dict_eff_03(
     assert "--effort" in cmd
     effort_idx = cmd.index("--effort")
     assert cmd[effort_idx + 1] == "high"
+    assert "--model" in cmd
+    assert cmd[cmd.index("--model") + 1] == "gemini-3.8-flash"
 
 
 @pytest.mark.asyncio
@@ -2030,6 +2034,8 @@ async def test_turn_runner_effort_flag_invalid_session_effort_falls_back_to_sqli
     assert "--effort" in cmd
     effort_idx = cmd.index("--effort")
     assert cmd[effort_idx + 1] == "high"
+    assert "--model" in cmd
+    assert cmd[cmd.index("--model") + 1] == "gemini-3.8-flash"
     assert session.effort == "high"
 
 
@@ -2117,4 +2123,75 @@ async def test_turn_runner_effort_flag_db_error_resilience_falls_back_to_medium(
     effort_idx = cmd.index("--effort")
     assert cmd[effort_idx + 1] == "medium"
     assert session.effort == "medium"
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_omits_effort_for_claude_models(
+    mock_process_factory, tmp_path
+):
+    """Verifies TurnRunner omits --effort flag for Claude models since agy rejects effort for Claude."""
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done with Claude", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=777,
+        thread_id=42,
+        workspace_path=str(tmp_path),
+        model="claude-sonnet-4-6",
+        effort="high",
+    )
+
+    result = await runner.run_turn(prompt="Analyze with Claude", session=session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--model" in cmd
+    assert cmd[cmd.index("--model") + 1] == "claude-sonnet-4-6"
+    assert "--effort" not in cmd
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_omits_effort_for_gpt_oss_models(
+    mock_process_factory, tmp_path
+):
+    """Verifies TurnRunner omits --effort flag for GPT-OSS models since agy rejects effort for GPT-OSS."""
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done with GPT-OSS", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=777,
+        thread_id=42,
+        workspace_path=str(tmp_path),
+        model="gpt-oss-120b-medium",
+        effort="high",
+    )
+
+    result = await runner.run_turn(prompt="Analyze with GPT-OSS", session=session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--model" in cmd
+    assert cmd[cmd.index("--model") + 1] == "gpt-oss-120b-medium"
+    assert "--effort" not in cmd
+
 

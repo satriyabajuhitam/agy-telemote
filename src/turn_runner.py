@@ -386,13 +386,16 @@ class TurnRunner:
             str(config.AGY_BIN),
             "-p", prompt,
             "--model", mapped_model,
-            "--effort", selected_effort,
+        ]
+        if agentapi.model_supports_effort(mapped_model):
+            cmd.extend(["--effort", selected_effort])
+        cmd.extend([
             "--print-timeout", "0",
             "--output-format", "stream-json",
             "--dangerously-skip-permissions",
             "--add-dir", working_dir,
             "--project", project_id,
-        ]
+        ])
         if current_conv_id:
             cmd.extend(["--conversation", current_conv_id])
 
