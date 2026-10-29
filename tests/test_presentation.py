@@ -9,7 +9,7 @@ import pytest
 
 from telegram import ForceReply, ReactionTypeEmoji
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
 
 from src import config, db
 from src.handlers import commands
@@ -406,6 +406,101 @@ async def test_telegram_progress_sink_on_artifact(tmp_path):
     assert kwargs["parse_mode"] == ParseMode.MARKDOWN
 
 
+@pytest.mark.parametrize(
+    "error_cls,error_args,expected_msg",
+    [
+        (NetworkError, ("Telegram server connection reset",), "Telegram server connection reset"),
+        (TimedOut, ("Telegram upload timed out",), "Telegram upload timed out"),
+        (TelegramError, ("Bad Gateway",), "Bad Gateway"),
+        (RetryAfter, (5,), "Flood control exceeded. Retry in 5 seconds"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_artifact_upload_error(
+    tmp_path, caplog, error_cls, error_args, expected_msg
+):
+    """[ERR-ART-UPLOAD-FAIL] Catches Telegram API errors during document upload,
+    logs error, returns False, and preserves sink readiness for turn completion.
+    """
+    import logging
+
+    bot = AsyncMock()
+    bot.send_document = AsyncMock(side_effect=error_cls(*error_args))
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+
+    artifact_file = tmp_path / "report.pdf"
+    artifact_file.write_bytes(b"%PDF-1.4 report payload")
+
+    with caplog.at_level(logging.ERROR):
+        res = await sink.on_artifact(artifact_file, "application/pdf")
+
+    assert res is False
+    assert bot.send_document.call_count == 1
+    assert any(
+        r.levelno == logging.ERROR
+        and "Telegram API error uploading artifact document" in r.message
+        and expected_msg in r.message
+        for r in caplog.records
+    )
+
+    await sink.on_complete("Turn completed cleanly", artifacts=[str(artifact_file)])
+    mock_delivery.assert_called_once_with(bot, 10, 20, "Turn completed cleanly")
+
+
+setattr(test_telegram_progress_sink_artifact_upload_error, "ERR-ART-UPLOAD-FAIL", True)
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_artifact_invalid_path_handled_gracefully(tmp_path):
+    """Verifies None, empty, and non-file paths return False without raising exceptions."""
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20)
+
+    assert await sink.on_artifact(None, "application/pdf") is False  # type: ignore[arg-type]
+    assert await sink.on_artifact("", "application/pdf") is False  # type: ignore[arg-type]
+    assert await sink.on_artifact(tmp_path / "does_not_exist.txt", "text/plain") is False
+    assert bot.send_document.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_artifact_upload_error_cleans_up_status_bubble(
+    tmp_path, caplog
+):
+    """Verifies that an artifact upload error leaves status cleanup intact for turn completion."""
+    import logging
+
+    bot = AsyncMock()
+    bot.send_document = AsyncMock(side_effect=NetworkError("Network reset"))
+    bot.delete_message = AsyncMock()
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    sink.status_msg_id = 999
+
+    artifact_file = tmp_path / "final.md"
+    artifact_file.write_text("# Plan")
+
+    with caplog.at_level(logging.ERROR):
+        res = await sink.on_artifact(artifact_file, "text/markdown")
+
+    assert res is False
+    await sink.on_complete("All done", artifacts=[str(artifact_file)])
+
+    bot.delete_message.assert_called_once_with(chat_id=10, message_id=999)
+    assert sink.status_msg_id is None
+    mock_delivery.assert_called_once_with(bot, 10, 20, "All done")
+
+
 @pytest.mark.asyncio
 async def test_telegram_progress_sink_on_milestone():
     """Verify milestone delivery deletes status bubble, delivers markdown, and tracks milestone flag."""
@@ -541,6 +636,18 @@ def test_get_retry_delay():
     mock_exc = MagicMock(spec=RetryAfter)
     del mock_exc.retry_after
     assert get_retry_delay(mock_exc) == 1.0
+
+    mock_nan = MagicMock(spec=RetryAfter)
+    mock_nan.retry_after = float("nan")
+    assert get_retry_delay(mock_nan) == 1.0
+
+    mock_inf = MagicMock(spec=RetryAfter)
+    mock_inf.retry_after = float("inf")
+    assert get_retry_delay(mock_inf) == 1.0
+
+    mock_neg = MagicMock(spec=RetryAfter)
+    mock_neg.retry_after = -5.0
+    assert get_retry_delay(mock_neg) == 1.0
 
 
 @pytest.mark.asyncio

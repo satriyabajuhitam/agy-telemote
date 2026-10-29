@@ -11,13 +11,14 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import math
 from pathlib import Path
 import time
 from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 from telegram import ReactionTypeEmoji
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
 
 from .formatting import (
     _strip_md,
@@ -66,11 +67,18 @@ def get_retry_delay(exc: RetryAfter) -> float:
     """
     ra = getattr(exc, "retry_after", 1.0)
     if hasattr(ra, "total_seconds"):
-        return float(ra.total_seconds())
-    try:
-        return float(ra)
-    except (TypeError, ValueError):
+        try:
+            val = float(ra.total_seconds())
+        except (TypeError, ValueError):
+            return 1.0
+    else:
+        try:
+            val = float(ra)
+        except (TypeError, ValueError):
+            return 1.0
+    if math.isnan(val) or math.isinf(val) or val <= 0:
         return 1.0
+    return val
 
 
 async def _execute_with_retry(
@@ -543,8 +551,10 @@ class TelegramProgressSink(ProgressSink):
 
     async def on_artifact(self, path: Path, mime_type: str) -> bool:
         """Upload an artifact document to the Telegram topic."""
-        p = Path(path)
         try:
+            if not path:
+                return False
+            p = Path(path)
             if not p.is_file():
                 return False
             effective_bot = (
@@ -561,11 +571,14 @@ class TelegramProgressSink(ProgressSink):
                     parse_mode=ParseMode.MARKDOWN,
                 )
             return True
+        except (NetworkError, TimedOut, TelegramError) as e:
+            logger.error("Telegram API error uploading artifact document %s: %s", path, e)
+            return False
         except (PermissionError, OSError) as e:
-            logger.warning("Filesystem error reading artifact document %s: %s", p, e)
+            logger.warning("Filesystem error reading artifact document %s: %s", path, e)
             return False
         except Exception as e:
-            logger.error("Failed to send artifact document %s: %s", p, e)
+            logger.error("Failed to send artifact document %s: %s", path, e)
             return False
 
     async def on_complete(self, text: str, artifacts: list[str]) -> None:
