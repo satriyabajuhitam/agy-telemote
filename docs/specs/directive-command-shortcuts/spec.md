@@ -200,7 +200,7 @@ The prompt assembly pipeline in `src/intake.py` MUST ensure that whenever a dire
 - AND the directive token at index 0 MUST strictly remain a single-line command token preceding the envelope.
 
 ### Requirement: Topic Title & Tab Synchronization (`/title`, `/rename`)
-The Command Handler module (`src/handlers/commands.py`) MUST provide `/title <new_title>` (with alias `/rename <new_title>`) to synchronize topic titles both in the SQLite state database (`.gateway/state.db`) and visually in Telegram forum topic tabs.
+The Command Handler module (`src/handlers/commands.py`) and Message Intake module (`src/intake.py`) MUST provide bidirectional topic title synchronization and administrative state interception via `/title` (and alias `/rename`). When invoked with inline arguments, the title is updated immediately across SQLite and Telegram forum topic tabs. When invoked bare without arguments, the handler MUST respond with `ForceReply(selective=True)` and register an ephemeral `PENDING_TITLE_RENAME` state with a 5-minute TTL in `PendingActionTracker`. Subsequent user replies MUST be intercepted by `MessageIntake.handle_message` prior to prompt assembly, updating the SQLite `topic_name`, invoking Telegram API `bot.edit_forum_topic(chat_id, thread_id, name=new_title)` for forum threads (`thread_id > 0`), delivering a confirmation reply, and terminating the intake pipeline immediately with zero LLM token consumption.
 
 #### Scenario: [TTL-01] Topic Title Updated in SQLite Database and Telegram Forum Topic API
 - GIVEN an authorized Telegram user inside a Supergroup forum topic with `thread_id=42`
@@ -209,10 +209,11 @@ The Command Handler module (`src/handlers/commands.py`) MUST provide `/title <ne
 - AND the Telegram bot API method `bot.edit_forum_topic(chat_id, 42, name="Database Migration Task")` MUST be called
 - AND the bot MUST confirm the title update with a confirmation reply.
 
-#### Scenario: [TTL-02] Empty Title Command Invocation Emits ForceReply Prompt
-- GIVEN an authorized Telegram user in an active forum topic
-- WHEN the user sends `/title` with no arguments
-- THEN the bot MUST respond with a `ForceReply(selective=True)` prompt asking for the new topic title
+#### Scenario: [TTL-02] Bare Title Command Sets Pending State and Prompts via ForceReply
+- GIVEN an authorized Telegram user inside an active forum topic with `thread_id=42`
+- WHEN the user sends a bare `/title` command with no inline arguments
+- THEN the bot MUST respond in <100ms with a `ForceReply(selective=True)` interface prompting for the new topic title
+- AND `PendingActionTracker` MUST register pending action `PENDING_TITLE_RENAME` for `(chat_id, 42)` with a 5-minute TTL
 - AND NO database mutation or Telegram API edit MUST occur until the user replies.
 
 #### Scenario: [TTL-03] Title Truncation and Control Character Sanitization Under 128 Characters
@@ -261,6 +262,44 @@ The Command Handler module (`src/handlers/commands.py`) MUST provide `/title <ne
 - THEN `title_handler` MUST catch the network error safely
 - AND the SQLite database MUST retain `topic_name="Critical Hotfix"`
 - AND the user MUST receive an advisory notice that the title is saved locally but Telegram API synchronization timed out.
+
+#### Scenario: [TTL-04] Reply to Title Prompt Intercepted to Update Database and Telegram Tab with Zero LLM Tokens
+- GIVEN an active pending action `PENDING_TITLE_RENAME` registered for `(chat_id=1001, thread_id=42)`
+- WHEN the user sends a reply message with text `"Refactor Engine Architecture"`
+- THEN `MessageIntake.handle_message` MUST intercept the update before prompt assembly or queue dispatch
+- AND MUST update SQLite database `topic_name` to `"Refactor Engine Architecture"`
+- AND MUST invoke Telegram API `bot.edit_forum_topic(1001, 42, name="Refactor Engine Architecture")`
+- AND MUST deliver confirmation message `🏷️ Topic title updated to Refactor Engine Architecture`
+- AND MUST clear the pending action from `PendingActionTracker`
+- AND MUST terminate processing immediately without dispatching to the LLM agent or consuming LLM turn tokens.
+
+#### Scenario: [TTL-05] Bare New Command Sets Pending State to Intercept Initial Topic Title via Reply
+- GIVEN an authorized Telegram user in the General thread or active chat
+- WHEN the user sends a bare `/new` command without title arguments
+- THEN the bot MUST create the forum topic with fallback name and register `PENDING_TITLE_RENAME` for the newly created thread in `PendingActionTracker`
+- AND MUST prompt the user for the topic title
+- AND the user's initial reply in the new thread MUST be intercepted to rename the topic cleanly.
+
+#### Scenario: [EDGE-TITLE-EMPTY] Empty or Whitespace-Only Reply Re-prompts or Rejects Without Corrupting Topic Title
+- GIVEN an active pending action `PENDING_TITLE_RENAME` registered for `(chat_id=1001, thread_id=42)`
+- WHEN the user sends a reply message containing solely whitespace, newlines, or empty content
+- THEN `MessageIntake` MUST reject the empty title without updating SQLite or invoking `edit_forum_topic`
+- AND the existing topic title in SQLite MUST remain unchanged
+- AND the bot MUST reply with an advisory notice requesting a non-empty title while preserving the pending state.
+
+#### Scenario: [EDGE-TITLE-TTL-EXPIRED] Expired Pending Title Action Treats Late Reply as Standard Prompt Payload
+- GIVEN a pending action `PENDING_TITLE_RENAME` registered for `(chat_id=1001, thread_id=42)` older than the 5-minute TTL
+- WHEN the user sends a message after the pending state has expired
+- THEN `PendingActionTracker.get_pending` MUST return `None` and prune the expired state
+- AND `MessageIntake.handle_message` MUST NOT intercept the message as a title rename
+- AND the message MUST proceed to standard prompt assembly and turn dispatch.
+
+#### Scenario: [EDGE-TITLE-CONCURRENT] Concurrent Duplicate Replies Consume Pending Title State Idempotently
+- GIVEN an active pending action `PENDING_TITLE_RENAME` for `(chat_id=1001, thread_id=42)`
+- WHEN two user replies arrive in near-simultaneous succession
+- THEN the first reply MUST atomically consume `PENDING_TITLE_RENAME` and execute the title update
+- AND the second reply MUST observe `get_pending` as `None`
+- AND the second reply MUST NOT re-trigger `edit_forum_topic` or corrupt the persisted title.
 
 ### Requirement: Two-Step Interactive Confirmation Gate for Topic Deletion (`/delete`)
 The Command Handler module (`src/handlers/commands.py`) MUST intercept the `/delete` command in forum topics, protecting General thread 0 from deletion, and presenting an interactive `InlineKeyboardMarkup` confirmation gate before executing destructive queue draining, session purging, and topic removal.
@@ -373,3 +412,139 @@ The Application Lifecycle module (`src/bot.py`) MUST register command handlers f
 - WHEN `delete_callback_handler` parses the thread ID
 - THEN the handler MUST handle the parsing error gracefully, answer the callback query
 - AND MUST NOT raise an uncaught `ValueError`.
+
+### Requirement: Deliverable Artifact Capture & Document Upload
+The Turn Runner module (`src/turn_runner.py`) and Presentation module (`src/presentation.py`) MUST detect and capture agent-generated deliverable artifacts emitted by tool execution steps, filtering out raw source code modifications while automatically delivering eligible documents, plans, and reports to the Telegram topic via `effective_bot.send_document`. Tool execution events for `write_file`, `write_to_file`, and `edit_file` MUST extract candidate paths from parameters `Path`, `TargetFile`, `path`, and `file_path`. Only files satisfying the Hygienic Artifact Filter (possessing `ArtifactMetadata`, located within `.gemini/.../brain/` or `.scratch/`, or matching deliverable extensions `.md`, `.pdf`, `.png`, `.jpg`, `.svg`, `.html`, `.csv`, `.json` while excluding source code files unless `ArtifactMetadata` is explicitly present) MUST be forwarded upon reaching step state `DONE` with on-disk verification (`p.is_file()`).
+
+#### Scenario: [ART-01] Deliverable Markdown Plan with ArtifactMetadata Triggers Document Upload
+- GIVEN an active Subprocess Runner turn executing an agent task
+- WHEN a tool step `write_file` or `write_to_file` completes with `state == "DONE"` and contains `ArtifactMetadata` (or targets `.scratch/` or `.gemini/.../brain/` with deliverable extension `.md`)
+- THEN `TurnRunner` MUST verify that the target file physically exists on disk (`p.is_file()`)
+- AND MUST capture the artifact path in the turn's collected artifacts set
+- AND `effective_bot.send_document` MUST upload the file as a Telegram document to the active topic thread.
+
+#### Scenario: [ART-02] Source Code Edit Without ArtifactMetadata Omitted from Document Upload
+- GIVEN an active Subprocess Runner turn modifying project source code
+- WHEN a tool step `edit_file` or `write_file` modifies a source code file (`.py`, `.ts`, `.js`, `.json`) without `ArtifactMetadata` outside artifact directories
+- THEN `TurnRunner` MUST identify the target path as source code
+- AND MUST omit the file from Telegram document forwarding
+- AND NO `send_document` invocation MUST be executed for the source code edit.
+
+#### Scenario: [ART-03] Completion Safety Net Verifies and Delivers All Collected Artifacts
+- GIVEN an active turn that completed execution
+- WHEN `TurnRunner.run_turn` reaches completion (`on_complete`)
+- THEN it MUST iterate over all collected artifacts in the turn session
+- AND MUST re-verify that each artifact file physically exists on disk
+- AND MUST guarantee that any deliverable artifact not yet forwarded is delivered via `sink.on_artifact`.
+
+#### Scenario: [EDGE-ART-MISSING] Missing File on Disk Skipped Gracefully Without Raising Exception
+- GIVEN a tool execution event reporting a completed `write_file` operation for target path `/tmp/non_existent_artifact.md`
+- WHEN `TurnRunner` checks file presence and `p.is_file()` evaluates to `False`
+- THEN `TurnRunner` MUST skip artifact upload gracefully
+- AND MUST log an advisory warning without interrupting or aborting the active turn stream.
+
+#### Scenario: [EDGE-ART-TRAVERSAL] Path Traversal or Null-Byte Artifact Path Rejected Safely
+- GIVEN a tool step reporting a target file path containing path traversal sequences `../../etc/passwd` or null bytes `\x00`
+- WHEN `TurnRunner` parses and resolves the artifact target path
+- THEN it MUST reject or sanitize the traversal sequence outside allowed project or artifact directories
+- AND MUST NOT upload the sensitive host file to Telegram
+- AND MUST log a security warning.
+
+#### Scenario: [EDGE-ART-EMPTY] Zero-Byte Empty Artifact Skipped to Prevent Telegram Upload Rejection
+- GIVEN a tool execution step creating a 0-byte file on disk
+- WHEN `TurnRunner` checks the candidate artifact before forwarding
+- THEN it MUST detect that the file size is 0 bytes
+- AND MUST skip uploading the empty file to prevent Telegram API `send_document` rejection
+- AND MUST log an advisory notice.
+
+#### Scenario: [EDGE-ART-DEDUP] Duplicate Artifact Tool Events Upload Document Exactly Once
+- GIVEN an agent turn that emits multiple step events or updates referencing the identical artifact path `/workspace/.scratch/plan.md`
+- WHEN `TurnRunner` processes the sequential tool step events
+- THEN the artifact path MUST be tracked in `seen_artifacts`
+- AND `sink.on_artifact` MUST be invoked exactly once for that artifact path during the turn
+- AND duplicate document uploads to the Telegram topic MUST be prevented.
+
+#### Scenario: [ERR-ART-UPLOAD-FAIL] Telegram Document Upload API Failure Handled Cleanly
+- GIVEN a verified deliverable artifact ready for delivery to Telegram
+- WHEN `effective_bot.send_document` raises `NetworkError`, `TimedOut`, or `TelegramError`
+- THEN the exception MUST be caught and logged as an error
+- AND active turn execution MUST NOT abort
+- AND the Subprocess Runner MUST complete cleanly and deliver its final turn content.
+
+#### Scenario: [ERR-ART-FS-FAIL] Filesystem Permission or Read Error Handled Gracefully Without Aborting Turn
+- GIVEN an artifact candidate file created with restricted permissions or locked by another process
+- WHEN `TurnRunner` or the Telegram upload helper attempts to inspect or read the file
+- THEN any `PermissionError` or `OSError` MUST be caught safely
+- AND an error warning MUST be logged
+- AND turn processing and milestone streaming MUST continue uninterrupted.
+
+### Requirement: Topic Reasoning Effort Parameter Control (/effort)
+The State Database module (`src/db.py`), Command Handler module (`src/handlers/commands.py`), and Turn Runner module (`src/turn_runner.py`) MUST provide topic-level reasoning effort parameter control (`low`, `medium`, `high`) persisted in SQLite and passed to the Antigravity CLI via `--effort <level>`. The `topics` table MUST support an `effort` column (`TEXT DEFAULT 'medium'`) applied via automated database schema migration in `src/db.py`. The Command Handler MUST provide `/effort`, displaying current effort and an `InlineKeyboardMarkup` selection interface when called bare, and validating and updating `topics.effort` in SQLite when invoked with inline arguments or callback queries. The Subprocess Runner MUST retrieve the topic's configured effort and inject `--effort <level>` into the CLI execution arguments.
+
+#### Scenario: [EFF-01] Bare Effort Command Displays Current Setting and Inline Selection Keyboard
+- GIVEN an authorized Telegram user inside an active forum topic
+- WHEN the user sends a bare `/effort` command without arguments
+- THEN the bot MUST query SQLite for the topic's current `effort` setting (defaulting to `'medium'`)
+- AND the bot MUST reply with a status message displaying the active effort level
+- AND the message MUST include an `InlineKeyboardMarkup` with selectable buttons `[ 🟢 Low ]`, `[ 🟡 Medium ]`, and `[ 🔴 High ]`.
+
+#### Scenario: [EFF-02] Inline Effort Command Updates Setting in SQLite and Confirms to User
+- GIVEN an authorized Telegram user inside an active forum topic
+- WHEN the user sends `/effort high` (or clicks the `[ 🔴 High ]` inline button)
+- THEN the command handler MUST validate `'high'` against allowed effort levels `{'low', 'medium', 'high'}`
+- AND MUST persist `effort = 'high'` in the `topics` table of the State Database (`.gateway/state.db`)
+- AND MUST reply with a confirmation message informing the user that reasoning effort for this topic has been set to `high`.
+
+#### Scenario: [EFF-03] Subprocess Runner Passes Configured Effort Flag to CLI Invocation
+- GIVEN an active topic with `effort = 'high'` in SQLite
+- WHEN `TurnRunner.run_turn` constructs the CLI execution command for an incoming turn prompt
+- THEN the constructed argument list MUST include `--effort` followed by `high`
+- AND the Subprocess Runner MUST spawn the `agy` process with the `--effort high` flag.
+
+#### Scenario: [EFF-04] Interactive Callback Query Updates Effort Setting and Edits Message Inline
+- GIVEN an inline effort selection keyboard displayed in an active topic
+- WHEN the authorized user clicks the callback button with payload `"effort_set:low"`
+- THEN `effort_callback_handler` MUST answer the callback query
+- AND MUST update `effort = 'low'` in SQLite for that topic
+- AND MUST edit the Telegram status message inline to reflect that reasoning effort is now updated to `low`.
+
+#### Scenario: [EDGE-EFF-INVALID] Invalid Effort Level Argument Warns User Without Mutating Database
+- GIVEN an authorized Telegram user inside an active forum topic
+- WHEN the user sends `/effort ultra` or an unrecognized effort argument
+- THEN the handler MUST reject the invalid value
+- AND the existing `effort` setting in SQLite MUST NOT be modified
+- AND the bot MUST reply with an explanatory warning listing valid options (`low`, `medium`, `high`).
+
+#### Scenario: [EDGE-EFF-CASE-INSENSITIVE] Effort Command Normalizes Case and Leading Whitespace
+- GIVEN an authorized Telegram user inside an active forum topic
+- WHEN the user sends `/effort   HIGH  ` with arbitrary casing and whitespace padding
+- THEN the command handler MUST strip whitespace and lowercase the input to `"high"`
+- AND MUST successfully validate and persist `effort = 'high'` in SQLite
+- AND the bot MUST confirm the update to the user.
+
+#### Scenario: [EDGE-EFF-FALLBACK-DEFAULT] Unmigrated or Null Effort Column Defaults Safely to Medium
+- GIVEN an existing topic record in SQLite where `effort` is `NULL` or not yet populated
+- WHEN `TurnRunner.run_turn` or `db.get_topic` queries the topic configuration
+- THEN the system MUST coalesce the value to `'medium'`
+- AND MUST pass `--effort medium` to the CLI invocation without error.
+
+#### Scenario: [EDGE-EFF-CALLBACK-STALE] Malformed or Stale Callback Query Payload Handled Gracefully
+- GIVEN a callback query received with a malformed payload such as `"effort_set:corrupted_value"` or an empty string
+- WHEN `effort_callback_handler` parses the query data
+- THEN it MUST reject the invalid payload
+- AND MUST answer the callback query with an alert warning the user
+- AND the SQLite database MUST NOT be corrupted.
+
+#### Scenario: [ERR-EFF-DB-FAIL] Database Mutation Failure During Effort Update Preserves Session and Notifies User
+- GIVEN an authorized user issuing `/effort medium`
+- WHEN `db.save_topic` or SQLite execution raises an operational or disk I/O error
+- THEN the error MUST be caught and logged
+- AND the active topic session and queue MUST NOT crash or be corrupted
+- AND the bot MUST reply with an advisory error notice informing the user that the setting could not be saved.
+
+#### Scenario: [ERR-EFF-TG-CALLBACK-FAIL] Telegram Callback Answer Network Failure Preserves Updated Database State
+- GIVEN an authorized user clicking an inline effort button
+- WHEN `query.answer` or `query.edit_message_text` raises `NetworkError` or `TimedOut`
+- THEN the network error MUST be caught and logged
+- AND the SQLite database `topics.effort` MUST remain safely committed
+- AND the application MUST NOT raise an uncaught exception.
