@@ -942,6 +942,16 @@ def test_truncate_topic_title_edge_11_astral_emoji_slicing():
     assert truncate_topic_title("      \t   \t   ") == ""
 
 
+def test_truncate_topic_title_surrogate_resilience():
+    """Verifies that lone surrogates and split surrogate code units never crash or corrupt truncation."""
+    assert truncate_topic_title("Hello \ud83d World") == "Hello  World"
+    assert truncate_topic_title("A\ud83dB") == "AB"
+    assert truncate_topic_title("A\ude80B") == "AB"
+    assert truncate_topic_title("\ud83d") == ""
+    assert truncate_topic_title("\ude80") == ""
+    assert truncate_topic_title("A\ud83d\ude80B") == "A🚀B"
+
+
 @pytest.mark.asyncio
 async def test_title_handler_edge_11_astral_emoji_truncation_dispatched(tmp_db_path, monkeypatch):
     """Scenario [EDGE-11]: Title Composed of Astral Multi-Byte Emojis Safely Truncated at UTF-16 Boundary and Dispatched."""
@@ -1030,6 +1040,44 @@ async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db
     context2.bot.edit_forum_topic.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_title_handler_edge_05_general_thread_zero_fallback(tmp_db_path, monkeypatch):
+    """Scenario [EDGE-05]: General Thread Title Rename Updates Database With Telegram Fallback."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=0,
+        topic_name="Initial General Title",
+        conversation_id="conv-general-0",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=0,
+        text="/title Main Project Hub",
+        args=["Main", "Project", "Hub"],
+    )
+
+    await commands.title_handler(update, context)
+
+    topic = await db.get_topic(777, 0, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Main Project Hub"
+    assert topic["conversation_id"] == "conv-general-0"
+
+    context.bot.edit_forum_topic.assert_not_called()
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Main Project Hub" in reply_text
+
+
 setattr(test_truncate_topic_title_edge_11_astral_emoji_slicing, "EDGE-11", True)
 setattr(test_title_handler_edge_11_astral_emoji_truncation_dispatched, "EDGE-11", True)
 setattr(test_title_handler_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-12", True)
+setattr(test_title_handler_edge_05_general_thread_zero_fallback, "EDGE-05", True)

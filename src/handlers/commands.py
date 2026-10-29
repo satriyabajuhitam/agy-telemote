@@ -912,7 +912,7 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    tracker.clear_pending(chat_id, thread_id)
+    tracker.consume_pending(chat_id, thread_id)
     safe_title = sanitized_title.replace("`", "")
 
     topic = await db.get_topic(chat_id, thread_id)
@@ -951,6 +951,18 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 f"⏳ Telegram rate limit reached. Local topic title updated to `{safe_title}`, but please wait {delay}s before updating Telegram tab visual title again.",
             )
             return
+        except (Forbidden, tg_error.BadRequest) as e:
+            config.logger.warning(
+                "Failed to rename forum topic %d in chat %d due to permissions: %s",
+                thread_id,
+                chat_id,
+                e,
+            )
+            await safe_reply(
+                update.message,
+                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
+            )
+            return
         except (NetworkError, TimedOut) as e:
             config.logger.warning(
                 "Network error or timeout renaming forum topic %d in chat %d: %s",
@@ -963,7 +975,7 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 f"⚠️ Local topic title saved locally as `{safe_title}`, but Telegram API synchronization timed out.",
             )
             return
-        except (Forbidden, tg_error.BadRequest, tg_error.TelegramError) as e:
+        except tg_error.TelegramError as e:
             config.logger.warning(
                 "Failed to rename forum topic %d in chat %d due to permissions: %s",
                 thread_id,
