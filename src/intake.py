@@ -1568,65 +1568,63 @@ class MessageIntake:
             raw_text = getattr(message, "text", None)
             if raw_text is None:
                 raw_text = getattr(message, "caption", None)
+
+            clean_title = ""
             if raw_text is not None:
-                clean_title = " ".join(str(raw_text).replace("\n", " ").split()).strip()
-                sanitized_title = truncate_topic_title(clean_title).strip()
-                if sanitized_title:
-                    self.action_tracker.clear_pending(chat_id, thread_id)
-                    from . import db
+                sanitized_raw = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(raw_text))
+                clean_title = " ".join(sanitized_raw.split()).strip()
+            sanitized_title = truncate_topic_title(clean_title).strip()
 
-                    topic = await db.get_topic(chat_id, thread_id)
-                    if topic:
-                        await db.save_topic(
-                            chat_id=chat_id,
-                            thread_id=thread_id,
-                            topic_name=sanitized_title,
-                            workspace_path=topic.get("workspace_path"),
-                            conversation_id=topic.get("conversation_id"),
-                            model=topic.get("model", config.DEFAULT_MODEL),
-                            last_synced_step_index=topic.get("last_synced_step_index"),
-                            effort=topic.get("effort"),
-                        )
-                    else:
-                        await db.save_topic(
-                            chat_id=chat_id,
-                            thread_id=thread_id,
-                            topic_name=sanitized_title,
-                            model=config.DEFAULT_MODEL,
-                        )
-
-                    if thread_id > 0 and tg_bot:
-                        try:
-                            edit_fn = getattr(tg_bot, "edit_forum_topic", None)
-                            if callable(edit_fn):
-                                res = edit_fn(chat_id, thread_id, name=sanitized_title)
-                                if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
-                                    await res
-                        except Exception as exc:
-                            logger.warning(
-                                "Failed to edit forum topic %d in chat %d: %s",
-                                thread_id,
-                                chat_id,
-                                exc,
-                            )
-
-                    await self._safe_reply_text(
-                        message,
-                        f"🏷️ Topic title updated to {sanitized_title}",
-                    )
-                    return
-                else:
-                    await self._safe_reply_text(
-                        message,
-                        "Please provide a valid title for this topic:",
-                    )
-                    return
-            else:
+            if not sanitized_title:
                 await self._safe_reply_text(
                     message,
-                    "Please provide a text title for this topic:",
+                    "Please provide a valid non-empty title for this topic:",
                 )
                 return
+
+            self.action_tracker.clear_pending(chat_id, thread_id)
+            from . import db
+
+            topic = await db.get_topic(chat_id, thread_id)
+            if topic:
+                await db.save_topic(
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    topic_name=sanitized_title,
+                    workspace_path=topic.get("workspace_path"),
+                    conversation_id=topic.get("conversation_id"),
+                    model=topic.get("model", config.DEFAULT_MODEL),
+                    last_synced_step_index=topic.get("last_synced_step_index"),
+                    effort=topic.get("effort"),
+                )
+            else:
+                await db.save_topic(
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    topic_name=sanitized_title,
+                    model=config.DEFAULT_MODEL,
+                )
+
+            if thread_id > 0 and tg_bot:
+                try:
+                    edit_fn = getattr(tg_bot, "edit_forum_topic", None)
+                    if callable(edit_fn):
+                        res = edit_fn(chat_id, thread_id, name=sanitized_title)
+                        if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                            await res
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to edit forum topic %d in chat %d: %s",
+                        thread_id,
+                        chat_id,
+                        exc,
+                    )
+
+            await self._safe_reply_text(
+                message,
+                f"🏷️ Topic title updated to {sanitized_title}",
+            )
+            return
 
         # 1. Media groups (albums)
         raw_mg_id = getattr(message, "media_group_id", None)

@@ -6431,3 +6431,233 @@ setattr(test_message_intake_title_interception_ttl_04, "TTL-04", True)
 setattr(test_bare_new_command_and_title_interception_ttl_05, "TTL-05", True)
 
 
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-TITLE-EMPTY")
+async def test_message_intake_title_empty_or_expired_rejection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scenario [EDGE-TITLE-EMPTY]: Empty or Whitespace-Only Reply Re-prompts or Rejects Without Corrupting Topic Title."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg_whitespace = MagicMock()
+    msg_whitespace.chat_id = 1001
+    msg_whitespace.message_thread_id = 42
+    msg_whitespace.message_id = 901
+    msg_whitespace.text = "   \n\t  \n  "
+    msg_whitespace.caption = None
+    msg_whitespace.document = None
+    msg_whitespace.photo = None
+    msg_whitespace.voice = None
+    msg_whitespace.media_group_id = None
+    msg_whitespace.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg_whitespace, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_not_called()
+    topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == "Original Name"
+    msg_whitespace.reply_text.assert_awaited_once()
+    assert "non-empty title" in msg_whitespace.reply_text.call_args[0][0].lower()
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    msg_empty = MagicMock()
+    msg_empty.chat_id = 1001
+    msg_empty.message_thread_id = 42
+    msg_empty.message_id = 902
+    msg_empty.text = ""
+    msg_empty.caption = None
+    msg_empty.document = None
+    msg_empty.photo = None
+    msg_empty.voice = None
+    msg_empty.media_group_id = None
+    msg_empty.reply_text = AsyncMock()
+
+    await intake.handle_message(msg_empty, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_not_called()
+    topic_after_empty = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic_after_empty is not None
+    assert topic_after_empty["topic_name"] == "Original Name"
+    msg_empty.reply_text.assert_awaited_once()
+    assert "non-empty title" in msg_empty.reply_text.call_args[0][0].lower()
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    msg_none = MagicMock()
+    msg_none.chat_id = 1001
+    msg_none.message_thread_id = 42
+    msg_none.message_id = 903
+    msg_none.text = None
+    msg_none.caption = None
+    msg_none.document = None
+    msg_none.photo = None
+    msg_none.voice = None
+    msg_none.media_group_id = None
+    msg_none.reply_text = AsyncMock()
+
+    await intake.handle_message(msg_none, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_not_called()
+    topic_after_none = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic_after_none is not None
+    assert topic_after_none["topic_name"] == "Original Name"
+    msg_none.reply_text.assert_awaited_once()
+    assert "non-empty title" in msg_none.reply_text.call_args[0][0].lower()
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    msg_control = MagicMock()
+    msg_control.chat_id = 1001
+    msg_control.message_thread_id = 42
+    msg_control.message_id = 904
+    msg_control.text = "\x00\x01\x1f\x7f  \n "
+    msg_control.caption = None
+    msg_control.document = None
+    msg_control.photo = None
+    msg_control.voice = None
+    msg_control.media_group_id = None
+    msg_control.reply_text = AsyncMock()
+
+    await intake.handle_message(msg_control, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_not_called()
+    topic_after_ctrl = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic_after_ctrl is not None
+    assert topic_after_ctrl["topic_name"] == "Original Name"
+    msg_control.reply_text.assert_awaited_once()
+    assert "non-empty title" in msg_control.reply_text.call_args[0][0].lower()
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    msg_caption_whitespace = MagicMock()
+    msg_caption_whitespace.chat_id = 1001
+    msg_caption_whitespace.message_thread_id = 42
+    msg_caption_whitespace.message_id = 905
+    msg_caption_whitespace.text = None
+    msg_caption_whitespace.caption = "   \t\n  "
+    msg_caption_whitespace.document = MagicMock()
+    msg_caption_whitespace.photo = None
+    msg_caption_whitespace.voice = None
+    msg_caption_whitespace.media_group_id = None
+    msg_caption_whitespace.reply_text = AsyncMock()
+
+    await intake.handle_message(msg_caption_whitespace, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_not_called()
+    topic_after_cap = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic_after_cap is not None
+    assert topic_after_cap["topic_name"] == "Original Name"
+    msg_caption_whitespace.reply_text.assert_awaited_once()
+    assert "non-empty title" in msg_caption_whitespace.reply_text.call_args[0][0].lower()
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    msg_valid = MagicMock()
+    msg_valid.chat_id = 1001
+    msg_valid.message_thread_id = 42
+    msg_valid.message_id = 906
+    msg_valid.text = "Renamed Project Apollo"
+    msg_valid.caption = None
+    msg_valid.document = None
+    msg_valid.photo = None
+    msg_valid.voice = None
+    msg_valid.media_group_id = None
+    msg_valid.reply_text = AsyncMock()
+
+    await intake.handle_message(msg_valid, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name="Renamed Project Apollo")
+    topic_after_valid = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic_after_valid is not None
+    assert topic_after_valid["topic_name"] == "Renamed Project Apollo"
+    assert tracker.get_pending(1001, 42) is None
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-TITLE-TTL-EXPIRED")
+async def test_message_intake_title_empty_or_expired_ttl_fallthrough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scenario [EDGE-TITLE-TTL-EXPIRED]: Expired Pending Title Action Treats Late Reply as Standard Prompt Payload."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    PendingActionTracker.reset_default()
+    current_time = 1000.0
+    tracker = PendingActionTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+        clock_fn=lambda: current_time,
+    )
+
+    current_time = 1299.0
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    current_time = 1300.1
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 42
+    msg.message_id = 907
+    msg.text = "How does quantum entanglement work?"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(1001, 42) is None
+
+    topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == "Original Name"
+
+    bot.edit_forum_topic.assert_not_called()
+
+    on_ingested.assert_awaited_once()
+    ingested = on_ingested.call_args[0][0]
+    assert ingested.chat_id == 1001
+    assert ingested.thread_id == 42
+    assert "How does quantum entanglement work?" in ingested.prompt
+
+
+setattr(test_message_intake_title_empty_or_expired_rejection, "EDGE-TITLE-EMPTY", True)
+setattr(test_message_intake_title_empty_or_expired_ttl_fallthrough, "EDGE-TITLE-TTL-EXPIRED", True)
+
+
+
