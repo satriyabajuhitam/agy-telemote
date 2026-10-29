@@ -74,7 +74,7 @@ async def test_post_init_successful(tmp_path, monkeypatch):
 
     # Verify retained commands
     expected_retained = [
-        "start", "help", "new", "model", "clear", "stop", "status", "delete", "title",
+        "start", "help", "new", "model", "effort", "clear", "stop", "status", "delete", "title",
         "goal", "schedule", "plan", "browser", "boost", "grill_me", "teamwork", "learn"
     ]
     assert registered_names == expected_retained
@@ -199,10 +199,14 @@ def test_build_application_registered_handlers():
     assert "status" in command_to_callback
     assert command_to_callback["status"] == commands.status_handler
 
-    # 3. bind_thread_ws callback query handler MUST be completely absent, delete pattern present
+    assert "effort" in command_to_callback
+    assert command_to_callback["effort"] == commands.effort_handler
+
+    # 3. bind_thread_ws callback query handler MUST be completely absent, delete and effort patterns present
     for pat in callback_query_patterns:
         assert "bind_thread_ws" not in pat
     assert r"^delete_(confirm|cancel):" in callback_query_patterns
+    assert r"^effort_set:" in callback_query_patterns
 
     # 4. Error handler registered
     assert len(app.error_handlers) > 0
@@ -716,6 +720,7 @@ async def test_post_init_registers_title_and_directives_in_menu_reg_04(tmp_path,
 
     required_commands = [
         "title",
+        "effort",
         "plan",
         "boost",
         "goal",
@@ -735,6 +740,7 @@ async def test_post_init_registers_title_and_directives_in_menu_reg_04(tmp_path,
         )
 
     assert cmd_dict["title"] == "Rename current forum topic and sync session title"
+    assert cmd_dict["effort"] == "Configure AI reasoning effort (low, medium, high)"
 
 
 setattr(
@@ -747,6 +753,56 @@ setattr(
     "REG-04",
     True,
 )
+
+
+def test_build_application_registers_effort_command_and_callback():
+    """Scenario [REG-EFFORT]: Bot Application Registers /effort Command and Callback Query Handler.
+
+    GIVEN the application builder in src/bot.py,
+    WHEN build_application configures command handlers,
+    THEN a CommandHandler MUST be registered for 'effort' routing to commands.effort_handler,
+    AND a CallbackQueryHandler MUST be registered matching pattern '^effort_set:' routing to commands.effort_callback_handler.
+    """
+    app = bot.build_application("123456:dummy_test_token")
+    registered_handlers = app.handlers[0]
+
+    command_to_callback = {}
+    callback_query_handlers = []
+
+    for handler in registered_handlers:
+        if isinstance(handler, CommandHandler):
+            for cmd in handler.commands:
+                command_to_callback[cmd] = handler.callback
+        elif isinstance(handler, CallbackQueryHandler):
+            callback_query_handlers.append(handler)
+
+    assert "effort" in command_to_callback, "Command /effort is not registered in build_application"
+    assert (
+        command_to_callback["effort"] == commands.effort_handler
+    ), "Command /effort does not route to commands.effort_handler"
+
+    effort_callbacks = [
+        h
+        for h in callback_query_handlers
+        if h.pattern is not None and h.pattern.pattern == r"^effort_set:"
+    ]
+    assert len(effort_callbacks) == 1, (
+        "Expected exactly one CallbackQueryHandler registered with pattern '^effort_set:'"
+    )
+    assert effort_callbacks[0].callback == commands.effort_callback_handler
+
+    dummy_user = User(id=1, first_name="TestUser", is_bot=False)
+    effort_update = Update(
+        update_id=201,
+        callback_query=CallbackQuery(
+            id="q_eff",
+            from_user=dummy_user,
+            chat_instance="ci_test",
+            data="effort_set:high",
+        ),
+    )
+    match_eff = effort_callbacks[0].check_update(effort_update)
+    assert match_eff is not None and bool(match_eff)
 
 
 def test_unregistered_command_prefix_routes_to_standard_processing_err_07():

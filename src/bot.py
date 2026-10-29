@@ -70,6 +70,7 @@ async def post_init(application: Application) -> None:
         BotCommand("help", "Operational guide and command reference"),
         BotCommand("new", "Start a new Topic Session for this Target Project"),
         BotCommand("model", "Select AI model (Flash Lite / Flash / Pro)"),
+        BotCommand("effort", "Configure AI reasoning effort (low, medium, high)"),
         BotCommand("clear", "Reset active Session trajectory in this topic"),
         BotCommand("stop", "Cancel active Turn or drain Topic Queue"),
         BotCommand("status", "Check system resources, active Session, and Topic Queue"),
@@ -238,6 +239,7 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(CommandHandler("learn", commands.directive_handler))
     app.add_handler(CommandHandler("title", commands.title_handler))
     app.add_handler(CommandHandler("rename", commands.title_handler))
+    app.add_handler(CommandHandler("effort", commands.effort_handler))
 
     # Native Telegram Topic Event Handlers
     app.add_handler(MessageHandler(filters.StatusUpdate.FORUM_TOPIC_CREATED, topics.topic_created_handler))
@@ -249,6 +251,11 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(
         CallbackQueryHandler(
             commands.delete_callback_handler, pattern=r"^delete_(confirm|cancel):"
+        )
+    )
+    app.add_handler(
+        CallbackQueryHandler(
+            commands.effort_callback_handler, pattern=r"^effort_set:"
         )
     )
 

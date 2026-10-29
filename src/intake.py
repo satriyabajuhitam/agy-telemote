@@ -27,6 +27,7 @@ from typing import (
     TypeVar,
 )
 
+import httpx
 from telegram import error as tg_error
 from telegram.error import Forbidden, NetworkError, RetryAfter, TimedOut
 
@@ -1642,7 +1643,7 @@ class MessageIntake:
                             f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
                         )
                         return
-                    except (NetworkError, TimedOut) as exc:
+                    except (NetworkError, TimedOut, httpx.RequestError, TimeoutError, OSError) as exc:
                         logger.warning(
                             "Network error or timeout renaming forum topic %d in chat %d: %s",
                             thread_id,
@@ -1656,14 +1657,14 @@ class MessageIntake:
                         return
                     except tg_error.TelegramError as exc:
                         logger.warning(
-                            "Failed to rename forum topic %d in chat %d due to permissions: %s",
+                            "Telegram error renaming forum topic %d in chat %d: %s",
                             thread_id,
                             chat_id,
                             exc,
                         )
                         await self._safe_reply_text(
                             message,
-                            f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
+                            f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed.",
                         )
                         return
                     except Exception as exc:

@@ -5,6 +5,7 @@ import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 import pytest
+from telegram.error import NetworkError, TelegramError, TimedOut
 
 from src.presentation import TelegramProgressSink
 from src.turn_runner import (
@@ -1738,11 +1739,408 @@ async def test_artifact_completion_art_03_telegram_sink_retries_after_filesystem
     assert session.artifacts == [str(report_file.resolve())]
 
 
+@pytest.mark.parametrize(
+    "error_cls,error_args",
+    [
+        (NetworkError, ("Telegram connection reset by peer",)),
+        (TimedOut, ("Telegram upload timed out",)),
+        (TelegramError, ("502 Bad Gateway from Telegram",)),
+    ],
+)
+@pytest.mark.asyncio
+async def test_turn_runner_artifact_upload_telegram_error_resilience_err_art_upload_fail(
+    mock_process_factory, tmp_path, caplog, error_cls, error_args
+):
+    """[ERR-ART-UPLOAD-FAIL] GIVEN a verified deliverable artifact ready for delivery to Telegram,
+    WHEN effective_bot.send_document raises NetworkError, TimedOut, or TelegramError,
+    THEN the exception MUST be caught and logged as an error, active turn execution MUST NOT abort,
+    and the Subprocess Runner MUST complete cleanly and deliver its final turn content.
+    """
+    import json
+    import logging
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    report_file = scratch_dir / "deliverable_report.md"
+    report_file.write_text("# Deliverable Report Content")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(report_file.resolve())},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Subprocess Runner completed final turn content", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    mock_bot.send_document = AsyncMock(side_effect=error_cls(*error_args))
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=mock_bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    with caplog.at_level(logging.ERROR):
+        result = await runner.run_turn(prompt="Generate deliverable report", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert result.final_text == "Subprocess Runner completed final turn content"
+    assert mock_bot.send_document.call_count >= 1
+    mock_delivery.assert_called_once_with(
+        mock_bot, 10, 20, "Subprocess Runner completed final turn content"
+    )
+    assert any(
+        r.levelno == logging.ERROR
+        and "Telegram API error uploading artifact document" in r.message
+        for r in caplog.records
+    )
+    assert str(report_file.resolve()) in result.artifacts
+    assert str(report_file.resolve()) in session.artifacts
 
 
+setattr(
+    test_turn_runner_artifact_upload_telegram_error_resilience_err_art_upload_fail,
+    "ERR-ART-UPLOAD-FAIL",
+    True,
+)
 
 
+@pytest.mark.asyncio
+async def test_turn_runner_effort_flag_eff_03_high_setting_from_sqlite(
+    mock_process_factory, tmp_db_path, tmp_path
+):
+    """[EFF-03] Subprocess Runner Passes Configured Effort Flag to CLI Invocation."""
+    from src import db
+
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Reasoning Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done with high effort", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=777,
+        thread_id=42,
+        workspace_path=str(tmp_path),
+    )
+
+    result = await runner.run_turn(prompt="Perform deep analysis", session=session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "high"
 
 
+@pytest.mark.asyncio
+async def test_turn_runner_effort_flag_edge_eff_fallback_default_null_coalesces_to_medium(
+    mock_process_factory, tmp_db_path, tmp_path
+):
+    """[EDGE-EFF-FALLBACK-DEFAULT] Unmigrated or Null Effort Column Defaults Safely to Medium."""
+    from src import db
+    import aiosqlite
 
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=777,
+        thread_id=88,
+        topic_name="Legacy Topic",
+        db_path=tmp_db_path,
+    )
+    async with aiosqlite.connect(tmp_db_path) as conn:
+        await conn.execute(
+            "UPDATE topics SET effort = NULL WHERE chat_id = ? AND thread_id = ?",
+            (777, 88),
+        )
+        await conn.commit()
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done default", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=777,
+        thread_id=88,
+        workspace_path=str(tmp_path),
+    )
+
+    result = await runner.run_turn(prompt="Perform default analysis", session=session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "medium"
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_effort_flag_session_explicit_override(
+    mock_process_factory, tmp_path
+):
+    """Verifies TurnSession explicit effort attribute propagates directly to CLI invocation."""
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done explicit", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=123,
+        thread_id=456,
+        workspace_path=str(tmp_path),
+        effort="low",
+    )
+
+    result = await runner.run_turn(prompt="Quick query", session=session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "low"
+
+
+setattr(
+    test_turn_runner_effort_flag_eff_03_high_setting_from_sqlite,
+    "EFF-03",
+    True,
+)
+setattr(
+    test_turn_runner_effort_flag_edge_eff_fallback_default_null_coalesces_to_medium,
+    "EDGE-EFF-FALLBACK-DEFAULT",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_effort_flag_from_session_dict_eff_03(
+    mock_process_factory, tmp_db_path, tmp_path
+):
+    """[EFF-03] TurnSession passed as dict extracts effort from SQLite and spawns agy with --effort flag."""
+    from src import db
+
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=888,
+        thread_id=55,
+        topic_name="Dict Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done dict session", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=capturing_launcher)
+    dict_session = {
+        "chat_id": 888,
+        "thread_id": 55,
+        "workspace_path": str(tmp_path),
+    }
+
+    result = await runner.run_turn(prompt="Dict prompt", session=dict_session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "high"
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_effort_flag_invalid_session_effort_falls_back_to_sqlite_eff_03(
+    mock_process_factory, tmp_db_path, tmp_path
+):
+    """[EFF-03] Invalid session.effort value falls back to SQLite value."""
+    from src import db
+
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=999,
+        thread_id=66,
+        topic_name="Ultra Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done ultra fallback", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=999,
+        thread_id=66,
+        workspace_path=str(tmp_path),
+        effort="ultra_invalid",
+    )
+
+    result = await runner.run_turn(prompt="Ultra prompt", session=session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "high"
+    assert session.effort == "high"
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_effort_flag_explicit_arg_overrides_session_and_sqlite(
+    mock_process_factory, tmp_db_path, tmp_path
+):
+    """Explicit effort argument passed to run_turn overrides session.effort and SQLite."""
+    from src import db
+
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Reasoning Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done explicit override", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=777,
+        thread_id=42,
+        workspace_path=str(tmp_path),
+        effort="high",
+    )
+
+    result = await runner.run_turn(
+        prompt="Override prompt", session=session, sink=sink, effort="low"
+    )
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "low"
+    assert session.effort == "low"
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_effort_flag_db_error_resilience_falls_back_to_medium(
+    mock_process_factory, tmp_path
+):
+    """When db.get_topic raises an error during effort lookup, run_turn logs warning and safely defaults to medium."""
+    import sqlite3
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done with fallback", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=777,
+        thread_id=42,
+        workspace_path=str(tmp_path),
+    )
+
+    with patch("src.db.get_topic", side_effect=sqlite3.OperationalError("disk I/O error")):
+        result = await runner.run_turn(prompt="DB failure prompt", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "medium"
+    assert session.effort == "medium"
+
+
+setattr(
+    test_turn_runner_effort_flag_from_session_dict_eff_03,
+    "EFF-03",
+    True,
+)
+setattr(
+    test_turn_runner_effort_flag_invalid_session_effort_falls_back_to_sqlite_eff_03,
+    "EFF-03",
+    True,
+)
 

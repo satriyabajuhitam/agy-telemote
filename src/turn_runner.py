@@ -65,6 +65,7 @@ class TurnSession:
     topic_name: Optional[str] = None
     last_synced_step_index: int = 0
     artifacts: Optional[list[str]] = None
+    effort: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], chat_id: int, thread_id: int) -> 'TurnSession':
@@ -77,6 +78,7 @@ class TurnSession:
             topic_name=data.get("topic_name"),
             last_synced_step_index=data.get("last_synced_step_index", 0),
             artifacts=data.get("artifacts"),
+            effort=data.get("effort"),
         )
 
 @dataclass(frozen=True)
@@ -259,6 +261,7 @@ class TurnRunner:
         model: Optional[str] = None,
         timeout: float = 600.0,
         max_total_timeout: float = 1800.0,
+        effort: Optional[str] = None,
     ) -> TurnResult:
         if isinstance(session, dict):
             chat_id = session.get("chat_id", 0)
@@ -270,6 +273,42 @@ class TurnRunner:
         workspace = str(cwd or sess.workspace_path or config.PROJECT_DIR)
         selected_model = model or sess.model or config.DEFAULT_MODEL
         current_conv_id = sess.conversation_id
+
+        raw_effort = effort or getattr(sess, "effort", None)
+        if isinstance(raw_effort, str):
+            clean_effort = raw_effort.strip().lower()
+            if clean_effort not in config.ALLOWED_EFFORTS:
+                raw_effort = None
+        else:
+            raw_effort = None
+
+        if not raw_effort and getattr(sess, "chat_id", None) is not None:
+            try:
+                topic_rec = await db.get_topic(
+                    sess.chat_id, getattr(sess, "thread_id", 0), db_path=self.db_path
+                )
+                if topic_rec:
+                    raw_effort = topic_rec.get("effort")
+            except Exception as e:
+                logger.warning(
+                    "Database error fetching topic effort for chat %s thread %s: %s",
+                    getattr(sess, "chat_id", 0),
+                    getattr(sess, "thread_id", 0),
+                    e,
+                )
+
+        if isinstance(raw_effort, str):
+            clean_effort = raw_effort.strip().lower()
+            selected_effort = (
+                clean_effort
+                if clean_effort in config.ALLOWED_EFFORTS
+                else getattr(config, "DEFAULT_EFFORT", "medium")
+            )
+        else:
+            selected_effort = getattr(config, "DEFAULT_EFFORT", "medium")
+
+        if hasattr(sess, "effort"):
+            sess.effort = selected_effort
 
         cwd_str = workspace
         if cwd_str.startswith("file://"):
@@ -348,6 +387,7 @@ class TurnRunner:
             str(config.AGY_BIN),
             "-p", prompt,
             "--model", mapped_model,
+            "--effort", selected_effort,
             "--print-timeout", "0",
             "--output-format", "stream-json",
             "--dangerously-skip-permissions",

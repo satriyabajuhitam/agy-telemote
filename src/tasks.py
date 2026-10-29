@@ -566,6 +566,11 @@ class TopicQueue:
             except Exception:
                 workspace = str(project_root)
         model = topic.get("model", config.DEFAULT_MODEL) if topic else config.DEFAULT_MODEL
+        effort = (
+            topic.get("effort")
+            if topic and topic.get("effort") in config.ALLOWED_EFFORTS
+            else getattr(config, "DEFAULT_EFFORT", "medium")
+        )
         session = TurnSession(
             chat_id=prompt.chat_id,
             thread_id=thread_id,
@@ -573,6 +578,7 @@ class TopicQueue:
             workspace_path=workspace,
             model=model,
             topic_name=topic.get("topic_name") if topic else None,
+            effort=effort,
         )
 
         # 2. ProgressSink creation via sink_factory or default TelegramProgressSink
