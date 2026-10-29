@@ -739,9 +739,10 @@ class TelegramProgressSink(ProgressSink):
         await self._safe_delete_status()
         await self._safe_set_reaction(None)
 
-        err_text = f"⚠️ {error}"
+        clean_err = error.strip() if error else "Agent execution failed."
+        err_text = clean_err if clean_err.startswith("⚠️") else f"⚠️ {clean_err}"
         try:
-            await self.delivery_fn(self.bot, self.chat_id, self.thread_id, err_text)
+            await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, err_text)
         except Exception:
             try:
                 effective_bot = (

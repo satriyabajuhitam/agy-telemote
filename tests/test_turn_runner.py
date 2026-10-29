@@ -2195,3 +2195,55 @@ async def test_turn_runner_omits_effort_for_gpt_oss_models(
     assert "--effort" not in cmd
 
 
+@pytest.mark.asyncio
+async def test_turn_runner_ignores_stale_trajectory_error_when_response_present(
+    mock_process_factory,
+):
+    """Verifies TurnRunner does not flag turn as error when response is present despite stale trajectory error."""
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "text_delta": "Hello from Gemini Flash!"}}\n',
+        b'{"event": "result", "result": {"response": "Hello from Gemini Flash!", "status": "ERROR", "error": "UNAVAILABLE (code 503): No capacity available for model gpt-oss-120b-medium on the server"}}\n',
+    ]
+
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=1, thread_id=2, model="gemini-3.8-flash")
+
+    res = await runner.run_turn(prompt="Test resume after switch", session=session, sink=sink)
+
+    assert res.is_error is False
+    assert "Hello from Gemini Flash!" in res.final_text or len(sink.milestones) == 1
+    assert len(sink.errors) == 0
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_deduplicates_milestone_on_error_without_repeating_delivered_text(
+    mock_process_factory,
+):
+    """Verifies already-delivered milestone is not repeated in final error payload if process crashes."""
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "text_delta": "First milestone delivered."}}\n',
+    ]
+
+    base_launcher = mock_process_factory(stream)
+
+    async def crashing_launcher(*args, **kwargs):
+        proc = await base_launcher(*args, **kwargs)
+        proc.returncode = 1
+        return proc
+
+    runner = TurnRunner(process_launcher=crashing_launcher)
+    session = TurnSession(chat_id=1, thread_id=2)
+
+    res = await runner.run_turn(prompt="Failing after milestone", session=session, sink=sink)
+
+    assert res.is_error is True
+    assert len(sink.milestones) == 1
+    assert sink.milestones[0] == "First milestone delivered."
+    assert len(sink.errors) == 1
+    assert "First milestone delivered." not in sink.errors[0]
+    assert "Eksekusi terhenti dengan kode 1" in sink.errors[0]
+
+
+

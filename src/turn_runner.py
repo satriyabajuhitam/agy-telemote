@@ -576,7 +576,8 @@ class TurnRunner:
                     status = res.get("status", "SUCCESS")
                     err_msg = res.get("error", "")
 
-                    if status == "ERROR" or (not resp_text and err_msg):
+                    has_resp_text = bool(resp_text and resp_text.strip())
+                    if not has_resp_text and (status == "ERROR" or err_msg):
                         is_error = True
                         error_details = err_msg or "Internal agent execution error."
                         if final_content:
@@ -645,7 +646,7 @@ class TurnRunner:
             else:
                 final_content = f"⚠️ Eksekusi agent terhenti dengan kode {proc.returncode}.\n`{err_details[:500]}`"
 
-        if delivered_milestones and not is_error:
+        if delivered_milestones:
             clean_final = final_content.replace("\r\n", "\n").strip()
             for m in delivered_milestones:
                 clean_m = m.replace("\r\n", "\n").strip()

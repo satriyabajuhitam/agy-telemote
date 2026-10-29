@@ -359,6 +359,21 @@ async def test_telegram_progress_sink_on_error_cancels_debounce_and_cleans_up():
 
 
 @pytest.mark.asyncio
+async def test_telegram_progress_sink_on_error_prevents_duplicate_warning_emoji():
+    """Verify on_error does not prepend duplicate warning emojis when error text already has one."""
+    bot = AsyncMock()
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    await sink.on_error("⚠️ Agent execution failed: timeout")
+    mock_delivery.assert_called_once_with(bot, 10, 20, "⚠️ Agent execution failed: timeout")
+
+
+@pytest.mark.asyncio
 async def test_telegram_progress_sink_cancel_lifecycle():
     """Verify cancel() cancels debounce, deletes status, and clears reaction."""
     bot = AsyncMock()
