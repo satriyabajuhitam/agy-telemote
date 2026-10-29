@@ -541,12 +541,12 @@ class TelegramProgressSink(ProgressSink):
             parse_mode=ParseMode.MARKDOWN,
         )
 
-    async def on_artifact(self, path: Path, mime_type: str) -> None:
+    async def on_artifact(self, path: Path, mime_type: str) -> bool:
         """Upload an artifact document to the Telegram topic."""
         p = Path(path)
         try:
             if not p.is_file():
-                return
+                return False
             effective_bot = (
                 self.bot
                 if hasattr(self.bot, "send_document")
@@ -560,10 +560,13 @@ class TelegramProgressSink(ProgressSink):
                     caption=f"📄 Artefak: `{p.name}`",
                     parse_mode=ParseMode.MARKDOWN,
                 )
+            return True
         except (PermissionError, OSError) as e:
             logger.warning("Filesystem error reading artifact document %s: %s", p, e)
+            return False
         except Exception as e:
             logger.error("Failed to send artifact document %s: %s", p, e)
+            return False
 
     async def on_complete(self, text: str, artifacts: list[str]) -> None:
         """Clean up status bubble, set completion reaction, and deliver final response."""

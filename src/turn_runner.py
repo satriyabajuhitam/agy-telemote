@@ -21,7 +21,7 @@ logger = logging.getLogger("agy_telemote.turn_runner")
 class ProgressSink(Protocol):
     async def on_heartbeat(self) -> None: ...
     async def on_status(self, text: str) -> None: ...
-    async def on_artifact(self, path: Path, mime_type: str) -> None: ...
+    async def on_artifact(self, path: Path, mime_type: str) -> bool | None: ...
     async def on_milestone(self, text: str) -> None: ...
     async def on_complete(self, text: str, artifacts: list[str]) -> None: ...
     async def on_error(self, error: str) -> None: ...
@@ -64,6 +64,7 @@ class TurnSession:
     model: Optional[str] = None
     topic_name: Optional[str] = None
     last_synced_step_index: int = 0
+    artifacts: Optional[list[str]] = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], chat_id: int, thread_id: int) -> 'TurnSession':
@@ -75,6 +76,7 @@ class TurnSession:
             model=data.get("model"),
             topic_name=data.get("topic_name"),
             last_synced_step_index=data.get("last_synced_step_index", 0),
+            artifacts=data.get("artifacts"),
         )
 
 @dataclass(frozen=True)
@@ -269,6 +271,13 @@ class TurnRunner:
         selected_model = model or sess.model or config.DEFAULT_MODEL
         current_conv_id = sess.conversation_id
 
+        cwd_str = workspace
+        if cwd_str.startswith("file://"):
+            cwd_str = cwd_str[7:]
+        target_dir = Path(cwd_str).resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        working_dir = str(target_dir)
+
         await sink.on_heartbeat()
 
         collected_artifacts: set[str] = set()
@@ -276,39 +285,49 @@ class TurnRunner:
         final_content = ""
         current_step_text = ""
         is_error = False
-        seen_artifacts: set[str] = set()
+        forwarded_artifacts: set[str] = set()
         max_step_index = sess.last_synced_step_index
+        candidate_artifacts: set[Path] = set()
+        if getattr(sess, "artifacts", None):
+            for art in sess.artifacts:
+                if art and isinstance(art, (str, Path)):
+                    p = resolve_and_validate_artifact_path(art, working_dir)
+                    if p is not None and is_deliverable_artifact(p):
+                        candidate_artifacts.add(p)
 
         last_action_name = ""
         last_status_text = ""
 
         async def _forward_artifact(raw_path: str | Path) -> None:
             str_path = str(raw_path).strip()
-            if not str_path or str_path in seen_artifacts:
+            if not str_path or str_path in forwarded_artifacts:
                 return
             p = resolve_and_validate_artifact_path(str_path, working_dir)
             if p is None:
                 return
-            if str(p) in seen_artifacts:
-                seen_artifacts.add(str_path)
-                return
-            if not p.is_file():
-                logger.warning("Advisory warning: Artifact file not found on disk: %s", p)
+            if str(p) in forwarded_artifacts:
+                forwarded_artifacts.add(str_path)
                 return
             try:
+                if not p.is_file():
+                    logger.warning("Advisory warning: Artifact file not found on disk: %s", p)
+                    return
                 if p.stat().st_size == 0:
                     logger.warning("Advisory notice: Skipping 0-byte empty artifact file: %s", p)
                     return
-            except OSError as exc:
+            except (PermissionError, OSError) as exc:
                 logger.warning("Filesystem error inspecting artifact %s: %s", p, exc)
                 return
-            seen_artifacts.add(str(p))
-            seen_artifacts.add(str_path)
             collected_artifacts.add(str(p))
             guessed_type, _ = mimetypes.guess_type(str(p))
             mime_type = guessed_type or "application/octet-stream"
             try:
-                await sink.on_artifact(p, mime_type)
+                res = await sink.on_artifact(p, mime_type)
+                if res is not False:
+                    forwarded_artifacts.add(str(p))
+                    forwarded_artifacts.add(str_path)
+            except (PermissionError, OSError) as exc:
+                logger.warning("Filesystem error delivering artifact %s: %s", p, exc)
             except Exception as exc:
                 logger.warning("Failed to deliver artifact %s: %s", p, exc)
 
@@ -321,13 +340,6 @@ class TurnRunner:
                 pass
 
         heartbeat_task = asyncio.create_task(_heartbeat_worker())
-
-        cwd_str = workspace
-        if cwd_str.startswith("file://"):
-            cwd_str = cwd_str[7:]
-        target_dir = Path(cwd_str).resolve()
-        target_dir.mkdir(parents=True, exist_ok=True)
-        working_dir = str(target_dir)
 
         mapped_model = agentapi.map_model(selected_model)
         project_id = agentapi.get_or_create_project_id(working_dir)
@@ -455,6 +467,7 @@ class TurnRunner:
                         if candidate_str:
                             resolved_file = resolve_and_validate_artifact_path(candidate_str, working_dir)
                             if resolved_file is not None and is_deliverable_artifact(resolved_file, params):
+                                candidate_artifacts.add(resolved_file)
                                 await _forward_artifact(resolved_file)
 
                     if step_type == "tool" and state == "ACTIVE":
@@ -510,6 +523,13 @@ class TurnRunner:
                             await db.update_conversation_id(
                                 sess.chat_id, sess.thread_id, cid, db_path=self.db_path
                             )
+                    res_artifacts = res.get("artifacts")
+                    if isinstance(res_artifacts, list):
+                        for art in res_artifacts:
+                            if art and isinstance(art, (str, Path)):
+                                resolved_file = resolve_and_validate_artifact_path(art, working_dir)
+                                if resolved_file is not None and is_deliverable_artifact(resolved_file):
+                                    candidate_artifacts.add(resolved_file)
                     resp_text = res.get("response", "")
                     status = res.get("status", "SUCCESS")
                     err_msg = res.get("error", "")
@@ -597,12 +617,33 @@ class TurnRunner:
         if is_error:
             await sink.on_error(final_content or "Agent execution failed.")
         else:
-            await sink.on_complete(final_content, list(collected_artifacts))
+            for cand_path in sorted(candidate_artifacts):
+                if str(cand_path) not in forwarded_artifacts:
+                    await _forward_artifact(cand_path)
+
+            verified_artifacts: list[str] = []
+            for art_str in sorted(collected_artifacts):
+                art_path = Path(art_str)
+                try:
+                    if not art_path.is_file():
+                        logger.warning("Advisory warning: Artifact file not found on disk at completion: %s", art_path)
+                    elif art_path.stat().st_size == 0:
+                        logger.warning("Advisory notice: Skipping 0-byte empty artifact file at completion: %s", art_path)
+                    else:
+                        verified_artifacts.append(art_str)
+                except (PermissionError, OSError) as exc:
+                    logger.warning("Filesystem error inspecting artifact %s: %s", art_path, exc)
+
+            collected_artifacts = set(verified_artifacts)
+            if hasattr(sess, "artifacts"):
+                sess.artifacts = list(verified_artifacts)
+
+            await sink.on_complete(final_content, list(verified_artifacts))
 
         return TurnResult(
             conversation_id=current_conv_id,
             final_text=final_content,
-            artifacts=list(collected_artifacts),
+            artifacts=list(sorted(collected_artifacts)),
             last_synced_step_index=max_step_index,
             is_error=is_error,
         )
