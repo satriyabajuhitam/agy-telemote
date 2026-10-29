@@ -36,6 +36,7 @@ T = TypeVar("T")
 
 __all__ = [
     "MAX_RETRIES",
+    "MAX_TELEGRAM_DOC_SIZE",
     "TelegramProgressSink",
     "TopicSyncResult",
     "deliver_markdown_message",
@@ -49,6 +50,7 @@ __all__ = [
 ]
 
 MAX_RETRIES: int = 3
+MAX_TELEGRAM_DOC_SIZE: int = 50 * 1024 * 1024  # 50MB Telegram Bot API upload limit
 
 
 def truncate_topic_title(title: Optional[str], max_utf16_units: int = 128) -> str:
@@ -518,7 +520,7 @@ class TelegramProgressSink(ProgressSink):
             return False
         await self._safe_delete_status()
         try:
-            await self.delivery_fn(self.bot, self.chat_id, self.thread_id, text)
+            await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
             self._has_delivered_milestone = True
             return True
         except Exception as e:
@@ -678,6 +680,13 @@ class TelegramProgressSink(ProgressSink):
             p = Path(path)
             if not p.is_file():
                 return False
+            if p.stat().st_size > MAX_TELEGRAM_DOC_SIZE:
+                logger.warning(
+                    "Artifact document %s exceeds Telegram 50MB limit (%d bytes), skipping upload",
+                    path,
+                    p.stat().st_size,
+                )
+                return False
             effective_bot = (
                 self.bot
                 if hasattr(self.bot, "send_document")
@@ -708,7 +717,7 @@ class TelegramProgressSink(ProgressSink):
         await self._safe_set_reaction("👍")
 
         if text and text.strip():
-            await self.delivery_fn(self.bot, self.chat_id, self.thread_id, text)
+            await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
         elif not artifacts and not self._has_delivered_milestone:
             try:
                 effective_bot = (

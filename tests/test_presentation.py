@@ -467,6 +467,51 @@ async def test_telegram_progress_sink_artifact_invalid_path_handled_gracefully(t
 
 
 @pytest.mark.asyncio
+async def test_telegram_progress_sink_artifact_oversized_50mb_guard(tmp_path, caplog):
+    """Verifies that artifacts exceeding Telegram's 50MB limit are skipped with a warning."""
+    import logging
+    from unittest.mock import patch
+
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20)
+    artifact_file = tmp_path / "oversized.dump"
+    artifact_file.write_text("dummy")
+
+    with patch.object(Path, "stat") as mock_stat:
+        mock_stat_obj = type("Stat", (), {"st_size": 52 * 1024 * 1024})()
+        mock_stat.return_value = mock_stat_obj
+
+        with caplog.at_level(logging.WARNING):
+            res = await sink.on_artifact(artifact_file, "application/octet-stream")
+
+    assert res is False
+    assert bot.send_document.call_count == 0
+    assert any("exceeds Telegram 50MB limit" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_zero_thread_id_coercion(tmp_path):
+    """Verifies that thread_id=0 is coerced to None for documents, milestones, and completion."""
+    bot = AsyncMock()
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=0, delivery_fn=mock_delivery)
+
+    artifact_file = tmp_path / "doc.md"
+    artifact_file.write_text("# Doc")
+
+    res = await sink.on_artifact(artifact_file, "text/markdown")
+    assert res is True
+    bot.send_document.assert_called_once()
+    assert bot.send_document.call_args.kwargs["message_thread_id"] is None
+
+    await sink.on_milestone("milestone update")
+    mock_delivery.assert_called_with(bot, 10, None, "milestone update")
+
+    await sink.on_complete("final update", [])
+    mock_delivery.assert_called_with(bot, 10, None, "final update")
+
+
+@pytest.mark.asyncio
 async def test_telegram_progress_sink_artifact_upload_error_cleans_up_status_bubble(
     tmp_path, caplog
 ):
