@@ -1582,7 +1582,8 @@ class MessageIntake:
                 )
                 return
 
-            self.action_tracker.clear_pending(chat_id, thread_id)
+            if self.action_tracker.consume_pending(chat_id, thread_id) != PENDING_TITLE_RENAME:
+                return
             from . import db
 
             topic = await db.get_topic(chat_id, thread_id)

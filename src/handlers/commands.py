@@ -451,46 +451,65 @@ async def effort_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def effort_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    if not query or not query.data:
+    if not query:
         return
 
-    await query.answer()
     if not check_auth(update):
+        try:
+            await query.answer()
+        except (NetworkError, TimedOut) as e:
+            config.logger.warning(
+                "Network error answering unauthorized effort callback query: %s", e
+            )
         return
 
-    data = query.data
+    data = query.data or ""
+    selected_effort = None
     if data.startswith("effort_set:"):
-        selected_effort = data.split(":", 1)[1].strip().lower()
-        if selected_effort not in config.ALLOWED_EFFORTS:
-            return
+        candidate = data.split(":", 1)[1].strip().lower()
+        if candidate in config.ALLOWED_EFFORTS:
+            selected_effort = candidate
 
-        chat_id = update.effective_chat.id if update.effective_chat else 0
-        thread_id = (
-            query.message.message_thread_id
-            if query.message and query.message.message_thread_id
-            else 0
+    if not selected_effort:
+        try:
+            await query.answer("⚠️ Invalid or expired effort selection.", show_alert=True)
+        except (NetworkError, TimedOut) as e:
+            config.logger.warning("Network error answering stale effort callback query: %s", e)
+        return
+
+    chat_id = update.effective_chat.id if update.effective_chat else 0
+    thread_id = (
+        query.message.message_thread_id if query.message and query.message.message_thread_id else 0
+    )
+
+    topic = await db.get_topic(chat_id, thread_id)
+    if not topic:
+        default_name = "General" if thread_id == 0 else f"Topic {thread_id}"
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=default_name,
+            workspace_path=str(config.PROJECT_DIR),
+            conversation_id=None,
+            model=config.DEFAULT_MODEL,
+            effort=selected_effort,
+            last_synced_step_index=0,
         )
+    else:
+        await db.update_topic_effort(chat_id, thread_id, selected_effort)
 
-        topic = await db.get_topic(chat_id, thread_id)
-        if not topic:
-            default_name = "General" if thread_id == 0 else f"Topic {thread_id}"
-            await db.save_topic(
-                chat_id=chat_id,
-                thread_id=thread_id,
-                topic_name=default_name,
-                workspace_path=str(config.PROJECT_DIR),
-                conversation_id=None,
-                model=config.DEFAULT_MODEL,
-                effort=selected_effort,
-                last_synced_step_index=0,
-            )
-        else:
-            await db.update_topic_effort(chat_id, thread_id, selected_effort)
+    try:
+        await query.answer()
+    except (NetworkError, TimedOut) as e:
+        config.logger.warning("Network error answering effort callback query: %s", e)
 
+    try:
         await query.edit_message_text(
             f"✅ Reasoning effort for this topic set to: `{selected_effort}`",
             parse_mode=ParseMode.MARKDOWN,
         )
+    except (NetworkError, TimedOut) as e:
+        config.logger.warning("Network error editing effort message: %s", e)
 
 
 async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -718,7 +737,7 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
             try:
                 await context.bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
-            except (Forbidden, tg_error.BadRequest) as e:
+            except (Forbidden, tg_error.BadRequest, tg_error.TelegramError) as e:
                 config.logger.warning(
                     "Failed to delete_forum_topic %d on Telegram due to permissions or API error: %s",
                     thread_id,
@@ -932,18 +951,6 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 f"⏳ Telegram rate limit reached. Local topic title updated to `{safe_title}`, but please wait {delay}s before updating Telegram tab visual title again.",
             )
             return
-        except (Forbidden, tg_error.BadRequest) as e:
-            config.logger.warning(
-                "Failed to rename forum topic %d in chat %d due to permissions: %s",
-                thread_id,
-                chat_id,
-                e,
-            )
-            await safe_reply(
-                update.message,
-                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
-            )
-            return
         except (NetworkError, TimedOut) as e:
             config.logger.warning(
                 "Network error or timeout renaming forum topic %d in chat %d: %s",
@@ -954,6 +961,18 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await safe_reply(
                 update.message,
                 f"⚠️ Local topic title saved locally as `{safe_title}`, but Telegram API synchronization timed out.",
+            )
+            return
+        except (Forbidden, tg_error.BadRequest, tg_error.TelegramError) as e:
+            config.logger.warning(
+                "Failed to rename forum topic %d in chat %d due to permissions: %s",
+                thread_id,
+                chat_id,
+                e,
+            )
+            await safe_reply(
+                update.message,
+                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
             )
             return
 
