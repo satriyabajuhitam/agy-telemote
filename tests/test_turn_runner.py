@@ -1183,6 +1183,118 @@ async def test_artifact_hygiene_sink_delivery_exception_resilience(
     assert any("Failed to deliver artifact" in r.message for r in caplog.records)
 
 
+@pytest.mark.asyncio
+async def test_artifact_dedup_or_missing_disk_file_skipped_with_advisory_warning(
+    mock_process_factory, tmp_path, caplog
+):
+    import json
+    import logging
+
+    missing_file = tmp_path / "non_existent_artifact_test_15.md"
+    if missing_file.exists():
+        missing_file.unlink()
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(missing_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Turn succeeded", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run_turn(prompt="Write missing file", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert result.final_text == "Turn succeeded"
+    assert str(missing_file) not in result.artifacts
+    assert mock_bot.send_document.call_count == 0
+
+    advisory_records = [
+        r.message for r in caplog.records
+        if "advisory" in r.message.lower() and "not found" in r.message.lower()
+    ]
+    assert len(advisory_records) >= 1
+
+
+@pytest.mark.asyncio
+async def test_artifact_dedup_or_missing_duplicate_events_uploaded_once(
+    mock_process_factory, tmp_path
+):
+    import json
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    plan_file = scratch_dir / "plan.md"
+    plan_file.write_text("# Shared Implementation Plan\nMilestone details.")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(plan_file.resolve())},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "replace_file_content",
+                "tool_info": {
+                    "name": "replace_file_content",
+                    "parameters": {"TargetFile": ".scratch/plan.md"},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_to_file",
+                "tool_info": {
+                    "name": "write_to_file",
+                    "parameters": {"TargetFile": str(plan_file.resolve())},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Plan completed", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    result = await runner.run_turn(prompt="Create plan", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert result.final_text == "Plan completed"
+    assert result.artifacts == [str(plan_file.resolve())]
+    assert mock_bot.send_document.call_count == 1
+
+
+
 
 
 

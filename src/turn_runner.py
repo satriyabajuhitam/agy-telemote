@@ -287,7 +287,13 @@ class TurnRunner:
             if not str_path or str_path in seen_artifacts:
                 return
             p = resolve_and_validate_artifact_path(str_path, working_dir)
-            if p is None or not p.is_file():
+            if p is None:
+                return
+            if str(p) in seen_artifacts:
+                seen_artifacts.add(str_path)
+                return
+            if not p.is_file():
+                logger.warning("Advisory warning: Artifact file not found on disk: %s", p)
                 return
             try:
                 if p.stat().st_size == 0:
