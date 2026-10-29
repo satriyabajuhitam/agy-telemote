@@ -1,6 +1,4 @@
-import math
 import re
-import httpx
 import psutil
 from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -31,7 +29,13 @@ from ..intake import (
     normalize_command,
     resolve_context_envelope,
 )
-from ..presentation import deliver_text, get_retry_delay, safe_reply, truncate_topic_title
+from ..presentation import (
+    deliver_text,
+    get_retry_delay,
+    safe_reply,
+    sync_topic_title,
+    truncate_topic_title,
+)
 from ..tasks import topic_queue
 
 
@@ -947,107 +951,9 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     tracker.consume_pending(chat_id, thread_id)
-    safe_title = sanitized_title.replace("`", "")
-
-    try:
-        topic = await db.get_topic(chat_id, thread_id)
-        if topic:
-            await db.save_topic(
-                chat_id=chat_id,
-                thread_id=thread_id,
-                topic_name=sanitized_title,
-                workspace_path=topic.get("workspace_path"),
-                conversation_id=topic.get("conversation_id"),
-                model=topic.get("model", config.DEFAULT_MODEL),
-                last_synced_step_index=topic.get("last_synced_step_index"),
-                effort=topic.get("effort"),
-            )
-        else:
-            await db.save_topic(
-                chat_id=chat_id,
-                thread_id=thread_id,
-                topic_name=sanitized_title,
-                model=config.DEFAULT_MODEL,
-            )
-    except Exception as e:
-        config.logger.error(
-            "Database error saving topic title for chat %s thread %s: %s", chat_id, thread_id, e
-        )
-        await safe_reply(
-            update.message,
-            "⚠️ Failed to update topic title due to a database error. Please try again.",
-        )
-        return
-
-    if thread_id > 0 and context and getattr(context, "bot", None):
-        try:
-            await context.bot.edit_forum_topic(chat_id, thread_id, name=sanitized_title)
-        except RetryAfter as e:
-            delay = max(1, int(math.ceil(get_retry_delay(e))))
-            config.logger.warning(
-                "Rate-limited editing forum topic %d in chat %d: retry in %ds",
-                thread_id,
-                chat_id,
-                delay,
-            )
-            await safe_reply(
-                update.message,
-                f"⏳ Telegram rate limit reached. Local topic title updated to `{safe_title}`, but please wait {delay}s before updating Telegram tab visual title again.",
-            )
-            return
-        except (Forbidden, tg_error.BadRequest) as e:
-            config.logger.warning(
-                "Failed to rename forum topic %d in chat %d due to permissions: %s",
-                thread_id,
-                chat_id,
-                e,
-            )
-            await safe_reply(
-                update.message,
-                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
-            )
-            return
-        except (NetworkError, TimedOut, httpx.RequestError, TimeoutError, OSError) as e:
-            config.logger.warning(
-                "Network error or timeout renaming forum topic %d in chat %d: %s",
-                thread_id,
-                chat_id,
-                e,
-            )
-            await safe_reply(
-                update.message,
-                f"⚠️ Local topic title saved locally as `{safe_title}`, but Telegram API synchronization timed out.",
-            )
-            return
-        except tg_error.TelegramError as e:
-            config.logger.warning(
-                "Failed to rename forum topic %d in chat %d due to permissions: %s",
-                thread_id,
-                chat_id,
-                e,
-            )
-            await safe_reply(
-                update.message,
-                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
-            )
-            return
-        except Exception as e:
-            config.logger.warning(
-                "Unexpected error renaming forum topic %d in chat %d: %s",
-                thread_id,
-                chat_id,
-                e,
-            )
-            await safe_reply(
-                update.message,
-                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed.",
-            )
-            return
-
-    await safe_reply(
-        update.message,
-        f"🏷️ Topic title updated to `{safe_title}`.",
-    )
+    bot = getattr(context, "bot", None) if context else None
+    result = await sync_topic_title(chat_id, thread_id, sanitized_title, bot)
+    await safe_reply(update.message, result.message)
 
 
 rename_handler = title_handler

@@ -416,6 +416,7 @@ async def test_telegram_progress_sink_on_artifact(tmp_path):
     ],
 )
 @pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-ART-UPLOAD-FAIL")
 async def test_telegram_progress_sink_artifact_upload_error(
     tmp_path, caplog, error_cls, error_args, expected_msg
 ):
@@ -451,9 +452,6 @@ async def test_telegram_progress_sink_artifact_upload_error(
 
     await sink.on_complete("Turn completed cleanly", artifacts=[str(artifact_file)])
     mock_delivery.assert_called_once_with(bot, 10, 20, "Turn completed cleanly")
-
-
-setattr(test_telegram_progress_sink_artifact_upload_error, "ERR-ART-UPLOAD-FAIL", True)
 
 
 @pytest.mark.asyncio
@@ -1030,6 +1028,7 @@ def test_truncate_topic_title_presentation():
     assert truncate_topic_title("Hello World", max_utf16_units=-10) == ""
 
 
+@getattr(pytest.mark, "EDGE-11")
 def test_truncate_topic_title_edge_11_astral_emoji_slicing():
     """Scenario [EDGE-11]: Title Composed of Astral Multi-Byte Emojis Safely Truncated at UTF-16 Boundary."""
     emojis_70 = "🎉" * 70
@@ -1060,6 +1059,7 @@ def test_truncate_topic_title_surrogate_resilience():
 
 
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-11")
 async def test_title_handler_edge_11_astral_emoji_truncation_dispatched(tmp_db_path, monkeypatch):
     """Scenario [EDGE-11]: Title Composed of Astral Multi-Byte Emojis Safely Truncated at UTF-16 Boundary and Dispatched."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
@@ -1097,6 +1097,7 @@ async def test_title_handler_edge_11_astral_emoji_truncation_dispatched(tmp_db_p
 
 
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-12")
 async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db_path, monkeypatch):
     """Scenario [EDGE-12]: Whitespace-Only Title Argument Reverts to ForceReply Interface."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
@@ -1148,6 +1149,7 @@ async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db
 
 
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-05")
 async def test_title_handler_edge_05_general_thread_zero_fallback(tmp_db_path, monkeypatch):
     """Scenario [EDGE-05]: General Thread Title Rename Updates Database With Telegram Fallback."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
@@ -1182,9 +1184,3 @@ async def test_title_handler_edge_05_general_thread_zero_fallback(tmp_db_path, m
     update.message.reply_text.assert_called_once()
     reply_text = update.message.reply_text.call_args[0][0]
     assert "Main Project Hub" in reply_text
-
-
-setattr(test_truncate_topic_title_edge_11_astral_emoji_slicing, "EDGE-11", True)
-setattr(test_title_handler_edge_11_astral_emoji_truncation_dispatched, "EDGE-11", True)
-setattr(test_title_handler_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-12", True)
-setattr(test_title_handler_edge_05_general_thread_zero_fallback, "EDGE-05", True)

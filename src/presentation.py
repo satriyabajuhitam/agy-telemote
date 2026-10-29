@@ -14,12 +14,15 @@ import logging
 import math
 from pathlib import Path
 import time
-from typing import Any, Awaitable, Callable, Optional, TypeVar
+from typing import Any, Awaitable, Callable, NamedTuple, Optional, TypeVar
 
+import httpx
 from telegram import ReactionTypeEmoji
+from telegram import error as tg_error
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 
+from . import config, db
 from .formatting import (
     _strip_md,
     markdown_to_telegram_html,
@@ -34,12 +37,14 @@ T = TypeVar("T")
 __all__ = [
     "MAX_RETRIES",
     "TelegramProgressSink",
+    "TopicSyncResult",
     "deliver_markdown_message",
     "deliver_text",
     "get_retry_delay",
     "safe_edit_message_text",
     "safe_reply",
     "set_reaction",
+    "sync_topic_title",
     "truncate_topic_title",
 ]
 
@@ -79,6 +84,122 @@ def get_retry_delay(exc: RetryAfter) -> float:
     if math.isnan(val) or math.isinf(val) or val <= 0:
         return 1.0
     return val
+
+
+class TopicSyncResult(NamedTuple):
+    success: bool
+    message: str
+
+
+async def sync_topic_title(
+    chat_id: int,
+    thread_id: int,
+    title: str,
+    bot: Optional[Any] = None,
+    db_path: Optional[Path] = None,
+) -> TopicSyncResult:
+    """Synchronizes topic title across local SQLite database and Telegram forum topic tabs."""
+    safe_title = title.replace("`", "")
+
+    try:
+        topic = await db.get_topic(chat_id, thread_id, db_path=db_path)
+        if topic:
+            await db.save_topic(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                topic_name=title,
+                workspace_path=topic.get("workspace_path"),
+                conversation_id=topic.get("conversation_id"),
+                model=topic.get("model", config.DEFAULT_MODEL),
+                last_synced_step_index=topic.get("last_synced_step_index"),
+                effort=topic.get("effort"),
+                db_path=db_path,
+            )
+        else:
+            await db.save_topic(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                topic_name=title,
+                model=config.DEFAULT_MODEL,
+                db_path=db_path,
+            )
+    except Exception as e:
+        config.logger.error(
+            "Database error saving topic title for chat %s thread %s: %s", chat_id, thread_id, e
+        )
+        return TopicSyncResult(
+            False,
+            "⚠️ Failed to update topic title due to a database error. Please try again.",
+        )
+
+    if thread_id > 0 and bot is not None:
+        try:
+            edit_fn = getattr(bot, "edit_forum_topic", None)
+            if callable(edit_fn):
+                res = edit_fn(chat_id, thread_id, name=title)
+                if inspect.isawaitable(res):
+                    await res
+        except RetryAfter as exc:
+            delay = max(1, int(math.ceil(get_retry_delay(exc))))
+            config.logger.warning(
+                "Rate-limited editing forum topic %d in chat %d: retry in %ds",
+                thread_id,
+                chat_id,
+                delay,
+            )
+            return TopicSyncResult(
+                False,
+                f"⏳ Telegram rate limit reached. Local topic title updated to `{safe_title}`, but please wait {delay}s before updating Telegram tab visual title again.",
+            )
+        except (Forbidden, BadRequest) as exc:
+            config.logger.warning(
+                "Failed to rename forum topic %d in chat %d due to permissions: %s",
+                thread_id,
+                chat_id,
+                exc,
+            )
+            return TopicSyncResult(
+                False,
+                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
+            )
+        except (NetworkError, TimedOut, httpx.RequestError, TimeoutError, OSError) as exc:
+            config.logger.warning(
+                "Network error or timeout renaming forum topic %d in chat %d: %s",
+                thread_id,
+                chat_id,
+                exc,
+            )
+            return TopicSyncResult(
+                False,
+                f"⚠️ Local topic title saved locally as `{safe_title}`, but Telegram API synchronization timed out.",
+            )
+        except tg_error.TelegramError as exc:
+            config.logger.warning(
+                "Failed to rename forum topic %d in chat %d due to permissions: %s",
+                thread_id,
+                chat_id,
+                exc,
+            )
+            return TopicSyncResult(
+                False,
+                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
+            )
+        except Exception as exc:
+            config.logger.warning(
+                "Unexpected error renaming forum topic %d in chat %d: %s",
+                thread_id,
+                chat_id,
+                exc,
+            )
+            return TopicSyncResult(
+                False,
+                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed.",
+            )
+
+    return TopicSyncResult(
+        True,
+        f"🏷️ Topic title updated to {safe_title}",
+    )
 
 
 async def _execute_with_retry(

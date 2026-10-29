@@ -11,7 +11,6 @@ import functools
 import html
 import logging
 from pathlib import Path
-import math
 import re
 import threading
 import time
@@ -27,12 +26,8 @@ from typing import (
     TypeVar,
 )
 
-import httpx
-from telegram import error as tg_error
-from telegram.error import Forbidden, NetworkError, RetryAfter, TimedOut
-
-from . import config, stt
-from .presentation import get_retry_delay, truncate_topic_title
+from . import config, db, stt
+from .presentation import sync_topic_title, truncate_topic_title
 
 logger = logging.getLogger(__name__)
 
@@ -83,11 +78,19 @@ class _HybridTrackerMethod(Generic[_P, _R]):
         return self.fn.__get__(obj, cls)
 
 
-class PendingDirectiveTracker:
-    """In-memory ephemeral pending directive tracker bound to (chat_id, thread_id) with 5-minute TTL."""
+_T = TypeVar("_T")
 
-    _default: Optional[PendingDirectiveTracker] = None
+
+class _BaseEphemeralTracker(Generic[_T]):
+    """Base generic in-memory ephemeral tracker bound to (chat_id, thread_id) with TTL."""
+
+    _default: Any = None
     _default_lock: threading.Lock = threading.Lock()
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._default = None
+        cls._default_lock = threading.Lock()
 
     def __init__(
         self,
@@ -96,14 +99,14 @@ class PendingDirectiveTracker:
     ) -> None:
         self.ttl = ttl
         self.clock_fn = clock_fn
-        self._entries: dict[tuple[int, int], tuple[str, float]] = {}
+        self._entries: dict[tuple[int, int], tuple[_T, float]] = {}
         self._lock = threading.RLock()
 
     @classmethod
-    def get_default(cls) -> PendingDirectiveTracker:
+    def get_default(cls) -> Any:
         with cls._default_lock:
             if cls._default is None:
-                cls._default = PendingDirectiveTracker()
+                cls._default = cls()
             return cls._default
 
     @classmethod
@@ -133,162 +136,21 @@ class PendingDirectiveTracker:
 
         return (c_id, t_id)
 
-    @_HybridTrackerMethod
-    def set_pending(
-        self,
-        chat_id: int,
-        thread_id: Optional[int],
-        directive: str,
-    ) -> None:
-        if not directive or not isinstance(directive, str):
-            return
-        sanitized = directive.replace("\x00", "")
-        sanitized = re.sub(r"[\r\n]+", " ", sanitized).strip()
-        tokens = sanitized.split()
-        if not tokens:
-            return
-        first_tok = re.sub(r"^/+", "/", tokens[0])
-        command_name = first_tok.lstrip("/")
-        command_name = re.sub(r"[\r\n\x00]", "", command_name)
-        if not command_name:
-            return
-        clean_dir = normalize_command(f"/{command_name}")
-        key = self._normalize_key(chat_id, thread_id)
-        if key[0] == 0:
-            return
-        with self._lock:
-            now = self.clock_fn()
-            self._entries[key] = (clean_dir, now)
-
-    @_HybridTrackerMethod
-    def get_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
-        key = self._normalize_key(chat_id, thread_id)
-        if key[0] == 0:
-            return None
-        with self._lock:
-            now = self.clock_fn()
-            entry = self._entries.get(key)
-            if not entry:
-                return None
-            val, timestamp = entry
-            if (now - timestamp) > self.ttl:
-                self._entries.pop(key, None)
-                return None
-            return val
-
-    @_HybridTrackerMethod
-    def consume_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
-        key = self._normalize_key(chat_id, thread_id)
-        if key[0] == 0:
-            return None
-        with self._lock:
-            now = self.clock_fn()
-            entry = self._entries.pop(key, None)
-            if not entry:
-                return None
-            val, timestamp = entry
-            if (now - timestamp) > self.ttl:
-                return None
-            return val
-
-    @_HybridTrackerMethod
-    def clear_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> None:
-        key = self._normalize_key(chat_id, thread_id)
-        if key[0] == 0:
-            return
-        with self._lock:
-            self._entries.pop(key, None)
-
-    @_HybridTrackerMethod
-    def prune_expired(self) -> int:
-        with self._lock:
-            now = self.clock_fn()
-            expired_keys = [
-                k for k, (_, timestamp) in list(self._entries.items())
-                if (now - timestamp) > self.ttl
-            ]
-            pruned = 0
-            for k in expired_keys:
-                if self._entries.pop(k, None) is not None:
-                    pruned += 1
-            return pruned
-
-
-PENDING_TITLE_RENAME = "PENDING_TITLE_RENAME"
-
-
-class PendingActionTracker:
-    """In-memory ephemeral pending action tracker bound to (chat_id, thread_id) with 5-minute TTL."""
-
-    PENDING_TITLE_RENAME: str = PENDING_TITLE_RENAME
-    _default: Optional[PendingActionTracker] = None
-    _default_lock: threading.Lock = threading.Lock()
-
-    def __init__(
-        self,
-        ttl: float = 300.0,
-        clock_fn: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self.ttl = ttl
-        self.clock_fn = clock_fn
-        self._entries: dict[tuple[int, int], tuple[str, float]] = {}
-        self._lock = threading.RLock()
-
-    @classmethod
-    def get_default(cls) -> PendingActionTracker:
-        with cls._default_lock:
-            if cls._default is None:
-                cls._default = PendingActionTracker()
-            return cls._default
-
-    @classmethod
-    def reset_default(cls) -> None:
-        with cls._default_lock:
-            cls._default = None
-
-    @staticmethod
-    def _normalize_key(chat_id: int | str, thread_id: Optional[int | str] = 0) -> tuple[int, int]:
-        c_id: int = 0
-        if isinstance(chat_id, int) and not isinstance(chat_id, bool):
-            c_id = chat_id
-        elif isinstance(chat_id, str):
-            try:
-                c_id = int(chat_id.strip())
-            except ValueError:
-                c_id = 0
-
-        t_id: int = 0
-        if isinstance(thread_id, int) and not isinstance(thread_id, bool):
-            t_id = max(0, thread_id)
-        elif isinstance(thread_id, str):
-            try:
-                t_id = max(0, int(thread_id.strip()))
-            except ValueError:
-                t_id = 0
-
-        return (c_id, t_id)
-
-    @_HybridTrackerMethod
-    def set_pending(
+    def _set_entry(
         self,
         chat_id: int | str,
-        thread_id: Optional[int | str] = 0,
-        action: str = PENDING_TITLE_RENAME,
+        thread_id: Optional[int | str],
+        value: _T,
     ) -> None:
-        if not action or not isinstance(action, str):
-            return
-        sanitized = action.strip()
-        if not sanitized:
-            return
         key = self._normalize_key(chat_id, thread_id)
         if key[0] == 0:
             return
         with self._lock:
             now = self.clock_fn()
-            self._entries[key] = (sanitized, now)
+            self._entries[key] = (value, now)
 
     @_HybridTrackerMethod
-    def get_pending(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[str]:
+    def get_pending(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[_T]:
         key = self._normalize_key(chat_id, thread_id)
         if key[0] == 0:
             return None
@@ -304,7 +166,7 @@ class PendingActionTracker:
             return val
 
     @_HybridTrackerMethod
-    def consume_pending(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[str]:
+    def consume_pending(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[_T]:
         key = self._normalize_key(chat_id, thread_id)
         if key[0] == 0:
             return None
@@ -327,20 +189,6 @@ class PendingActionTracker:
             self._entries.pop(key, None)
 
     @_HybridTrackerMethod
-    def has_pending(
-        self,
-        chat_id: int | str,
-        thread_id: Optional[int | str] = 0,
-        action: Optional[str] = None,
-    ) -> bool:
-        pending = self.get_pending(chat_id, thread_id)
-        if pending is None:
-            return False
-        if action is not None:
-            return pending == action
-        return True
-
-    @_HybridTrackerMethod
     def prune_expired(self) -> int:
         with self._lock:
             now = self.clock_fn()
@@ -354,10 +202,83 @@ class PendingActionTracker:
                     pruned += 1
             return pruned
 
+
+class PendingDirectiveTracker(_BaseEphemeralTracker[str]):
+    """In-memory ephemeral pending directive tracker bound to (chat_id, thread_id) with 5-minute TTL."""
+
+    @_HybridTrackerMethod
+    def set_pending(
+        self,
+        chat_id: int | str,
+        thread_id: Optional[int | str],
+        directive: str,
+    ) -> None:
+        if not directive or not isinstance(directive, str):
+            return
+        sanitized = directive.replace("\x00", "")
+        sanitized = re.sub(r"[\r\n]+", " ", sanitized).strip()
+        tokens = sanitized.split()
+        if not tokens:
+            return
+        first_tok = re.sub(r"^/+", "/", tokens[0])
+        command_name = first_tok.lstrip("/")
+        command_name = re.sub(r"[\r\n\x00]", "", command_name)
+        if not command_name:
+            return
+        clean_dir = normalize_command(f"/{command_name}")
+        self._set_entry(chat_id, thread_id, clean_dir)
+
+
+PENDING_TITLE_RENAME = "PENDING_TITLE_RENAME"
+
+
+class PendingActionTracker(_BaseEphemeralTracker[str]):
+    """In-memory ephemeral pending action tracker bound to (chat_id, thread_id) with 5-minute TTL."""
+
+    PENDING_TITLE_RENAME: str = PENDING_TITLE_RENAME
+
+    @_HybridTrackerMethod
+    def set_pending(
+        self,
+        chat_id: int | str,
+        thread_id: Optional[int | str] = 0,
+        action: str = PENDING_TITLE_RENAME,
+    ) -> None:
+        if not action or not isinstance(action, str):
+            return
+        sanitized = action.strip()
+        if not sanitized:
+            return
+        self._set_entry(chat_id, thread_id, sanitized)
+
+    @_HybridTrackerMethod
+    def has_pending(
+        self,
+        chat_id: int | str,
+        thread_id: Optional[int | str] = 0,
+        action: Optional[str] = None,
+    ) -> bool:
+        pending = self.get_pending(chat_id, thread_id)
+        if pending is None:
+            return False
+        if action is not None:
+            return pending == action
+        return True
+
     set_action = set_pending
-    get_action = get_pending
-    consume_action = consume_pending
-    clear_action = clear_pending
+
+    @_HybridTrackerMethod
+    def get_action(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[str]:
+        return self.get_pending(chat_id, thread_id)
+
+    @_HybridTrackerMethod
+    def consume_action(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[str]:
+        return self.consume_pending(chat_id, thread_id)
+
+    @_HybridTrackerMethod
+    def clear_action(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> None:
+        self.clear_pending(chat_id, thread_id)
+
     has_action = has_pending
 
 
@@ -964,7 +885,6 @@ async def resolve_context_envelope(
 
     if not topic_val and chat_id and thread_id:
         try:
-            from . import db
             topic_record = await db.get_topic(chat_id, thread_id)
             if topic_record and isinstance(topic_record.get("topic_name"), str):
                 rec_name = topic_record["topic_name"].strip()
@@ -1588,97 +1508,8 @@ class MessageIntake:
                 return
 
             if self.action_tracker.consume_pending(chat_id, thread_id) == PENDING_TITLE_RENAME:
-                from . import db
-
-                topic = await db.get_topic(chat_id, thread_id)
-                if topic:
-                    await db.save_topic(
-                        chat_id=chat_id,
-                        thread_id=thread_id,
-                        topic_name=sanitized_title,
-                        workspace_path=topic.get("workspace_path"),
-                        conversation_id=topic.get("conversation_id"),
-                        model=topic.get("model", config.DEFAULT_MODEL),
-                        last_synced_step_index=topic.get("last_synced_step_index"),
-                        effort=topic.get("effort"),
-                    )
-                else:
-                    await db.save_topic(
-                        chat_id=chat_id,
-                        thread_id=thread_id,
-                        topic_name=sanitized_title,
-                        model=config.DEFAULT_MODEL,
-                    )
-
-                safe_title = sanitized_title.replace("`", "")
-                if thread_id > 0 and tg_bot:
-                    try:
-                        edit_fn = getattr(tg_bot, "edit_forum_topic", None)
-                        if callable(edit_fn):
-                            res = edit_fn(chat_id, thread_id, name=sanitized_title)
-                            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
-                                await res
-                    except RetryAfter as exc:
-                        delay = max(1, int(math.ceil(get_retry_delay(exc))))
-                        logger.warning(
-                            "Rate-limited editing forum topic %d in chat %d: retry in %ds",
-                            thread_id,
-                            chat_id,
-                            delay,
-                        )
-                        await self._safe_reply_text(
-                            message,
-                            f"⏳ Telegram rate limit reached. Local topic title updated to `{safe_title}`, but please wait {delay}s before updating Telegram tab visual title again.",
-                        )
-                        return
-                    except (Forbidden, tg_error.BadRequest) as exc:
-                        logger.warning(
-                            "Failed to rename forum topic %d in chat %d due to permissions: %s",
-                            thread_id,
-                            chat_id,
-                            exc,
-                        )
-                        await self._safe_reply_text(
-                            message,
-                            f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
-                        )
-                        return
-                    except (NetworkError, TimedOut, httpx.RequestError, TimeoutError, OSError) as exc:
-                        logger.warning(
-                            "Network error or timeout renaming forum topic %d in chat %d: %s",
-                            thread_id,
-                            chat_id,
-                            exc,
-                        )
-                        await self._safe_reply_text(
-                            message,
-                            f"⚠️ Local topic title saved locally as `{safe_title}`, but Telegram API synchronization timed out.",
-                        )
-                        return
-                    except tg_error.TelegramError as exc:
-                        logger.warning(
-                            "Telegram error renaming forum topic %d in chat %d: %s",
-                            thread_id,
-                            chat_id,
-                            exc,
-                        )
-                        await self._safe_reply_text(
-                            message,
-                            f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed.",
-                        )
-                        return
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to edit forum topic %d in chat %d: %s",
-                            thread_id,
-                            chat_id,
-                            exc,
-                        )
-
-                await self._safe_reply_text(
-                    message,
-                    f"🏷️ Topic title updated to {sanitized_title}",
-                )
+                result = await sync_topic_title(chat_id, thread_id, sanitized_title, tg_bot)
+                await self._safe_reply_text(message, result.message)
                 return
 
         # 1. Media groups (albums)

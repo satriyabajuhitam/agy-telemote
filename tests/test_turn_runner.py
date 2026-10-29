@@ -1748,6 +1748,7 @@ async def test_artifact_completion_art_03_telegram_sink_retries_after_filesystem
     ],
 )
 @pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-ART-UPLOAD-FAIL")
 async def test_turn_runner_artifact_upload_telegram_error_resilience_err_art_upload_fail(
     mock_process_factory, tmp_path, caplog, error_cls, error_args
 ):
@@ -1810,14 +1811,8 @@ async def test_turn_runner_artifact_upload_telegram_error_resilience_err_art_upl
     assert str(report_file.resolve()) in session.artifacts
 
 
-setattr(
-    test_turn_runner_artifact_upload_telegram_error_resilience_err_art_upload_fail,
-    "ERR-ART-UPLOAD-FAIL",
-    True,
-)
-
-
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EFF-03")
 async def test_turn_runner_effort_flag_eff_03_high_setting_from_sqlite(
     mock_process_factory, tmp_db_path, tmp_path
 ):
@@ -1862,6 +1857,7 @@ async def test_turn_runner_effort_flag_eff_03_high_setting_from_sqlite(
 
 
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-EFF-FALLBACK-DEFAULT")
 async def test_turn_runner_effort_flag_edge_eff_fallback_default_null_coalesces_to_medium(
     mock_process_factory, tmp_db_path, tmp_path
 ):
@@ -1945,19 +1941,8 @@ async def test_turn_runner_effort_flag_session_explicit_override(
     assert cmd[effort_idx + 1] == "low"
 
 
-setattr(
-    test_turn_runner_effort_flag_eff_03_high_setting_from_sqlite,
-    "EFF-03",
-    True,
-)
-setattr(
-    test_turn_runner_effort_flag_edge_eff_fallback_default_null_coalesces_to_medium,
-    "EDGE-EFF-FALLBACK-DEFAULT",
-    True,
-)
-
-
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EFF-03")
 async def test_turn_runner_effort_flag_from_session_dict_eff_03(
     mock_process_factory, tmp_db_path, tmp_path
 ):
@@ -2002,6 +1987,7 @@ async def test_turn_runner_effort_flag_from_session_dict_eff_03(
 
 
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EFF-03")
 async def test_turn_runner_effort_flag_invalid_session_effort_falls_back_to_sqlite_eff_03(
     mock_process_factory, tmp_db_path, tmp_path
 ):
@@ -2131,16 +2117,4 @@ async def test_turn_runner_effort_flag_db_error_resilience_falls_back_to_medium(
     effort_idx = cmd.index("--effort")
     assert cmd[effort_idx + 1] == "medium"
     assert session.effort == "medium"
-
-
-setattr(
-    test_turn_runner_effort_flag_from_session_dict_eff_03,
-    "EFF-03",
-    True,
-)
-setattr(
-    test_turn_runner_effort_flag_invalid_session_effort_falls_back_to_sqlite_eff_03,
-    "EFF-03",
-    True,
-)
 

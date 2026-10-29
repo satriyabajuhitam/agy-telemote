@@ -274,7 +274,7 @@ class TurnRunner:
         selected_model = model or sess.model or config.DEFAULT_MODEL
         current_conv_id = sess.conversation_id
 
-        raw_effort = effort or getattr(sess, "effort", None)
+        raw_effort = effort or sess.effort
         if isinstance(raw_effort, str):
             clean_effort = raw_effort.strip().lower()
             if clean_effort not in config.ALLOWED_EFFORTS:
@@ -282,18 +282,18 @@ class TurnRunner:
         else:
             raw_effort = None
 
-        if not raw_effort and getattr(sess, "chat_id", None) is not None:
+        if not raw_effort and sess.chat_id is not None:
             try:
                 topic_rec = await db.get_topic(
-                    sess.chat_id, getattr(sess, "thread_id", 0), db_path=self.db_path
+                    sess.chat_id, sess.thread_id, db_path=self.db_path
                 )
                 if topic_rec:
                     raw_effort = topic_rec.get("effort")
             except Exception as e:
                 logger.warning(
                     "Database error fetching topic effort for chat %s thread %s: %s",
-                    getattr(sess, "chat_id", 0),
-                    getattr(sess, "thread_id", 0),
+                    sess.chat_id,
+                    sess.thread_id,
                     e,
                 )
 
@@ -307,8 +307,7 @@ class TurnRunner:
         else:
             selected_effort = getattr(config, "DEFAULT_EFFORT", "medium")
 
-        if hasattr(sess, "effort"):
-            sess.effort = selected_effort
+        sess.effort = selected_effort
 
         cwd_str = workspace
         if cwd_str.startswith("file://"):
@@ -675,8 +674,7 @@ class TurnRunner:
                     logger.warning("Filesystem error inspecting artifact %s: %s", art_path, exc)
 
             collected_artifacts = set(verified_artifacts)
-            if hasattr(sess, "artifacts"):
-                sess.artifacts = list(verified_artifacts)
+            sess.artifacts = list(verified_artifacts)
 
             await sink.on_complete(final_content, list(verified_artifacts))
 
