@@ -1587,7 +1587,7 @@ async def test_status_handler_topic_queue_metrics_variations(tmp_db_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_title_handler_ttl_01_topic_title_sync(tmp_db_path, monkeypatch):
+async def test_title_inline_ttl_01_topic_title_sync(tmp_db_path, monkeypatch):
     """Scenario [TTL-01]: Topic Title Updated in SQLite Database and Telegram Forum Topic API."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -1619,6 +1619,76 @@ async def test_title_handler_ttl_01_topic_title_sync(tmp_db_path, monkeypatch):
     update.message.reply_text.assert_called_once()
     reply_text = update.message.reply_text.call_args[0][0]
     assert "Database Migration Task" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_title_inline_rename_alias_ttl_01(tmp_db_path, monkeypatch):
+    """Scenario [TTL-01] Alias: /rename Command Invocation with Inline Arguments."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Old Topic Title",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/rename Database Migration Task",
+        args=["Database", "Migration", "Task"],
+    )
+
+    await commands.rename_handler(update, context)
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Database Migration Task"
+    assert topic["effort"] == "high"
+
+    context.bot.edit_forum_topic.assert_called_once_with(777, 42, name="Database Migration Task")
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Database Migration Task" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_title_inline_no_args_array_fallback(tmp_db_path, monkeypatch):
+    """Scenario [TTL-01] Fallback: Inline title parsed from message.text when context.args is empty."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Initial Topic",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Text Only Title",
+        args=[],
+    )
+
+    await commands.title_handler(update, context)
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Text Only Title"
+    context.bot.edit_forum_topic.assert_called_once_with(777, 42, name="Text Only Title")
+
+
+test_title_handler_ttl_01_topic_title_sync = test_title_inline_ttl_01_topic_title_sync
 
 
 @pytest.mark.asyncio
@@ -1732,12 +1802,15 @@ async def test_title_bare_injected_action_tracker_and_zero_chat_guard(tmp_db_pat
 
 test_title_handler_ttl_02_empty_arguments_emits_force_reply = test_title_bare_ttl_02_registers_pending_action_and_force_reply
 setattr(test_title_handler_ttl_01_topic_title_sync, "TTL-01", True)
+setattr(test_title_inline_ttl_01_topic_title_sync, "TTL-01", True)
+setattr(test_title_inline_rename_alias_ttl_01, "TTL-01", True)
+setattr(test_title_inline_no_args_array_fallback, "TTL-01", True)
 setattr(test_title_bare_ttl_02_registers_pending_action_and_force_reply, "TTL-02", True)
 setattr(test_title_handler_ttl_02_empty_arguments_emits_force_reply, "TTL-02", True)
 
 
 @pytest.mark.asyncio
-async def test_title_handler_ttl_03_title_truncation_and_control_character_sanitization(
+async def test_title_inline_ttl_03_title_truncation_and_control_character_sanitization(
     tmp_db_path, monkeypatch
 ):
     """Scenario [TTL-03]: Title Truncation and Control Character Sanitization Under 128 Characters."""
@@ -1787,6 +1860,54 @@ async def test_title_handler_ttl_03_title_truncation_and_control_character_sanit
 
 
 @pytest.mark.asyncio
+async def test_title_inline_ttl_03_without_args_array(tmp_db_path, monkeypatch):
+    """Scenario [TTL-03] Fallback: Title Truncation and Sanitization with empty args."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Initial Topic",
+        db_path=tmp_db_path,
+    )
+
+    raw_title = "Feature\nwith\nnewlines\x00\x08and\tcontrol\x1fchars   " + ("B" * 150)
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text=f"/title {raw_title}",
+        args=[],
+    )
+
+    await commands.title_handler(update, context)
+
+    context.bot.edit_forum_topic.assert_called_once()
+    passed_name = context.bot.edit_forum_topic.call_args[1]["name"]
+
+    assert len(passed_name) <= 128
+    assert "\n" not in passed_name
+    assert "\r" not in passed_name
+    assert "\t" not in passed_name
+    assert "\x00" not in passed_name
+    assert "\x08" not in passed_name
+    assert "\x1f" not in passed_name
+    assert "  " not in passed_name
+    assert passed_name.startswith("Feature with newlines and control chars")
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == passed_name
+
+
+test_title_handler_ttl_03_title_truncation_and_control_character_sanitization = (
+    test_title_inline_ttl_03_title_truncation_and_control_character_sanitization
+)
+
+
+@pytest.mark.asyncio
 async def test_title_handler_edge_05_general_thread_title_rename_updates_database(
     tmp_db_path, monkeypatch
 ):
@@ -1827,6 +1948,12 @@ async def test_title_handler_edge_05_general_thread_title_rename_updates_databas
 
 setattr(
     test_title_handler_ttl_03_title_truncation_and_control_character_sanitization, "TTL-03", True
+)
+setattr(
+    test_title_inline_ttl_03_title_truncation_and_control_character_sanitization, "TTL-03", True
+)
+setattr(
+    test_title_inline_ttl_03_without_args_array, "TTL-03", True
 )
 setattr(test_title_handler_edge_05_general_thread_title_rename_updates_database, "EDGE-05", True)
 
@@ -5152,3 +5279,192 @@ setattr(test_effort_bare_handler_eff_01_default_medium, "EFF-01", True)
 setattr(test_effort_bare_handler_eff_01_existing_setting, "EFF-01", True)
 setattr(test_effort_callback_handler_eff_04_updates_effort_and_edits_message, "EFF-04", True)
 setattr(test_effort_callback_handler_eff_04_unregistered_topic_creates_and_persists, "EFF-04", True)
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_edge_eff_invalid(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-INVALID] Invalid effort argument warns user listing options without modifying database."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="low",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort ultra", args=["ultra"]
+    )
+    await commands.effort_handler(update, context)
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "low"
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "ultra" in reply_text
+    assert "low" in reply_text.lower()
+    assert "medium" in reply_text.lower()
+    assert "high" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_edge_eff_invalid_multi_word(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-INVALID] Multi-word unrecognized arguments are rejected without partial prefix matching."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="low",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort high extra", args=["high", "extra"]
+    )
+    await commands.effort_handler(update, context)
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "low"
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "high extra" in reply_text
+    assert "⚠️" in reply_text
+    assert "low" in reply_text.lower()
+    assert "medium" in reply_text.lower()
+    assert "high" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_edge_eff_case_insensitive(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-CASE-INSENSITIVE] Effort argument strips whitespace, normalizes casing, updates SQLite and confirms."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="low",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort   HIGH  ", args=["   HIGH  "]
+    )
+    await commands.effort_handler(update, context)
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "high"
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "high" in reply_text.lower()
+    assert "✅" in reply_text or "set to" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_edge_eff_whitespace_only_shows_menu(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-CASE-INSENSITIVE] Whitespace-only argument is treated as bare command presenting interactive keyboard."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort    ", args=["   "]
+    )
+    await commands.effort_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "Reasoning Effort Setting" in reply_text
+    assert "high" in reply_text
+    reply_markup = call_kwargs.get("reply_markup")
+    assert reply_markup is not None
+    assert isinstance(reply_markup, InlineKeyboardMarkup)
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_edge_eff_disjoint_whitespace_chunks(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-CASE-INSENSITIVE] Normalizes disjoint whitespace chunks to clean lowercased target effort."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort   low  ", args=["  ", "LOW", " "]
+    )
+    await commands.effort_handler(update, context)
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "low"
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "low" in reply_text.lower()
+    assert "✅" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_unregistered_topic_creates_and_persists(tmp_db_path, monkeypatch):
+    """Verifies that /effort on an unregistered topic initializes topic record with validated effort."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=888, thread_id=99, text="/effort Medium", args=["Medium"]
+    )
+    await commands.effort_handler(update, context)
+
+    topic = await db.get_topic(chat_id=888, thread_id=99, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "medium"
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "medium" in reply_text.lower()
+
+
+setattr(test_effort_validation_edge_eff_invalid, "EDGE-EFF-INVALID", True)
+setattr(test_effort_validation_edge_eff_invalid_multi_word, "EDGE-EFF-INVALID", True)
+setattr(test_effort_validation_edge_eff_case_insensitive, "EDGE-EFF-CASE-INSENSITIVE", True)
+setattr(test_effort_validation_edge_eff_whitespace_only_shows_menu, "EDGE-EFF-CASE-INSENSITIVE", True)
+setattr(test_effort_validation_edge_eff_disjoint_whitespace_chunks, "EDGE-EFF-CASE-INSENSITIVE", True)
+

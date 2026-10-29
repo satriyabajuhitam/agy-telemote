@@ -395,8 +395,8 @@ async def effort_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
 
-    args = context.args or []
-    if not args:
+    raw_arg = " ".join(context.args).strip() if context.args else ""
+    if not raw_arg:
         topic = await db.get_topic(chat_id, thread_id)
         current_effort = (
             topic["effort"] if topic and isinstance(topic.get("effort"), str) else "medium"
@@ -419,6 +419,35 @@ async def effort_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await safe_reply(update.message, msg, reply_markup=reply_markup)
         return
 
+    target_effort = raw_arg.lower()
+    if target_effort not in config.ALLOWED_EFFORTS:
+        await safe_reply(
+            update.message,
+            f"⚠️ Reasoning effort `{target_effort}` is invalid. Valid options: `low`, `medium`, `high`.",
+        )
+        return
+
+    topic = await db.get_topic(chat_id, thread_id)
+    if not topic:
+        default_name = "General" if thread_id == 0 else f"Topic {thread_id}"
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=default_name,
+            workspace_path=str(config.PROJECT_DIR),
+            conversation_id=None,
+            model=config.DEFAULT_MODEL,
+            effort=target_effort,
+            last_synced_step_index=0,
+        )
+    else:
+        await db.update_topic_effort(chat_id, thread_id, target_effort)
+
+    await safe_reply(
+        update.message,
+        f"✅ Reasoning effort for this topic set to: `{target_effort}`",
+    )
+
 
 async def effort_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
@@ -432,7 +461,7 @@ async def effort_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     data = query.data
     if data.startswith("effort_set:"):
         selected_effort = data.split(":", 1)[1].strip().lower()
-        if selected_effort not in ("low", "medium", "high"):
+        if selected_effort not in config.ALLOWED_EFFORTS:
             return
 
         chat_id = update.effective_chat.id if update.effective_chat else 0
@@ -877,6 +906,7 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             conversation_id=topic.get("conversation_id"),
             model=topic.get("model", config.DEFAULT_MODEL),
             last_synced_step_index=topic.get("last_synced_step_index"),
+            effort=topic.get("effort"),
         )
     else:
         await db.save_topic(
