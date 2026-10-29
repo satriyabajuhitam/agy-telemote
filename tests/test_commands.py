@@ -428,7 +428,7 @@ async def test_model_handler_unregistered_topic(tmp_db_path, monkeypatch):
 
     saved = await db.get_topic(777, 202, db_path=tmp_db_path)
     assert saved is not None
-    assert saved["model"] == "pro"
+    assert saved["model"] == "gemini-3.8-flash"
     assert saved["workspace_path"] == str(config.PROJECT_DIR)
 
 
@@ -442,7 +442,7 @@ async def test_model_callback_handler_unregistered_topic(tmp_db_path, monkeypatc
     update.effective_user = MagicMock(spec=User, id=123)
     update.effective_chat = MagicMock(spec=Chat, id=777)
     query = MagicMock()
-    query.data = "model_select:flash_lite"
+    query.data = "model_select:claude-sonnet-4-6"
     query.message = MagicMock(spec=Message)
     query.message.message_thread_id = 303
     query.answer = AsyncMock()
@@ -454,7 +454,7 @@ async def test_model_callback_handler_unregistered_topic(tmp_db_path, monkeypatc
 
     saved = await db.get_topic(777, 303, db_path=tmp_db_path)
     assert saved is not None
-    assert saved["model"] == "flash_lite"
+    assert saved["model"] == "claude-sonnet-4-6"
     assert saved["workspace_path"] == str(config.PROJECT_DIR)
 
 
@@ -679,9 +679,10 @@ async def test_model_handler_menu_keyboard_preservation(tmp_db_path, monkeypatch
     reply_markup = kwargs["reply_markup"]
     assert reply_markup is not None
     button_callbacks = [btn.callback_data for row in reply_markup.inline_keyboard for btn in row]
-    assert "model_select:flash_lite" in button_callbacks
-    assert "model_select:flash" in button_callbacks
-    assert "model_select:pro" in button_callbacks
+    assert "model_select:gemini-3.8-flash" in button_callbacks
+    assert "model_select:claude-sonnet-4-6" in button_callbacks
+    assert "model_select:claude-opus-4-6-thinking" in button_callbacks
+    assert "model_select:gpt-oss-120b-medium" in button_callbacks
 
 
 @pytest.mark.asyncio
@@ -713,6 +714,48 @@ async def test_model_handler_menu_keyboard_preservation_on_fallback(tmp_db_path,
         first_call_kwargs["reply_markup"].inline_keyboard
         == second_call_kwargs["reply_markup"].inline_keyboard
     )
+
+
+@pytest.mark.asyncio
+async def test_model_handler_invalid_arg_displays_error(tmp_db_path, monkeypatch):
+    """Verifies that an invalid model argument sends an error message listing valid options."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=10, text="/model invalid-model-name", args=["invalid-model-name"]
+    )
+    await commands.model_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "⚠️ Model `invalid-model-name` tidak valid" in reply_text
+    assert "gemini-3.8-flash" in reply_text
+    assert "claude-sonnet-4-6" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_model_handler_arg_aliases(tmp_db_path, monkeypatch):
+    """Verifies that model aliases (sonnet, opus, gpt, flash) correctly resolve to canonical models."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    cases = [
+        ("sonnet", "claude-sonnet-4-6"),
+        ("opus", "claude-opus-4-6-thinking"),
+        ("gpt", "gpt-oss-120b-medium"),
+        ("flash", "gemini-3.8-flash"),
+    ]
+    for idx, (alias, expected_canonical) in enumerate(cases, start=100):
+        update, context = make_mock_update(
+            user_id=123, chat_id=777, thread_id=idx, text=f"/model {alias}", args=[alias]
+        )
+        await commands.model_handler(update, context)
+        saved = await db.get_topic(777, idx, db_path=tmp_db_path)
+        assert saved is not None
+        assert saved["model"] == expected_canonical
 
 
 def test_no_redundant_badrequest_reply_wrappers_in_commands():

@@ -101,10 +101,31 @@ _default_ws_root = Path("/srv/agy-workspaces") if Path("/srv/agy-workspaces").is
 _raw_project_dir = os.getenv("PROJECT_DIR", "").strip()
 PROJECT_DIR = Path(_raw_project_dir if _raw_project_dir else str(_default_ws_root / "default")).resolve()
 
-DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "flash").strip().lower()
-ALLOWED_MODELS = {"flash_lite", "flash", "pro"}
+PRIMARY_MODELS = [
+    "gemini-3.8-flash",
+    "claude-sonnet-4-6",
+    "claude-opus-4-6-thinking",
+    "gpt-oss-120b-medium",
+]
+MODEL_ALIASES = {
+    "flash": "gemini-3.8-flash",
+    "gemini": "gemini-3.8-flash",
+    "gemini-flash": "gemini-3.8-flash",
+    "flash_lite": "gemini-3.8-flash",
+    "pro": "gemini-3.8-flash",
+    "claude": "claude-sonnet-4-6",
+    "sonnet": "claude-sonnet-4-6",
+    "claude-sonnet": "claude-sonnet-4-6",
+    "opus": "claude-opus-4-6-thinking",
+    "claude-opus": "claude-opus-4-6-thinking",
+    "gpt": "gpt-oss-120b-medium",
+    "gpt-oss": "gpt-oss-120b-medium",
+    "gpt-oss-120b": "gpt-oss-120b-medium",
+}
+ALLOWED_MODELS = set(PRIMARY_MODELS) | set(MODEL_ALIASES.keys())
+DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "gemini-3.8-flash").strip().lower()
 if DEFAULT_MODEL not in ALLOWED_MODELS:
-    DEFAULT_MODEL = "flash"
+    DEFAULT_MODEL = "gemini-3.8-flash"
 
 DEFAULT_EFFORT = os.getenv("DEFAULT_EFFORT", "medium").strip().lower()
 ALLOWED_EFFORTS = {"low", "medium", "high"}

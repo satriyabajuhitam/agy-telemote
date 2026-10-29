@@ -312,14 +312,17 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     args = context.args or []
     if args:
-        target_model = args[0].strip().lower()
-        if target_model not in config.ALLOWED_MODELS:
+        raw_target = args[0].strip().lower()
+        if raw_target not in config.ALLOWED_MODELS:
             await safe_reply(
                 update.message,
-                f"⚠️ Model `{target_model}` tidak valid. Pilihan: `flash_lite`, `flash`, `pro`.",
+                f"⚠️ Model `{raw_target}` tidak valid.\n"
+                "Pilihan: `gemini-3.8-flash`, `claude-sonnet-4-6`, `claude-opus-4-6-thinking`, `gpt-oss-120b-medium` "
+                "(atau alias: `flash`, `sonnet`, `opus`, `gpt`).",
             )
             return
 
+        target_model = getattr(config, "MODEL_ALIASES", {}).get(raw_target, raw_target)
         if not topic:
             default_name = "General" if thread_id == 0 else f"Topic {thread_id}"
             await db.save_topic(
@@ -342,18 +345,21 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     # Tampilkan inline buttons
     keyboard = [
         [
-            InlineKeyboardButton("⚡ Flash Lite (Cepat)", callback_data="model_select:flash_lite"),
-            InlineKeyboardButton("🚀 Flash (Seimbang)", callback_data="model_select:flash"),
-            InlineKeyboardButton("🧠 Pro (Mendalam)", callback_data="model_select:pro"),
-        ]
+            InlineKeyboardButton("⚡ Gemini 3.8 Flash", callback_data="model_select:gemini-3.8-flash"),
+            InlineKeyboardButton("🎭 Claude Sonnet 4.6", callback_data="model_select:claude-sonnet-4-6"),
+        ],
+        [
+            InlineKeyboardButton("🧠 Claude Opus 4.6", callback_data="model_select:claude-opus-4-6-thinking"),
+            InlineKeyboardButton("🌐 GPT-OSS 120B", callback_data="model_select:gpt-oss-120b-medium"),
+        ],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await safe_reply(
         update.message,
         f"⚙️ *Pengaturan Model AI*\n\n"
-        f"Saat ini kita pakai model: `{current_model}`\n"
-        "Pilih model yang mau digunakan untuk topik ini:",
+        f"Saat ini topik ini menggunakan model: `{current_model}`\n"
+        "Pilih model yang ingin digunakan untuk topik ini:",
         reply_markup=reply_markup,
     )
 
@@ -369,7 +375,8 @@ async def model_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
 
     data = query.data
     if data.startswith("model_select:"):
-        selected_model = data.split(":", 1)[1]
+        raw_model = data.split(":", 1)[1]
+        selected_model = getattr(config, "MODEL_ALIASES", {}).get(raw_model, raw_model)
         chat_id = update.effective_chat.id if update.effective_chat else 0
         thread_id = query.message.message_thread_id or 0
 

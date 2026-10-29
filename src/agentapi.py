@@ -31,9 +31,26 @@ def _preexec_setup():
 
 
 MODEL_CLI_MAP = {
-    "flash_lite": "gemini-3.8-flash",
+    # Gemini
     "flash": "gemini-3.8-flash",
+    "gemini": "gemini-3.8-flash",
+    "gemini-flash": "gemini-3.8-flash",
+    "gemini-3.8-flash": "gemini-3.8-flash",
+    "flash_lite": "gemini-3.8-flash",
     "pro": "gemini-3.8-flash",
+    # Claude
+    "claude": "claude-sonnet-4-6",
+    "sonnet": "claude-sonnet-4-6",
+    "claude-sonnet": "claude-sonnet-4-6",
+    "claude-sonnet-4-6": "claude-sonnet-4-6",
+    "opus": "claude-opus-4-6-thinking",
+    "claude-opus": "claude-opus-4-6-thinking",
+    "claude-opus-4-6-thinking": "claude-opus-4-6-thinking",
+    # GPT-OSS
+    "gpt": "gpt-oss-120b-medium",
+    "gpt-oss": "gpt-oss-120b-medium",
+    "gpt-oss-120b": "gpt-oss-120b-medium",
+    "gpt-oss-120b-medium": "gpt-oss-120b-medium",
 }
 
 TOOL_NAME_MAP = {

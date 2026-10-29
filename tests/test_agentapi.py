@@ -13,6 +13,12 @@ def test_map_model():
     assert agentapi.map_model("gemini-3.8-flash-medium") == "gemini-3.8-flash"
     assert agentapi.map_model("gemini-3.8-flash-low") == "gemini-3.8-flash"
     assert agentapi.map_model("gemini-3.8-flash-high") == "gemini-3.8-flash"
+    # Friendly model aliases
+    assert agentapi.map_model("claude") == "claude-sonnet-4-6"
+    assert agentapi.map_model("sonnet") == "claude-sonnet-4-6"
+    assert agentapi.map_model("opus") == "claude-opus-4-6-thinking"
+    assert agentapi.map_model("gpt") == "gpt-oss-120b-medium"
+    assert agentapi.map_model("gpt-oss") == "gpt-oss-120b-medium"
     # Custom model pass-through
     assert agentapi.map_model("claude-3-5-sonnet") == "claude-3-5-sonnet"
     assert agentapi.map_model("claude-sonnet-4-6") == "claude-sonnet-4-6"

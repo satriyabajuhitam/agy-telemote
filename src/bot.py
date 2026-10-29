@@ -69,7 +69,7 @@ async def post_init(application: Application) -> None:
         BotCommand("start", "Introduction & assistant capability summary"),
         BotCommand("help", "Operational guide and command reference"),
         BotCommand("new", "Start a new Topic Session for this Target Project"),
-        BotCommand("model", "Select AI model (Flash Lite / Flash / Pro)"),
+        BotCommand("model", "Select AI model (Gemini / Claude / GPT-OSS)"),
         BotCommand("effort", "Configure AI reasoning effort (low, medium, high)"),
         BotCommand("clear", "Reset active Session trajectory in this topic"),
         BotCommand("stop", "Cancel active Turn or drain Topic Queue"),

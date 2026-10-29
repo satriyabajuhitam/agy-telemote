@@ -4277,7 +4277,9 @@ def test_cmd_new_rejects_invalid_model_non_interactive(mock_token, tmp_path, mon
         assert exc.value.code == 1
         captured = capsys.readouterr()
         assert f"Error: Invalid model '{invalid_model.strip().lower()}'." in captured.out
-        assert "Allowed models: flash, flash_lite, pro" in captured.out
+        assert "Allowed models: " in captured.out
+        assert "gemini-3.8-flash" in captured.out
+        assert "claude-sonnet-4-6" in captured.out
 
 
 @patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
@@ -4309,7 +4311,9 @@ def test_cmd_new_rejects_invalid_model_interactive(mock_token, tmp_path, monkeyp
     assert exc.value.code == 1
     captured = capsys.readouterr()
     assert "Error: Invalid model 'bad_model'." in captured.out
-    assert "Allowed models: flash, flash_lite, pro" in captured.out
+    assert "Allowed models: " in captured.out
+    assert "gemini-3.8-flash" in captured.out
+    assert "claude-sonnet-4-6" in captured.out
 
 
 @patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
@@ -4340,7 +4344,9 @@ def test_cmd_attach_rejects_invalid_model(mock_token, tmp_path, monkeypatch, cap
         assert exc.value.code == 1
         captured = capsys.readouterr()
         assert f"Error: Invalid model '{invalid_model.strip().lower()}'." in captured.out
-        assert "Allowed models: flash, flash_lite, pro" in captured.out
+        assert "Allowed models: " in captured.out
+        assert "gemini-3.8-flash" in captured.out
+        assert "claude-sonnet-4-6" in captured.out
 
 
 def test_init_gateway_assets_ignores_symlink_chmod(tmp_path, monkeypatch):

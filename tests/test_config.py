@@ -18,7 +18,16 @@ def test_config_paths_resolved():
     assert isinstance(config.PROJECT_DIR, Path)
     assert config.PROJECT_DIR.is_absolute()
     assert isinstance(config.DB_PATH, Path)
-    assert config.ALLOWED_MODELS == {"flash_lite", "flash", "pro"}
+    expected_models = {
+        "gemini-3.8-flash",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6-thinking",
+        "gpt-oss-120b-medium",
+        "flash",
+        "flash_lite",
+        "pro",
+    }
+    assert expected_models.issubset(config.ALLOWED_MODELS)
     assert config.DEFAULT_MODEL in config.ALLOWED_MODELS
     assert config.ALLOWED_EFFORTS == {"low", "medium", "high"}
     assert config.DEFAULT_EFFORT in config.ALLOWED_EFFORTS
