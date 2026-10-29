@@ -20,6 +20,26 @@ def test_config_paths_resolved():
     assert isinstance(config.DB_PATH, Path)
     assert config.ALLOWED_MODELS == {"flash_lite", "flash", "pro"}
     assert config.DEFAULT_MODEL in config.ALLOWED_MODELS
+    assert config.ALLOWED_EFFORTS == {"low", "medium", "high"}
+    assert config.DEFAULT_EFFORT in config.ALLOWED_EFFORTS
+
+def test_default_effort_env_override_and_fallback(monkeypatch):
+    import importlib
+    monkeypatch.setenv("DEFAULT_EFFORT", "high")
+    importlib.reload(config)
+    try:
+        assert config.DEFAULT_EFFORT == "high"
+    finally:
+        monkeypatch.delenv("DEFAULT_EFFORT", raising=False)
+        importlib.reload(config)
+
+    monkeypatch.setenv("DEFAULT_EFFORT", "invalid_effort")
+    importlib.reload(config)
+    try:
+        assert config.DEFAULT_EFFORT == "medium"
+    finally:
+        monkeypatch.delenv("DEFAULT_EFFORT", raising=False)
+        importlib.reload(config)
 
 def test_project_dir_env_override(monkeypatch):
     import importlib

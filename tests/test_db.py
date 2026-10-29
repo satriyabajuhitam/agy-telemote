@@ -462,3 +462,187 @@ async def test_multi_user_flat_dm_thread_zero_isolation(tmp_db_path):
     assert await db.get_topic(chat_id=101, thread_id=0, db_path=tmp_db_path) is None
     assert await db.get_topic(chat_id=202, thread_id=0, db_path=tmp_db_path) is not None
 
+
+@pytest.mark.asyncio
+async def test_edge_eff_fallback_default_effort(tmp_db_path):
+    """[EDGE-EFF-FALLBACK-DEFAULT] Unmigrated or Null Effort Column Defaults Safely to Medium."""
+    await db.init_db(db_path=tmp_db_path)
+
+    async with db.get_db_connection(tmp_db_path) as conn:
+        await conn.execute("""
+            INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index)
+            VALUES (1234, 1, 'Legacy Topic', '/ws/legacy', 'conv-legacy', 'flash', 0)
+        """)
+        await conn.commit()
+
+    topic = await db.get_topic(chat_id=1234, thread_id=1, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "medium"
+
+    topics_list = await db.list_topics(chat_id=1234, db_path=tmp_db_path)
+    assert len(topics_list) == 1
+    assert topics_list[0]["effort"] == "medium"
+
+    by_conv = await db.get_topic_by_conversation_id("conv-legacy", db_path=tmp_db_path)
+    assert by_conv is not None
+    assert by_conv["effort"] == "medium"
+
+
+@pytest.mark.asyncio
+async def test_edge_eff_fallback_whitespace_and_invalid_values(tmp_db_path):
+    """[EDGE-EFF-FALLBACK-DEFAULT] Whitespace, empty, and invalid effort strings coalesce safely to medium."""
+    await db.init_db(db_path=tmp_db_path)
+
+    async with db.get_db_connection(tmp_db_path) as conn:
+        await conn.execute("""
+            INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path, conversation_id, effort)
+            VALUES (100, 1, 'Whitespace Effort', '/ws', 'conv-ws', '   ')
+        """)
+        await conn.execute("""
+            INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path, conversation_id, effort)
+            VALUES (100, 2, 'Invalid Effort', '/ws', 'conv-inv', 'ultra')
+        """)
+        await conn.execute("""
+            INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path, conversation_id, effort)
+            VALUES (100, 3, 'Empty Effort', '/ws', 'conv-empty', '')
+        """)
+        await conn.commit()
+
+    for thread_id, conv_id in [(1, 'conv-ws'), (2, 'conv-inv'), (3, 'conv-empty')]:
+        topic = await db.get_topic(chat_id=100, thread_id=thread_id, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["effort"] == "medium"
+
+        by_conv = await db.get_topic_by_conversation_id(conv_id, db_path=tmp_db_path)
+        assert by_conv is not None
+        assert by_conv["effort"] == "medium"
+
+    topics_list = await db.list_topics(chat_id=100, db_path=tmp_db_path)
+    assert len(topics_list) == 3
+    for t in topics_list:
+        assert t["effort"] == "medium"
+
+
+@pytest.mark.asyncio
+async def test_eff_02_save_and_update_topic_effort(tmp_db_path):
+    """[EFF-02] Persisting effort updates State Database and returns persisted level."""
+    await db.init_db(db_path=tmp_db_path)
+
+    await db.save_topic(
+        chat_id=9876,
+        thread_id=42,
+        topic_name="Reasoning Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+    topic = await db.get_topic(chat_id=9876, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "high"
+
+    await db.update_topic_effort(chat_id=9876, thread_id=42, effort="low", db_path=tmp_db_path)
+    updated = await db.get_topic(chat_id=9876, thread_id=42, db_path=tmp_db_path)
+    assert updated is not None
+    assert updated["effort"] == "low"
+
+    await db.save_topic(
+        chat_id=9876,
+        thread_id=42,
+        topic_name="Renamed Reasoning Topic",
+        db_path=tmp_db_path,
+    )
+    preserved = await db.get_topic(chat_id=9876, thread_id=42, db_path=tmp_db_path)
+    assert preserved is not None
+    assert preserved["topic_name"] == "Renamed Reasoning Topic"
+    assert preserved["effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_eff_02_normalization_and_case_insensitivity(tmp_db_path):
+    """[EFF-02] Normalizes whitespace and uppercase input when saving or updating effort."""
+    await db.init_db(db_path=tmp_db_path)
+
+    await db.save_topic(
+        chat_id=555,
+        thread_id=1,
+        topic_name="Uppercase Topic",
+        effort="  HIGH  ",
+        db_path=tmp_db_path,
+    )
+    topic = await db.get_topic(chat_id=555, thread_id=1, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "high"
+
+    await db.update_topic_effort(chat_id=555, thread_id=1, effort="  LOW  ", db_path=tmp_db_path)
+    updated = await db.get_topic(chat_id=555, thread_id=1, db_path=tmp_db_path)
+    assert updated is not None
+    assert updated["effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_dynamic_migration_inspection_adds_effort_column(tmp_db_path):
+    """Verifies apply_migrations inspects schema and dynamically adds effort column if missing."""
+    async with db.get_db_connection(tmp_db_path) as conn:
+        await conn.execute("""
+            CREATE TABLE topics (
+                chat_id INTEGER NOT NULL,
+                thread_id INTEGER NOT NULL,
+                topic_name TEXT NOT NULL,
+                workspace_path TEXT NOT NULL,
+                conversation_id TEXT,
+                model TEXT DEFAULT 'flash',
+                last_synced_step_index INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (chat_id, thread_id)
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)
+        """)
+        await conn.execute("INSERT INTO schema_migrations (version) VALUES (999)")
+        await conn.commit()
+
+    await db.apply_migrations(db_path=tmp_db_path)
+
+    async with db.get_db_connection(tmp_db_path) as conn:
+        async with conn.execute("PRAGMA table_info(topics)") as cursor:
+            columns = [r["name"] for r in await cursor.fetchall()]
+    assert "effort" in columns
+
+
+@pytest.mark.asyncio
+async def test_apply_migrations_idempotency_when_effort_column_preexists(tmp_db_path):
+    """Verifies apply_migrations handles existing effort column idempotently without duplicate column errors."""
+    async with db.get_db_connection(tmp_db_path) as conn:
+        await conn.execute("""
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)
+        """)
+        await conn.execute("INSERT INTO schema_migrations (version) VALUES (3)")
+        await conn.execute("""
+            CREATE TABLE topics (
+                chat_id INTEGER NOT NULL,
+                thread_id INTEGER NOT NULL,
+                topic_name TEXT NOT NULL,
+                workspace_path TEXT NOT NULL,
+                conversation_id TEXT,
+                model TEXT DEFAULT 'flash',
+                last_synced_step_index INTEGER DEFAULT 0,
+                effort TEXT DEFAULT 'medium',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (chat_id, thread_id)
+            )
+        """)
+        await conn.commit()
+
+    # Migration 004 attempts ALTER TABLE topics ADD COLUMN effort ...
+    # This must not fail with duplicate column name: effort
+    await db.apply_migrations(db_path=tmp_db_path)
+
+    async with db.get_db_connection(tmp_db_path) as conn:
+        async with conn.execute("SELECT MAX(version) as v FROM schema_migrations") as cursor:
+            row = await cursor.fetchone()
+            assert row is not None
+            assert row["v"] >= 4
+
+

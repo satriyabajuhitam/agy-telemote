@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import functools
 import html
 import logging
 from pathlib import Path
@@ -20,11 +21,13 @@ from typing import (
     Generic,
     Optional,
     ParamSpec,
+    Protocol,
     Set,
     TypeVar,
 )
 
-from . import config, stt
+from . import config, db, stt
+from .presentation import sync_topic_title, truncate_topic_title
 
 logger = logging.getLogger(__name__)
 
@@ -50,16 +53,23 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
+class _TrackerProtocol(Protocol):
+    @classmethod
+    def get_default(cls) -> object:
+        ...
+
+
 class _HybridTrackerMethod(Generic[_P, _R]):
     def __init__(self, fn: Callable[..., _R]) -> None:
         self.fn = fn
 
     def __get__(
         self,
-        obj: Optional[PendingDirectiveTracker],
-        cls: Optional[type[PendingDirectiveTracker]] = None,
+        obj: Optional[object],
+        cls: Optional[type[_TrackerProtocol]] = None,
     ) -> Callable[_P, _R]:
         if obj is None and cls is not None:
+            @functools.wraps(self.fn)
             def class_wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
                 default_inst = cls.get_default()
                 return self.fn(default_inst, *args, **kwargs)
@@ -68,11 +78,19 @@ class _HybridTrackerMethod(Generic[_P, _R]):
         return self.fn.__get__(obj, cls)
 
 
-class PendingDirectiveTracker:
-    """In-memory ephemeral pending directive tracker bound to (chat_id, thread_id) with 5-minute TTL."""
+_T = TypeVar("_T")
 
-    _default: Optional[PendingDirectiveTracker] = None
+
+class _BaseEphemeralTracker(Generic[_T]):
+    """Base generic in-memory ephemeral tracker bound to (chat_id, thread_id) with TTL."""
+
+    _default: Any = None
     _default_lock: threading.Lock = threading.Lock()
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._default = None
+        cls._default_lock = threading.Lock()
 
     def __init__(
         self,
@@ -81,14 +99,14 @@ class PendingDirectiveTracker:
     ) -> None:
         self.ttl = ttl
         self.clock_fn = clock_fn
-        self._entries: dict[tuple[int, int], tuple[str, float]] = {}
+        self._entries: dict[tuple[int, int], tuple[_T, float]] = {}
         self._lock = threading.RLock()
 
     @classmethod
-    def get_default(cls) -> PendingDirectiveTracker:
+    def get_default(cls) -> Any:
         with cls._default_lock:
             if cls._default is None:
-                cls._default = PendingDirectiveTracker()
+                cls._default = cls()
             return cls._default
 
     @classmethod
@@ -101,45 +119,41 @@ class PendingDirectiveTracker:
         c_id: int = 0
         if isinstance(chat_id, int) and not isinstance(chat_id, bool):
             c_id = chat_id
-        elif isinstance(chat_id, str) and chat_id.strip().lstrip("-").isdigit():
-            c_id = int(chat_id.strip())
+        elif isinstance(chat_id, str):
+            try:
+                c_id = int(chat_id.strip())
+            except ValueError:
+                c_id = 0
 
         t_id: int = 0
         if isinstance(thread_id, int) and not isinstance(thread_id, bool):
-            t_id = thread_id
-        elif isinstance(thread_id, str) and thread_id.strip().lstrip("-").isdigit():
-            t_id = int(thread_id.strip())
+            t_id = max(0, thread_id)
+        elif isinstance(thread_id, str):
+            try:
+                t_id = max(0, int(thread_id.strip()))
+            except ValueError:
+                t_id = 0
 
         return (c_id, t_id)
 
-    @_HybridTrackerMethod
-    def set_pending(
+    def _set_entry(
         self,
-        chat_id: int,
-        thread_id: Optional[int],
-        directive: str,
+        chat_id: int | str,
+        thread_id: Optional[int | str],
+        value: _T,
     ) -> None:
-        if not directive or not isinstance(directive, str):
-            return
-        sanitized = directive.replace("\x00", "")
-        sanitized = re.sub(r"[\r\n]+", " ", sanitized).strip()
-        tokens = sanitized.split()
-        if not tokens:
-            return
-        first_tok = re.sub(r"^/+", "/", tokens[0])
-        command_name = first_tok.lstrip("/")
-        command_name = re.sub(r"[\r\n\x00]", "", command_name)
-        if not command_name:
-            return
-        clean_dir = normalize_command(f"/{command_name}")
         key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return
         with self._lock:
             now = self.clock_fn()
-            self._entries[key] = (clean_dir, now)
+            self._entries[key] = (value, now)
 
     @_HybridTrackerMethod
-    def get_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
+    def get_pending(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[_T]:
         key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return None
         with self._lock:
             now = self.clock_fn()
             entry = self._entries.get(key)
@@ -152,8 +166,10 @@ class PendingDirectiveTracker:
             return val
 
     @_HybridTrackerMethod
-    def consume_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> Optional[str]:
+    def consume_pending(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[_T]:
         key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return None
         with self._lock:
             now = self.clock_fn()
             entry = self._entries.pop(key, None)
@@ -165,8 +181,10 @@ class PendingDirectiveTracker:
             return val
 
     @_HybridTrackerMethod
-    def clear_pending(self, chat_id: int, thread_id: Optional[int] = 0) -> None:
+    def clear_pending(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> None:
         key = self._normalize_key(chat_id, thread_id)
+        if key[0] == 0:
+            return
         with self._lock:
             self._entries.pop(key, None)
 
@@ -183,6 +201,85 @@ class PendingDirectiveTracker:
                 if self._entries.pop(k, None) is not None:
                     pruned += 1
             return pruned
+
+
+class PendingDirectiveTracker(_BaseEphemeralTracker[str]):
+    """In-memory ephemeral pending directive tracker bound to (chat_id, thread_id) with 5-minute TTL."""
+
+    @_HybridTrackerMethod
+    def set_pending(
+        self,
+        chat_id: int | str,
+        thread_id: Optional[int | str],
+        directive: str,
+    ) -> None:
+        if not directive or not isinstance(directive, str):
+            return
+        sanitized = directive.replace("\x00", "")
+        sanitized = re.sub(r"[\r\n]+", " ", sanitized).strip()
+        tokens = sanitized.split()
+        if not tokens:
+            return
+        first_tok = re.sub(r"^/+", "/", tokens[0])
+        command_name = first_tok.lstrip("/")
+        command_name = re.sub(r"[\r\n\x00]", "", command_name)
+        if not command_name:
+            return
+        clean_dir = normalize_command(f"/{command_name}")
+        self._set_entry(chat_id, thread_id, clean_dir)
+
+
+PENDING_TITLE_RENAME = "PENDING_TITLE_RENAME"
+
+
+class PendingActionTracker(_BaseEphemeralTracker[str]):
+    """In-memory ephemeral pending action tracker bound to (chat_id, thread_id) with 5-minute TTL."""
+
+    PENDING_TITLE_RENAME: str = PENDING_TITLE_RENAME
+
+    @_HybridTrackerMethod
+    def set_pending(
+        self,
+        chat_id: int | str,
+        thread_id: Optional[int | str] = 0,
+        action: str = PENDING_TITLE_RENAME,
+    ) -> None:
+        if not action or not isinstance(action, str):
+            return
+        sanitized = action.strip()
+        if not sanitized:
+            return
+        self._set_entry(chat_id, thread_id, sanitized)
+
+    @_HybridTrackerMethod
+    def has_pending(
+        self,
+        chat_id: int | str,
+        thread_id: Optional[int | str] = 0,
+        action: Optional[str] = None,
+    ) -> bool:
+        pending = self.get_pending(chat_id, thread_id)
+        if pending is None:
+            return False
+        if action is not None:
+            return pending == action
+        return True
+
+    set_action = set_pending
+
+    @_HybridTrackerMethod
+    def get_action(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[str]:
+        return self.get_pending(chat_id, thread_id)
+
+    @_HybridTrackerMethod
+    def consume_action(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> Optional[str]:
+        return self.consume_pending(chat_id, thread_id)
+
+    @_HybridTrackerMethod
+    def clear_action(self, chat_id: int | str, thread_id: Optional[int | str] = 0) -> None:
+        self.clear_pending(chat_id, thread_id)
+
+    has_action = has_pending
 
 
 class UploadStorage:
@@ -788,7 +885,6 @@ async def resolve_context_envelope(
 
     if not topic_val and chat_id and thread_id:
         try:
-            from . import db
             topic_record = await db.get_topic(chat_id, thread_id)
             if topic_record and isinstance(topic_record.get("topic_name"), str):
                 rec_name = topic_record["topic_name"].strip()
@@ -1181,6 +1277,7 @@ class MessageIntake:
         enable_voice: Optional[bool] = None,
         download_timeout: float = 30.0,
         directive_tracker: Optional[PendingDirectiveTracker] = None,
+        action_tracker: Optional[PendingActionTracker] = None,
     ) -> None:
         self._uploads_dir = Path(uploads_dir).resolve()
         self.storage = UploadStorage(self._uploads_dir)
@@ -1192,6 +1289,7 @@ class MessageIntake:
         self.enable_voice = enable_voice
         self.download_timeout = download_timeout
         self._directive_tracker = directive_tracker
+        self._action_tracker = action_tracker
         self.album_debouncer = AlbumDebouncer(
             storage=self.storage,
             on_ingested=self.on_ingested,
@@ -1213,6 +1311,16 @@ class MessageIntake:
         self._directive_tracker = value
         if hasattr(self, "album_debouncer") and self.album_debouncer is not None:
             self.album_debouncer.directive_tracker = value
+
+    @property
+    def action_tracker(self) -> PendingActionTracker:
+        if self._action_tracker is not None:
+            return self._action_tracker
+        return PendingActionTracker.get_default()
+
+    @action_tracker.setter
+    def action_tracker(self, value: Optional[PendingActionTracker]) -> None:
+        self._action_tracker = value
 
     @property
     def uploads_dir(self) -> Path:
@@ -1367,6 +1475,7 @@ class MessageIntake:
             return
 
         self.directive_tracker.prune_expired()
+        self.action_tracker.prune_expired()
 
         raw_chat = getattr(message, "chat_id", None)
         if not isinstance(raw_chat, int) and hasattr(message, "chat") and message.chat:
@@ -1379,6 +1488,29 @@ class MessageIntake:
         raw_mid = getattr(message, "message_id", None)
         user_message_id = raw_mid if isinstance(raw_mid, int) else None
         tg_bot = bot or getattr(message, "get_bot", lambda: None)() or getattr(message, "bot", None)
+
+        if self.action_tracker.get_pending(chat_id, thread_id) == PENDING_TITLE_RENAME:
+            raw_text = getattr(message, "text", None)
+            if raw_text is None:
+                raw_text = getattr(message, "caption", None)
+
+            clean_title = ""
+            if raw_text is not None:
+                sanitized_raw = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(raw_text))
+                clean_title = " ".join(sanitized_raw.split()).strip()
+            sanitized_title = truncate_topic_title(clean_title).strip()
+
+            if not sanitized_title:
+                await self._safe_reply_text(
+                    message,
+                    "Please provide a valid non-empty title for this topic:",
+                )
+                return
+
+            if self.action_tracker.consume_pending(chat_id, thread_id) == PENDING_TITLE_RENAME:
+                result = await sync_topic_title(chat_id, thread_id, sanitized_title, tg_bot)
+                await self._safe_reply_text(message, result.message)
+                return
 
         # 1. Media groups (albums)
         raw_mg_id = getattr(message, "media_group_id", None)

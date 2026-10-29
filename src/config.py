@@ -106,6 +106,11 @@ ALLOWED_MODELS = {"flash_lite", "flash", "pro"}
 if DEFAULT_MODEL not in ALLOWED_MODELS:
     DEFAULT_MODEL = "flash"
 
+DEFAULT_EFFORT = os.getenv("DEFAULT_EFFORT", "medium").strip().lower()
+ALLOWED_EFFORTS = {"low", "medium", "high"}
+if DEFAULT_EFFORT not in ALLOWED_EFFORTS:
+    DEFAULT_EFFORT = "medium"
+
 AGY_BIN = Path(os.getenv("AGY_BIN", str(USER_HOME_DIR / ".local/bin/agy")))
 AGENTAPI_BIN = AGY_BIN
 BRAIN_DIR = Path(os.getenv("BRAIN_DIR", str(USER_HOME_DIR / ".gemini/antigravity-cli/brain")))

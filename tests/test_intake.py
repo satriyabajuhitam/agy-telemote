@@ -12,7 +12,9 @@ from src.intake import (
     IngestedPrompt,
     MessageIntake,
     PathTraversalError,
+    PendingActionTracker,
     PendingDirectiveTracker,
+    PENDING_TITLE_RENAME,
     UploadStorage,
     _MediaGroupBuffer,
     _assemble_prompt,
@@ -6008,4 +6010,865 @@ def test_pending_directive_tracker_class_level_prune_expired_ERR_09():
         assert PendingDirectiveTracker.get_pending(8888, 1) == "/review"
     finally:
         PendingDirectiveTracker.reset_default()
+
+
+def test_pending_action_tracker_basic_lifecycle():
+    tracker = PendingActionTracker()
+    assert tracker.get_pending(1001, 42) is None
+    assert tracker.consume_pending(1001, 42) is None
+
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    consumed = tracker.consume_pending(1001, 42)
+    assert consumed == PENDING_TITLE_RENAME
+    assert tracker.get_pending(1001, 42) is None
+
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+    tracker.clear_pending(1001, 42)
+    assert tracker.get_pending(1001, 42) is None
+
+
+def test_pending_action_tracker_5min_ttl_expiration():
+    current_time = 1000.0
+    tracker = PendingActionTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    current_time = 1299.9
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    current_time = 1300.1
+    assert tracker.get_pending(1001, 42) is None
+    assert tracker.consume_pending(1001, 42) is None
+
+
+def test_pending_action_tracker_prune_expired():
+    current_time = 1000.0
+    tracker = PendingActionTracker(ttl=300.0, clock_fn=lambda: current_time)
+
+    tracker.set_pending(1001, 1, PENDING_TITLE_RENAME)
+    tracker.set_pending(1001, 2, PENDING_TITLE_RENAME)
+
+    current_time = 1100.0
+    tracker.set_pending(1001, 3, PENDING_TITLE_RENAME)
+
+    current_time = 1350.0
+    pruned = tracker.prune_expired()
+    assert pruned == 2
+    assert tracker.get_pending(1001, 1) is None
+    assert tracker.get_pending(1001, 2) is None
+    assert tracker.get_pending(1001, 3) == PENDING_TITLE_RENAME
+
+
+def test_pending_action_tracker_singleton_and_classmethods():
+    PendingActionTracker.reset_default()
+    try:
+        PendingActionTracker.set_pending(777, 42, PENDING_TITLE_RENAME)
+        assert PendingActionTracker.get_pending(777, 42) == PENDING_TITLE_RENAME
+
+        consumed = PendingActionTracker.consume_pending(777, 42)
+        assert consumed == PENDING_TITLE_RENAME
+        assert PendingActionTracker.get_pending(777, 42) is None
+
+        PendingActionTracker.set_pending(777, 42, PENDING_TITLE_RENAME)
+        PendingActionTracker.clear_pending(777, 42)
+        assert PendingActionTracker.get_pending(777, 42) is None
+    finally:
+        PendingActionTracker.reset_default()
+
+
+def test_pending_action_tracker_normalize_key():
+    tracker = PendingActionTracker()
+    tracker.set_pending("-10012345", "42", PENDING_TITLE_RENAME)
+    assert tracker.get_pending(-10012345, 42) == PENDING_TITLE_RENAME
+    assert tracker.get_pending("-10012345", 42) == PENDING_TITLE_RENAME
+
+
+def test_pending_action_tracker_malformed_keys_and_zero_chat_guard():
+    tracker = PendingActionTracker()
+    assert tracker._normalize_key("--10012345", "--42") == (0, 0)
+    assert tracker._normalize_key("+10012345", "42") == (10012345, 42)
+    assert tracker._normalize_key("invalid", "not_a_thread") == (0, 0)
+    assert tracker._normalize_key(None, 42) == (0, 42)
+
+    # chat_id=0 MUST NOT be registered or stored
+    tracker.set_pending(0, 42, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(0, 42) is None
+    assert tracker.consume_pending(0, 42) is None
+    assert len(tracker._entries) == 0
+
+
+def test_pending_action_tracker_has_pending_and_has_action():
+    tracker = PendingActionTracker()
+    assert tracker.has_pending(1001, 42) is False
+    assert tracker.has_action(1001, 42, PENDING_TITLE_RENAME) is False
+
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+    assert tracker.has_pending(1001, 42) is True
+    assert tracker.has_action(1001, 42, PENDING_TITLE_RENAME) is True
+    assert tracker.has_action(1001, 42, "OTHER_ACTION") is False
+
+
+def test_pending_action_tracker_concurrent_atomic_consumption():
+    import concurrent.futures
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    results: list[str | None] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [executor.submit(tracker.consume_pending, 1001, 42) for _ in range(8)]
+        for f in concurrent.futures.as_completed(futures):
+            results.append(f.result())
+
+    assert results.count(PENDING_TITLE_RENAME) == 1
+    assert results.count(None) == 7
+    assert tracker.get_pending(1001, 42) is None
+
+
+def test_pending_directive_tracker_malformed_key_normalization():
+    assert PendingDirectiveTracker._normalize_key("--10012345", "--42") == (0, 0)
+    assert PendingDirectiveTracker._normalize_key("+10012345", "42") == (10012345, 42)
+
+
+def test_message_intake_action_tracker_property(tmp_path: Path):
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=AsyncMock(),
+    )
+    assert isinstance(intake.action_tracker, PendingActionTracker)
+
+    custom_tracker = PendingActionTracker(ttl=60.0)
+    intake.action_tracker = custom_tracker
+    assert intake.action_tracker is custom_tracker
+
+
+@pytest.mark.asyncio
+async def test_message_intake_title_interception_ttl_04(tmp_path: Path, monkeypatch):
+    """Scenario [TTL-04]: Reply to Title Prompt Intercepted to Update Database and Telegram Tab with Zero LLM Tokens."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 42
+    msg.message_id = 701
+    msg.text = "Refactor Engine Architecture"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    # 1. Intercepted before prompt assembly or queue dispatch
+    on_ingested.assert_not_called()
+
+    # 2. SQLite topic_name updated to "Refactor Engine Architecture"
+    updated_topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert updated_topic is not None
+    assert updated_topic["topic_name"] == "Refactor Engine Architecture"
+
+    # 3. Invoked Telegram API bot.edit_forum_topic(1001, 42, name="Refactor Engine Architecture")
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name="Refactor Engine Architecture")
+
+    # 4. Delivered confirmation message
+    msg.reply_text.assert_awaited_once()
+    reply_args = msg.reply_text.call_args[0]
+    assert "🏷️ Topic title updated to Refactor Engine Architecture" in reply_args[0]
+
+    # 5. Cleared pending action from PendingActionTracker
+    assert tracker.get_pending(1001, 42) is None
+
+
+@pytest.mark.asyncio
+async def test_message_intake_title_interception_general_thread_zero(tmp_path: Path, monkeypatch):
+    """General thread (thread_id=0) title rename updates SQLite database without calling edit_forum_topic."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=0, topic_name="Original General", db_path=tmp_db)
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 0, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 0
+    msg.message_id = 702
+    msg.text = "Main Workspace Hub"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_not_called()
+    updated_topic = await db.get_topic(1001, 0, db_path=tmp_db)
+    assert updated_topic is not None
+    assert updated_topic["topic_name"] == "Main Workspace Hub"
+    bot.edit_forum_topic.assert_not_called()
+    msg.reply_text.assert_awaited_once()
+    assert "Main Workspace Hub" in msg.reply_text.call_args[0][0]
+    assert tracker.get_pending(1001, 0) is None
+
+
+@pytest.mark.asyncio
+async def test_message_intake_title_interception_edit_error_resilience(tmp_path: Path, monkeypatch):
+    """Failure in Telegram API edit_forum_topic is caught gracefully, keeping DB updated and pending cleared."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 42
+    msg.message_id = 703
+    msg.text = "Resilient Rename"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock(side_effect=RuntimeError("Telegram API timeout"))
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_not_called()
+    updated_topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert updated_topic is not None
+    assert updated_topic["topic_name"] == "Resilient Rename"
+    assert tracker.get_pending(1001, 42) is None
+    msg.reply_text.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_title_interception_truncation(tmp_path: Path, monkeypatch):
+    """Title reply is sanitized and safely truncated under 128 UTF-16 units before DB and API updates."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original", db_path=tmp_db)
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    raw_input = "Line1\nLine2\r\n" + "A" * 150
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 42
+    msg.message_id = 704
+    msg.text = raw_input
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_not_called()
+    updated_topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert updated_topic is not None
+    saved_title = updated_topic["topic_name"]
+    assert len(saved_title) <= 128
+    assert "\n" not in saved_title
+    assert "\r" not in saved_title
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name=saved_title)
+
+
+@pytest.mark.asyncio
+async def test_bare_new_command_and_title_interception_ttl_05(tmp_path: Path, monkeypatch):
+    """Scenario [TTL-05]: Bare /new sets pending state and initial reply in new thread is intercepted."""
+    from telegram import ForceReply
+    from src import config, db
+    from src.handlers import commands
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db)
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+
+    # Step 1: User sends bare /new in General thread (thread_id=0)
+    from tests.test_commands import make_mock_update
+    update, context = make_mock_update(user_id=123, chat_id=1001, thread_id=0, text="/new", args=[])
+    context.bot_data = {"action_tracker": tracker}
+
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 99
+    context.bot.create_forum_topic = AsyncMock(return_value=mock_topic)
+
+    await commands.new_handler(update, context)
+
+    # Forum topic created with fallback name
+    expected_fallback = f"{config.PROJECT_DIR.name} (New Session)"
+    context.bot.create_forum_topic.assert_awaited_once_with(chat_id=1001, name=expected_fallback)
+
+    # PENDING_TITLE_RENAME registered for (1001, 99)
+    assert tracker.get_pending(1001, 99) == PENDING_TITLE_RENAME
+
+    # Prompted user for topic title
+    prompt_found = False
+    for call in context.bot.send_message.call_args_list:
+        kwargs = call[1] if len(call) > 1 else {}
+        if kwargs.get("message_thread_id") == 99 and "title" in str(kwargs.get("text", "")).lower():
+            assert isinstance(kwargs.get("reply_markup"), ForceReply)
+            prompt_found = True
+            break
+    assert prompt_found, "Bot did not prompt for topic title with ForceReply in new thread"
+
+    # Step 2: User sends initial reply in the newly created thread
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    reply_msg = MagicMock()
+    reply_msg.chat_id = 1001
+    reply_msg.message_thread_id = 99
+    reply_msg.message_id = 801
+    reply_msg.text = "Build High Performance Pipeline"
+    reply_msg.caption = None
+    reply_msg.document = None
+    reply_msg.photo = None
+    reply_msg.voice = None
+    reply_msg.media_group_id = None
+    reply_msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(reply_msg, bot=bot)
+
+    # Initial reply is intercepted, 0 LLM turn tokens consumed
+    on_ingested.assert_not_called()
+    saved = await db.get_topic(1001, 99, db_path=tmp_db)
+    assert saved is not None
+    assert saved["topic_name"] == "Build High Performance Pipeline"
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 99, name="Build High Performance Pipeline")
+    assert tracker.get_pending(1001, 99) is None
+
+
+setattr(test_message_intake_title_interception_ttl_04, "TTL-04", True)
+setattr(test_bare_new_command_and_title_interception_ttl_05, "TTL-05", True)
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-TITLE-EMPTY")
+async def test_message_intake_title_empty_or_expired_rejection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scenario [EDGE-TITLE-EMPTY]: Empty or Whitespace-Only Reply Re-prompts or Rejects Without Corrupting Topic Title."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg_whitespace = MagicMock()
+    msg_whitespace.chat_id = 1001
+    msg_whitespace.message_thread_id = 42
+    msg_whitespace.message_id = 901
+    msg_whitespace.text = "   \n\t  \n  "
+    msg_whitespace.caption = None
+    msg_whitespace.document = None
+    msg_whitespace.photo = None
+    msg_whitespace.voice = None
+    msg_whitespace.media_group_id = None
+    msg_whitespace.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg_whitespace, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_not_called()
+    topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == "Original Name"
+    msg_whitespace.reply_text.assert_awaited_once()
+    assert "non-empty title" in msg_whitespace.reply_text.call_args[0][0].lower()
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    msg_empty = MagicMock()
+    msg_empty.chat_id = 1001
+    msg_empty.message_thread_id = 42
+    msg_empty.message_id = 902
+    msg_empty.text = ""
+    msg_empty.caption = None
+    msg_empty.document = None
+    msg_empty.photo = None
+    msg_empty.voice = None
+    msg_empty.media_group_id = None
+    msg_empty.reply_text = AsyncMock()
+
+    await intake.handle_message(msg_empty, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_not_called()
+    topic_after_empty = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic_after_empty is not None
+    assert topic_after_empty["topic_name"] == "Original Name"
+    msg_empty.reply_text.assert_awaited_once()
+    assert "non-empty title" in msg_empty.reply_text.call_args[0][0].lower()
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    msg_none = MagicMock()
+    msg_none.chat_id = 1001
+    msg_none.message_thread_id = 42
+    msg_none.message_id = 903
+    msg_none.text = None
+    msg_none.caption = None
+    msg_none.document = None
+    msg_none.photo = None
+    msg_none.voice = None
+    msg_none.media_group_id = None
+    msg_none.reply_text = AsyncMock()
+
+    await intake.handle_message(msg_none, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_not_called()
+    topic_after_none = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic_after_none is not None
+    assert topic_after_none["topic_name"] == "Original Name"
+    msg_none.reply_text.assert_awaited_once()
+    assert "non-empty title" in msg_none.reply_text.call_args[0][0].lower()
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    msg_control = MagicMock()
+    msg_control.chat_id = 1001
+    msg_control.message_thread_id = 42
+    msg_control.message_id = 904
+    msg_control.text = "\x00\x01\x1f\x7f  \n "
+    msg_control.caption = None
+    msg_control.document = None
+    msg_control.photo = None
+    msg_control.voice = None
+    msg_control.media_group_id = None
+    msg_control.reply_text = AsyncMock()
+
+    await intake.handle_message(msg_control, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_not_called()
+    topic_after_ctrl = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic_after_ctrl is not None
+    assert topic_after_ctrl["topic_name"] == "Original Name"
+    msg_control.reply_text.assert_awaited_once()
+    assert "non-empty title" in msg_control.reply_text.call_args[0][0].lower()
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    msg_caption_whitespace = MagicMock()
+    msg_caption_whitespace.chat_id = 1001
+    msg_caption_whitespace.message_thread_id = 42
+    msg_caption_whitespace.message_id = 905
+    msg_caption_whitespace.text = None
+    msg_caption_whitespace.caption = "   \t\n  "
+    msg_caption_whitespace.document = MagicMock()
+    msg_caption_whitespace.photo = None
+    msg_caption_whitespace.voice = None
+    msg_caption_whitespace.media_group_id = None
+    msg_caption_whitespace.reply_text = AsyncMock()
+
+    await intake.handle_message(msg_caption_whitespace, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_not_called()
+    topic_after_cap = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic_after_cap is not None
+    assert topic_after_cap["topic_name"] == "Original Name"
+    msg_caption_whitespace.reply_text.assert_awaited_once()
+    assert "non-empty title" in msg_caption_whitespace.reply_text.call_args[0][0].lower()
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    msg_valid = MagicMock()
+    msg_valid.chat_id = 1001
+    msg_valid.message_thread_id = 42
+    msg_valid.message_id = 906
+    msg_valid.text = "Renamed Project Apollo"
+    msg_valid.caption = None
+    msg_valid.document = None
+    msg_valid.photo = None
+    msg_valid.voice = None
+    msg_valid.media_group_id = None
+    msg_valid.reply_text = AsyncMock()
+
+    await intake.handle_message(msg_valid, bot=bot)
+
+    on_ingested.assert_not_called()
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name="Renamed Project Apollo")
+    topic_after_valid = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic_after_valid is not None
+    assert topic_after_valid["topic_name"] == "Renamed Project Apollo"
+    assert tracker.get_pending(1001, 42) is None
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-TITLE-TTL-EXPIRED")
+async def test_message_intake_title_empty_or_expired_ttl_fallthrough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scenario [EDGE-TITLE-TTL-EXPIRED]: Expired Pending Title Action Treats Late Reply as Standard Prompt Payload."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    PendingActionTracker.reset_default()
+    current_time = 1000.0
+    tracker = PendingActionTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+        clock_fn=lambda: current_time,
+    )
+
+    current_time = 1299.0
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    current_time = 1300.1
+
+    msg = MagicMock()
+    msg.chat_id = 1001
+    msg.message_thread_id = 42
+    msg.message_id = 907
+    msg.text = "How does quantum entanglement work?"
+    msg.caption = None
+    msg.document = None
+    msg.photo = None
+    msg.voice = None
+    msg.media_group_id = None
+    msg.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(1001, 42) is None
+
+    topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == "Original Name"
+
+    bot.edit_forum_topic.assert_not_called()
+
+    on_ingested.assert_awaited_once()
+    ingested = on_ingested.call_args[0][0]
+    assert ingested.chat_id == 1001
+    assert ingested.thread_id == 42
+    assert "How does quantum entanglement work?" in ingested.prompt
+
+
+setattr(test_message_intake_title_empty_or_expired_rejection, "EDGE-TITLE-EMPTY", True)
+setattr(test_message_intake_title_empty_or_expired_ttl_fallthrough, "EDGE-TITLE-TTL-EXPIRED", True)
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-TITLE-CONCURRENT")
+async def test_message_intake_concurrent_duplicate_reply_edge_title_concurrent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scenario [EDGE-TITLE-CONCURRENT]: Concurrent duplicate replies consume pending title state idempotently."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg1 = MagicMock()
+    msg1.from_user = MagicMock(id=123)
+    msg1.chat_id = 1001
+    msg1.message_thread_id = 42
+    msg1.message_id = 911
+    msg1.text = "First Reply Title"
+    msg1.caption = None
+    msg1.document = None
+    msg1.photo = None
+    msg1.voice = None
+    msg1.media_group_id = None
+    msg1.reply_text = AsyncMock()
+
+    msg2 = MagicMock()
+    msg2.from_user = MagicMock(id=123)
+    msg2.chat_id = 1001
+    msg2.message_thread_id = 42
+    msg2.message_id = 912
+    msg2.text = "Second Reply Title"
+    msg2.caption = None
+    msg2.document = None
+    msg2.photo = None
+    msg2.voice = None
+    msg2.media_group_id = None
+    msg2.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    with patch.object(tracker, "consume_pending", wraps=tracker.consume_pending) as mock_consume:
+        await asyncio.gather(
+            intake.handle_message(msg1, bot=bot),
+            intake.handle_message(msg2, bot=bot),
+        )
+        mock_consume.assert_called()
+
+    assert tracker.get_pending(1001, 42) is None
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name="First Reply Title")
+
+    topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == "First Reply Title"
+
+    on_ingested.assert_called_once()
+    ingested_arg = on_ingested.call_args[0][0]
+    assert "Second Reply Title" in ingested_arg.prompt
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-TITLE-CONCURRENT")
+async def test_message_intake_concurrent_duplicate_reply_both_see_pending_edge_title_concurrent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario [EDGE-TITLE-CONCURRENT]: Both tasks observe pending state concurrently; atomic consume prevents duplicate rename and preserves second message."""
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg1 = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=1001,
+        message_thread_id=42,
+        message_id=911,
+        text="First Reply Title",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+    msg2 = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=1001,
+        message_thread_id=42,
+        message_id=912,
+        text="Second Query After Title",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    orig_get_pending = tracker.get_pending
+    calls = 0
+
+    def mock_get_pending(cid, tid):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return PENDING_TITLE_RENAME
+        return orig_get_pending(cid, tid)
+
+    monkeypatch.setattr(tracker, "get_pending", mock_get_pending)
+
+    await asyncio.gather(
+        intake.handle_message(msg1, bot=bot),
+        intake.handle_message(msg2, bot=bot),
+    )
+
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name="First Reply Title")
+    topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == "First Reply Title"
+
+    on_ingested.assert_called_once()
+    ingested_arg = on_ingested.call_args[0][0]
+    assert "Second Query After Title" in ingested_arg.prompt
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-04")
+async def test_message_intake_title_reply_permission_forbidden_err_04(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario [ERR-04]: Telegram Forbidden permission error during intake topic edit handled gracefully."""
+    from telegram.error import Forbidden
+    from src import config, db
+
+    tmp_db = tmp_path / "test.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+    await db.save_topic(chat_id=1001, thread_id=42, topic_name="Original Name", db_path=tmp_db)
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=1001,
+        message_thread_id=42,
+        message_id=911,
+        text="New Title Forbidden",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock(side_effect=Forbidden("Bot lacks can_manage_topics"))
+
+    await intake.handle_message(msg, bot=bot)
+
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name="New Title Forbidden")
+    topic = await db.get_topic(1001, 42, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == "New Title Forbidden"
+
+    msg.reply_text.assert_awaited_once()
+    reply_text = msg.reply_text.call_args[0][0]
+    assert "New Title Forbidden" in reply_text
+    assert "permissions" in reply_text.lower()
+
+
+setattr(test_message_intake_concurrent_duplicate_reply_edge_title_concurrent, "EDGE-TITLE-CONCURRENT", True)
+setattr(test_message_intake_concurrent_duplicate_reply_both_see_pending_edge_title_concurrent, "EDGE-TITLE-CONCURRENT", True)
+setattr(test_message_intake_title_reply_permission_forbidden_err_04, "ERR-04", True)
+
+
 

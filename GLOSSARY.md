@@ -142,4 +142,17 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
   An interactive verification barrier requiring explicit secondary approval via inline buttons before executing destructive actions (such as topic purge via `/delete`).
   _Avoid_: Delete guard, double check, prompt confirmation.
 
+- **Pending Action Tracker**:
+  The in-memory TTL-bounded state tracker in the Intake module recording ephemeral user interaction states (such as pending topic renames), intercepting incoming replies before prompt assembly and routing them directly to administrative Telegram API handlers without consuming LLM turns.
+  _Avoid_: State machine, session cache, directive store.
+
+- **Artifact Forwarder**:
+  The filtered pipeline in the Turn Runner and Presentation modules capturing agent deliverable files (plans, reports, media) emitted by `write_file`/`edit_file` tools and delivering them to the topic as native Telegram documents.
+  _Avoid_: File uploader, attachment sender, output forwarder.
+
+- **Reasoning Effort**:
+  The per-topic operational parameter (`low`, `medium`, `high`) controlling the agent's depth of thought during turn execution, persisted in the State Database and passed via CLI flags.
+  _Avoid_: Think level, depth setting, model difficulty.
+
+
 

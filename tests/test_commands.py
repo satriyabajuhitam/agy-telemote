@@ -1,14 +1,17 @@
 import asyncio
+from datetime import timedelta
+import httpx
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
-from telegram import Update, User, Chat, Message
+from telegram import Chat, InlineKeyboardMarkup, Message, Update, User
 from telegram.constants import ParseMode
 from telegram.error import (
     BadRequest,
     Forbidden,
     NetworkError,
     RetryAfter,
+    TelegramError,
     TimedOut,
 )
 
@@ -1587,7 +1590,7 @@ async def test_status_handler_topic_queue_metrics_variations(tmp_db_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_title_handler_ttl_01_topic_title_sync(tmp_db_path, monkeypatch):
+async def test_title_inline_ttl_01_topic_title_sync(tmp_db_path, monkeypatch):
     """Scenario [TTL-01]: Topic Title Updated in SQLite Database and Telegram Forum Topic API."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -1622,10 +1625,83 @@ async def test_title_handler_ttl_01_topic_title_sync(tmp_db_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_title_handler_ttl_02_empty_arguments_emits_force_reply(tmp_db_path, monkeypatch):
-    """Scenario [TTL-02]: Empty Title Command Invocation Emits ForceReply Prompt."""
-    from telegram import ForceReply
+async def test_title_inline_rename_alias_ttl_01(tmp_db_path, monkeypatch):
+    """Scenario [TTL-01] Alias: /rename Command Invocation with Inline Arguments."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
 
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Old Topic Title",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/rename Database Migration Task",
+        args=["Database", "Migration", "Task"],
+    )
+
+    await commands.rename_handler(update, context)
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Database Migration Task"
+    assert topic["effort"] == "high"
+
+    context.bot.edit_forum_topic.assert_called_once_with(777, 42, name="Database Migration Task")
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Database Migration Task" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_title_inline_no_args_array_fallback(tmp_db_path, monkeypatch):
+    """Scenario [TTL-01] Fallback: Inline title parsed from message.text when context.args is empty."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Initial Topic",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Text Only Title",
+        args=[],
+    )
+
+    await commands.title_handler(update, context)
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Text Only Title"
+    context.bot.edit_forum_topic.assert_called_once_with(777, 42, name="Text Only Title")
+
+
+test_title_handler_ttl_01_topic_title_sync = test_title_inline_ttl_01_topic_title_sync
+
+
+@pytest.mark.asyncio
+async def test_title_bare_ttl_02_registers_pending_action_and_force_reply(tmp_db_path, monkeypatch):
+    """Scenario [TTL-02]: Empty Title Command Invocation Emits ForceReply Prompt and Registers PENDING_TITLE_RENAME."""
+    import time
+    from telegram import ForceReply
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
+
+    PendingActionTracker.reset_default()
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1645,7 +1721,11 @@ async def test_title_handler_ttl_02_empty_arguments_emits_force_reply(tmp_db_pat
         args=[],
     )
 
+    start_time = time.monotonic()
     await commands.title_handler(update, context)
+    elapsed_ms = (time.monotonic() - start_time) * 1000.0
+
+    assert elapsed_ms < 100.0, f"Execution took {elapsed_ms}ms, expected <100ms"
 
     update.message.reply_text.assert_called_once()
     reply_kwargs = update.message.reply_text.call_args[1]
@@ -1655,6 +1735,8 @@ async def test_title_handler_ttl_02_empty_arguments_emits_force_reply(tmp_db_pat
     reply_text = update.message.reply_text.call_args[0][0]
     assert "title" in reply_text.lower()
 
+    assert PendingActionTracker.get_pending(777, 42) == PENDING_TITLE_RENAME
+
     topic = await db.get_topic(777, 42, db_path=tmp_db_path)
     assert topic is not None
     assert topic["topic_name"] == "Original Name"
@@ -1662,12 +1744,78 @@ async def test_title_handler_ttl_02_empty_arguments_emits_force_reply(tmp_db_pat
     context.bot.edit_forum_topic.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_title_bare_action_tracker_ttl_expiration(tmp_db_path, monkeypatch):
+    """Verify PendingActionTracker 5-minute TTL expiration for pending title rename."""
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
+
+    current_time = 1000.0
+    tracker = PendingActionTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(777, 42, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(777, 42) == PENDING_TITLE_RENAME
+
+    current_time = 1299.0
+    assert tracker.get_pending(777, 42) == PENDING_TITLE_RENAME
+
+    current_time = 1300.1
+    assert tracker.get_pending(777, 42) is None
+
+
+@pytest.mark.asyncio
+async def test_title_bare_injected_action_tracker_and_zero_chat_guard(tmp_db_path, monkeypatch):
+    """Verify title_handler respects context-injected action_tracker and guards against missing chat."""
+    from telegram import ForceReply
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
+
+    PendingActionTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    custom_tracker = PendingActionTracker(ttl=60.0)
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=888,
+        thread_id=55,
+        text="/title",
+        args=[],
+    )
+    context.bot_data = {"action_tracker": custom_tracker}
+
+    await commands.title_handler(update, context)
+
+    assert custom_tracker.get_pending(888, 55) == PENDING_TITLE_RENAME
+    assert PendingActionTracker.get_pending(888, 55) is None
+    reply_markup = update.message.reply_text.call_args[1].get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+
+    # Missing/zero chat ID guard
+    update_no_chat, context_no_chat = make_mock_update(
+        user_id=123,
+        chat_id=0,
+        thread_id=55,
+        text="/title",
+        args=[],
+    )
+    update_no_chat.effective_chat = None
+    await commands.title_handler(update_no_chat, context_no_chat)
+    assert custom_tracker.get_pending(0, 55) is None
+    assert PendingActionTracker.get_pending(0, 55) is None
+
+
+test_title_handler_ttl_02_empty_arguments_emits_force_reply = (
+    test_title_bare_ttl_02_registers_pending_action_and_force_reply
+)
 setattr(test_title_handler_ttl_01_topic_title_sync, "TTL-01", True)
+setattr(test_title_inline_ttl_01_topic_title_sync, "TTL-01", True)
+setattr(test_title_inline_rename_alias_ttl_01, "TTL-01", True)
+setattr(test_title_inline_no_args_array_fallback, "TTL-01", True)
+setattr(test_title_bare_ttl_02_registers_pending_action_and_force_reply, "TTL-02", True)
 setattr(test_title_handler_ttl_02_empty_arguments_emits_force_reply, "TTL-02", True)
 
 
 @pytest.mark.asyncio
-async def test_title_handler_ttl_03_title_truncation_and_control_character_sanitization(
+async def test_title_inline_ttl_03_title_truncation_and_control_character_sanitization(
     tmp_db_path, monkeypatch
 ):
     """Scenario [TTL-03]: Title Truncation and Control Character Sanitization Under 128 Characters."""
@@ -1717,6 +1865,54 @@ async def test_title_handler_ttl_03_title_truncation_and_control_character_sanit
 
 
 @pytest.mark.asyncio
+async def test_title_inline_ttl_03_without_args_array(tmp_db_path, monkeypatch):
+    """Scenario [TTL-03] Fallback: Title Truncation and Sanitization with empty args."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Initial Topic",
+        db_path=tmp_db_path,
+    )
+
+    raw_title = "Feature\nwith\nnewlines\x00\x08and\tcontrol\x1fchars   " + ("B" * 150)
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text=f"/title {raw_title}",
+        args=[],
+    )
+
+    await commands.title_handler(update, context)
+
+    context.bot.edit_forum_topic.assert_called_once()
+    passed_name = context.bot.edit_forum_topic.call_args[1]["name"]
+
+    assert len(passed_name) <= 128
+    assert "\n" not in passed_name
+    assert "\r" not in passed_name
+    assert "\t" not in passed_name
+    assert "\x00" not in passed_name
+    assert "\x08" not in passed_name
+    assert "\x1f" not in passed_name
+    assert "  " not in passed_name
+    assert passed_name.startswith("Feature with newlines and control chars")
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == passed_name
+
+
+test_title_handler_ttl_03_title_truncation_and_control_character_sanitization = (
+    test_title_inline_ttl_03_title_truncation_and_control_character_sanitization
+)
+
+
+@pytest.mark.asyncio
 async def test_title_handler_edge_05_general_thread_title_rename_updates_database(
     tmp_db_path, monkeypatch
 ):
@@ -1758,6 +1954,10 @@ async def test_title_handler_edge_05_general_thread_title_rename_updates_databas
 setattr(
     test_title_handler_ttl_03_title_truncation_and_control_character_sanitization, "TTL-03", True
 )
+setattr(
+    test_title_inline_ttl_03_title_truncation_and_control_character_sanitization, "TTL-03", True
+)
+setattr(test_title_inline_ttl_03_without_args_array, "TTL-03", True)
 setattr(test_title_handler_edge_05_general_thread_title_rename_updates_database, "EDGE-05", True)
 
 
@@ -1799,10 +1999,12 @@ async def test_title_handler_edge_11_astral_emoji_truncation_dispatched(tmp_db_p
 
 
 @pytest.mark.asyncio
-async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db_path, monkeypatch):
+async def test_title_bare_edge_12_whitespace_tabs_fallback_force_reply(tmp_db_path, monkeypatch):
     """Scenario [EDGE-12]: Whitespace-Only Title Argument Reverts to ForceReply Interface."""
     from telegram import ForceReply
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
 
+    PendingActionTracker.reset_default()
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1831,12 +2033,16 @@ async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db
     assert reply_markup.selective is True
     reply_text = update.message.reply_text.call_args[0][0]
     assert "Please provide a new title for this topic:" in reply_text
+    assert PendingActionTracker.get_pending(777, 42) == PENDING_TITLE_RENAME
 
     topic = await db.get_topic(777, 42, db_path=tmp_db_path)
     assert topic is not None
     assert topic["topic_name"] == "Persisted Topic Name"
 
     context.bot.edit_forum_topic.assert_not_called()
+
+    PendingActionTracker.clear_pending(777, 42)
+    assert PendingActionTracker.get_pending(777, 42) is None
 
     update2, context2 = make_mock_update(
         user_id=123,
@@ -1848,10 +2054,15 @@ async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db
     await commands.title_handler(update2, context2)
     reply_markup2 = update2.message.reply_text.call_args[1].get("reply_markup")
     assert isinstance(reply_markup2, ForceReply)
+    assert PendingActionTracker.get_pending(777, 42) == PENDING_TITLE_RENAME
     context2.bot.edit_forum_topic.assert_not_called()
 
 
+test_title_handler_edge_12_whitespace_tabs_fallback_force_reply = (
+    test_title_bare_edge_12_whitespace_tabs_fallback_force_reply
+)
 setattr(test_title_handler_edge_11_astral_emoji_truncation_dispatched, "EDGE-11", True)
+setattr(test_title_bare_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-12", True)
 setattr(test_title_handler_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-12", True)
 
 
@@ -1863,7 +2074,7 @@ setattr(test_title_handler_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-1
         (BadRequest, ("Not enough rights to manage topics",)),
     ],
 )
-async def test_title_handler_err_04_permissions_handled_gracefully(
+async def test_title_permissions_err_04_handled_gracefully(
     error_cls, error_args, tmp_db_path, monkeypatch
 ):
     """Scenario [ERR-04]: Telegram API Forbidden or BadRequest During Topic Edit Handled Gracefully."""
@@ -1882,8 +2093,8 @@ async def test_title_handler_err_04_permissions_handled_gracefully(
         user_id=123,
         chat_id=777,
         thread_id=42,
-        text="/title New Permission Title",
-        args=["New", "Permission", "Title"],
+        text="/title New Restricted Title",
+        args=["New", "Restricted", "Title"],
     )
     context.bot.edit_forum_topic.side_effect = error_cls(*error_args)
 
@@ -1891,20 +2102,20 @@ async def test_title_handler_err_04_permissions_handled_gracefully(
         await commands.title_handler(update, context)
         mock_warning.assert_called_once()
 
-    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="New Permission Title")
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="New Restricted Title")
 
     topic = await db.get_topic(777, 42, db_path=tmp_db_path)
     assert topic is not None
-    assert topic["topic_name"] == "New Permission Title"
+    assert topic["topic_name"] == "New Restricted Title"
 
     update.message.reply_text.assert_called_once()
     reply_text = update.message.reply_text.call_args[0][0]
-    assert "New Permission Title" in reply_text
-    assert "permission" in reply_text.lower()
+    assert "New Restricted Title" in reply_text
+    assert "tab renaming failed due to permissions" in reply_text.lower()
 
 
 @pytest.mark.asyncio
-async def test_title_handler_err_04_permissions_new_topic_sqlite_created(tmp_db_path, monkeypatch):
+async def test_title_permissions_err_04_new_topic_sqlite_created(tmp_db_path, monkeypatch):
     """Scenario [ERR-04]: Permission error when topic row does not pre-exist in database still creates SQLite state."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -1939,7 +2150,182 @@ async def test_title_handler_err_04_permissions_new_topic_sqlite_created(tmp_db_
 
 
 @pytest.mark.asyncio
-async def test_title_handler_err_11_rate_limit_retry_after_handled_gracefully(
+async def test_title_permissions_err_04_base_telegram_error(tmp_db_path, monkeypatch):
+    """Scenario [ERR-04]: Base TelegramError during topic rename caught and updates local SQLite."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+    await db.save_topic(chat_id=777, thread_id=42, topic_name="Original Name", db_path=tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Base Telegram Error Test",
+        args=["Base", "Telegram", "Error", "Test"],
+    )
+    context.bot.edit_forum_topic.side_effect = TelegramError(
+        "Forbidden: bot lacks can_manage_topics"
+    )
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="Base Telegram Error Test")
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Base Telegram Error Test"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Base Telegram Error Test" in reply_text
+    assert "permission" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_permissions_concurrent_duplicate_reply_edge_title_concurrent(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-TITLE-CONCURRENT]: Concurrent duplicate replies consume pending title state idempotently."""
+    from src.intake import MessageIntake, PendingActionTracker, PENDING_TITLE_RENAME
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=1001, thread_id=42, topic_name="Original Topic Title", db_path=tmp_db_path
+    )
+
+    tracker = PendingActionTracker()
+    tracker.set_pending(1001, 42, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(1001, 42) == PENDING_TITLE_RENAME
+
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=tmp_db_path.parent / "uploads",
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg1 = MagicMock()
+    msg1.from_user = MagicMock(id=123)
+    msg1.chat_id = 1001
+    msg1.message_thread_id = 42
+    msg1.message_id = 911
+    msg1.text = "First Reply Title"
+    msg1.caption = None
+    msg1.document = None
+    msg1.photo = None
+    msg1.voice = None
+    msg1.media_group_id = None
+    msg1.reply_text = AsyncMock()
+
+    msg2 = MagicMock()
+    msg2.from_user = MagicMock(id=123)
+    msg2.chat_id = 1001
+    msg2.message_thread_id = 42
+    msg2.message_id = 912
+    msg2.text = "Second Reply Title"
+    msg2.caption = None
+    msg2.document = None
+    msg2.photo = None
+    msg2.voice = None
+    msg2.media_group_id = None
+    msg2.reply_text = AsyncMock()
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    with patch.object(tracker, "consume_pending", wraps=tracker.consume_pending) as mock_consume:
+        await asyncio.gather(
+            intake.handle_message(msg1, bot=bot),
+            intake.handle_message(msg2, bot=bot),
+        )
+        mock_consume.assert_called()
+
+    assert tracker.get_pending(1001, 42) is None
+    bot.edit_forum_topic.assert_awaited_once_with(1001, 42, name="First Reply Title")
+
+    topic = await db.get_topic(1001, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "First Reply Title"
+
+    on_ingested.assert_called_once()
+    ingested_arg = on_ingested.call_args[0][0]
+    assert "Second Reply Title" in ingested_arg.prompt
+
+
+@pytest.mark.asyncio
+async def test_title_permissions_err_04_preserves_effort_and_existing_metadata(
+    tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-04]: Permission error retains all existing topic attributes and effort settings in SQLite."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Original Name",
+        workspace_path="/workspace/project",
+        conversation_id="conv-12345",
+        model="claude-3-opus",
+        last_synced_step_index=7,
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Updated Name Forbidden",
+        args=["Updated", "Name", "Forbidden"],
+    )
+    context.bot.edit_forum_topic.side_effect = Forbidden("Bot lacks can_manage_topics permission")
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    context.bot.edit_forum_topic.assert_awaited_once_with(777, 42, name="Updated Name Forbidden")
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Updated Name Forbidden"
+    assert topic["effort"] == "high"
+    assert topic["model"] == "claude-3-opus"
+    assert topic["workspace_path"] == "/workspace/project"
+    assert topic["conversation_id"] == "conv-12345"
+    assert topic["last_synced_step_index"] == 7
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Updated Name Forbidden" in reply_text
+    assert "permission" in reply_text.lower()
+
+
+test_title_handler_err_04_permissions_handled_gracefully = (
+    test_title_permissions_err_04_handled_gracefully
+)
+test_title_handler_err_04_permissions_new_topic_sqlite_created = (
+    test_title_permissions_err_04_new_topic_sqlite_created
+)
+setattr(test_title_permissions_err_04_handled_gracefully, "ERR-04", True)
+setattr(test_title_permissions_err_04_new_topic_sqlite_created, "ERR-04", True)
+setattr(test_title_permissions_err_04_base_telegram_error, "ERR-04", True)
+setattr(test_title_permissions_err_04_preserves_effort_and_existing_metadata, "ERR-04", True)
+setattr(
+    test_title_permissions_concurrent_duplicate_reply_edge_title_concurrent,
+    "EDGE-TITLE-CONCURRENT",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_title_rate_limit_or_timeout_err_11_rate_limit_retry_after_handled_gracefully(
     tmp_db_path, monkeypatch
 ):
     """Scenario [ERR-11]: Telegram API Rate Limiting RetryAfter During Topic Rename Handled Gracefully."""
@@ -1980,7 +2366,7 @@ async def test_title_handler_err_11_rate_limit_retry_after_handled_gracefully(
 
 
 @pytest.mark.asyncio
-async def test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitization(
+async def test_title_rate_limit_or_timeout_err_11_rate_limit_float_delay_and_backtick_sanitization(
     tmp_db_path, monkeypatch
 ):
     """Scenario [ERR-11]: Floating rate limit delay rounds up and markdown backticks are stripped in advisory."""
@@ -2023,10 +2409,34 @@ async def test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitiza
     assert "rate limit" in reply_text.lower()
 
 
-setattr(test_title_handler_err_04_permissions_handled_gracefully, "ERR-04", True)
-setattr(test_title_handler_err_04_permissions_new_topic_sqlite_created, "ERR-04", True)
-setattr(test_title_handler_err_11_rate_limit_retry_after_handled_gracefully, "ERR-11", True)
-setattr(test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitization, "ERR-11", True)
+@pytest.mark.asyncio
+async def test_title_rate_limit_or_timeout_err_11_new_topic_sqlite_created(tmp_db_path, monkeypatch):
+    """Scenario [ERR-11]: New topic row created in SQLite even when RetryAfter is raised."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=55,
+        text="/title Brand New Topic",
+        args=["Brand", "New", "Topic"],
+    )
+    context.bot.edit_forum_topic.side_effect = RetryAfter(20)
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 55, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Brand New Topic"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "20" in reply_text
+    assert "Brand New Topic" in reply_text
 
 
 @pytest.mark.asyncio
@@ -2037,7 +2447,7 @@ setattr(test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitizati
         TimedOut("Request timed out"),
     ],
 )
-async def test_title_handler_err_12_network_and_timeout_preserve_local_consistency(
+async def test_title_rate_limit_or_timeout_err_12_network_and_timeout_preserve_local_consistency(
     error_instance, tmp_db_path, monkeypatch
 ):
     """Scenario [ERR-12]: Telegram API NetworkError or TimedOut During Topic Rename Preserves Local Consistency."""
@@ -2080,7 +2490,7 @@ async def test_title_handler_err_12_network_and_timeout_preserve_local_consisten
 
 
 @pytest.mark.asyncio
-async def test_title_handler_err_12_network_error_backtick_sanitized(tmp_db_path, monkeypatch):
+async def test_title_rate_limit_or_timeout_err_12_network_error_backtick_sanitized(tmp_db_path, monkeypatch):
     """Scenario [ERR-12]: NetworkError advisory notice strips backticks in safe_title and updates SQLite."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -2111,7 +2521,7 @@ async def test_title_handler_err_12_network_error_backtick_sanitized(tmp_db_path
 
 
 @pytest.mark.asyncio
-async def test_title_handler_err_12_existing_metadata_preserved_under_network_error(
+async def test_title_rate_limit_or_timeout_err_12_existing_metadata_preserved_under_network_error(
     tmp_db_path, monkeypatch
 ):
     """Scenario [ERR-12]: Topic metadata preserved in SQLite when Telegram edit raises NetworkError."""
@@ -2159,7 +2569,7 @@ async def test_title_handler_err_12_existing_metadata_preserved_under_network_er
 
 
 @pytest.mark.asyncio
-async def test_title_handler_err_12_text_fallback_timed_out(tmp_db_path, monkeypatch):
+async def test_title_rate_limit_or_timeout_err_12_text_fallback_timed_out(tmp_db_path, monkeypatch):
     """Scenario [ERR-12]: Empty context.args falls back to message text under TimedOut."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -2190,6 +2600,256 @@ async def test_title_handler_err_12_text_fallback_timed_out(tmp_db_path, monkeyp
     assert "timed out" in reply_text.lower()
 
 
+@pytest.mark.asyncio
+async def test_title_rate_limit_or_timeout_err_12_new_topic_sqlite_created(tmp_db_path, monkeypatch):
+    """Scenario [ERR-12]: New topic row created in SQLite even when NetworkError is raised."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=66,
+        text="/title New Network Topic",
+        args=["New", "Network", "Topic"],
+    )
+    context.bot.edit_forum_topic.side_effect = NetworkError("Connection reset")
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 66, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "New Network Topic"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "New Network Topic" in reply_text
+    assert "saved locally" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_rate_limit_or_timeout_err_11_rate_limit_timedelta(tmp_db_path, monkeypatch):
+    """Scenario [ERR-11]: RetryAfter with timedelta delay object formats retry delay correctly."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Delta Delay",
+        args=["Delta", "Delay"],
+    )
+    context.bot.edit_forum_topic.side_effect = RetryAfter(timedelta(seconds=25))
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Delta Delay"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "25s" in reply_text
+    assert "rate limit" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_rate_limit_or_timeout_err_11_rate_limit_sub_second_rounds_up(tmp_db_path, monkeypatch):
+    """Scenario [ERR-11]: Sub-second RetryAfter delay rounds up to at least 1s."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Subsecond Delay",
+        args=["Subsecond", "Delay"],
+    )
+    context.bot.edit_forum_topic.side_effect = RetryAfter(0.2)
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Subsecond Delay"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "1s" in reply_text
+    assert "rate limit" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_val", [float("nan"), float("inf"), float("-inf"), -5.0])
+async def test_title_rate_limit_or_timeout_err_11_rate_limit_non_finite_delay_fallback(
+    invalid_val, tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-11]: Non-finite or negative RetryAfter delay safely falls back to 1s without throwing."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Edge Delay",
+        args=["Edge", "Delay"],
+    )
+
+    class CustomRetryAfter(RetryAfter):
+        __slots__ = ("_val",)
+
+        def __init__(self, val):
+            self._val = val
+            super().__init__(1)
+
+        @property
+        def retry_after(self):
+            return self._val
+
+    context.bot.edit_forum_topic.side_effect = CustomRetryAfter(invalid_val)
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Edge Delay"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "1s" in reply_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_instance",
+    [
+        httpx.ConnectTimeout("Connect timeout"),
+        httpx.ReadTimeout("Read timeout"),
+        httpx.ConnectError("Connection refused"),
+        httpx.NetworkError("Underlying network error"),
+        TimeoutError("Builtin timeout"),
+        ConnectionResetError("Connection reset by peer"),
+    ],
+)
+async def test_title_rate_limit_or_timeout_err_12_httpx_and_os_errors(
+    error_instance, tmp_db_path, monkeypatch
+):
+    """Scenario [ERR-12]: httpx and OS-level network timeouts during topic rename preserve SQLite consistency."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title Resilient Hotfix",
+        args=["Resilient", "Hotfix"],
+    )
+    context.bot.edit_forum_topic.side_effect = error_instance
+
+    with patch("src.config.logger.warning") as mock_warning:
+        await commands.title_handler(update, context)
+        mock_warning.assert_called_once()
+
+    topic = await db.get_topic(777, 42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Resilient Hotfix"
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Resilient Hotfix" in reply_text
+    assert "saved locally" in reply_text.lower()
+    assert "timed out" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_title_rate_limit_or_timeout_err_12_db_mutation_failure(tmp_db_path, monkeypatch):
+    """Scenario [ERR-12]: Database mutation failure during title rename logs error and notifies user."""
+    import sqlite3
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=42,
+        text="/title DB Crash",
+        args=["DB", "Crash"],
+    )
+
+    with (
+        patch("src.db.save_topic", side_effect=sqlite3.OperationalError("disk I/O error")),
+        patch.object(config.logger, "error") as mock_log_err,
+    ):
+        await commands.title_handler(update, context)
+
+        mock_log_err.assert_called_once()
+        update.message.reply_text.assert_called_once()
+        reply_text = update.message.reply_text.call_args[0][0]
+        assert "database error" in reply_text.lower()
+        context.bot.edit_forum_topic.assert_not_called()
+
+
+test_title_handler_err_11_rate_limit_retry_after_handled_gracefully = (
+    test_title_rate_limit_or_timeout_err_11_rate_limit_retry_after_handled_gracefully
+)
+test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitization = (
+    test_title_rate_limit_or_timeout_err_11_rate_limit_float_delay_and_backtick_sanitization
+)
+test_title_handler_err_12_network_and_timeout_preserve_local_consistency = (
+    test_title_rate_limit_or_timeout_err_12_network_and_timeout_preserve_local_consistency
+)
+test_title_handler_err_12_network_error_backtick_sanitized = (
+    test_title_rate_limit_or_timeout_err_12_network_error_backtick_sanitized
+)
+test_title_handler_err_12_existing_metadata_preserved_under_network_error = (
+    test_title_rate_limit_or_timeout_err_12_existing_metadata_preserved_under_network_error
+)
+test_title_handler_err_12_text_fallback_timed_out = (
+    test_title_rate_limit_or_timeout_err_12_text_fallback_timed_out
+)
+
+setattr(test_title_rate_limit_or_timeout_err_11_rate_limit_retry_after_handled_gracefully, "ERR-11", True)
+setattr(test_title_rate_limit_or_timeout_err_11_rate_limit_float_delay_and_backtick_sanitization, "ERR-11", True)
+setattr(test_title_rate_limit_or_timeout_err_11_new_topic_sqlite_created, "ERR-11", True)
+setattr(test_title_rate_limit_or_timeout_err_11_rate_limit_timedelta, "ERR-11", True)
+setattr(test_title_rate_limit_or_timeout_err_11_rate_limit_sub_second_rounds_up, "ERR-11", True)
+setattr(test_title_rate_limit_or_timeout_err_11_rate_limit_non_finite_delay_fallback, "ERR-11", True)
+setattr(test_title_handler_err_11_rate_limit_retry_after_handled_gracefully, "ERR-11", True)
+setattr(test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitization, "ERR-11", True)
+
+setattr(test_title_rate_limit_or_timeout_err_12_network_and_timeout_preserve_local_consistency, "ERR-12", True)
+setattr(test_title_rate_limit_or_timeout_err_12_network_error_backtick_sanitized, "ERR-12", True)
+setattr(test_title_rate_limit_or_timeout_err_12_existing_metadata_preserved_under_network_error, "ERR-12", True)
+setattr(test_title_rate_limit_or_timeout_err_12_text_fallback_timed_out, "ERR-12", True)
+setattr(test_title_rate_limit_or_timeout_err_12_new_topic_sqlite_created, "ERR-12", True)
+setattr(test_title_rate_limit_or_timeout_err_12_httpx_and_os_errors, "ERR-12", True)
+setattr(test_title_rate_limit_or_timeout_err_12_db_mutation_failure, "ERR-12", True)
 setattr(test_title_handler_err_12_network_and_timeout_preserve_local_consistency, "ERR-12", True)
 setattr(test_title_handler_err_12_network_error_backtick_sanitized, "ERR-12", True)
 setattr(test_title_handler_err_12_existing_metadata_preserved_under_network_error, "ERR-12", True)
@@ -3555,7 +4215,9 @@ async def test_delete_callback_handler_err_16_malformed_non_integer_thread_id(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing_data", ["delete_confirm", "delete_confirm:", "delete_confirm:   "])
+@pytest.mark.parametrize(
+    "missing_data", ["delete_confirm", "delete_confirm:", "delete_confirm:   "]
+)
 async def test_delete_callback_handler_err_16_malformed_missing_thread_id(
     tmp_db_path, monkeypatch, missing_data
 ):
@@ -3593,7 +4255,9 @@ async def test_delete_callback_handler_err_16_malformed_missing_thread_id(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("malformed_data", ["delete_confirm:0", "delete_confirm:-1", "delete_confirm:-999"])
+@pytest.mark.parametrize(
+    "malformed_data", ["delete_confirm:0", "delete_confirm:-1", "delete_confirm:-999"]
+)
 async def test_delete_callback_handler_err_16_malformed_zero_or_negative_thread_id(
     tmp_db_path, monkeypatch, malformed_data
 ):
@@ -3656,7 +4320,10 @@ async def test_delete_callback_handler_err_16_malformed_answer_failure_resilienc
 
         query.answer.assert_awaited_once_with()
         warning_calls = [call.args for call in mock_logger_warning.call_args_list]
-        assert any("Failed to answer malformed delete callback query" in str(args) for args in warning_calls)
+        assert any(
+            "Failed to answer malformed delete callback query" in str(args)
+            for args in warning_calls
+        )
         assert len(commands._deleting_topics) == 0
 
 
@@ -4820,9 +5487,7 @@ async def test_directive_handler_err_08_boost_ellipsis_arguments_preserved_and_d
 
 
 @pytest.mark.asyncio
-async def test_directive_handler_err_08_delimiters_and_symbols_preserved(
-    tmp_db_path, monkeypatch
-):
+async def test_directive_handler_err_08_delimiters_and_symbols_preserved(tmp_db_path, monkeypatch):
     """Scenario [ERR-08]: Directive with delimiters and symbols preserves characters without crashing."""
     from src.intake import IngestedPrompt, PendingDirectiveTracker
 
@@ -4882,4 +5547,949 @@ setattr(
 )
 
 
+@pytest.mark.asyncio
+async def test_effort_bare_handler_eff_01_default_medium(tmp_db_path, monkeypatch):
+    """[EFF-01] Bare /effort command displays current setting (defaulting to medium) and inline selection keyboard."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
 
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort", args=[]
+    )
+    await commands.effort_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "medium" in reply_text.lower()
+
+    reply_markup = call_kwargs.get("reply_markup")
+    assert reply_markup is not None
+    assert isinstance(reply_markup, InlineKeyboardMarkup)
+    buttons = [btn for row in reply_markup.inline_keyboard for btn in row]
+
+    button_callbacks = [b.callback_data for b in buttons]
+    assert "effort_set:low" in button_callbacks
+    assert "effort_set:medium" in button_callbacks
+    assert "effort_set:high" in button_callbacks
+
+    low_btn = next(b for b in buttons if b.callback_data == "effort_set:low")
+    med_btn = next(b for b in buttons if b.callback_data == "effort_set:medium")
+    high_btn = next(b for b in buttons if b.callback_data == "effort_set:high")
+    assert "🟢 Low" in low_btn.text
+    assert "🟡 Medium" in med_btn.text
+    assert "🔴 High" in high_btn.text
+
+
+@pytest.mark.asyncio
+async def test_effort_bare_handler_eff_01_existing_setting(tmp_db_path, monkeypatch):
+    """[EFF-01] Bare /effort command queries SQLite and displays active effort setting when set to high."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=55,
+        topic_name="Reasoning Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=55, text="/effort", args=[]
+    )
+    await commands.effort_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "high" in reply_text.lower()
+
+    reply_markup = call_kwargs.get("reply_markup")
+    assert reply_markup is not None
+    assert isinstance(reply_markup, InlineKeyboardMarkup)
+
+
+@pytest.mark.asyncio
+async def test_effort_bare_handler_unauthorized_user_ignored(tmp_db_path, monkeypatch):
+    """Verifies that unauthorized user calling /effort is ignored."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=999, chat_id=777, thread_id=42, text="/effort", args=[]
+    )
+    await commands.effort_handler(update, context)
+
+    update.message.reply_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_handler_eff_04_updates_effort_and_edits_message(
+    tmp_db_path, monkeypatch
+):
+    """[EFF-04] Interactive callback query updates effort in SQLite and edits message inline."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:low"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    await commands.effort_callback_handler(update, context)
+
+    query.answer.assert_called_once()
+    query.edit_message_text.assert_called_once()
+    call_args, call_kwargs = query.edit_message_text.call_args
+    edited_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "low" in edited_text.lower()
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_handler_eff_04_unregistered_topic_creates_and_persists(
+    tmp_db_path, monkeypatch
+):
+    """[EFF-04] Callback query on unregistered topic initializes topic record with selected effort."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=888)
+    query = MagicMock()
+    query.data = "effort_set:high"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 99
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    await commands.effort_callback_handler(update, context)
+
+    query.answer.assert_called_once()
+    query.edit_message_text.assert_called_once()
+    call_args, call_kwargs = query.edit_message_text.call_args
+    edited_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "high" in edited_text.lower()
+
+    topic = await db.get_topic(chat_id=888, thread_id=99, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_handler_unauthorized_user_ignored(tmp_db_path, monkeypatch):
+    """Verifies that unauthorized user clicking effort callback query does not update SQLite."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=999)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:low"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    await commands.effort_callback_handler(update, context)
+
+    query.edit_message_text.assert_not_called()
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "medium"
+
+
+setattr(test_effort_bare_handler_eff_01_default_medium, "EFF-01", True)
+setattr(test_effort_bare_handler_eff_01_existing_setting, "EFF-01", True)
+setattr(test_effort_callback_handler_eff_04_updates_effort_and_edits_message, "EFF-04", True)
+setattr(test_effort_callback_handler_eff_04_unregistered_topic_creates_and_persists, "EFF-04", True)
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_edge_eff_invalid(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-INVALID] Invalid effort argument warns user listing options without modifying database."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="low",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort ultra", args=["ultra"]
+    )
+    await commands.effort_handler(update, context)
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "low"
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "ultra" in reply_text
+    assert "low" in reply_text.lower()
+    assert "medium" in reply_text.lower()
+    assert "high" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_edge_eff_invalid_multi_word(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-INVALID] Multi-word unrecognized arguments are rejected without partial prefix matching."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="low",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort high extra", args=["high", "extra"]
+    )
+    await commands.effort_handler(update, context)
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "low"
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "high extra" in reply_text
+    assert "⚠️" in reply_text
+    assert "low" in reply_text.lower()
+    assert "medium" in reply_text.lower()
+    assert "high" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_edge_eff_case_insensitive(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-CASE-INSENSITIVE] Effort argument strips whitespace, normalizes casing, updates SQLite and confirms."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="low",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort   HIGH  ", args=["   HIGH  "]
+    )
+    await commands.effort_handler(update, context)
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "high"
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "high" in reply_text.lower()
+    assert "✅" in reply_text or "set to" in reply_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_edge_eff_whitespace_only_shows_menu(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-CASE-INSENSITIVE] Whitespace-only argument is treated as bare command presenting interactive keyboard."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort    ", args=["   "]
+    )
+    await commands.effort_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "Reasoning Effort Setting" in reply_text
+    assert "high" in reply_text
+    reply_markup = call_kwargs.get("reply_markup")
+    assert reply_markup is not None
+    assert isinstance(reply_markup, InlineKeyboardMarkup)
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_edge_eff_disjoint_whitespace_chunks(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-CASE-INSENSITIVE] Normalizes disjoint whitespace chunks to clean lowercased target effort."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort   low  ", args=["  ", "LOW", " "]
+    )
+    await commands.effort_handler(update, context)
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "low"
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "low" in reply_text.lower()
+    assert "✅" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_effort_validation_unregistered_topic_creates_and_persists(tmp_db_path, monkeypatch):
+    """Verifies that /effort on an unregistered topic initializes topic record with validated effort."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=888, thread_id=99, text="/effort Medium", args=["Medium"]
+    )
+    await commands.effort_handler(update, context)
+
+    topic = await db.get_topic(chat_id=888, thread_id=99, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "medium"
+
+    update.message.reply_text.assert_called_once()
+    call_args, call_kwargs = update.message.reply_text.call_args
+    reply_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert "medium" in reply_text.lower()
+
+
+setattr(test_effort_validation_edge_eff_invalid, "EDGE-EFF-INVALID", True)
+setattr(test_effort_validation_edge_eff_invalid_multi_word, "EDGE-EFF-INVALID", True)
+setattr(test_effort_validation_edge_eff_case_insensitive, "EDGE-EFF-CASE-INSENSITIVE", True)
+setattr(
+    test_effort_validation_edge_eff_whitespace_only_shows_menu, "EDGE-EFF-CASE-INSENSITIVE", True
+)
+setattr(
+    test_effort_validation_edge_eff_disjoint_whitespace_chunks, "EDGE-EFF-CASE-INSENSITIVE", True
+)
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_error_edge_eff_callback_stale_corrupted(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-CALLBACK-STALE] Rejects corrupted payload, alerts user, and preserves database state."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:corrupted_value"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    await commands.effort_callback_handler(update, context)
+
+    query.answer.assert_awaited_once()
+    call_args, call_kwargs = query.answer.call_args
+    show_alert = call_kwargs.get("show_alert")
+    if show_alert is None and len(call_args) > 1:
+        show_alert = call_args[1]
+    assert show_alert is True
+    alert_text = call_args[0] if call_args else call_kwargs.get("text", "")
+    assert any(term in alert_text.lower() for term in ["invalid", "expired", "effort"])
+
+    query.edit_message_text.assert_not_called()
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "medium"
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_error_edge_eff_callback_stale_empty(tmp_db_path, monkeypatch):
+    """[EDGE-EFF-CALLBACK-STALE] Rejects empty payload, alerts user, and preserves database state."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = ""
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    await commands.effort_callback_handler(update, context)
+
+    query.answer.assert_awaited_once()
+    call_args, call_kwargs = query.answer.call_args
+    show_alert = call_kwargs.get("show_alert")
+    if show_alert is None and len(call_args) > 1:
+        show_alert = call_args[1]
+    assert show_alert is True
+
+    query.edit_message_text.assert_not_called()
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "medium"
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_error_edge_eff_callback_stale_unrecognized_prefix(
+    tmp_db_path, monkeypatch
+):
+    """[EDGE-EFF-CALLBACK-STALE] Rejects unrecognized payload prefix with alert and preserves database state."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "invalid_prefix:high"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    await commands.effort_callback_handler(update, context)
+
+    query.answer.assert_awaited_once()
+    call_args, call_kwargs = query.answer.call_args
+    show_alert = call_kwargs.get("show_alert")
+    if show_alert is None and len(call_args) > 1:
+        show_alert = call_args[1]
+    assert show_alert is True
+
+    query.edit_message_text.assert_not_called()
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "medium"
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_error_err_eff_tg_callback_fail_answer_network_error(
+    tmp_db_path, monkeypatch
+):
+    """[ERR-EFF-TG-CALLBACK-FAIL] Catches NetworkError on query.answer, logs warning, and commits effort to SQLite."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:high"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock(side_effect=NetworkError("Telegram server connection reset"))
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    with patch.object(config.logger, "warning") as mock_log_warn:
+        await commands.effort_callback_handler(update, context)
+        mock_log_warn.assert_called()
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_error_err_eff_tg_callback_fail_answer_timeout(
+    tmp_db_path, monkeypatch
+):
+    """[ERR-EFF-TG-CALLBACK-FAIL] Catches TimedOut on query.answer, logs warning, and commits effort to SQLite."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:low"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock(side_effect=TimedOut("Telegram request timed out"))
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    with patch.object(config.logger, "warning") as mock_log_warn:
+        await commands.effort_callback_handler(update, context)
+        mock_log_warn.assert_called()
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_error_err_eff_tg_callback_fail_edit_message_network_error(
+    tmp_db_path, monkeypatch
+):
+    """[ERR-EFF-TG-CALLBACK-FAIL] Catches NetworkError on query.edit_message_text, logs warning, and commits effort to SQLite."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:high"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock(
+        side_effect=NetworkError("Telegram server connection reset")
+    )
+    update.callback_query = query
+    context = MagicMock()
+
+    with patch.object(config.logger, "warning") as mock_log_warn:
+        await commands.effort_callback_handler(update, context)
+        mock_log_warn.assert_called()
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_error_err_eff_tg_callback_fail_edit_message_timeout(
+    tmp_db_path, monkeypatch
+):
+    """[ERR-EFF-TG-CALLBACK-FAIL] Catches TimedOut on query.edit_message_text, logs warning, and commits effort to SQLite."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:high"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock(side_effect=TimedOut("Telegram request timed out"))
+    update.callback_query = query
+    context = MagicMock()
+
+    with patch.object(config.logger, "warning") as mock_log_warn:
+        await commands.effort_callback_handler(update, context)
+        mock_log_warn.assert_called()
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "high"
+
+
+setattr(
+    test_effort_callback_error_edge_eff_callback_stale_corrupted, "EDGE-EFF-CALLBACK-STALE", True
+)
+setattr(test_effort_callback_error_edge_eff_callback_stale_empty, "EDGE-EFF-CALLBACK-STALE", True)
+setattr(
+    test_effort_callback_error_edge_eff_callback_stale_unrecognized_prefix,
+    "EDGE-EFF-CALLBACK-STALE",
+    True,
+)
+setattr(
+    test_effort_callback_error_err_eff_tg_callback_fail_answer_network_error,
+    "ERR-EFF-TG-CALLBACK-FAIL",
+    True,
+)
+setattr(
+    test_effort_callback_error_err_eff_tg_callback_fail_answer_timeout,
+    "ERR-EFF-TG-CALLBACK-FAIL",
+    True,
+)
+setattr(
+    test_effort_callback_error_err_eff_tg_callback_fail_edit_message_network_error,
+    "ERR-EFF-TG-CALLBACK-FAIL",
+    True,
+)
+setattr(
+    test_effort_callback_error_err_eff_tg_callback_fail_edit_message_timeout,
+    "ERR-EFF-TG-CALLBACK-FAIL",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_effort_db_mutation_failure_err_eff_db_fail_save_topic(tmp_db_path, monkeypatch):
+    """[ERR-EFF-DB-FAIL] Database mutation failure on save_topic logs error, prevents crash, and notifies user."""
+    import sqlite3
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort medium", args=["medium"]
+    )
+
+    with (
+        patch("src.db.save_topic", side_effect=sqlite3.OperationalError("disk I/O error")),
+        patch.object(config.logger, "error") as mock_log_err,
+    ):
+        await commands.effort_handler(update, context)
+
+        mock_log_err.assert_called()
+        update.message.reply_text.assert_called_once()
+        reply_text = update.message.reply_text.call_args[0][0]
+        assert any(
+            phrase in reply_text.lower()
+            for phrase in ["could not be saved", "failed to save", "error"]
+        )
+        assert any(phrase in reply_text.lower() for phrase in ["setting", "effort"])
+
+
+@pytest.mark.asyncio
+async def test_effort_db_mutation_failure_err_eff_db_fail_update_effort(tmp_db_path, monkeypatch):
+    """[ERR-EFF-DB-FAIL] Database mutation failure on update_topic_effort logs error, prevents crash, and notifies user."""
+    import sqlite3
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="low",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort high", args=["high"]
+    )
+
+    with (
+        patch("src.db.update_topic_effort", side_effect=sqlite3.OperationalError("disk I/O error")),
+        patch.object(config.logger, "error") as mock_log_err,
+    ):
+        await commands.effort_handler(update, context)
+
+        mock_log_err.assert_called()
+        update.message.reply_text.assert_called_once()
+        reply_text = update.message.reply_text.call_args[0][0]
+        assert any(
+            phrase in reply_text.lower()
+            for phrase in ["could not be saved", "failed to save", "error"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_db_mutation_failure_err_eff_db_fail(tmp_db_path, monkeypatch):
+    """[ERR-EFF-DB-FAIL] Database mutation failure on callback query logs error, prevents crash, and alerts user."""
+    import sqlite3
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Existing Topic",
+        effort="low",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:high"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    with (
+        patch("src.db.update_topic_effort", side_effect=sqlite3.OperationalError("disk I/O error")),
+        patch.object(config.logger, "error") as mock_log_err,
+    ):
+        await commands.effort_callback_handler(update, context)
+
+        mock_log_err.assert_called()
+        query.answer.assert_called_once()
+        alert_text = query.answer.call_args[0][0]
+        assert any(
+            phrase in alert_text.lower()
+            for phrase in ["could not be saved", "failed to save", "error"]
+        )
+        assert query.answer.call_args[1].get("show_alert") is True
+
+
+setattr(
+    test_effort_db_mutation_failure_err_eff_db_fail_save_topic,
+    "ERR-EFF-DB-FAIL",
+    True,
+)
+setattr(
+    test_effort_db_mutation_failure_err_eff_db_fail_update_effort,
+    "ERR-EFF-DB-FAIL",
+    True,
+)
+setattr(
+    test_effort_callback_db_mutation_failure_err_eff_db_fail,
+    "ERR-EFF-DB-FAIL",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_effort_db_query_failure_err_eff_db_fail_no_args(tmp_db_path, monkeypatch):
+    """[ERR-EFF-DB-FAIL] Database query failure on /effort with no args logs error, prevents crash, and displays menu with default."""
+    import sqlite3
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123, chat_id=777, thread_id=42, text="/effort", args=[]
+    )
+
+    with (
+        patch("src.db.get_topic", side_effect=sqlite3.OperationalError("disk I/O error")),
+        patch.object(config.logger, "error") as mock_log_err,
+    ):
+        await commands.effort_handler(update, context)
+
+        mock_log_err.assert_called()
+        update.message.reply_text.assert_called_once()
+        reply_text = update.message.reply_text.call_args[0][0]
+        assert "Reasoning Effort" in reply_text
+        assert "medium" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_db_mutation_failure_err_eff_db_fail_save_topic(tmp_db_path, monkeypatch):
+    """[ERR-EFF-DB-FAIL] Database save_topic failure on callback query logs error, prevents crash, and alerts user."""
+    import sqlite3
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:low"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 99
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    update.callback_query = query
+    context = MagicMock()
+
+    with (
+        patch("src.db.get_topic", return_value=None),
+        patch("src.db.save_topic", side_effect=sqlite3.OperationalError("disk I/O error")),
+        patch.object(config.logger, "error") as mock_log_err,
+    ):
+        await commands.effort_callback_handler(update, context)
+
+        mock_log_err.assert_called()
+        query.answer.assert_called_once()
+        alert_text = query.answer.call_args[0][0]
+        assert any(
+            phrase in alert_text.lower()
+            for phrase in ["could not be saved", "failed to save", "error"]
+        )
+        assert query.answer.call_args[1].get("show_alert") is True
+
+
+@pytest.mark.asyncio
+async def test_effort_callback_edit_message_bad_request_not_modified(tmp_db_path, monkeypatch):
+    """[ERR-EFF-TG-CALLBACK-FAIL] Catches BadRequest on query.edit_message_text without crashing."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Test Topic",
+        effort="medium",
+        db_path=tmp_db_path,
+    )
+
+    update = MagicMock(spec=Update)
+    update.effective_user = MagicMock(spec=User, id=123)
+    update.effective_chat = MagicMock(spec=Chat, id=777)
+    query = MagicMock()
+    query.data = "effort_set:medium"
+    query.message = MagicMock(spec=Message)
+    query.message.message_thread_id = 42
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock(side_effect=BadRequest("Message is not modified"))
+    update.callback_query = query
+    context = MagicMock()
+
+    with patch.object(config.logger, "warning") as mock_log_warn:
+        await commands.effort_callback_handler(update, context)
+        mock_log_warn.assert_called()
+
+    topic = await db.get_topic(chat_id=777, thread_id=42, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["effort"] == "medium"
+
+
+setattr(
+    test_effort_db_query_failure_err_eff_db_fail_no_args,
+    "ERR-EFF-DB-FAIL",
+    True,
+)
+setattr(
+    test_effort_callback_db_mutation_failure_err_eff_db_fail_save_topic,
+    "ERR-EFF-DB-FAIL",
+    True,
+)
+setattr(
+    test_effort_callback_edit_message_bad_request_not_modified,
+    "ERR-EFF-TG-CALLBACK-FAIL",
+    True,
+)

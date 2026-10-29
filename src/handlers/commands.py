@@ -1,4 +1,3 @@
-import math
 import re
 import psutil
 from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -9,6 +8,7 @@ from telegram.error import (
     Forbidden,
     NetworkError,
     RetryAfter,
+    TelegramError,
     TimedOut,
 )
 
@@ -21,13 +21,21 @@ from ..auth import check_auth
 from ..identity import parse_agent_profile
 from ..intake import (
     IngestedPrompt,
+    PendingActionTracker,
     PendingDirectiveTracker,
+    PENDING_TITLE_RENAME,
     _assemble_prompt,
     _extract_reply_context_safe,
     normalize_command,
     resolve_context_envelope,
 )
-from ..presentation import deliver_text, get_retry_delay, safe_reply, truncate_topic_title
+from ..presentation import (
+    deliver_text,
+    get_retry_delay,
+    safe_reply,
+    sync_topic_title,
+    truncate_topic_title,
+)
 from ..tasks import topic_queue
 
 
@@ -118,6 +126,11 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     args = context.args or []
     custom_title = " ".join(args).strip() if args else ""
+
+    action_tracker: PendingActionTracker | None = None
+    if context is not None and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+        action_tracker = context.bot_data.get("action_tracker")
+    tracker = action_tracker or PendingActionTracker
     raw_title = custom_title if custom_title else f"{config.PROJECT_DIR.name} (New Session)"
     clean_title = " ".join(raw_title.replace("\n", " ").split()).strip()
     default_name = truncate_topic_title(
@@ -243,6 +256,20 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         if origin_thread != thread_id:
             await safe_reply(update.message, confirm_msg)
+
+        if not custom_title:
+            tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    message_thread_id=thread_id,
+                    text="Please provide a title for this topic:",
+                    reply_markup=ForceReply(selective=True),
+                )
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to send ForceReply prompt in new topic %d: %s", thread_id, e
+                )
     else:
         status_msg = (
             f"✅ New Topic Session for Target Project `{project_name}` active in this thread!\n"
@@ -365,6 +392,162 @@ async def model_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             f"✅ Mantap! Model untuk topik ini diubah ke: `{selected_model}`",
             parse_mode=ParseMode.MARKDOWN,
         )
+
+
+async def effort_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not check_auth(update) or not update.message:
+        return
+
+    chat_id = update.effective_chat.id if update.effective_chat else 0
+    thread_id = update.message.message_thread_id or 0
+    if not chat_id:
+        return
+
+    raw_arg = " ".join(context.args).strip() if context.args else ""
+    if not raw_arg:
+        try:
+            topic = await db.get_topic(chat_id, thread_id)
+            current_effort = (
+                topic["effort"]
+                if topic and isinstance(topic.get("effort"), str)
+                else getattr(config, "DEFAULT_EFFORT", "medium")
+            )
+        except Exception as e:
+            config.logger.error(
+                "Database error retrieving effort for chat %s thread %s: %s", chat_id, thread_id, e
+            )
+            current_effort = getattr(config, "DEFAULT_EFFORT", "medium")
+
+        keyboard = [
+            [
+                InlineKeyboardButton("🟢 Low", callback_data="effort_set:low"),
+                InlineKeyboardButton("🟡 Medium", callback_data="effort_set:medium"),
+                InlineKeyboardButton("🔴 High", callback_data="effort_set:high"),
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        msg = (
+            "⚙️ *Reasoning Effort Setting*\n\n"
+            f"Current reasoning effort: `{current_effort}`\n\n"
+            "Select reasoning effort for this topic:"
+        )
+        await safe_reply(update.message, msg, reply_markup=reply_markup)
+        return
+
+    target_effort = raw_arg.lower()
+    if target_effort not in config.ALLOWED_EFFORTS:
+        await safe_reply(
+            update.message,
+            f"⚠️ Reasoning effort `{target_effort}` is invalid. Valid options: `low`, `medium`, `high`.",
+        )
+        return
+
+    try:
+        topic = await db.get_topic(chat_id, thread_id)
+        if not topic:
+            default_name = "General" if thread_id == 0 else f"Topic {thread_id}"
+            await db.save_topic(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                topic_name=default_name,
+                workspace_path=str(config.PROJECT_DIR),
+                conversation_id=None,
+                model=config.DEFAULT_MODEL,
+                effort=target_effort,
+                last_synced_step_index=0,
+            )
+        else:
+            await db.update_topic_effort(chat_id, thread_id, target_effort)
+    except Exception as e:
+        config.logger.error(
+            "Database error saving effort for chat %s thread %s: %s", chat_id, thread_id, e
+        )
+        await safe_reply(
+            update.message,
+            "⚠️ Failed to save reasoning effort setting due to a database error. Please try again.",
+        )
+        return
+
+    await safe_reply(
+        update.message,
+        f"✅ Reasoning effort for this topic set to: `{target_effort}`",
+    )
+
+
+async def effort_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query:
+        return
+
+    if not check_auth(update):
+        try:
+            await query.answer()
+        except (NetworkError, TimedOut, TelegramError) as e:
+            config.logger.warning(
+                "Network error answering unauthorized effort callback query: %s", e
+            )
+        return
+
+    data = query.data or ""
+    selected_effort = None
+    if data.startswith("effort_set:"):
+        candidate = data.split(":", 1)[1].strip().lower()
+        if candidate in config.ALLOWED_EFFORTS:
+            selected_effort = candidate
+
+    if not selected_effort:
+        try:
+            await query.answer("⚠️ Invalid or expired effort selection.", show_alert=True)
+        except (NetworkError, TimedOut, TelegramError) as e:
+            config.logger.warning("Network error answering stale effort callback query: %s", e)
+        return
+
+    chat_id = update.effective_chat.id if update.effective_chat else 0
+    thread_id = (
+        query.message.message_thread_id if query.message and query.message.message_thread_id else 0
+    )
+    if not chat_id:
+        return
+
+    try:
+        topic = await db.get_topic(chat_id, thread_id)
+        if not topic:
+            default_name = "General" if thread_id == 0 else f"Topic {thread_id}"
+            await db.save_topic(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                topic_name=default_name,
+                workspace_path=str(config.PROJECT_DIR),
+                conversation_id=None,
+                model=config.DEFAULT_MODEL,
+                effort=selected_effort,
+                last_synced_step_index=0,
+            )
+        else:
+            await db.update_topic_effort(chat_id, thread_id, selected_effort)
+    except Exception as e:
+        config.logger.error(
+            "Database error saving effort callback for chat %s thread %s: %s", chat_id, thread_id, e
+        )
+        try:
+            await query.answer("⚠️ Failed to save reasoning effort setting.", show_alert=True)
+        except (NetworkError, TimedOut, TelegramError) as net_err:
+            config.logger.warning("Telegram error answering failed effort callback query: %s", net_err)
+        return
+
+    try:
+        await query.answer()
+    except (NetworkError, TimedOut, TelegramError) as e:
+        config.logger.warning("Network error answering effort callback query: %s", e)
+
+    try:
+        await query.edit_message_text(
+            f"✅ Reasoning effort for this topic set to: `{selected_effort}`",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    except (NetworkError, TimedOut, tg_error.BadRequest, tg_error.TelegramError) as e:
+        config.logger.warning("Telegram error editing effort message: %s", e)
 
 
 async def stop_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -592,7 +775,7 @@ async def delete_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
             try:
                 await context.bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
-            except (Forbidden, tg_error.BadRequest) as e:
+            except (Forbidden, tg_error.BadRequest, tg_error.TelegramError) as e:
                 config.logger.warning(
                     "Failed to delete_forum_topic %d on Telegram due to permissions or API error: %s",
                     thread_id,
@@ -736,7 +919,14 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     chat_id = update.effective_chat.id if update.effective_chat else 0
+    if not chat_id:
+        return
     thread_id = update.message.message_thread_id or 0
+
+    action_tracker: PendingActionTracker | None = None
+    if context is not None and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+        action_tracker = context.bot_data.get("action_tracker")
+    tracker = action_tracker or PendingActionTracker
 
     args = context.args
     if args:
@@ -752,6 +942,7 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     sanitized_title = truncate_topic_title(clean_title).strip()
 
     if not sanitized_title:
+        tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
         await safe_reply(
             update.message,
             "Please provide a new title for this topic:",
@@ -759,72 +950,10 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    safe_title = sanitized_title.replace("`", "")
-
-    topic = await db.get_topic(chat_id, thread_id)
-    if topic:
-        await db.save_topic(
-            chat_id=chat_id,
-            thread_id=thread_id,
-            topic_name=sanitized_title,
-            workspace_path=topic.get("workspace_path"),
-            conversation_id=topic.get("conversation_id"),
-            model=topic.get("model", config.DEFAULT_MODEL),
-            last_synced_step_index=topic.get("last_synced_step_index"),
-        )
-    else:
-        await db.save_topic(
-            chat_id=chat_id,
-            thread_id=thread_id,
-            topic_name=sanitized_title,
-            model=config.DEFAULT_MODEL,
-        )
-
-    if thread_id > 0:
-        try:
-            await context.bot.edit_forum_topic(chat_id, thread_id, name=sanitized_title)
-        except RetryAfter as e:
-            delay = max(1, int(math.ceil(get_retry_delay(e))))
-            config.logger.warning(
-                "Rate-limited editing forum topic %d in chat %d: retry in %ds",
-                thread_id,
-                chat_id,
-                delay,
-            )
-            await safe_reply(
-                update.message,
-                f"⏳ Telegram rate limit reached. Local topic title updated to `{safe_title}`, but please wait {delay}s before updating Telegram tab visual title again.",
-            )
-            return
-        except (Forbidden, tg_error.BadRequest) as e:
-            config.logger.warning(
-                "Failed to rename forum topic %d in chat %d due to permissions: %s",
-                thread_id,
-                chat_id,
-                e,
-            )
-            await safe_reply(
-                update.message,
-                f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
-            )
-            return
-        except (NetworkError, TimedOut) as e:
-            config.logger.warning(
-                "Network error or timeout renaming forum topic %d in chat %d: %s",
-                thread_id,
-                chat_id,
-                e,
-            )
-            await safe_reply(
-                update.message,
-                f"⚠️ Local topic title saved locally as `{safe_title}`, but Telegram API synchronization timed out.",
-            )
-            return
-
-    await safe_reply(
-        update.message,
-        f"🏷️ Topic title updated to `{safe_title}`.",
-    )
+    tracker.consume_pending(chat_id, thread_id)
+    bot = getattr(context, "bot", None) if context else None
+    result = await sync_topic_title(chat_id, thread_id, sanitized_title, bot)
+    await safe_reply(update.message, result.message)
 
 
 rename_handler = title_handler

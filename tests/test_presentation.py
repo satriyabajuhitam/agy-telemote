@@ -9,7 +9,7 @@ import pytest
 
 from telegram import ForceReply, ReactionTypeEmoji
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
 
 from src import config, db
 from src.handlers import commands
@@ -406,6 +406,99 @@ async def test_telegram_progress_sink_on_artifact(tmp_path):
     assert kwargs["parse_mode"] == ParseMode.MARKDOWN
 
 
+@pytest.mark.parametrize(
+    "error_cls,error_args,expected_msg",
+    [
+        (NetworkError, ("Telegram server connection reset",), "Telegram server connection reset"),
+        (TimedOut, ("Telegram upload timed out",), "Telegram upload timed out"),
+        (TelegramError, ("Bad Gateway",), "Bad Gateway"),
+        (RetryAfter, (5,), "Flood control exceeded. Retry in 5 seconds"),
+    ],
+)
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-ART-UPLOAD-FAIL")
+async def test_telegram_progress_sink_artifact_upload_error(
+    tmp_path, caplog, error_cls, error_args, expected_msg
+):
+    """[ERR-ART-UPLOAD-FAIL] Catches Telegram API errors during document upload,
+    logs error, returns False, and preserves sink readiness for turn completion.
+    """
+    import logging
+
+    bot = AsyncMock()
+    bot.send_document = AsyncMock(side_effect=error_cls(*error_args))
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+
+    artifact_file = tmp_path / "report.pdf"
+    artifact_file.write_bytes(b"%PDF-1.4 report payload")
+
+    with caplog.at_level(logging.ERROR):
+        res = await sink.on_artifact(artifact_file, "application/pdf")
+
+    assert res is False
+    assert bot.send_document.call_count == 1
+    assert any(
+        r.levelno == logging.ERROR
+        and "Telegram API error uploading artifact document" in r.message
+        and expected_msg in r.message
+        for r in caplog.records
+    )
+
+    await sink.on_complete("Turn completed cleanly", artifacts=[str(artifact_file)])
+    mock_delivery.assert_called_once_with(bot, 10, 20, "Turn completed cleanly")
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_artifact_invalid_path_handled_gracefully(tmp_path):
+    """Verifies None, empty, and non-file paths return False without raising exceptions."""
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20)
+
+    assert await sink.on_artifact(None, "application/pdf") is False  # type: ignore[arg-type]
+    assert await sink.on_artifact("", "application/pdf") is False  # type: ignore[arg-type]
+    assert await sink.on_artifact(tmp_path / "does_not_exist.txt", "text/plain") is False
+    assert bot.send_document.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_artifact_upload_error_cleans_up_status_bubble(
+    tmp_path, caplog
+):
+    """Verifies that an artifact upload error leaves status cleanup intact for turn completion."""
+    import logging
+
+    bot = AsyncMock()
+    bot.send_document = AsyncMock(side_effect=NetworkError("Network reset"))
+    bot.delete_message = AsyncMock()
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    sink.status_msg_id = 999
+
+    artifact_file = tmp_path / "final.md"
+    artifact_file.write_text("# Plan")
+
+    with caplog.at_level(logging.ERROR):
+        res = await sink.on_artifact(artifact_file, "text/markdown")
+
+    assert res is False
+    await sink.on_complete("All done", artifacts=[str(artifact_file)])
+
+    bot.delete_message.assert_called_once_with(chat_id=10, message_id=999)
+    assert sink.status_msg_id is None
+    mock_delivery.assert_called_once_with(bot, 10, 20, "All done")
+
+
 @pytest.mark.asyncio
 async def test_telegram_progress_sink_on_milestone():
     """Verify milestone delivery deletes status bubble, delivers markdown, and tracks milestone flag."""
@@ -541,6 +634,18 @@ def test_get_retry_delay():
     mock_exc = MagicMock(spec=RetryAfter)
     del mock_exc.retry_after
     assert get_retry_delay(mock_exc) == 1.0
+
+    mock_nan = MagicMock(spec=RetryAfter)
+    mock_nan.retry_after = float("nan")
+    assert get_retry_delay(mock_nan) == 1.0
+
+    mock_inf = MagicMock(spec=RetryAfter)
+    mock_inf.retry_after = float("inf")
+    assert get_retry_delay(mock_inf) == 1.0
+
+    mock_neg = MagicMock(spec=RetryAfter)
+    mock_neg.retry_after = -5.0
+    assert get_retry_delay(mock_neg) == 1.0
 
 
 @pytest.mark.asyncio
@@ -923,6 +1028,7 @@ def test_truncate_topic_title_presentation():
     assert truncate_topic_title("Hello World", max_utf16_units=-10) == ""
 
 
+@getattr(pytest.mark, "EDGE-11")
 def test_truncate_topic_title_edge_11_astral_emoji_slicing():
     """Scenario [EDGE-11]: Title Composed of Astral Multi-Byte Emojis Safely Truncated at UTF-16 Boundary."""
     emojis_70 = "🎉" * 70
@@ -942,7 +1048,18 @@ def test_truncate_topic_title_edge_11_astral_emoji_slicing():
     assert truncate_topic_title("      \t   \t   ") == ""
 
 
+def test_truncate_topic_title_surrogate_resilience():
+    """Verifies that lone surrogates and split surrogate code units never crash or corrupt truncation."""
+    assert truncate_topic_title("Hello \ud83d World") == "Hello  World"
+    assert truncate_topic_title("A\ud83dB") == "AB"
+    assert truncate_topic_title("A\ude80B") == "AB"
+    assert truncate_topic_title("\ud83d") == ""
+    assert truncate_topic_title("\ude80") == ""
+    assert truncate_topic_title("A\ud83d\ude80B") == "A🚀B"
+
+
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-11")
 async def test_title_handler_edge_11_astral_emoji_truncation_dispatched(tmp_db_path, monkeypatch):
     """Scenario [EDGE-11]: Title Composed of Astral Multi-Byte Emojis Safely Truncated at UTF-16 Boundary and Dispatched."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
@@ -980,6 +1097,7 @@ async def test_title_handler_edge_11_astral_emoji_truncation_dispatched(tmp_db_p
 
 
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-12")
 async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db_path, monkeypatch):
     """Scenario [EDGE-12]: Whitespace-Only Title Argument Reverts to ForceReply Interface."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
@@ -1030,6 +1148,39 @@ async def test_title_handler_edge_12_whitespace_tabs_fallback_force_reply(tmp_db
     context2.bot.edit_forum_topic.assert_not_called()
 
 
-setattr(test_truncate_topic_title_edge_11_astral_emoji_slicing, "EDGE-11", True)
-setattr(test_title_handler_edge_11_astral_emoji_truncation_dispatched, "EDGE-11", True)
-setattr(test_title_handler_edge_12_whitespace_tabs_fallback_force_reply, "EDGE-12", True)
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-05")
+async def test_title_handler_edge_05_general_thread_zero_fallback(tmp_db_path, monkeypatch):
+    """Scenario [EDGE-05]: General Thread Title Rename Updates Database With Telegram Fallback."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=0,
+        topic_name="Initial General Title",
+        conversation_id="conv-general-0",
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=0,
+        text="/title Main Project Hub",
+        args=["Main", "Project", "Hub"],
+    )
+
+    await commands.title_handler(update, context)
+
+    topic = await db.get_topic(777, 0, db_path=tmp_db_path)
+    assert topic is not None
+    assert topic["topic_name"] == "Main Project Hub"
+    assert topic["conversation_id"] == "conv-general-0"
+
+    context.bot.edit_forum_topic.assert_not_called()
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "Main Project Hub" in reply_text

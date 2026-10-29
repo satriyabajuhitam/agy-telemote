@@ -5,6 +5,7 @@ import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 import pytest
+from telegram.error import NetworkError, TelegramError, TimedOut
 
 from src.presentation import TelegramProgressSink
 from src.turn_runner import (
@@ -13,7 +14,9 @@ from src.turn_runner import (
     TurnRunner,
     TurnSession,
     TurnResult,
+    resolve_and_validate_artifact_path,
 )
+
 
 
 def test_progress_sink_protocol_conformance():
@@ -139,15 +142,31 @@ async def test_turn_runner_periodic_heartbeats(mock_process_factory):
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_detects_and_forwards_artifacts_with_mime_type(mock_process_factory):
+async def test_turn_runner_detects_and_forwards_artifacts_with_mime_type(mock_process_factory, tmp_path):
     sink = InMemoryProgressSink()
+    out_file = tmp_path / "output.json"
+    out_file.write_text('{"status": "ok"}')
 
+    import json
     stream = [
-        b'{"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "write_to_file", "tool_info": {"parameters": {"TargetFile": "/tmp/test_ws/output.json"}}, "state": "ACTIVE"}}\n',
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_to_file",
+                "tool_info": {
+                    "parameters": {
+                        "TargetFile": str(out_file),
+                        "ArtifactMetadata": {"Summary": "Output data"},
+                    }
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
         b'{"event": "result", "result": {"response": "Finished generating artifacts", "status": "SUCCESS"}}\n',
     ]
     runner = TurnRunner(process_launcher=mock_process_factory(stream))
-    session = TurnSession(chat_id=1, thread_id=2, workspace_path="/tmp/test_ws")
+    session = TurnSession(chat_id=1, thread_id=2, workspace_path=str(tmp_path))
 
     await runner.run_turn(prompt="Generate files", session=session, sink=sink)
 
@@ -155,14 +174,14 @@ async def test_turn_runner_detects_and_forwards_artifacts_with_mime_type(mock_pr
     paths = [p for p, _ in sink.artifacts]
     mimes = [m for _, m in sink.artifacts]
 
-    assert Path("/tmp/test_ws/output.json") in paths
+    assert out_file in paths
 
-    idx_json = paths.index(Path("/tmp/test_ws/output.json"))
+    idx_json = paths.index(out_file)
     assert mimes[idx_json] == "application/json"
 
     # Check results
     assert len(sink.completed_artifacts) == 1
-    assert sink.completed_artifacts[0] == "/tmp/test_ws/output.json"
+    assert sink.completed_artifacts[0] == str(out_file)
 
 
 @pytest.mark.asyncio
@@ -703,4 +722,1399 @@ async def test_turn_runner_milestone_deduplication_collapses_excess_newlines(moc
     assert result.final_text == "Top Section\n\nBottom Section"
     assert sink.completed_text == "Top Section\n\nBottom Section"
 
+
+@pytest.mark.asyncio
+async def test_artifact_tool_detection_art_01_write_file_and_write_to_file_triggers_upload(
+    mock_process_factory, tmp_path
+):
+    """[ART-01] write_file and write_to_file with ArtifactMetadata or .scratch/.gemini delivers document."""
+    import json
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    plan_file = scratch_dir / "plan.md"
+    plan_file.write_text("# Implementation Plan")
+
+    brain_dir = tmp_path / ".gemini" / "antigravity" / "brain" / "session1"
+    brain_dir.mkdir(parents=True, exist_ok=True)
+    brain_file = brain_dir / "deliverable.md"
+    brain_file.write_text("# Deliverable Document")
+
+    custom_dir = tmp_path / "reports"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    report_file = custom_dir / "summary.pdf"
+    report_file.write_text("%PDF-1.4 dummy pdf content")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {
+                        "Path": str(report_file),
+                        "ArtifactMetadata": {"Summary": "Executive summary"},
+                    },
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_to_file",
+                "tool_info": {
+                    "name": "write_to_file",
+                    "parameters": {"TargetFile": str(plan_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"path": str(brain_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "All deliverables written", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    result = await runner.run_turn(prompt="Write deliverables", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert str(report_file) in result.artifacts
+    assert str(plan_file) in result.artifacts
+    assert str(brain_file) in result.artifacts
+
+    assert mock_bot.send_document.call_count == 3
+    called_captions = [call.kwargs.get("caption", "") for call in mock_bot.send_document.call_args_list]
+    assert any("summary.pdf" in c for c in called_captions)
+    assert any("plan.md" in c for c in called_captions)
+    assert any("deliverable.md" in c for c in called_captions)
+
+
+@pytest.mark.asyncio
+async def test_artifact_tool_detection_art_02_source_code_edit_omitted(
+    mock_process_factory, tmp_path
+):
+    """[ART-02] edit_file and write_file modifying source code without ArtifactMetadata omitted from forwarding."""
+    import json
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    py_file = src_dir / "runner.py"
+    py_file.write_text("print('hello')")
+
+    ts_file = src_dir / "index.ts"
+    ts_file.write_text("export const x = 1;")
+
+    js_file = src_dir / "bundle.js"
+    js_file.write_text("console.log('js');")
+
+    json_file = tmp_path / "package.json"
+    json_file.write_text('{"name": "test"}')
+
+    doc_file = tmp_path / "spec.md"
+    doc_file.write_text("# Spec")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "edit_file",
+                "tool_info": {
+                    "name": "edit_file",
+                    "parameters": {"Path": str(py_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"file_path": str(ts_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"TargetFile": str(js_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "edit_file",
+                "tool_info": {
+                    "name": "edit_file",
+                    "parameters": {"path": str(json_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "edit_file",
+                "tool_info": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "Path": str(doc_file),
+                        "ArtifactMetadata": {"Summary": "Updated spec"},
+                    },
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Code and doc edits finished", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    result = await runner.run_turn(prompt="Edit code and spec", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert str(py_file) not in result.artifacts
+    assert str(ts_file) not in result.artifacts
+    assert str(js_file) not in result.artifacts
+    assert str(json_file) not in result.artifacts
+
+    assert str(doc_file) in result.artifacts
+
+    assert mock_bot.send_document.call_count == 1
+    call_caption = mock_bot.send_document.call_args.kwargs.get("caption", "")
+    assert "spec.md" in call_caption
+    assert "runner.py" not in call_caption
+    assert "index.ts" not in call_caption
+
+
+@pytest.mark.asyncio
+async def test_artifact_hygiene_edge_art_traversal_path_traversal_and_null_byte_rejected(
+    mock_process_factory, tmp_path, caplog
+):
+    """[EDGE-ART-TRAVERSAL] Path traversal sequence or null bytes rejected, sensitive host files omitted."""
+    import json
+    import logging
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {
+                        "Path": "../../etc/passwd",
+                        "ArtifactMetadata": {"Summary": "Sensitive host file attempt"},
+                    },
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_to_file",
+                "tool_info": {
+                    "name": "write_to_file",
+                    "parameters": {"TargetFile": f"{tmp_path}/escape\x00_test.md"},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "edit_file",
+                "tool_info": {
+                    "name": "edit_file",
+                    "parameters": {"path": "/etc/shadow"},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Turn finished", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run_turn(prompt="Test traversal defense", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert mock_bot.send_document.call_count == 0
+    assert len(result.artifacts) == 0
+    assert not any("/etc/passwd" in a for a in result.artifacts)
+    assert not any("/etc/shadow" in a for a in result.artifacts)
+
+    warning_logs = [record.message for record in caplog.records if record.levelno >= logging.WARNING]
+    assert any("Security warning" in msg for msg in warning_logs)
+    assert any("escapes allowed directories" in msg or "traversal" in msg.lower() for msg in warning_logs)
+    assert any("null byte" in msg.lower() for msg in warning_logs)
+
+
+@pytest.mark.asyncio
+async def test_artifact_hygiene_edge_art_empty_zero_byte_file_skipped(
+    mock_process_factory, tmp_path, caplog
+):
+    """[EDGE-ART-EMPTY] Zero-byte empty files skipped from Telegram forwarding with advisory notice."""
+    import json
+    import logging
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    empty_doc = scratch_dir / "empty_plan.md"
+    empty_doc.write_bytes(b"")
+
+    valid_doc = scratch_dir / "valid_plan.md"
+    valid_doc.write_bytes(b"# Legitimate Plan Content\nDetailed steps.")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(empty_doc)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_to_file",
+                "tool_info": {
+                    "name": "write_to_file",
+                    "parameters": {"TargetFile": str(valid_doc)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Plan created", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    with caplog.at_level(logging.INFO):
+        result = await runner.run_turn(prompt="Write plan files", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert str(empty_doc) not in result.artifacts
+    assert str(valid_doc) in result.artifacts
+
+    assert mock_bot.send_document.call_count == 1
+    call_caption = mock_bot.send_document.call_args.kwargs.get("caption", "")
+    assert "valid_plan.md" in call_caption
+    assert "empty_plan.md" not in call_caption
+
+    advisory_records = [
+        record.message for record in caplog.records
+        if "0-byte" in record.message or "empty" in record.message.lower()
+    ]
+    assert len(advisory_records) >= 1
+    assert any("advisory" in record.lower() for record in advisory_records)
+
+
+def test_artifact_hygiene_resolve_and_validate_artifact_path_allowed_and_escaped(tmp_path):
+    from src import config
+
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+
+    assert resolve_and_validate_artifact_path("", ws) is None
+    assert resolve_and_validate_artifact_path("   ", ws) is None
+
+    assert resolve_and_validate_artifact_path("plan\x00.md", ws) is None
+    assert resolve_and_validate_artifact_path(f"{ws}/sub\x00/doc.md", ws) is None
+    assert resolve_and_validate_artifact_path("doc%00.md", ws) is None
+
+    valid_sub = ws / "reports" / "summary.pdf"
+    valid_sub.parent.mkdir(parents=True, exist_ok=True)
+    valid_sub.write_text("dummy")
+    assert resolve_and_validate_artifact_path("reports/summary.pdf", ws) == valid_sub.resolve()
+
+    assert resolve_and_validate_artifact_path("reports/../reports/summary.pdf", ws) == valid_sub.resolve()
+
+    assert resolve_and_validate_artifact_path("../../etc/passwd", ws) is None
+    assert resolve_and_validate_artifact_path("../../../etc/shadow", ws) is None
+    assert resolve_and_validate_artifact_path(r"..\..\etc\passwd", ws) is None
+    assert resolve_and_validate_artifact_path(r"..\..\..\etc\shadow", ws) is None
+    assert resolve_and_validate_artifact_path("%2e%2e%2f%2e%2e%2fetc%2fpasswd", ws) is None
+
+    assert resolve_and_validate_artifact_path("file:///etc/passwd", ws) is None
+    assert resolve_and_validate_artifact_path(f"file://{valid_sub}", ws) == valid_sub.resolve()
+
+    assert resolve_and_validate_artifact_path("/etc/passwd", ws) is None
+    assert resolve_and_validate_artifact_path("/var/log/syslog", ws) is None
+
+    brain_file = config.BRAIN_DIR / "artifact_deliverable.md"
+    brain_file.parent.mkdir(parents=True, exist_ok=True)
+    brain_file.write_text("brain deliverable")
+    assert resolve_and_validate_artifact_path(str(brain_file), ws) == brain_file.resolve()
+
+    custom_dir = tmp_path / "custom_artifacts"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    custom_file = custom_dir / "custom.md"
+    custom_file.write_text("custom")
+    assert resolve_and_validate_artifact_path(str(custom_file), ws, allowed_dirs=[custom_dir]) == custom_file.resolve()
+
+
+def test_artifact_hygiene_blocks_gemini_credentials_and_host_secrets(tmp_path, caplog):
+    import logging
+    from src import config
+
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+
+    secret_file = config.USER_HOME_DIR / ".gemini" / "jetski-standalone-oauth-token"
+    auth_cli_file = config.USER_HOME_DIR / ".gemini" / "antigravity-cli" / "auth.json"
+
+    with caplog.at_level(logging.WARNING):
+        assert resolve_and_validate_artifact_path(str(secret_file), ws) is None
+        assert resolve_and_validate_artifact_path(str(auth_cli_file), ws) is None
+
+    assert any("Security warning" in r.message for r in caplog.records)
+    assert any("escapes allowed directories" in r.message for r in caplog.records)
+
+
+def test_artifact_hygiene_symlink_traversal_escaping_workspace_rejected(tmp_path, caplog):
+    import logging
+
+    ws = tmp_path / "workspace"
+    scratch = ws / ".scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+
+    leak_link = scratch / "passwd_symlink"
+    try:
+        leak_link.symlink_to("/etc/passwd")
+    except OSError:
+        pytest.skip("Symlink creation not supported in this environment")
+
+    with caplog.at_level(logging.WARNING):
+        resolved = resolve_and_validate_artifact_path(str(leak_link), ws)
+
+    assert resolved is None
+    assert any("Security warning" in r.message for r in caplog.records)
+    assert any("escapes allowed directories" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_artifact_hygiene_sink_delivery_exception_resilience(
+    mock_process_factory, tmp_path, caplog
+):
+    import json
+    import logging
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    valid_doc = scratch_dir / "deliverable.md"
+    valid_doc.write_bytes(b"# Deliverable Document")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(valid_doc)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Turn succeeded", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_sink = AsyncMock(spec=ProgressSink)
+    mock_sink.on_artifact.side_effect = RuntimeError("Sink connection timeout")
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run_turn(prompt="Deliver document", session=session, sink=mock_sink)
+
+    assert result.is_error is False
+    assert result.final_text == "Turn succeeded"
+    assert str(valid_doc.resolve()) in result.artifacts
+    assert any("Failed to deliver artifact" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_artifact_dedup_or_missing_disk_file_skipped_with_advisory_warning(
+    mock_process_factory, tmp_path, caplog
+):
+    import json
+    import logging
+
+    missing_file = tmp_path / "non_existent_artifact_test_15.md"
+    if missing_file.exists():
+        missing_file.unlink()
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(missing_file)},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Turn succeeded", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run_turn(prompt="Write missing file", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert result.final_text == "Turn succeeded"
+    assert str(missing_file) not in result.artifacts
+    assert mock_bot.send_document.call_count == 0
+
+    advisory_records = [
+        r.message for r in caplog.records
+        if "advisory" in r.message.lower() and "not found" in r.message.lower()
+    ]
+    assert len(advisory_records) >= 1
+
+
+@pytest.mark.asyncio
+async def test_artifact_dedup_or_missing_duplicate_events_uploaded_once(
+    mock_process_factory, tmp_path
+):
+    import json
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    plan_file = scratch_dir / "plan.md"
+    plan_file.write_text("# Shared Implementation Plan\nMilestone details.")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(plan_file.resolve())},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "replace_file_content",
+                "tool_info": {
+                    "name": "replace_file_content",
+                    "parameters": {"TargetFile": ".scratch/plan.md"},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_to_file",
+                "tool_info": {
+                    "name": "write_to_file",
+                    "parameters": {"TargetFile": str(plan_file.resolve())},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Plan completed", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    result = await runner.run_turn(prompt="Create plan", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert result.final_text == "Plan completed"
+    assert result.artifacts == [str(plan_file.resolve())]
+    assert mock_bot.send_document.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_artifact_completion_art_03_safety_net_verifies_and_delivers_unforwarded_artifacts(
+    mock_process_factory, tmp_path
+):
+    import json
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    report_file = scratch_dir / "safety_net_report.md"
+
+    async def delayed_process_launcher(*args, **kwargs):
+        proc = AsyncMock()
+        proc.pid = 999
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+
+        lines = [
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_type": "tool",
+                    "tool_name": "write_file",
+                    "tool_info": {
+                        "name": "write_file",
+                        "parameters": {"Path": str(report_file.resolve())},
+                    },
+                    "state": "DONE",
+                },
+            }).encode() + b"\n",
+            b'{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Processing completed.", "state": "DONE"}}\n',
+            b'{"event": "result", "result": {"response": "Turn succeeded", "status": "SUCCESS"}}\n',
+        ]
+
+        async def readline():
+            if not lines:
+                return b""
+            line = lines.pop(0)
+            if b"result" in line:
+                report_file.write_text("# Delayed Artifact Content")
+            return line
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_sink = InMemoryProgressSink()
+    runner = TurnRunner(process_launcher=delayed_process_launcher)
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    result = await runner.run_turn(prompt="Generate report", session=session, sink=mock_sink)
+
+    assert result.is_error is False
+    assert result.final_text == "Turn succeeded"
+    assert str(report_file.resolve()) in result.artifacts
+    assert len(mock_sink.artifacts) == 1
+    assert mock_sink.artifacts[0][0] == report_file.resolve()
+    assert str(report_file.resolve()) in mock_sink.completed_artifacts
+
+
+@pytest.mark.asyncio
+async def test_artifact_completion_art_03_safety_net_session_artifacts_unforwarded_delivered(
+    mock_process_factory, tmp_path
+):
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    doc_file = scratch_dir / "session_doc.md"
+    doc_file.write_text("# Session deliverable")
+
+    stream = [
+        b'{"event": "result", "result": {"response": "Turn succeeded with session artifacts", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_sink = InMemoryProgressSink()
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(
+        chat_id=10,
+        thread_id=20,
+        workspace_path=str(tmp_path),
+        artifacts=[str(doc_file.resolve())],
+    )
+
+    result = await runner.run_turn(prompt="Deliver session artifacts", session=session, sink=mock_sink)
+
+    assert result.is_error is False
+    assert str(doc_file.resolve()) in result.artifacts
+    assert len(mock_sink.artifacts) == 1
+    assert mock_sink.artifacts[0][0] == doc_file.resolve()
+    assert str(doc_file.resolve()) in mock_sink.completed_artifacts
+
+
+@pytest.mark.asyncio
+async def test_artifact_completion_art_03_safety_net_omits_missing_disk_file(
+    mock_process_factory, tmp_path, caplog
+):
+    import logging
+
+    missing_doc = tmp_path / ".scratch" / "ghost_file.md"
+
+    stream = [
+        b'{"event": "result", "result": {"response": "Turn finished without ghost file", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_sink = InMemoryProgressSink()
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(
+        chat_id=10,
+        thread_id=20,
+        workspace_path=str(tmp_path),
+        artifacts=[str(missing_doc.resolve())],
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run_turn(prompt="Verify ghost file", session=session, sink=mock_sink)
+
+    assert result.is_error is False
+    assert str(missing_doc.resolve()) not in result.artifacts
+    assert len(mock_sink.artifacts) == 0
+    assert str(missing_doc.resolve()) not in mock_sink.completed_artifacts
+
+
+@pytest.mark.asyncio
+async def test_artifact_completion_art_03_already_forwarded_not_duplicated_at_completion(
+    mock_process_factory, tmp_path
+):
+    import json
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    plan_file = scratch_dir / "already_forwarded_plan.md"
+    plan_file.write_text("# Plan")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(plan_file.resolve())},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Done", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    result = await runner.run_turn(prompt="Already forwarded", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert result.artifacts == [str(plan_file.resolve())]
+    assert mock_bot.send_document.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_artifact_completion_err_art_fs_fail_permission_error_handled_gracefully(
+    mock_process_factory, tmp_path, caplog
+):
+    import json
+    import logging
+    from pathlib import Path
+    from unittest.mock import patch
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    locked_file = scratch_dir / "locked_artifact.md"
+    locked_file.write_text("# Locked content")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(locked_file.resolve())},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Milestone after lock error", "state": "DONE"}}\n',
+        b'{"event": "result", "result": {"response": "All work complete", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_sink = InMemoryProgressSink()
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    def mock_stat(*args, **kwargs):
+        raise PermissionError("Permission denied: file is locked by process")
+
+    with patch.object(Path, "is_file", return_value=True), patch.object(Path, "stat", side_effect=mock_stat):
+        with caplog.at_level(logging.WARNING):
+            result = await runner.run_turn(prompt="Access locked file", session=session, sink=mock_sink)
+
+    assert result.is_error is False
+    assert result.final_text == "All work complete"
+    assert "Milestone after lock error" in mock_sink.milestones
+    assert any("Filesystem error inspecting artifact" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_artifact_completion_err_art_fs_fail_telegram_upload_helper_handles_permission_error(
+    tmp_path, caplog
+):
+    import logging
+    from unittest.mock import patch
+
+    locked_file = tmp_path / "locked_for_telegram.md"
+    locked_file.write_text("# Data")
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+
+    with patch("builtins.open", side_effect=PermissionError("File locked by another process")):
+        with caplog.at_level(logging.WARNING):
+            await sink.on_artifact(locked_file, "text/markdown")
+
+    assert mock_bot.send_document.call_count == 0
+    assert any("Filesystem error reading artifact document" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_artifact_completion_art_03_delivers_artifact_with_metadata_when_flushed_at_completion(
+    tmp_path,
+):
+    import json
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    custom_artifact = scratch_dir / "audit_summary.log"
+
+    async def delayed_writer_launcher(*args, **kwargs):
+        proc = AsyncMock()
+        proc.pid = 999
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+
+        lines = [
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_type": "tool",
+                    "tool_name": "write_file",
+                    "tool_info": {
+                        "name": "write_file",
+                        "parameters": {
+                            "Path": str(custom_artifact.resolve()),
+                            "ArtifactMetadata": {
+                                "Summary": "Audit log",
+                                "UserFacing": True,
+                                "RequestFeedback": False,
+                            },
+                        },
+                    },
+                    "state": "DONE",
+                },
+            }).encode() + b"\n",
+            b'{"event": "result", "result": {"response": "Completed log write", "status": "SUCCESS"}}\n',
+        ]
+
+        async def readline():
+            if not lines:
+                return b""
+            line = lines.pop(0)
+            if b"result" in line:
+                custom_artifact.write_text("Detailed audit record")
+            return line
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_sink = InMemoryProgressSink()
+    runner = TurnRunner(process_launcher=delayed_writer_launcher)
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    result = await runner.run_turn(prompt="Write audit log", session=session, sink=mock_sink)
+
+    assert result.is_error is False
+    assert str(custom_artifact.resolve()) in result.artifacts
+    assert len(mock_sink.artifacts) == 1
+    assert mock_sink.artifacts[0][0] == custom_artifact.resolve()
+    assert str(custom_artifact.resolve()) in mock_sink.completed_artifacts
+
+
+@pytest.mark.asyncio
+async def test_artifact_completion_art_03_retries_delivery_if_initial_forwarding_failed_due_to_temporary_lock(
+    mock_process_factory, tmp_path
+):
+    import json
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    report_file = scratch_dir / "locked_then_freed.md"
+    report_file.write_text("# Report")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(report_file.resolve())},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Done with report", "status": "SUCCESS"}}\n',
+    ]
+
+    attempts = 0
+
+    class TemporaryLockSink(InMemoryProgressSink):
+        async def on_artifact(self, path: Path, mime_type: str) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise PermissionError("File locked by background subagent")
+            await super().on_artifact(path, mime_type)
+
+    mock_sink = TemporaryLockSink()
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    result = await runner.run_turn(prompt="Generate locked report", session=session, sink=mock_sink)
+
+    assert result.is_error is False
+    assert attempts == 2
+    assert str(report_file.resolve()) in result.artifacts
+    assert len(mock_sink.artifacts) == 1
+    assert mock_sink.artifacts[0][0] == report_file.resolve()
+    assert str(report_file.resolve()) in mock_sink.completed_artifacts
+
+
+@pytest.mark.asyncio
+async def test_artifact_completion_art_03_populates_session_artifacts_when_initially_none(
+    mock_process_factory, tmp_path
+):
+    import json
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    plan_file = scratch_dir / "initial_plan.md"
+    plan_file.write_text("# Initial Plan")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(plan_file.resolve())},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Plan created", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_sink = InMemoryProgressSink()
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+    assert session.artifacts is None
+
+    result = await runner.run_turn(prompt="Create plan", session=session, sink=mock_sink)
+
+    assert result.is_error is False
+    assert session.artifacts == [str(plan_file.resolve())]
+
+
+@pytest.mark.asyncio
+async def test_artifact_completion_art_03_telegram_sink_retries_after_filesystem_lock_released(
+    mock_process_factory, tmp_path
+):
+    import json
+    from unittest.mock import patch
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    report_file = scratch_dir / "initially_locked.md"
+    report_file.write_text("# Report content")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(report_file.resolve())},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Turn complete", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    sink = TelegramProgressSink(bot=mock_bot, chat_id=10, thread_id=20)
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    open_calls = 0
+    real_open = open
+
+    def mock_open(file, *args, **kwargs):
+        nonlocal open_calls
+        if str(file) == str(report_file.resolve()):
+            open_calls += 1
+            if open_calls == 1:
+                raise PermissionError("File temporarily locked during turn")
+        return real_open(file, *args, **kwargs)
+
+    with patch("builtins.open", side_effect=mock_open):
+        result = await runner.run_turn(prompt="Generate locked document", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert open_calls == 2
+    assert mock_bot.send_document.call_count == 1
+    assert result.artifacts == [str(report_file.resolve())]
+    assert session.artifacts == [str(report_file.resolve())]
+
+
+@pytest.mark.parametrize(
+    "error_cls,error_args",
+    [
+        (NetworkError, ("Telegram connection reset by peer",)),
+        (TimedOut, ("Telegram upload timed out",)),
+        (TelegramError, ("502 Bad Gateway from Telegram",)),
+    ],
+)
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-ART-UPLOAD-FAIL")
+async def test_turn_runner_artifact_upload_telegram_error_resilience_err_art_upload_fail(
+    mock_process_factory, tmp_path, caplog, error_cls, error_args
+):
+    """[ERR-ART-UPLOAD-FAIL] GIVEN a verified deliverable artifact ready for delivery to Telegram,
+    WHEN effective_bot.send_document raises NetworkError, TimedOut, or TelegramError,
+    THEN the exception MUST be caught and logged as an error, active turn execution MUST NOT abort,
+    and the Subprocess Runner MUST complete cleanly and deliver its final turn content.
+    """
+    import json
+    import logging
+
+    scratch_dir = tmp_path / ".scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    report_file = scratch_dir / "deliverable_report.md"
+    report_file.write_text("# Deliverable Report Content")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {
+                    "name": "write_file",
+                    "parameters": {"Path": str(report_file.resolve())},
+                },
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Subprocess Runner completed final turn content", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_bot = AsyncMock()
+    mock_bot.send_document = AsyncMock(side_effect=error_cls(*error_args))
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=mock_bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(tmp_path))
+
+    with caplog.at_level(logging.ERROR):
+        result = await runner.run_turn(prompt="Generate deliverable report", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert result.final_text == "Subprocess Runner completed final turn content"
+    assert mock_bot.send_document.call_count >= 1
+    mock_delivery.assert_called_once_with(
+        mock_bot, 10, 20, "Subprocess Runner completed final turn content"
+    )
+    assert any(
+        r.levelno == logging.ERROR
+        and "Telegram API error uploading artifact document" in r.message
+        for r in caplog.records
+    )
+    assert str(report_file.resolve()) in result.artifacts
+    assert str(report_file.resolve()) in session.artifacts
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EFF-03")
+async def test_turn_runner_effort_flag_eff_03_high_setting_from_sqlite(
+    mock_process_factory, tmp_db_path, tmp_path
+):
+    """[EFF-03] Subprocess Runner Passes Configured Effort Flag to CLI Invocation."""
+    from src import db
+
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Reasoning Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done with high effort", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=777,
+        thread_id=42,
+        workspace_path=str(tmp_path),
+    )
+
+    result = await runner.run_turn(prompt="Perform deep analysis", session=session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "high"
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-EFF-FALLBACK-DEFAULT")
+async def test_turn_runner_effort_flag_edge_eff_fallback_default_null_coalesces_to_medium(
+    mock_process_factory, tmp_db_path, tmp_path
+):
+    """[EDGE-EFF-FALLBACK-DEFAULT] Unmigrated or Null Effort Column Defaults Safely to Medium."""
+    from src import db
+    import aiosqlite
+
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=777,
+        thread_id=88,
+        topic_name="Legacy Topic",
+        db_path=tmp_db_path,
+    )
+    async with aiosqlite.connect(tmp_db_path) as conn:
+        await conn.execute(
+            "UPDATE topics SET effort = NULL WHERE chat_id = ? AND thread_id = ?",
+            (777, 88),
+        )
+        await conn.commit()
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done default", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=777,
+        thread_id=88,
+        workspace_path=str(tmp_path),
+    )
+
+    result = await runner.run_turn(prompt="Perform default analysis", session=session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "medium"
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_effort_flag_session_explicit_override(
+    mock_process_factory, tmp_path
+):
+    """Verifies TurnSession explicit effort attribute propagates directly to CLI invocation."""
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done explicit", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=123,
+        thread_id=456,
+        workspace_path=str(tmp_path),
+        effort="low",
+    )
+
+    result = await runner.run_turn(prompt="Quick query", session=session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "low"
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EFF-03")
+async def test_turn_runner_effort_flag_from_session_dict_eff_03(
+    mock_process_factory, tmp_db_path, tmp_path
+):
+    """[EFF-03] TurnSession passed as dict extracts effort from SQLite and spawns agy with --effort flag."""
+    from src import db
+
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=888,
+        thread_id=55,
+        topic_name="Dict Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done dict session", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=capturing_launcher)
+    dict_session = {
+        "chat_id": 888,
+        "thread_id": 55,
+        "workspace_path": str(tmp_path),
+    }
+
+    result = await runner.run_turn(prompt="Dict prompt", session=dict_session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "high"
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EFF-03")
+async def test_turn_runner_effort_flag_invalid_session_effort_falls_back_to_sqlite_eff_03(
+    mock_process_factory, tmp_db_path, tmp_path
+):
+    """[EFF-03] Invalid session.effort value falls back to SQLite value."""
+    from src import db
+
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=999,
+        thread_id=66,
+        topic_name="Ultra Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done ultra fallback", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=999,
+        thread_id=66,
+        workspace_path=str(tmp_path),
+        effort="ultra_invalid",
+    )
+
+    result = await runner.run_turn(prompt="Ultra prompt", session=session, sink=sink)
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "high"
+    assert session.effort == "high"
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_effort_flag_explicit_arg_overrides_session_and_sqlite(
+    mock_process_factory, tmp_db_path, tmp_path
+):
+    """Explicit effort argument passed to run_turn overrides session.effort and SQLite."""
+    from src import db
+
+    await db.init_db(tmp_db_path)
+    await db.save_topic(
+        chat_id=777,
+        thread_id=42,
+        topic_name="Reasoning Topic",
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done explicit override", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(db_path=tmp_db_path, process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=777,
+        thread_id=42,
+        workspace_path=str(tmp_path),
+        effort="high",
+    )
+
+    result = await runner.run_turn(
+        prompt="Override prompt", session=session, sink=sink, effort="low"
+    )
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "low"
+    assert session.effort == "low"
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_effort_flag_db_error_resilience_falls_back_to_medium(
+    mock_process_factory, tmp_path
+):
+    """When db.get_topic raises an error during effort lookup, run_turn logs warning and safely defaults to medium."""
+    import sqlite3
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"response": "Done with fallback", "status": "SUCCESS"}}\n',
+    ]
+
+    spawned_args = []
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*args, **kwargs):
+        spawned_args.append(list(args))
+        return await base_launcher(*args, **kwargs)
+
+    runner = TurnRunner(process_launcher=capturing_launcher)
+    session = TurnSession(
+        chat_id=777,
+        thread_id=42,
+        workspace_path=str(tmp_path),
+    )
+
+    with patch("src.db.get_topic", side_effect=sqlite3.OperationalError("disk I/O error")):
+        result = await runner.run_turn(prompt="DB failure prompt", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert len(spawned_args) == 1
+    cmd = spawned_args[0]
+    assert "--effort" in cmd
+    effort_idx = cmd.index("--effort")
+    assert cmd[effort_idx + 1] == "medium"
+    assert session.effort == "medium"
 
