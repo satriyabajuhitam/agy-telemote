@@ -5547,6 +5547,347 @@ async def test_store_lock_resilience_and_corrupt_cache(tmp_path: Path, caplog: p
             assert msg == safe_default_msg, f"Failed for {malformed!r}: expected safe default message, got {msg!r}"
 
 
+async def test_post_reset_recovery_and_concurrent_debounce(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Verify post-reset natural turn recovery and serialized concurrent panic event debouncing.
+
+    Acceptance criteria:
+    - [PANIC-EDGE-003]: Subsequent turn recovery after earliest reset ETA elapses.
+    - [PANIC-EDGE-004]: Concurrent fleet exhaustion turns debounce panic event without race conditions or duplicate records.
+    """
+    import asyncio
+    import datetime
+    import logging
+    import sys
+    import unittest
+    from unittest.mock import AsyncMock, patch
+
+    try:
+        from agy_memory.storage.store import MemoryStore
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-memory/src")
+        from agy_memory.storage.store import MemoryStore
+
+    try:
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+
+    tc = unittest.TestCase()
+
+    # ── [PANIC-EDGE-003] Subsequent turn recovery after earliest reset ETA elapses ──
+    with tc.subTest("PANIC-EDGE-003: Natural turn recovery succeeds after reset ETA elapses"):
+        exhausted_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc1",
+            model="gemini",
+            message="All accounts exhausted for model 'gemini'",
+        )
+
+        mock_failover_handler = AsyncMock(return_value=mock_exhausted_rotation)
+        mock_panic_handler = AsyncMock()
+
+        # Turn 1 launcher: outputs RESOURCE_EXHAUSTED
+        stream_exhaustion = [
+            b'{"event": "init", "conversation_id": "conv-exhausted"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED"}}\n',
+        ]
+        async def launcher_turn1(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9101
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = list(stream_exhaustion)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            err_done = False
+            async def read_err(*a: Any, **k: Any) -> bytes:
+                nonlocal err_done
+                if err_done:
+                    return b""
+                err_done = True
+                return b"RESOURCE_EXHAUSTED"
+            proc.stderr.read = AsyncMock(side_effect=read_err)
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner = TurnRunner(
+            process_launcher=launcher_turn1,
+            failover_handler=mock_failover_handler,
+            panic_handler=mock_panic_handler,
+            total_accounts=1,
+        )
+        session_turn1 = TurnSession(chat_id=1, thread_id=1, conversation_id="conv-t1", model="gemini")
+        sink_turn1 = InMemoryProgressSink()
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=exhausted_summary):
+            res1 = await runner.run_turn_with_failover(
+                prompt="First turn encountering exhaustion",
+                session=session_turn1,
+                sink=sink_turn1,
+                model="gemini",
+            )
+
+        assert res1.is_fleet_exhausted is True
+        assert runner.fleet_exhausted is True
+        assert mock_failover_handler.await_count == 1
+        assert mock_panic_handler.await_count == 1
+
+        # 2. AND a new turn arrives at 14:35 after quota has naturally replenished
+        mock_failover_handler.reset_mock()
+        mock_panic_handler.reset_mock()
+
+        stream_success = [
+            b'{"event": "init", "conversation_id": "conv-recovered"}\n',
+            b'{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Recovered response from naturally replenished quota"}}\n',
+        ]
+        async def launcher_turn2(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9102
+            proc.returncode = 0
+            proc.wait = AsyncMock(return_value=0)
+            lines = list(stream_success)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner.process_launcher = launcher_turn2
+        session_turn2 = TurnSession(chat_id=1, thread_id=1, conversation_id="conv-t2", model="gemini")
+        sink_turn2 = InMemoryProgressSink()
+
+        # WHEN TurnRunner executes the turn at 14:35
+        res2 = await runner.run_turn_with_failover(
+            prompt="New turn at 14:35 after replenishment",
+            session=session_turn2,
+            sink=sink_turn2,
+            model="gemini",
+        )
+
+        # THEN the initial invocation succeeds without errors
+        assert res2.is_error is False, f"Expected is_error=False, got {res2.is_error} with text {res2.final_text}"
+        assert res2.is_fleet_exhausted is False, "Expected is_fleet_exhausted=False on replenished turn"
+        assert runner.fleet_exhausted is False, "Expected runner.fleet_exhausted to reset to False on successful turn"
+        assert "Recovered response from naturally replenished quota" in res2.final_text
+        # AND no failover or panic events are triggered
+        assert mock_failover_handler.await_count == 0, "No failover should be triggered on recovered turn"
+        assert mock_panic_handler.await_count == 0, "No panic handler should be triggered on recovered turn"
+        assert "⚠️" not in res2.final_text
+
+    # ── [PANIC-EDGE-004] Concurrent turns debouncing panic event without race conditions ──
+    with tc.subTest("PANIC-EDGE-004: Concurrent fleet exhaustion turns debounce panic event without race conditions"):
+        caplog.clear()
+        test_db = tmp_path / "concurrent_panic_debounce.db"
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                "acc2": {"reset_time": "14:40 UTC", "remaining_minutes": 30},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        runner_concurrent = TurnRunner(
+            process_launcher=AsyncMock(),
+            memory_db_path=test_db,
+            total_accounts=2,
+        )
+
+        ref_time = datetime.datetime.now(datetime.timezone.utc)
+
+        # Two concurrent turns experience Fleet Exhaustion within 10ms of each other
+        async def concurrent_turn_task(task_id: int, delay_ms: float) -> str:
+            if delay_ms > 0:
+                await asyncio.sleep(delay_ms / 1000.0)
+            session = TurnSession(
+                chat_id=100 + task_id,
+                thread_id=200 + task_id,
+                conversation_id=f"conv-concurrent-{task_id}",
+                model="gemini",
+            )
+            return await runner_concurrent.dispatch_panic_event(
+                model="gemini",
+                session=session,
+                memory_db_path=test_db,
+                reference_time=ref_time + datetime.timedelta(milliseconds=delay_ms),
+            )
+
+        with caplog.at_level(logging.WARNING):
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                msg1, msg2 = await asyncio.gather(
+                    concurrent_turn_task(1, 0.0),
+                    concurrent_turn_task(2, 5.0),  # Dispatched within 10ms (5ms)
+                )
+
+        assert "pk 14:30" in msg1 and "20 menit lagi" in msg1
+        assert "pk 14:30" in msg2 and "20 menit lagi" in msg2
+
+        # THEN the debounce logic serializes the check against store.db
+        # AND exactly one Panic Event record is persisted without primary key collisions or duplicate logs
+        store = MemoryStore(db_path=test_db)
+        try:
+            records = store.get_all_records()
+            assert len(records) == 1, f"PANIC-EDGE-004: Expected exactly 1 persisted Panic Event record, got {len(records)}"
+            assert "(seen 2x)" in records[0].content, f"Expected '(seen 2x)' in record content, got {records[0].content!r}"
+            assert records[0].tags == ["fleet_exhaustion", "quota", "panic_event"]
+        finally:
+            store.close()
+
+        # Verify duplicate warning logs were suppressed/debounced
+        warning_logs = [r for r in caplog.records if r.levelno == logging.WARNING and "Fleet Exhaustion declared" in r.message]
+        assert len(warning_logs) == 1, f"Expected exactly 1 Fleet Exhaustion warning log, got {len(warning_logs)}"
+
+    with tc.subTest("PANIC-EDGE-004: 5 concurrent turns within 10ms serialize check against store.db"):
+        caplog.clear()
+        test_db_multi = tmp_path / "multi_concurrent_panic.db"
+        runner_multi = TurnRunner(
+            process_launcher=AsyncMock(),
+            memory_db_path=test_db_multi,
+            total_accounts=2,
+        )
+
+        ref_multi = datetime.datetime.now(datetime.timezone.utc)
+
+        async def multi_task(i: int) -> str:
+            # Stagger randomly within 10ms (0ms to 9ms)
+            delay = (i * 2.0)
+            if delay > 0:
+                await asyncio.sleep(delay / 1000.0)
+            sess = TurnSession(chat_id=200 + i, thread_id=300 + i, conversation_id=f"conv-multi-{i}", model="gemini")
+            return await runner_multi.dispatch_panic_event(
+                model="gemini",
+                session=sess,
+                memory_db_path=test_db_multi,
+                reference_time=ref_multi + datetime.timedelta(milliseconds=delay),
+            )
+
+        with caplog.at_level(logging.WARNING):
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                results = await asyncio.gather(*(multi_task(i) for i in range(5)))
+
+        assert len(results) == 5
+        for res_text in results:
+            assert "pk 14:30" in res_text
+
+        store_multi = MemoryStore(db_path=test_db_multi)
+        try:
+            records = store_multi.get_all_records()
+            assert len(records) == 1, f"Expected exactly 1 record, got {len(records)}"
+            assert "(seen 5x)" in records[0].content, f"Expected (seen 5x), got {records[0].content!r}"
+        finally:
+            store_multi.close()
+
+        warning_logs_multi = [r for r in caplog.records if r.levelno == logging.WARNING and "Fleet Exhaustion declared" in r.message]
+        assert len(warning_logs_multi) == 1, f"Expected exactly 1 warning log across 5 concurrent tasks, got {len(warning_logs_multi)}"
+
+    with tc.subTest("PANIC-EDGE-004: Concurrent run_turn_with_failover tasks debouncing panic event"):
+        test_db_flows = tmp_path / "concurrent_flow_panic.db"
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc1",
+            model="gemini",
+            message="All accounts exhausted",
+        )
+
+        async def concurrent_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9200
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = [
+                b'{"event": "init", "conversation_id": "conv-concurrent-flow"}\n',
+                b'{"error": {"message": "RESOURCE_EXHAUSTED"}}\n',
+            ]
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            err_done = False
+            async def read_err(*a: Any, **k: Any) -> bytes:
+                nonlocal err_done
+                if err_done:
+                    return b""
+                err_done = True
+                return b"RESOURCE_EXHAUSTED"
+            proc.stderr.read = AsyncMock(side_effect=read_err)
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner_flow1 = TurnRunner(
+            process_launcher=concurrent_launcher,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            memory_db_path=test_db_flows,
+            total_accounts=1,
+        )
+        runner_flow2 = TurnRunner(
+            process_launcher=concurrent_launcher,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            memory_db_path=test_db_flows,
+            total_accounts=1,
+        )
+
+        async def run_flow(r: TurnRunner, task_id: int, delay_ms: float) -> TurnResult:
+            if delay_ms > 0:
+                await asyncio.sleep(delay_ms / 1000.0)
+            sess = TurnSession(chat_id=500 + task_id, thread_id=600 + task_id, conversation_id=f"conv-flow-{task_id}", model="gemini")
+            sink = InMemoryProgressSink()
+            return await r.run_turn_with_failover(
+                prompt=f"Concurrent prompt {task_id}",
+                session=sess,
+                sink=sink,
+                model="gemini",
+            )
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+            f_res1, f_res2 = await asyncio.gather(
+                run_flow(runner_flow1, 1, 0.0),
+                run_flow(runner_flow2, 2, 4.0),
+            )
+
+        assert f_res1.is_fleet_exhausted is True
+        assert f_res2.is_fleet_exhausted is True
+        assert "pk 14:30" in f_res1.final_text
+        assert "pk 14:30" in f_res2.final_text
+
+        store_flows = MemoryStore(db_path=test_db_flows)
+        try:
+            recs = store_flows.get_all_records()
+            assert len(recs) == 1, f"Expected 1 record in shared DB across concurrent runners, got {len(recs)}"
+            assert "(seen 2x)" in recs[0].content
+        finally:
+            store_flows.close()
+
+
+
+
 
 
 

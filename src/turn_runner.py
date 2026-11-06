@@ -18,10 +18,31 @@ from pathlib import Path
 from typing import Any, Optional, Protocol, runtime_checkable, Callable, Awaitable, Sequence, overload
 from urllib.parse import unquote, urlparse
 
+import fcntl
+import threading
+
 from . import config, db, agentapi
 from .formatting import clean_agent_response, extract_transient_status
 
 logger = logging.getLogger("agy_telemote.turn_runner")
+
+_MEMORY_DB_LOCKS: dict[str, threading.Lock] = {}
+_MEMORY_DB_LOCKS_MUTEX = threading.Lock()
+_LAST_PANIC_DISPATCH: dict[str, float] = {}
+_LAST_PANIC_DISPATCH_MUTEX = threading.Lock()
+
+
+def _get_memory_db_lock(db_path: Path | str) -> threading.Lock:
+    """Returns a process-wide thread lock mapped to the target database path."""
+    try:
+        resolved_key = str(Path(db_path).resolve())
+    except Exception:
+        resolved_key = str(db_path)
+    with _MEMORY_DB_LOCKS_MUTEX:
+        if resolved_key not in _MEMORY_DB_LOCKS:
+            _MEMORY_DB_LOCKS[resolved_key] = threading.Lock()
+        return _MEMORY_DB_LOCKS[resolved_key]
+
 
 @runtime_checkable
 class ProgressSink(Protocol):
@@ -747,6 +768,14 @@ class TurnRunner:
         self._active_proc: Optional[asyncio.subprocess.Process] = None
         self._fleet_exhausted: bool = False
         self._panic_message: Optional[str] = None
+        self._last_panic_time: Optional[float] = None
+
+    def reset_fleet_exhaustion(self) -> None:
+        """Resets the fleet exhaustion state and panic message for subsequent turns."""
+        self._fleet_exhausted = False
+        self._panic_message = None
+
+    clear_fleet_exhaustion = reset_fleet_exhaustion
 
     @property
     def active_proc(self) -> Optional[asyncio.subprocess.Process]:
@@ -803,6 +832,8 @@ class TurnRunner:
             target_path = Path(memory_db_path)
         elif self.memory_db_path is not None:
             target_path = self.memory_db_path
+        elif self.memory_store is not None and hasattr(self.memory_store, "db_path"):
+            target_path = Path(self.memory_store.db_path)
         else:
             target_path = Path.home() / ".gemini" / "antigravity" / "memory" / "store.db"
 
@@ -829,34 +860,66 @@ class TurnRunner:
         )
 
         win = debounce_window if debounce_window is not None else getattr(self, "debounce_window", 300.0)
-        store = self.memory_store
-        should_close = False
-        try:
-            if store is None:
-                store = MemoryStore(db_path=target_path)
-                should_close = True
-            try:
-                rec_id = store.insert(
-                    record,
-                    debounce_window=win,
-                    reference_time=reference_time,
-                )
-            except TypeError:
-                rec_id = store.insert(record)
-            logger.info("Recorded Panic Event in agy-memory store (%s): record id %s", target_path, rec_id)
-            return rec_id
-        except (sqlite3.OperationalError, sqlite3.DatabaseError, sqlite3.Error) as exc:
-            logger.warning("Failed to record Panic Event to agy-memory store (database locked or error): %s", exc)
-            return None
-        except Exception as exc:
-            logger.warning("Error recording Panic Event to agy-memory: %s", exc)
-            return None
-        finally:
-            if should_close and store is not None and hasattr(store, "close"):
+
+        # Thread-safe and process-safe serialization for debouncing checks against store.db
+        thread_lock = _get_memory_db_lock(target_path)
+        with thread_lock:
+            lock_fd = None
+            if str(target_path) != ":memory:":
+                lock_file_path = target_path.parent / f".{target_path.name}.lock"
                 try:
-                    store.close()
-                except Exception:
-                    pass
+                    lock_file_path.parent.mkdir(parents=True, exist_ok=True)
+                    lock_fd = open(lock_file_path, "a")
+                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+                except Exception as exc:
+                    logger.debug("Could not obtain file lock on %s: %s", lock_file_path, exc)
+                    if lock_fd is not None:
+                        try:
+                            lock_fd.close()
+                        except Exception:
+                            pass
+                        lock_fd = None
+
+            store = self.memory_store
+            should_close = False
+            try:
+                if store is None:
+                    store = MemoryStore(db_path=target_path)
+                    should_close = True
+                try:
+                    rec_id = store.insert(
+                        record,
+                        debounce_window=win,
+                        reference_time=reference_time,
+                    )
+                except TypeError:
+                    rec_id = store.insert(record)
+                if rec_id != record.id:
+                    logger.info("Debounced Panic Event in agy-memory store (%s): updated existing record id %s", target_path, rec_id)
+                else:
+                    logger.info("Recorded Panic Event in agy-memory store (%s): record id %s", target_path, rec_id)
+                return rec_id
+            except (sqlite3.OperationalError, sqlite3.DatabaseError, sqlite3.Error) as exc:
+                logger.warning("Failed to record Panic Event to agy-memory store (database locked or error): %s", exc)
+                return None
+            except Exception as exc:
+                logger.warning("Error recording Panic Event to agy-memory: %s", exc)
+                return None
+            finally:
+                if should_close and store is not None and hasattr(store, "close"):
+                    try:
+                        store.close()
+                    except Exception:
+                        pass
+                if lock_fd is not None:
+                    try:
+                        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                    try:
+                        lock_fd.close()
+                    except Exception:
+                        pass
 
     async def trigger_failover(
         self,
@@ -901,10 +964,33 @@ class TurnRunner:
     ) -> Any:
         """Triggers the Panic Event escalation protocol upon Fleet Exhaustion."""
         self._fleet_exhausted = True
-        logger.warning(
-            "Fleet Exhaustion declared for model %r: all accounts exhausted or in cooldown. Triggering Panic Event escalation protocol.",
-            model,
-        )
+
+        now_ts = reference_time.timestamp() if reference_time else time.time()
+        win = debounce_window if debounce_window is not None else getattr(self, "debounce_window", 300.0)
+
+        is_debounced_log = False
+        target_db_key = str(memory_db_path) if memory_db_path else (str(self.memory_db_path) if self.memory_db_path else "default")
+        key = f"{model or 'default'}:{target_db_key}"
+        with _LAST_PANIC_DISPATCH_MUTEX:
+            last_ts = _LAST_PANIC_DISPATCH.get(key)
+            if last_ts is not None and win > 0 and (now_ts - last_ts) < win:
+                is_debounced_log = True
+            else:
+                _LAST_PANIC_DISPATCH[key] = now_ts
+                self._last_panic_time = now_ts
+
+        if is_debounced_log:
+            logger.info(
+                "Fleet Exhaustion panic event debounced for model %r: active cooldown within %.1fs window.",
+                model,
+                win,
+            )
+        else:
+            logger.warning(
+                "Fleet Exhaustion declared for model %r: all accounts exhausted or in cooldown. Triggering Panic Event escalation protocol.",
+                model,
+            )
+
         handler = getattr(self, "panic_handler", None) or getattr(self, "panic_event_handler", None)
         if handler is not None:
             res = handler(model=model, session=session, rotation_result=rotation_result)
@@ -1071,6 +1157,8 @@ class TurnRunner:
         quota_exhausted = False
         rotation_result: Optional[Any] = None
         is_fleet_exhausted = False
+        self._fleet_exhausted = False
+        self._panic_message = None
         forwarded_artifacts: set[str] = set()
         max_step_index = sess.last_synced_step_index
         candidate_artifacts: set[Path] = set()
@@ -1609,6 +1697,7 @@ class TurnRunner:
                 session["artifacts"] = list(target_result.artifacts)
                 session["delivered_milestones"] = list(target_result.delivered_milestones)
 
+        self.reset_fleet_exhaustion()
         attempt = 0
         try:
             while True:
