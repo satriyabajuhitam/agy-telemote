@@ -1061,6 +1061,22 @@ class TurnRunner:
 
             # Quota exhausted: check if budget is reached
             if attempt >= effective_max_retries:
+                if effective_max_retries == 0:
+                    # [RETRY-ERR-002]: Single-account vault — no standby accounts available.
+                    logger.warning(
+                        "No alternative accounts in vault (total_accounts=%r, max_retries=0). "
+                        "Halting immediately without retry.",
+                        effective_accounts,
+                    )
+                    no_alt_msg = (
+                        "⚠️ Tidak ada akun cadangan yang tersedia di vault. "
+                        "Tidak ada akun alternatif yang terdaftar — failover tidak dapat dilakukan."
+                    )
+                    _sync_dict_session(result)
+                    if hasattr(effective_sink, "on_error"):
+                        await effective_sink.on_error(no_alt_msg)
+                    from dataclasses import replace as _dc_replace
+                    return _dc_replace(result, final_text=no_alt_msg)
                 logger.warning(
                     "Failover retry budget exhausted (%d/%d retries attempted).",
                     attempt,

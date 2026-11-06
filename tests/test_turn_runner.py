@@ -3825,3 +3825,178 @@ def test_retry_budget_bounding_and_abort_edge_cases() -> None:
     # Fallback when total_accounts is None and agy_switcher is absent
     with patch.dict("sys.modules", {"agy_switcher.api": None}):
         assert calculate_max_retries(None) == 2
+
+
+@pytest.mark.asyncio
+async def test_single_account_exit_and_mid_retry_error() -> None:
+    """Combined test for [RETRY-ERR-002] and [RETRY-ERR-003].
+
+    [RETRY-ERR-002] Single-account vault — zero standby accounts, immediate halt.
+    [RETRY-ERR-003] Non-quota error during retry attempt — immediate halt.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    import unittest
+    tc = unittest.TestCase()
+    tc.maxDiff = None
+
+    # ── [RETRY-ERR-002] ──
+    with tc.subTest("RETRY-ERR-002: single-account vault halts immediately without retry"):
+        stream_quota = [
+            b'{"event": "init", "conversation_id": "conv-err-002"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+        ]
+
+        launched_002: list[int] = []
+
+        async def launcher_002(*args: Any, **kwargs: Any) -> AsyncMock:
+            launched_002.append(1)
+            proc = AsyncMock()
+            proc.pid = 2000
+            lines = list(stream_quota)
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover_002 = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="only-acc",
+                new_account="only-acc",
+                model="gemini",
+                message="No rotation possible",
+            )
+        )
+
+        runner_002 = TurnRunner(
+            process_launcher=launcher_002,
+            failover_handler=mock_failover_002,
+            total_accounts=1,  # single account → max_retries = 0
+        )
+        assert runner_002.calculate_max_retries() == 0
+
+        sink_002 = InMemoryProgressSink()
+        session_002 = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-err-002")
+
+        result_002 = await runner_002.run_turn_with_failover(
+            prompt="Single account quota test",
+            session=session_002,
+            sink=sink_002,
+        )
+
+        # Must have launched exactly once: no retry attempts
+        assert len(launched_002) == 1, (
+            f"RETRY-ERR-002: Expected exactly 1 launch (no retries), got {len(launched_002)}"
+        )
+        # Must be an error result
+        assert result_002.is_error is True, "RETRY-ERR-002: Expected is_error=True"
+        # Sink must have received an error notification
+        assert len(sink_002.errors) >= 1, "RETRY-ERR-002: Expected at least one error notification"
+        # Error message must inform about no alternative accounts
+        combined_errors = " ".join(sink_002.errors)
+        assert any(
+            phrase in combined_errors.lower()
+            for phrase in ("no alternative", "tidak ada akun", "single account", "no standby", "cadangan")
+        ), (
+            f"RETRY-ERR-002: Error message must inform user of no alternative accounts. Got: {combined_errors!r}"
+        )
+
+    # ── [RETRY-ERR-003] ──
+    with tc.subTest("RETRY-ERR-003: non-quota error during retry halts immediately without consuming retry 2"):
+        stream_quota_initial = [
+            b'{"event": "init", "conversation_id": "conv-err-003"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+        ]
+        stream_app_panic = [
+            b'{"event": "init", "conversation_id": "conv-err-003"}\n',
+            b'{"event": "result", "result": {"error": "Panic: invalid memory address", "status": "ERROR"}}\n',
+        ]
+
+        launched_003: list[int] = []
+
+        async def launcher_003(*args: Any, **kwargs: Any) -> AsyncMock:
+            attempt_num = len(launched_003) + 1
+            launched_003.append(attempt_num)
+            proc = AsyncMock()
+            proc.pid = 3000 + attempt_num
+            if attempt_num == 1:
+                lines = list(stream_quota_initial)
+                proc.returncode = 1
+                proc.wait = AsyncMock(return_value=1)
+            else:
+                lines = list(stream_app_panic)
+                proc.returncode = 2
+                proc.wait = AsyncMock(return_value=2)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover_003 = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="acc1",
+                new_account="acc2",
+                model="gemini",
+                message="Rotated",
+            )
+        )
+
+        runner_003 = TurnRunner(
+            process_launcher=launcher_003,
+            failover_handler=mock_failover_003,
+            total_accounts=3,  # 3 accounts → max_retries = 2
+        )
+        assert runner_003.calculate_max_retries() == 2
+
+        sink_003 = InMemoryProgressSink()
+        session_003 = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-err-003")
+
+        result_003 = await runner_003.run_turn_with_failover(
+            prompt="Non-quota retry halt test",
+            session=session_003,
+            sink=sink_003,
+        )
+
+        # Must have launched exactly twice: initial (quota fail) + retry 1 (app panic) → stop
+        assert len(launched_003) == 2, (
+            f"RETRY-ERR-003: Expected exactly 2 launches (initial + 1 retry), got {len(launched_003)}"
+        )
+        # Must be an error result
+        assert result_003.is_error is True, "RETRY-ERR-003: Expected is_error=True"
+        # Must NOT be a quota error (it's an app panic)
+        assert result_003.is_quota_exhausted is False, (
+            "RETRY-ERR-003: Non-quota error should not be classified as quota exhausted"
+        )
+        # Error message must contain the application panic details
+        assert "Panic: invalid memory address" in result_003.final_text, (
+            f"RETRY-ERR-003: Expected panic message in final_text, got: {result_003.final_text!r}"
+        )
+        # Sink must have received an error notification
+        assert len(sink_003.errors) >= 1, "RETRY-ERR-003: Expected at least one error notification"
