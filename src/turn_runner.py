@@ -569,7 +569,9 @@ class TurnRunner:
                     data = json.loads(line_str)
                     if not isinstance(data, dict):
                         continue
-                except Exception:
+                except json.JSONDecodeError:
+                    # Silently skip malformed or truncated stream lines; quota
+                    # detection still fires post-exit via returncode + stderr.
                     continue
 
                 event_type = data.get("event")

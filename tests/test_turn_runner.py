@@ -2551,3 +2551,101 @@ async def test_http_429_and_casing_patterns(mock_process_factory: pytest.Fixture
     assert mock_failover_edge.await_count == 1, (
         "FAILOVER-EDGE-001: failover handler must be called exactly once"
     )
+
+
+@pytest.mark.asyncio
+async def test_non_quota_bypass_and_malformed_json_err_002(mock_process_factory) -> None:
+    """[FAILOVER-ERR-002] Non-quota subprocess failure bypasses auto_rotate_on_exhaustion.
+
+    GIVEN the agy subprocess exits with code 1 AND stderr contains a SyntaxError
+    AND neither stream output nor stderr contains quota keywords or 429 indicators,
+    WHEN TurnRunner evaluates the error conditions,
+    THEN it determines the failure is not quota-related, bypasses failover entirely,
+    and returns the agent execution error directly to the progress sink.
+    """
+    syntax_error_stderr = "SyntaxError in user script: unexpected EOF while parsing"
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=[],
+            returncode=1,
+            stderr_data=syntax_error_stderr.encode("utf-8"),
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    res = await runner.run_turn(
+        prompt="Run script with syntax error",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    # Must be an error — the subprocess crashed
+    assert res.is_error is True, "ERR-002: non-zero exit must mark turn as error"
+    # Must NOT be quota exhausted — SyntaxError is not a quota error
+    assert res.is_quota_exhausted is False, (
+        "ERR-002: SyntaxError stderr must NOT be classified as quota exhaustion"
+    )
+    # Failover handler must NOT be called — non-quota error bypasses rotation
+    assert mock_failover.await_count == 0, (
+        "ERR-002: auto_rotate_on_exhaustion must be bypassed for non-quota errors"
+    )
+    # The agent error must have been delivered to the progress sink
+    assert len(sink.errors) == 1, "ERR-002: error must be forwarded to progress sink"
+    assert "SyntaxError" in sink.errors[0] or "kode 1" in sink.errors[0], (
+        "ERR-002: sink error message must reflect the subprocess error"
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_quota_bypass_and_malformed_json_err_003(mock_process_factory) -> None:
+    """[FAILOVER-ERR-003] Malformed JSON stream lines are silently ignored; stderr quota detection still fires.
+
+    GIVEN stdout contains corrupt, truncated, or non-JSON lines
+    AND the process exits with code 1 and stderr containing RESOURCE_EXHAUSTED,
+    WHEN TurnRunner parses each stream line,
+    THEN it safely ignores the malformed JSON without raising uncaught exceptions,
+    and falls back to inspecting process returncode and stderr to trigger failover.
+    """
+    corrupted_stream = [
+        b"not-json-at-all\n",
+        b"}{broken{json\n",
+        b"\xff\xfe truncated binary garbage\n",
+        b'{"event": "step_update", "step_update": {"step_type": "agent_resp\n',  # truncated
+    ]
+    stderr_msg = "rpc error: code = ResourceExhausted desc = RESOURCE_EXHAUSTED quota hit"
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=corrupted_stream,
+            returncode=1,
+            stderr_data=stderr_msg.encode("utf-8"),
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    # Must NOT raise any uncaught exception from malformed JSON parsing
+    res = await runner.run_turn(
+        prompt="Trigger corrupted stream with quota stderr",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    # Quota must be detected via stderr even when stdout was garbage
+    assert res.is_error is True, "ERR-003: non-zero exit with quota stderr must report error"
+    assert res.is_quota_exhausted is True, (
+        "ERR-003: RESOURCE_EXHAUSTED in stderr must set is_quota_exhausted even after corrupted stream"
+    )
+    # Failover must have been triggered exactly once via stderr detection
+    assert mock_failover.await_count == 1, (
+        "ERR-003: failover handler must be called once after stderr quota detection"
+    )
+    mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
+    # Error must reach the sink
+    assert len(sink.errors) == 1, "ERR-003: error must be forwarded to progress sink"
