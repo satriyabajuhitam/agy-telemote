@@ -2785,3 +2785,230 @@ async def test_truncated_stderr_and_partial_milestones_edge_003(mock_process_fac
         assert m not in sink.errors[0], (
             f"EDGE-003: delivered milestone '{m}' must not be repeated in error payload"
         )
+
+
+@pytest.mark.asyncio
+async def test_failover_retry_single_and_consecutive_loop_001() -> None:
+    """[RETRY-LOOP-001] First-attempt failover retry succeeds with rotated account.
+
+    GIVEN a turn execution where the initial attempt fails with quota exhaustion,
+    AND auto_rotate_on_exhaustion() successfully swaps credentials to standby account "acc2",
+    AND retry counter is 0 (budget = 2),
+    WHEN TurnRunner initiates retry attempt 1,
+    THEN it re-launches agy with the identical prompt, model, and --conversation <uuid>,
+    AND the second subprocess succeeds with returncode 0,
+    AND TurnRunner delivers the completed response to the user with is_error=False.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    conv_id = "conv-retry-001"
+    prompt_text = "Perform task needing retry"
+    selected_model = "gemini-3.8-flash"
+
+    # Attempt 1 fails with quota exhaustion
+    stream_attempt_1 = [
+        b'{"event": "init", "conversation_id": "conv-retry-001"}\n',
+        b'{"error": {"message": "Resource has been exhausted"}}\n',
+    ]
+    # Attempt 2 (retry 1) succeeds with code 0
+    stream_attempt_2 = [
+        b'{"event": "init", "conversation_id": "conv-retry-001"}\n',
+        b'{"event": "result", "result": {"conversation_id": "conv-retry-001", "response": "Retry succeeded!", "status": "SUCCESS"}}\n',
+    ]
+
+    launched_cmds: list[list[str]] = []
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        launched_cmds.append(list(args))
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 1000 + attempt
+        lines = list(stream_attempt_1 if attempt == 1 else stream_attempt_2)
+        retcode = 1 if attempt == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(
+        return_value=RotationResult(
+            success=True,
+            previous_account="acc1",
+            new_account="acc2",
+            model="gemini",
+            message="Swapped to acc2",
+        )
+    )
+
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+    )
+    sink = InMemoryProgressSink()
+    session = TurnSession(
+        chat_id=10,
+        thread_id=20,
+        conversation_id=conv_id,
+        model=selected_model,
+    )
+
+    result = await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=sink,
+        model=selected_model,
+    )
+
+    assert len(launched_cmds) == 2, "RETRY-LOOP-001: must launch initial attempt and exactly 1 retry"
+    # Verify identical prompt, model, and conversation across launches
+    assert "-p" in launched_cmds[0] and prompt_text in launched_cmds[0]
+    assert "-p" in launched_cmds[1] and prompt_text in launched_cmds[1]
+    assert "--conversation" in launched_cmds[0] and conv_id in launched_cmds[0]
+    assert "--conversation" in launched_cmds[1] and conv_id in launched_cmds[1]
+
+    assert mock_failover.await_count == 1
+    mock_failover.assert_awaited_once_with(model=selected_model, session=session)
+
+    assert result.is_error is False, "RETRY-LOOP-001: completed retry must yield is_error=False"
+    assert result.final_text == "Retry succeeded!"
+    assert sink.completed_text == "Retry succeeded!"
+    assert len(sink.errors) == 0, "RETRY-LOOP-001: sink.errors must be empty when retry recovers"
+
+
+@pytest.mark.asyncio
+async def test_failover_retry_single_and_consecutive_loop_002() -> None:
+    """[RETRY-LOOP-002] Second-attempt failover retry succeeds after consecutive quota exhaustion.
+
+    GIVEN a turn where initial attempt fails on account "acc1" and triggers rotation to "acc2",
+    AND retry attempt 1 also fails due to quota exhaustion on "acc2",
+    AND auto_rotate_on_exhaustion() successfully rotates from "acc2" to standby account "acc3",
+    WHEN TurnRunner executes retry attempt 2,
+    THEN it launches the subprocess with account "acc3" using the continuous --conversation <uuid>,
+    AND when attempt 2 completes successfully, TurnRunner marks the turn as resolved.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    conv_id = "conv-retry-002"
+    prompt_text = "Perform consecutive retry task"
+    selected_model = "gemini-3.8-flash"
+
+    # Attempt 1 fails on acc1
+    stream_attempt_1 = [
+        b'{"event": "init", "conversation_id": "conv-retry-002"}\n',
+        b'{"error": {"message": "Quota exceeded: RESOURCE_EXHAUSTED"}}\n',
+    ]
+    # Attempt 2 fails on acc2 (consecutive exhaustion)
+    stream_attempt_2 = [
+        b'{"event": "init", "conversation_id": "conv-retry-002"}\n',
+        b'{"error": {"message": "Rate limit exceeded (HTTP 429)"}}\n',
+    ]
+    # Attempt 3 succeeds on acc3
+    stream_attempt_3 = [
+        b'{"event": "init", "conversation_id": "conv-retry-002"}\n',
+        b'{"event": "result", "result": {"conversation_id": "conv-retry-002", "response": "Consecutive retry succeeded on acc3!", "status": "SUCCESS"}}\n',
+    ]
+
+    launched_cmds: list[list[str]] = []
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        launched_cmds.append(list(args))
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 2000 + attempt
+        if attempt == 1:
+            lines = list(stream_attempt_1)
+            retcode = 1
+        elif attempt == 2:
+            lines = list(stream_attempt_2)
+            retcode = 1
+        else:
+            lines = list(stream_attempt_3)
+            retcode = 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    # Rotation 1 (acc1 -> acc2), Rotation 2 (acc2 -> acc3)
+    rotation_results = [
+        RotationResult(
+            success=True,
+            previous_account="acc1",
+            new_account="acc2",
+            model="gemini",
+            message="Swapped to acc2",
+        ),
+        RotationResult(
+            success=True,
+            previous_account="acc2",
+            new_account="acc3",
+            model="gemini",
+            message="Swapped to acc3",
+        ),
+    ]
+    mock_failover = AsyncMock(side_effect=rotation_results)
+
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+    )
+    sink = InMemoryProgressSink()
+    session = TurnSession(
+        chat_id=10,
+        thread_id=20,
+        conversation_id=conv_id,
+        model=selected_model,
+    )
+
+    result = await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=sink,
+        model=selected_model,
+    )
+
+    assert len(launched_cmds) == 3, "RETRY-LOOP-002: initial + retry 1 + retry 2 = 3 launches"
+    for idx, cmd in enumerate(launched_cmds):
+        assert "-p" in cmd and prompt_text in cmd, f"Attempt {idx+1} must contain original prompt"
+        assert "--conversation" in cmd and conv_id in cmd, f"Attempt {idx+1} must preserve continuous conversation ID"
+
+    assert mock_failover.await_count == 2, "RETRY-LOOP-002: must trigger rotation twice"
+    assert result.is_error is False, "RETRY-LOOP-002: successful 2nd retry marks turn as resolved (not error)"
+    assert result.final_text == "Consecutive retry succeeded on acc3!"
+    assert sink.completed_text == "Consecutive retry succeeded on acc3!"
+    assert len(sink.errors) == 0
+

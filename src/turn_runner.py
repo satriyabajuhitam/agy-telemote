@@ -364,6 +364,7 @@ class TurnRunner:
         timeout: float = 600.0,
         max_total_timeout: float = 1800.0,
         effort: Optional[str] = None,
+        suppress_sink_terminal: bool = False,
     ) -> TurnResult:
         if isinstance(session, dict):
             chat_id = session.get("chat_id", 0)
@@ -837,30 +838,42 @@ class TurnRunner:
             clean_final = re.sub(r"\n{3,}", "\n\n", clean_final).strip()
             final_content = clean_final
 
-        if is_error:
-            await sink.on_error(final_content or "Agent execution failed.")
-        else:
-            for cand_path in sorted(candidate_artifacts):
-                if str(cand_path) not in forwarded_artifacts:
-                    await _forward_artifact(cand_path)
+        if not suppress_sink_terminal:
+            if is_error:
+                await sink.on_error(final_content or "Agent execution failed.")
+            else:
+                for cand_path in sorted(candidate_artifacts):
+                    if str(cand_path) not in forwarded_artifacts:
+                        await _forward_artifact(cand_path)
 
-            verified_artifacts: list[str] = []
+                verified_artifacts: list[str] = []
+                for art_str in sorted(collected_artifacts):
+                    art_path = Path(art_str)
+                    try:
+                        if not art_path.is_file():
+                            logger.warning("Advisory warning: Artifact file not found on disk at completion: %s", art_path)
+                        elif art_path.stat().st_size == 0:
+                            logger.warning("Advisory notice: Skipping 0-byte empty artifact file at completion: %s", art_path)
+                        else:
+                            verified_artifacts.append(art_str)
+                    except (PermissionError, OSError) as exc:
+                        logger.warning("Filesystem error inspecting artifact %s: %s", art_path, exc)
+
+                collected_artifacts = set(verified_artifacts)
+                sess.artifacts = list(verified_artifacts)
+
+                await sink.on_complete(final_content, list(verified_artifacts))
+        else:
+            verified_artifacts = []
             for art_str in sorted(collected_artifacts):
                 art_path = Path(art_str)
                 try:
-                    if not art_path.is_file():
-                        logger.warning("Advisory warning: Artifact file not found on disk at completion: %s", art_path)
-                    elif art_path.stat().st_size == 0:
-                        logger.warning("Advisory notice: Skipping 0-byte empty artifact file at completion: %s", art_path)
-                    else:
+                    if art_path.is_file() and art_path.stat().st_size > 0:
                         verified_artifacts.append(art_str)
-                except (PermissionError, OSError) as exc:
-                    logger.warning("Filesystem error inspecting artifact %s: %s", art_path, exc)
-
+                except (PermissionError, OSError):
+                    pass
             collected_artifacts = set(verified_artifacts)
             sess.artifacts = list(verified_artifacts)
-
-            await sink.on_complete(final_content, list(verified_artifacts))
 
         sess.delivered_milestones = list(delivered_milestones)
 
@@ -873,3 +886,72 @@ class TurnRunner:
             is_quota_exhausted=quota_exhausted,
             delivered_milestones=tuple(delivered_milestones),
         )
+
+    async def run_turn_with_failover(
+        self,
+        prompt: str,
+        session: TurnSession | dict[str, Any],
+        sink: ProgressSink,
+        cwd: Optional[str | Path] = None,
+        model: Optional[str] = None,
+        timeout: float = 600.0,
+        max_total_timeout: float = 1800.0,
+        effort: Optional[str] = None,
+        max_retries: int = 2,
+    ) -> TurnResult:
+        """Executes a turn with automatic failover retry loop upon quota exhaustion."""
+        sess: TurnSession
+        if isinstance(session, dict):
+            chat_id = session.get("chat_id", 0)
+            thread_id = session.get("thread_id", 0)
+            sess = TurnSession.from_dict(session, chat_id=chat_id, thread_id=thread_id)
+        else:
+            sess = session
+
+        attempt = 0
+        while True:
+            result = await self.run_turn(
+                prompt=prompt,
+                session=sess,
+                sink=sink,
+                cwd=cwd,
+                model=model,
+                timeout=timeout,
+                max_total_timeout=max_total_timeout,
+                effort=effort,
+                suppress_sink_terminal=True,
+            )
+
+            # If the turn succeeded, or did not fail due to quota exhaustion:
+            if not result.is_quota_exhausted or not result.is_error:
+                if result.is_error:
+                    await sink.on_error(result.final_text or "Agent execution failed.")
+                else:
+                    await sink.on_complete(result.final_text, list(result.artifacts))
+                return result
+
+            # Quota exhausted: check if budget is reached
+            if attempt >= max_retries:
+                logger.warning(
+                    "Failover retry budget exhausted (%d/%d retries attempted).",
+                    attempt,
+                    max_retries,
+                )
+                await sink.on_error(result.final_text or "Agent execution failed.")
+                return result
+
+            # Preserve conversation_id and delivered milestones across retries
+            if result.conversation_id:
+                sess.conversation_id = result.conversation_id
+            if result.delivered_milestones:
+                sess.delivered_milestones = list(result.delivered_milestones)
+
+            attempt += 1
+            logger.info(
+                "Initiating failover retry attempt %d/%d for chat %s thread %s",
+                attempt,
+                max_retries,
+                sess.chat_id,
+                sess.thread_id,
+            )
+
