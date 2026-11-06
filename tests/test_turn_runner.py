@@ -4434,3 +4434,290 @@ async def test_stale_brain_recovery_and_sink_exceptions() -> None:
         assert not is_invalid_conversation_error(None)
 
 
+@pytest.mark.asyncio
+async def test_cancellation_cleanup_and_exhaustion_trigger() -> None:
+    """[RETRY-EDGE-003] & [PANIC-ESC-001] Cancellation cleanup and Fleet Exhaustion trigger.
+
+    [RETRY-EDGE-003]: GIVEN a user sends /stop or cancels the turn while TurnRunner is waiting
+    between failover retries, WHEN an asyncio.CancelledError is raised in the turn task,
+    THEN TurnRunner immediately terminates any active or spawning subprocess and cleans up
+    process group descriptors without leaving dangling zombie processes.
+
+    [PANIC-ESC-001]: GIVEN all accounts in the vault have exhausted their model quotas or remain
+    in active cooldown, WHEN TurnRunner invokes switcher_api.auto_rotate_on_exhaustion(model="gemini"),
+    THEN the call returns RotationResult(success=False, new_account=None, message="All accounts exhausted for model 'gemini'"),
+    AND TurnRunner declares a state of Fleet Exhaustion and triggers the Panic Event escalation protocol.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    import signal
+    import unittest
+    tc = unittest.TestCase()
+    tc.maxDiff = None
+
+    # ── [RETRY-EDGE-003] Subprocess cancellation during retry pause ──
+    with tc.subTest("RETRY-EDGE-003: cancellation during retry pause terminates active subprocess and cleans up descriptors"):
+        kill_calls_edge_003: list[tuple[int, Any]] = []
+
+        stream_quota = [
+            b'{"event": "init", "conversation_id": "conv-cancel-003"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Daily quota exceeded"}}\n',
+        ]
+
+        attempt_counter = 0
+
+        async def launcher_cancel(*args: Any, **kwargs: Any) -> AsyncMock:
+            nonlocal attempt_counter
+            attempt_counter += 1
+            proc = AsyncMock()
+            proc.pid = 7700 + attempt_counter
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+
+            lines = list(stream_quota)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = AsyncMock()
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="acc1",
+                new_account="acc2",
+                model="gemini",
+                message="Rotated to acc2",
+            )
+        )
+
+        runner = TurnRunner(
+            process_launcher=launcher_cancel,
+            failover_handler=mock_failover,
+            total_accounts=3,
+            retry_delay=5.0,
+        )
+
+        def mock_kill_pg(pid: int, sig: Any) -> None:
+            kill_calls_edge_003.append((pid, sig))
+
+        runner._kill_process_group = mock_kill_pg
+
+        # Mock an active/spawning subprocess that would dangle if not reaped
+        dangling_proc = AsyncMock()
+        dangling_proc.pid = 8888
+        dangling_proc.returncode = None
+        dangling_proc.wait = AsyncMock(return_value=0)
+        dangling_transport = AsyncMock()
+        dangling_transport.is_closing = lambda: False
+        dangling_transport.close = AsyncMock()
+        dangling_proc._transport = dangling_transport
+
+        class PauseSignalSink(InMemoryProgressSink):
+            def __init__(self) -> None:
+                super().__init__()
+                self.paused_event = asyncio.Event()
+
+            async def on_status(self, text: str) -> None:
+                await super().on_status(text)
+                if "beralih ke akun cadangan" in text:
+                    # Attach active process descriptor right as retry pause starts
+                    runner._active_proc = dangling_proc
+                    self.paused_event.set()
+
+        sink = PauseSignalSink()
+        session = TurnSession(chat_id=1, thread_id=2, conversation_id="conv-cancel-003")
+
+        turn_task = asyncio.create_task(
+            runner.run_turn_with_failover(
+                prompt="Test cancellation during pause",
+                session=session,
+                sink=sink,
+            )
+        )
+
+        # Wait until runner enters the retry pause
+        await asyncio.wait_for(sink.paused_event.wait(), timeout=2.0)
+
+        # User sends /stop -> cancels the turn task
+        turn_task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await turn_task
+
+        # Assert process group SIGTERM termination was called for the active/spawning process
+        assert (8888, signal.SIGTERM) in kill_calls_edge_003, (
+            f"RETRY-EDGE-003: Process group SIGTERM not called on cancellation. Calls: {kill_calls_edge_003}"
+        )
+        # Assert process descriptors closed without dangling zombies
+        assert dangling_transport.close.called, "RETRY-EDGE-003: Transport was not closed on cancellation"
+        assert dangling_proc.wait.called, "RETRY-EDGE-003: Subprocess was not awaited to prevent zombies"
+        assert runner.active_proc is None, "RETRY-EDGE-003: runner._active_proc was not cleared"
+
+    # ── [RETRY-EDGE-003-exec] Subprocess cancellation during active execution ──
+    with tc.subTest("RETRY-EDGE-003-exec: cancellation during active execution terminates process group and cleans up"):
+        kill_calls_exec: list[tuple[int, Any]] = []
+
+        exec_proc = AsyncMock()
+        exec_proc.pid = 9999
+        exec_proc.returncode = None
+        exec_proc.wait = AsyncMock(return_value=0)
+        exec_transport = AsyncMock()
+        exec_transport.is_closing = lambda: False
+        exec_transport.close = AsyncMock()
+        exec_proc._transport = exec_transport
+
+        async def hanging_readline() -> bytes:
+            await asyncio.sleep(10.0)
+            return b""
+
+        exec_proc.stdout.readline = AsyncMock(side_effect=hanging_readline)
+        exec_proc.stderr.read = AsyncMock(return_value=b"")
+
+        async def launcher_exec(*args: Any, **kwargs: Any) -> AsyncMock:
+            return exec_proc
+
+        runner_exec = TurnRunner(process_launcher=launcher_exec)
+        runner_exec._kill_process_group = lambda pid, sig: kill_calls_exec.append((pid, sig))
+
+        sink_exec = InMemoryProgressSink()
+        session_exec = TurnSession(chat_id=1, thread_id=2)
+
+        exec_task = asyncio.create_task(
+            runner_exec.run_turn_with_failover(
+                prompt="Test active exec cancellation",
+                session=session_exec,
+                sink=sink_exec,
+            )
+        )
+
+        await asyncio.sleep(0.05)
+        exec_task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await exec_task
+
+        assert (9999, signal.SIGTERM) in kill_calls_exec
+        assert exec_transport.close.called
+        assert exec_proc.wait.called
+        assert runner_exec.active_proc is None
+
+    # ── [PANIC-ESC-001] Fleet Exhaustion triggers when auto_rotate returns success=False ──
+    with tc.subTest("PANIC-ESC-001: Fleet Exhaustion triggers and executes Panic Event escalation protocol"):
+        stream_exhaustion = [
+            b'{"event": "init", "conversation_id": "conv-panic-001"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached for model gemini-1.5-pro"}}\n',
+        ]
+
+        async def launcher_panic(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 5501
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+
+            lines = list(stream_exhaustion)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = AsyncMock()
+            proc._transport = transport_mock
+            return proc
+
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            new_account=None,
+            previous_account="acc1",
+            model="gemini",
+            message="All accounts exhausted for model 'gemini'",
+        )
+
+        mock_failover_panic = AsyncMock(return_value=mock_exhausted_rotation)
+        mock_panic_handler = AsyncMock(return_value="⚠️ Fleet Quota Exhausted. Earliest reset in 20m.")
+
+        runner_panic = TurnRunner(
+            process_launcher=launcher_panic,
+            failover_handler=mock_failover_panic,
+            panic_handler=mock_panic_handler,
+            total_accounts=3,
+        )
+
+        sink_panic = InMemoryProgressSink()
+        session_panic = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-panic-001", model="gemini")
+
+        result_panic = await runner_panic.run_turn_with_failover(
+            prompt="Hello after exhaustion",
+            session=session_panic,
+            sink=sink_panic,
+            model="gemini",
+        )
+
+        # 1. auto_rotate_on_exhaustion / failover invoked
+        assert mock_failover_panic.await_count == 1, (
+            f"PANIC-ESC-001: Expected 1 failover invocation, got {mock_failover_panic.await_count}"
+        )
+
+        # 2. TurnRunner declares a state of Fleet Exhaustion
+        assert runner_panic.fleet_exhausted is True, "PANIC-ESC-001: runner.fleet_exhausted must be True"
+        assert runner_panic.is_fleet_exhausted is True, "PANIC-ESC-001: runner.is_fleet_exhausted must be True"
+        assert result_panic.is_fleet_exhausted is True, "PANIC-ESC-001: result.is_fleet_exhausted must be True"
+        assert result_panic.is_error is True, "PANIC-ESC-001: result.is_error must be True"
+        assert result_panic.is_quota_exhausted is True, "PANIC-ESC-001: result.is_quota_exhausted must be True"
+
+        # 3. Triggers the Panic Event escalation protocol
+        assert mock_panic_handler.await_count == 1, (
+            f"PANIC-ESC-001: Expected 1 panic escalation call, got {mock_panic_handler.await_count}"
+        )
+        _, panic_kwargs = mock_panic_handler.call_args
+        assert panic_kwargs.get("model") == "gemini", "PANIC-ESC-001: Model must be passed to panic handler"
+        assert panic_kwargs.get("rotation_result") == mock_exhausted_rotation, (
+            "PANIC-ESC-001: RotationResult must be passed to panic handler"
+        )
+
+        # 4. Halts retry loop immediately without launching a second subprocess
+        assert len(sink_panic.errors) >= 1, "PANIC-ESC-001: ProgressSink must receive error notification"
+
+    # ── [PANIC-ESC-001-direct] Direct switcher_api soft-import integration ──
+    with tc.subTest("PANIC-ESC-001-direct: trigger_failover soft-import calls switcher_api and declares fleet exhaustion"):
+        from unittest.mock import MagicMock, patch
+
+        mock_api = MagicMock()
+        mock_api.auto_rotate_on_exhaustion.return_value = RotationResult(
+            success=False,
+            new_account=None,
+            previous_account="acc-alpha",
+            model="gemini",
+            message="All accounts exhausted for model 'gemini'",
+        )
+        mock_pkg = MagicMock()
+        mock_pkg.api = mock_api
+
+        runner_direct = TurnRunner(process_launcher=AsyncMock(), failover_handler=None)
+
+        with patch.dict("sys.modules", {"agy_switcher": mock_pkg, "agy_switcher.api": mock_api}):
+            rotation_res = await runner_direct.trigger_failover(model="gemini")
+
+            mock_api.auto_rotate_on_exhaustion.assert_called_once_with(model="gemini", reload_server=False)
+            assert rotation_res.success is False
+            assert runner_direct.fleet_exhausted is True
+            assert runner_direct.is_fleet_exhausted is True
+
+
+

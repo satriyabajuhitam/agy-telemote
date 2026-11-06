@@ -93,6 +93,8 @@ class TurnResult:
     is_error: bool
     is_quota_exhausted: bool = False
     delivered_milestones: tuple[str, ...] = ()
+    is_fleet_exhausted: bool = False
+    rotation_result: Optional[Any] = None
 
 def _preexec_setup():
     try:
@@ -429,6 +431,9 @@ class TurnRunner:
         process_launcher: Optional[Callable[..., Awaitable[asyncio.subprocess.Process]]] = None,
         failover_handler: Optional[Callable[..., Awaitable[Any] | Any]] = None,
         total_accounts: Optional[int | Sequence[Any]] = None,
+        retry_delay: float = 0.0,
+        panic_handler: Optional[Callable[..., Awaitable[Any] | Any]] = None,
+        panic_event_handler: Optional[Callable[..., Awaitable[Any] | Any]] = None,
     ) -> None:
         self.db_path = db_path
         self.heartbeat_interval = heartbeat_interval
@@ -436,6 +441,35 @@ class TurnRunner:
         self._launcher = self.process_launcher
         self.failover_handler = failover_handler
         self.total_accounts = total_accounts
+        self.retry_delay = retry_delay
+        self.panic_handler = panic_handler or panic_event_handler
+        self.panic_event_handler = self.panic_handler
+        self._active_proc: Optional[asyncio.subprocess.Process] = None
+        self._fleet_exhausted: bool = False
+
+    @property
+    def active_proc(self) -> Optional[asyncio.subprocess.Process]:
+        return self._active_proc
+
+    @active_proc.setter
+    def active_proc(self, proc: Optional[asyncio.subprocess.Process]) -> None:
+        self._active_proc = proc
+
+    @property
+    def fleet_exhausted(self) -> bool:
+        return self._fleet_exhausted
+
+    @fleet_exhausted.setter
+    def fleet_exhausted(self, val: bool) -> None:
+        self._fleet_exhausted = bool(val)
+
+    @property
+    def is_fleet_exhausted(self) -> bool:
+        return self._fleet_exhausted
+
+    @is_fleet_exhausted.setter
+    def is_fleet_exhausted(self, val: bool) -> None:
+        self._fleet_exhausted = bool(val)
 
     calculate_max_retries = _CalculateMaxRetriesDescriptor()
 
@@ -462,21 +496,80 @@ class TurnRunner:
         if self.failover_handler is not None:
             res = self.failover_handler(model=model, session=session)
             if asyncio.iscoroutine(res):
+                res = await res
+        else:
+            family = "gemini" if model and "gemini" in model.lower() else ("claude" if model and "claude" in model.lower() else model)
+            try:
+                import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+                res = switcher_api.auto_rotate_on_exhaustion(model=family, reload_server=False)
+            except ImportError:
+                logger.warning("agy_switcher.api not available for auto-rotation")
+                res = None
+
+        if res is not None:
+            success = getattr(res, "success", None)
+            if success is False or (isinstance(res, dict) and res.get("success") is False):
+                self._fleet_exhausted = True
+                await self.dispatch_panic_event(
+                    model=model,
+                    session=session,
+                    rotation_result=res,
+                )
+        return res
+
+    async def dispatch_panic_event(
+        self,
+        model: Optional[str] = None,
+        session: Optional[TurnSession] = None,
+        rotation_result: Optional[Any] = None,
+        sink: Optional[ProgressSink] = None,
+    ) -> Any:
+        """Triggers the Panic Event escalation protocol upon Fleet Exhaustion."""
+        self._fleet_exhausted = True
+        logger.warning(
+            "Fleet Exhaustion declared for model %r: all accounts exhausted or in cooldown. Triggering Panic Event escalation protocol.",
+            model,
+        )
+        handler = getattr(self, "panic_handler", None) or getattr(self, "panic_event_handler", None)
+        if handler is not None:
+            res = handler(model=model, session=session, rotation_result=rotation_result)
+            if asyncio.iscoroutine(res):
                 return await res
             return res
-        family = "gemini" if model and "gemini" in model.lower() else ("claude" if model and "claude" in model.lower() else model)
-        try:
-            import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
-            return switcher_api.auto_rotate_on_exhaustion(model=family, reload_server=False)
-        except ImportError:
-            logger.warning("agy_switcher.api not available for auto-rotation")
-            return None
+        return None
 
     def _kill_process_group(self, pid: int, sig: signal.Signals) -> None:
         try:
             os.killpg(pid, sig)
         except (ProcessLookupError, Exception):
             pass
+
+    async def _cleanup_process(self, proc: Optional[asyncio.subprocess.Process]) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.returncode is None:
+                self._kill_process_group(proc.pid, signal.SIGTERM)
+                try:
+                    await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=1.5)
+                except (asyncio.TimeoutError, asyncio.CancelledError, ProcessLookupError, Exception):
+                    self._kill_process_group(proc.pid, signal.SIGKILL)
+                    try:
+                        with contextlib.suppress(asyncio.CancelledError, ProcessLookupError, Exception):
+                            await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=1.5)
+                    except Exception:
+                        pass
+
+            transport = getattr(proc, "_transport", None)
+            if transport and not transport.is_closing():
+                try:
+                    res = transport.close()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.debug("Error during process cleanup: %s", exc)
 
     async def run_turn(
         self,
@@ -560,6 +653,8 @@ class TurnRunner:
         current_step_text = ""
         is_error = False
         quota_exhausted = False
+        rotation_result: Optional[Any] = None
+        is_fleet_exhausted = False
         forwarded_artifacts: set[str] = set()
         max_step_index = sess.last_synced_step_index
         candidate_artifacts: set[Path] = set()
@@ -652,6 +747,7 @@ class TurnRunner:
                 limit=10 * 1024 * 1024,
                 preexec_fn=_preexec_setup
             )
+            self._active_proc = proc
 
             async def _drain_stderr():
                 try:
@@ -835,7 +931,9 @@ class TurnRunner:
                             if isinstance(err_msg, str) and err_msg.strip()
                             else (resp_text if has_resp_text else "Quota limit exhausted.")
                         )
-                        await self.trigger_failover(model=selected_model, session=sess)
+                        rotation_result = await self.trigger_failover(model=selected_model, session=sess)
+                        if self._fleet_exhausted:
+                            is_fleet_exhausted = True
                         if final_content and not final_content.endswith(f"`{error_details}`"):
                             final_content = clean_agent_response(final_content)
                             final_content += f"\n\n⚠️ **Agent Error:** `{error_details}`"
@@ -885,7 +983,9 @@ class TurnRunner:
                             if isinstance(err_msg, str) and err_msg.strip()
                             else "Resource has been exhausted"
                         )
-                        await self.trigger_failover(model=selected_model, session=sess)
+                        rotation_result = await self.trigger_failover(model=selected_model, session=sess)
+                        if self._fleet_exhausted:
+                            is_fleet_exhausted = True
                         if final_content and not final_content.endswith(f"`{error_details}`"):
                             final_content = clean_agent_response(final_content)
                             final_content += f"\n\n⚠️ **Agent Error:** `{error_details}`"
@@ -917,23 +1017,9 @@ class TurnRunner:
                 await heartbeat_task
 
             if proc is not None:
-                if proc.returncode is None:
-                    self._kill_process_group(proc.pid, signal.SIGTERM)
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=1.5)
-                    except (asyncio.TimeoutError, ProcessLookupError, Exception):
-                        self._kill_process_group(proc.pid, signal.SIGKILL)
-                        try:
-                            await proc.wait()
-                        except (ProcessLookupError, Exception):
-                            pass
-
-                transport = getattr(proc, "_transport", None)
-                if transport and not transport.is_closing():
-                    try:
-                        transport.close()
-                    except Exception:
-                        pass
+                await self._cleanup_process(proc)
+                if self._active_proc is proc:
+                    self._active_proc = None
 
             if stderr_drain_task:
                 stderr_drain_task.cancel()
@@ -953,7 +1039,9 @@ class TurnRunner:
         if not quota_exhausted and proc and proc.returncode is not None and proc.returncode != 0:
             if is_quota_exhaustion_error(error_or_data=final_content, stderr=stderr_out):
                 quota_exhausted = True
-                await self.trigger_failover(model=selected_model, session=sess)
+                rotation_result = await self.trigger_failover(model=selected_model, session=sess)
+                if self._fleet_exhausted:
+                    is_fleet_exhausted = True
             else:
                 logger.warning(
                     "Subprocess exited with code %s (stderr length: %d bytes); no quota keywords detected, treating as abnormal exit without rotation.",
@@ -1020,6 +1108,11 @@ class TurnRunner:
 
         sess.delivered_milestones = list(delivered_milestones)
 
+        if is_fleet_exhausted or self._fleet_exhausted:
+            is_fleet_exhausted = True
+            if rotation_result and getattr(rotation_result, "message", None):
+                final_content = f"⚠️ Fleet Exhaustion: {rotation_result.message}"
+
         return TurnResult(
             conversation_id=current_conv_id,
             final_text=final_content,
@@ -1028,6 +1121,8 @@ class TurnRunner:
             is_error=is_error,
             is_quota_exhausted=quota_exhausted,
             delivered_milestones=tuple(delivered_milestones),
+            is_fleet_exhausted=is_fleet_exhausted,
+            rotation_result=rotation_result,
         )
 
     async def run_turn_with_failover(
@@ -1042,6 +1137,8 @@ class TurnRunner:
         effort: Optional[str] = None,
         max_retries: Optional[int] = None,
         total_accounts: Optional[int | Sequence[Any]] = None,
+        retry_delay: Optional[float] = None,
+        retry_pause: Optional[float] = None,
     ) -> TurnResult:
         """Executes a turn with automatic failover retry loop upon quota exhaustion."""
         sess: TurnSession
@@ -1080,6 +1177,8 @@ class TurnRunner:
         else:
             effective_max_retries = self.calculate_max_retries(effective_accounts)
 
+        effective_delay = retry_delay if retry_delay is not None else (retry_pause if retry_pause is not None else self.retry_delay)
+
         def _sync_dict_session(target_result: TurnResult) -> None:
             if isinstance(session, dict):
                 session_cid = target_result.conversation_id or sess.conversation_id
@@ -1090,99 +1189,119 @@ class TurnRunner:
                 session["delivered_milestones"] = list(target_result.delivered_milestones)
 
         attempt = 0
-        while True:
-            result = await self.run_turn(
-                prompt=prompt,
-                session=sess,
-                sink=effective_sink,
-                cwd=cwd,
-                model=model,
-                timeout=timeout,
-                max_total_timeout=max_total_timeout,
-                effort=effort,
-                suppress_sink_terminal=True,
-            )
-
-            # Preserve conversation_id and delivered milestones immediately upon turn completion/failure
-            if result.conversation_id and isinstance(result.conversation_id, str) and result.conversation_id.strip():
-                sess.conversation_id = result.conversation_id.strip()
-            if result.delivered_milestones:
-                sess.delivered_milestones = list(result.delivered_milestones)
-
-            # [RETRY-EDGE-001]: Stale conversation ID recovery if brain directory was deleted/purged.
-            if result.is_error and is_invalid_conversation_error(result.final_text) and (sess.conversation_id or result.conversation_id):
-                stale_id = sess.conversation_id or result.conversation_id
-                logger.warning(
-                    "Stale conversation ID %r detected (conversation not found / brain directory purged); "
-                    "clearing conversation_id and launching fresh conversation turn.",
-                    stale_id,
+        try:
+            while True:
+                result = await self.run_turn(
+                    prompt=prompt,
+                    session=sess,
+                    sink=effective_sink,
+                    cwd=cwd,
+                    model=model,
+                    timeout=timeout,
+                    max_total_timeout=max_total_timeout,
+                    effort=effort,
+                    suppress_sink_terminal=True,
                 )
-                sess.conversation_id = None
-                sess.last_synced_step_index = 0
-                if isinstance(session, dict):
-                    session["conversation_id"] = None
-                    session["last_synced_step_index"] = 0
-                if sess.thread_id is not None:
-                    try:
-                        await db.update_conversation_id(
-                            sess.chat_id, sess.thread_id, None, db_path=self.db_path
-                        )
-                        await db.update_last_synced_step(
-                            sess.chat_id, sess.thread_id, 0, db_path=self.db_path
-                        )
-                    except Exception as exc:
-                        logger.debug("Failed to clear conversation_id / reset step in db: %s", exc)
-                continue
 
-            # If the turn succeeded, or did not fail due to quota exhaustion:
-            if not result.is_quota_exhausted or not result.is_error:
-                _sync_dict_session(result)
-                if result.is_error:
-                    if hasattr(effective_sink, "on_error"):
-                        await effective_sink.on_error(result.final_text or "Agent execution failed.")
-                else:
-                    if hasattr(effective_sink, "on_complete"):
-                        await effective_sink.on_complete(result.final_text, list(result.artifacts))
-                return result
+                # Preserve conversation_id and delivered milestones immediately upon turn completion/failure
+                if result.conversation_id and isinstance(result.conversation_id, str) and result.conversation_id.strip():
+                    sess.conversation_id = result.conversation_id.strip()
+                if result.delivered_milestones:
+                    sess.delivered_milestones = list(result.delivered_milestones)
 
-            # Quota exhausted: check if budget is reached
-            if attempt >= effective_max_retries:
-                if effective_max_retries == 0:
-                    # [RETRY-ERR-002]: Single-account vault — no standby accounts available.
+                # Fleet exhaustion check: abort failover retry loop immediately
+                if result.is_fleet_exhausted or self._fleet_exhausted:
                     logger.warning(
-                        "No alternative accounts in vault (total_accounts=%r, max_retries=0). "
-                        "Halting immediately without retry.",
-                        effective_accounts,
-                    )
-                    no_alt_msg = (
-                        "⚠️ Tidak ada akun cadangan yang tersedia di vault. "
-                        "Tidak ada akun alternatif yang terdaftar — failover tidak dapat dilakukan."
+                        "Fleet exhaustion declared for chat %s thread %s; aborting retry loop immediately.",
+                        sess.chat_id,
+                        sess.thread_id,
                     )
                     _sync_dict_session(result)
                     if hasattr(effective_sink, "on_error"):
-                        await effective_sink.on_error(no_alt_msg)
-                    from dataclasses import replace as _dc_replace
-                    return _dc_replace(result, final_text=no_alt_msg)
-                logger.warning(
-                    "Failover retry budget exhausted (%d/%d retries attempted).",
+                        await effective_sink.on_error(result.final_text or "Fleet exhaustion.")
+                    return result
+
+                # [RETRY-EDGE-001]: Stale conversation ID recovery if brain directory was deleted/purged.
+                if result.is_error and is_invalid_conversation_error(result.final_text) and (sess.conversation_id or result.conversation_id):
+                    stale_id = sess.conversation_id or result.conversation_id
+                    logger.warning(
+                        "Stale conversation ID %r detected (conversation not found / brain directory purged); "
+                        "clearing conversation_id and launching fresh conversation turn.",
+                        stale_id,
+                    )
+                    sess.conversation_id = None
+                    sess.last_synced_step_index = 0
+                    if isinstance(session, dict):
+                        session["conversation_id"] = None
+                        session["last_synced_step_index"] = 0
+                    if sess.thread_id is not None:
+                        try:
+                            await db.update_conversation_id(
+                                sess.chat_id, sess.thread_id, None, db_path=self.db_path
+                            )
+                            await db.update_last_synced_step(
+                                sess.chat_id, sess.thread_id, 0, db_path=self.db_path
+                            )
+                        except Exception as exc:
+                            logger.debug("Failed to clear conversation_id / reset step in db: %s", exc)
+                    continue
+
+                # If the turn succeeded, or did not fail due to quota exhaustion:
+                if not result.is_quota_exhausted or not result.is_error:
+                    _sync_dict_session(result)
+                    if result.is_error:
+                        if hasattr(effective_sink, "on_error"):
+                            await effective_sink.on_error(result.final_text or "Agent execution failed.")
+                    else:
+                        if hasattr(effective_sink, "on_complete"):
+                            await effective_sink.on_complete(result.final_text, list(result.artifacts))
+                    return result
+
+                # Quota exhausted: check if budget is reached
+                if attempt >= effective_max_retries:
+                    if effective_max_retries == 0:
+                        # [RETRY-ERR-002]: Single-account vault — no standby accounts available.
+                        logger.warning(
+                            "No alternative accounts in vault (total_accounts=%r, max_retries=0). "
+                            "Halting immediately without retry.",
+                            effective_accounts,
+                        )
+                        no_alt_msg = (
+                            "⚠️ Tidak ada akun cadangan yang tersedia di vault. "
+                            "Tidak ada akun alternatif yang terdaftar — failover tidak dapat dilakukan."
+                        )
+                        _sync_dict_session(result)
+                        if hasattr(effective_sink, "on_error"):
+                            await effective_sink.on_error(no_alt_msg)
+                        from dataclasses import replace as _dc_replace
+                        return _dc_replace(result, final_text=no_alt_msg)
+                    logger.warning(
+                        "Failover retry budget exhausted (%d/%d retries attempted).",
+                        attempt,
+                        effective_max_retries,
+                    )
+                    _sync_dict_session(result)
+                    if hasattr(effective_sink, "on_error"):
+                        await effective_sink.on_error(result.final_text or "Agent execution failed.")
+                    return result
+
+                attempt += 1
+                logger.info(
+                    "Initiating failover retry attempt %d/%d for chat %s thread %s",
                     attempt,
                     effective_max_retries,
+                    sess.chat_id,
+                    sess.thread_id,
                 )
-                _sync_dict_session(result)
-                if hasattr(effective_sink, "on_error"):
-                    await effective_sink.on_error(result.final_text or "Agent execution failed.")
-                return result
-
-            attempt += 1
-            logger.info(
-                "Initiating failover retry attempt %d/%d for chat %s thread %s",
-                attempt,
-                effective_max_retries,
-                sess.chat_id,
-                sess.thread_id,
-            )
-            await _safe_sink_status(
-                effective_sink, "🔄 Kuota akun habis, beralih ke akun cadangan..."
-            )
+                await _safe_sink_status(
+                    effective_sink, "🔄 Kuota akun habis, beralih ke akun cadangan..."
+                )
+                if effective_delay > 0:
+                    await asyncio.sleep(effective_delay)
+        except asyncio.CancelledError:
+            if self._active_proc is not None:
+                await self._cleanup_process(self._active_proc)
+                self._active_proc = None
+            raise
 
 
