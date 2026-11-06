@@ -687,6 +687,7 @@ class TurnRunner:
         panic_event_handler: Optional[Callable[..., Awaitable[Any] | Any]] = None,
         memory_db_path: Optional[Path | str] = None,
         memory_store: Optional[Any] = None,
+        debounce_window: float = 300.0,
     ) -> None:
         self.db_path = db_path
         self.heartbeat_interval = heartbeat_interval
@@ -699,6 +700,7 @@ class TurnRunner:
         self.panic_event_handler = self.panic_handler
         self.memory_db_path = Path(memory_db_path) if memory_db_path is not None else None
         self.memory_store = memory_store
+        self.debounce_window = debounce_window
         self._active_proc: Optional[asyncio.subprocess.Process] = None
         self._fleet_exhausted: bool = False
         self._panic_message: Optional[str] = None
@@ -748,6 +750,8 @@ class TurnRunner:
         self,
         memory_db_path: Optional[Path | str] = None,
         session: Optional[TurnSession] = None,
+        debounce_window: Optional[float] = None,
+        reference_time: Optional[datetime.datetime] = None,
     ) -> Optional[str]:
         """Inserts a structured Failure Report into agy-memory's SQLite store."""
         target_path: Optional[Path] = None
@@ -758,7 +762,12 @@ class TurnRunner:
         else:
             target_path = Path.home() / ".gemini" / "antigravity" / "memory" / "store.db"
 
-        Category, MemoryRecord, MemoryStore = _get_agy_memory()
+        try:
+            Category, MemoryRecord, MemoryStore = _get_agy_memory()
+        except Exception as exc:
+            logger.warning("agy-memory is not installed or importable (%s); skipping failure memory reflection.", exc)
+            return None
+
         if MemoryRecord is None or (MemoryStore is None and self.memory_store is None):
             logger.warning("agy-memory is not installed or importable; skipping failure memory reflection.")
             return None
@@ -775,13 +784,21 @@ class TurnRunner:
             source_conversation_id=conv_id,
         )
 
+        win = debounce_window if debounce_window is not None else getattr(self, "debounce_window", 300.0)
         store = self.memory_store
         should_close = False
         try:
             if store is None:
                 store = MemoryStore(db_path=target_path)
                 should_close = True
-            rec_id = store.insert(record)
+            try:
+                rec_id = store.insert(
+                    record,
+                    debounce_window=win,
+                    reference_time=reference_time,
+                )
+            except TypeError:
+                rec_id = store.insert(record)
             logger.info("Recorded Panic Event in agy-memory store (%s): record id %s", target_path, rec_id)
             return rec_id
         except sqlite3.OperationalError as exc:
@@ -835,6 +852,8 @@ class TurnRunner:
         sink: Optional[ProgressSink] = None,
         memory_db_path: Optional[Path | str] = None,
         summary: Optional[Any] = None,
+        debounce_window: Optional[float] = None,
+        reference_time: Optional[datetime.datetime] = None,
     ) -> Any:
         """Triggers the Panic Event escalation protocol upon Fleet Exhaustion."""
         self._fleet_exhausted = True
@@ -853,7 +872,12 @@ class TurnRunner:
                 return res
 
         # 1. Record Failure Report into agy-memory store
-        self._record_panic_memory(memory_db_path=memory_db_path, session=session)
+        self._record_panic_memory(
+            memory_db_path=memory_db_path,
+            session=session,
+            debounce_window=debounce_window,
+            reference_time=reference_time,
+        )
 
         # 2. Format polite user message displaying earliest reset ETA
         msg = self.format_fleet_exhaustion_message(summary=summary, model=model, rotation_result=rotation_result)

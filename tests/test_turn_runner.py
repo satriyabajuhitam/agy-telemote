@@ -4923,4 +4923,247 @@ async def test_panic_event_dispatch_and_user_message(tmp_path: Path) -> None:
         assert msg_indef == "⚠️ Seluruh kuota akun sedang habis. Silakan coba kembali dalam beberapa saat atau periksa status dengan /quota."
 
 
+@pytest.mark.asyncio
+async def test_panic_debouncing_and_memory_absent(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """[PANIC-ESC-004] & [PANIC-ERR-001] Panic debouncing and agy-memory absence graceful degradation.
+
+    - [PANIC-ESC-004]: Panic Event debounced within cooldown window, updating existing failure record timestamp without duplicating rows.
+    - [PANIC-ERR-001]: Graceful degradation when agy-memory is not installed, logging exhaustion event to local logs without crashing.
+    """
+    import datetime
+    import logging
+    import sys
+    import unittest
+    from unittest.mock import MagicMock, patch
+
+    try:
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-memory/src")
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+
+    try:
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+
+    tc = unittest.TestCase()
+
+    # ── [PANIC-ESC-004] Panic Event debouncing within cooldown window ──
+    with tc.subTest("PANIC-ESC-004: Debounces duplicate failure records within cooldown window and updates timestamp"):
+        test_db = tmp_path / "panic_debounce.db"
+        runner = TurnRunner(
+            process_launcher=AsyncMock(),
+            memory_db_path=test_db,
+            total_accounts=2,
+        )
+
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                "acc2": {"reset_time": "17:00 UTC", "remaining_minutes": 170},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        # 1. GIVEN a Panic Event was recorded 30 seconds ago for Fleet Exhaustion
+        past_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=30)
+        past_iso = past_dt.isoformat()
+        initial_record = MemoryRecord(
+            id="panic-rec-30s-ago",
+            category="failure",
+            confidence=0.9,
+            tags=["fleet_exhaustion", "quota", "panic_event"],
+            content="[Fleet Quota Exhaustion] All registered vault accounts are exhausted or in cooldown.",
+            source_conversation_id="conv-first-message",
+            created_at=past_iso,
+            updated_at=past_iso,
+        )
+        store = MemoryStore(db_path=test_db)
+        try:
+            inserted_id = store.insert(initial_record)
+            assert inserted_id == "panic-rec-30s-ago"
+            recs = store.get_all_records()
+            assert len(recs) == 1
+            assert recs[0].updated_at == past_iso
+        finally:
+            store.close()
+
+        # 2. AND another incoming Telegram message immediately encounters Fleet Exhaustion
+        # WHEN the Panic Event dispatcher is invoked
+        session_second = TurnSession(
+            chat_id=101,
+            thread_id=202,
+            conversation_id="conv-second-message",
+            model="gemini",
+        )
+        with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+            msg = await runner.dispatch_panic_event(
+                model="gemini",
+                session=session_second,
+                memory_db_path=test_db,
+            )
+
+        # 3. THEN it checks recent failure timestamps in agy-memory and debounces the insertion,
+        # updating the existing failure record's timestamp rather than polluting the database with duplicate rows.
+        store = MemoryStore(db_path=test_db)
+        try:
+            all_records = store.get_all_records()
+            assert len(all_records) == 1, f"Expected 1 record after debounce, got {len(all_records)}"
+            updated_rec = all_records[0]
+            assert updated_rec.id == "panic-rec-30s-ago"
+            assert updated_rec.updated_at > past_iso, f"Expected updated_at > {past_iso}, got {updated_rec.updated_at}"
+            assert "(seen 2x)" in updated_rec.content
+            assert "pk 14:30" in msg and "20 menit lagi" in msg
+        finally:
+            store.close()
+
+        # 4. Also verify via run_turn_with_failover for an incoming Telegram turn encountering exhaustion
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc2",
+            model="gemini",
+            message="All accounts exhausted for model 'gemini'",
+        )
+        stream_exhaustion = [
+            b'{"event": "init", "conversation_id": "conv-stream-004"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached for model gemini-1.5-pro"}}\n',
+        ]
+        async def launcher_exhausted(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9101
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = list(stream_exhaustion)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner_flow = TurnRunner(
+            process_launcher=launcher_exhausted,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            memory_db_path=test_db,
+            total_accounts=2,
+        )
+        sink_flow = InMemoryProgressSink()
+        session_third = TurnSession(chat_id=101, thread_id=202, conversation_id="conv-third", model="gemini")
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+            turn_res = await runner_flow.run_turn_with_failover(
+                prompt="Another turn immediately encountering exhaustion",
+                session=session_third,
+                sink=sink_flow,
+                model="gemini",
+            )
+
+        assert turn_res.is_fleet_exhausted is True
+        assert runner_flow.is_fleet_exhausted is True
+        assert "pk 14:30" in turn_res.final_text
+        assert len(sink_flow.errors) >= 1
+
+        store = MemoryStore(db_path=test_db)
+        try:
+            records_flow = store.get_all_records()
+            assert len(records_flow) == 1, f"Expected still 1 record, got {len(records_flow)}"
+            assert "(seen 3x)" in records_flow[0].content
+        finally:
+            store.close()
+
+    # ── [PANIC-ERR-001] Graceful degradation when agy-memory is not installed ──
+    with tc.subTest("PANIC-ERR-001: Graceful degradation logs warning and delivers ETA message when agy-memory absent"):
+        runner_no_mem = TurnRunner(process_launcher=AsyncMock(), total_accounts=2)
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                "acc2": {"reset_time": "17:00 UTC", "remaining_minutes": 170},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            with patch("src.turn_runner._get_agy_memory", return_value=(None, None, None)):
+                with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                    msg = await runner_no_mem.dispatch_panic_event(model="gemini")
+
+        assert msg == "⚠️ Seluruh kuota akun sedang dalam masa tunggu. Kuota diperkirakan pulih pada pk 14:30 (20 menit lagi)."
+        warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("Fleet Exhaustion declared" in r.message for r in warning_records), (
+            "Expected warning log for Fleet Exhaustion declaration"
+        )
+        assert any("agy-memory is not installed" in r.message for r in warning_records), (
+            "Expected warning log for missing agy-memory"
+        )
+
+        # Also verify via run_turn_with_failover when agy-memory is not installed
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc2",
+            model="gemini",
+            message="All accounts exhausted for model 'gemini'",
+        )
+        stream_exhaustion_absent = [
+            b'{"event": "init", "conversation_id": "conv-absent-001"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+        ]
+        async def launcher_absent(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9202
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = list(stream_exhaustion_absent)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner_no_mem_turn = TurnRunner(
+            process_launcher=launcher_absent,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            total_accounts=2,
+        )
+        sink_no_mem = InMemoryProgressSink()
+        session_no_mem = TurnSession(chat_id=301, thread_id=402, conversation_id="conv-no-mem", model="gemini")
+
+        with patch("src.turn_runner._get_agy_memory", return_value=(None, None, None)):
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                turn_res = await runner_no_mem_turn.run_turn_with_failover(
+                    prompt="Turn when agy-memory is absent",
+                    session=session_no_mem,
+                    sink=sink_no_mem,
+                    model="gemini",
+                )
+
+        assert turn_res.is_fleet_exhausted is True
+        assert "pk 14:30" in turn_res.final_text
+        assert len(sink_no_mem.errors) >= 1
+        assert "pk 14:30" in sink_no_mem.errors[0]
+
+
+
 
