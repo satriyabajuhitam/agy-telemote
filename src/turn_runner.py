@@ -491,74 +491,57 @@ def _extract_account_reset(
 
     Returns None if no valid future reset timestamp is found.
     """
-    if not isinstance(acc_data, dict):
-        return None
+    try:
+        if not isinstance(acc_data, dict):
+            return None
 
-    norm_target = target_model.strip().lower() if target_model else None
-    family = "gemini" if norm_target and "gemini" in norm_target else ("claude" if norm_target and "claude" in norm_target else norm_target)
+        norm_target = target_model.strip().lower() if target_model else None
+        family = "gemini" if norm_target and "gemini" in norm_target else ("claude" if norm_target and "claude" in norm_target else norm_target)
 
-    # If target model subdict exists, inspect it first
-    source_dict = acc_data
-    if family and family in acc_data and isinstance(acc_data[family], dict):
-        source_dict = acc_data[family]
-    elif norm_target and norm_target in acc_data and isinstance(acc_data[norm_target], dict):
-        source_dict = acc_data[norm_target]
+        # If target model subdict exists, inspect it first
+        source_dict = acc_data
+        if family and family in acc_data and isinstance(acc_data[family], dict):
+            source_dict = acc_data[family]
+        elif norm_target and norm_target in acc_data and isinstance(acc_data[norm_target], dict):
+            source_dict = acc_data[norm_target]
 
-    raw_val = (
-        source_dict.get("reset_time")
-        or source_dict.get("resetTime")
-        or source_dict.get("resets_at")
-        or source_dict.get("reset_eta")
-        or source_dict.get("reset")
-        or acc_data.get("reset_time")
-        or acc_data.get("resetTime")
-        or acc_data.get("resets_at")
-        or acc_data.get("reset_eta")
-        or acc_data.get("reset")
-    )
+        raw_val = (
+            source_dict.get("reset_time")
+            or source_dict.get("resetTime")
+            or source_dict.get("resets_at")
+            or source_dict.get("reset_eta")
+            or source_dict.get("reset")
+            or acc_data.get("reset_time")
+            or acc_data.get("resetTime")
+            or acc_data.get("resets_at")
+            or acc_data.get("reset_eta")
+            or acc_data.get("reset")
+        )
 
-    if raw_val is None:
-        return None
+        if raw_val is None:
+            return None
 
-    # Check for explicit remaining minutes/countdown in dictionary
-    explicit_minutes: Optional[int] = None
-    for k in ("remaining_minutes", "remaining", "reset_delta", "delta_minutes", "minutes_remaining"):
-        val = source_dict.get(k) if k in source_dict else acc_data.get(k)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            explicit_minutes = max(1, int(round(val)))
-            break
-        elif isinstance(val, str) and val.strip():
-            m = re.search(r"(\d+)", val)
-            if m:
-                explicit_minutes = max(1, int(m.group(1)))
-                break
+        # Check for explicit remaining minutes/countdown in dictionary
+        explicit_minutes: Optional[int] = None
+        for k in ("remaining_minutes", "remaining", "reset_delta", "delta_minutes", "minutes_remaining"):
+            val = source_dict.get(k) if k in source_dict else acc_data.get(k)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if math.isfinite(val):
+                    explicit_minutes = max(1, int(round(val)))
+                    break
+            elif isinstance(val, str) and val.strip():
+                m = re.search(r"(\d+)", val)
+                if m:
+                    explicit_minutes = max(1, int(m.group(1)))
+                    break
 
-    time_str: Optional[str] = None
-    sort_key: Optional[float] = None
-    delta_minutes: Optional[int] = explicit_minutes
+        time_str: Optional[str] = None
+        sort_key: Optional[float] = None
+        delta_minutes: Optional[int] = explicit_minutes
 
-    if isinstance(raw_val, datetime.datetime):
-        dt = raw_val.astimezone(datetime.timezone.utc) if raw_val.tzinfo else raw_val.replace(tzinfo=datetime.timezone.utc)
-        sort_key = dt.timestamp()
-        time_str = dt.strftime("%H:%M")
-        if delta_minutes is None:
-            delta_seconds = dt.timestamp() - current_time.timestamp()
-            delta_minutes = max(1, int(round(delta_seconds / 60)))
-    elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
-        val_f = float(raw_val)
-        if math.isfinite(val_f) and val_f > 0:
-            sort_key = val_f
-            dt = datetime.datetime.fromtimestamp(val_f, tz=datetime.timezone.utc)
-            time_str = dt.strftime("%H:%M")
-            if delta_minutes is None:
-                delta_seconds = val_f - current_time.timestamp()
-                delta_minutes = max(1, int(round(delta_seconds / 60)))
-    elif isinstance(raw_val, str) and raw_val.strip():
-        clean_str = raw_val.strip()
-        # Case A: ISO timestamp string
-        if "T" in clean_str:
+        if isinstance(raw_val, datetime.datetime):
             try:
-                dt = datetime.datetime.fromisoformat(clean_str.replace("Z", "+00:00")).astimezone(datetime.timezone.utc)
+                dt = raw_val.astimezone(datetime.timezone.utc) if raw_val.tzinfo else raw_val.replace(tzinfo=datetime.timezone.utc)
                 sort_key = dt.timestamp()
                 time_str = dt.strftime("%H:%M")
                 if delta_minutes is None:
@@ -566,12 +549,10 @@ def _extract_account_reset(
                     delta_minutes = max(1, int(round(delta_seconds / 60)))
             except Exception:
                 pass
-
-        # Case B: pure numeric string
-        if sort_key is None and clean_str.replace(".", "", 1).isdigit():
+        elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
             try:
-                val_f = float(clean_str)
-                if val_f > 0:
+                val_f = float(raw_val)
+                if math.isfinite(val_f) and 0 < val_f < 32503680000.0:
                     sort_key = val_f
                     dt = datetime.datetime.fromtimestamp(val_f, tz=datetime.timezone.utc)
                     time_str = dt.strftime("%H:%M")
@@ -580,29 +561,62 @@ def _extract_account_reset(
                         delta_minutes = max(1, int(round(delta_seconds / 60)))
             except Exception:
                 pass
+        elif isinstance(raw_val, str) and raw_val.strip():
+            clean_str = raw_val.strip()
+            # Case A: ISO timestamp string
+            if "T" in clean_str:
+                try:
+                    dt = datetime.datetime.fromisoformat(clean_str.replace("Z", "+00:00")).astimezone(datetime.timezone.utc)
+                    sort_key = dt.timestamp()
+                    time_str = dt.strftime("%H:%M")
+                    if delta_minutes is None:
+                        delta_seconds = dt.timestamp() - current_time.timestamp()
+                        delta_minutes = max(1, int(round(delta_seconds / 60)))
+                except Exception:
+                    pass
 
-        # Case C: "14:30 UTC" or "14:30"
-        if time_str is None:
-            time_match = re.search(r"\b(\d{1,2}):(\d{2})\b", clean_str)
-            if time_match:
-                time_h = int(time_match.group(1))
-                time_m = int(time_match.group(2))
-                time_str = f"{time_h:02d}:{time_m:02d}"
-                reset_dt = current_time.replace(hour=time_h, minute=time_m, second=0, microsecond=0)
-                if delta_minutes is None:
-                    if reset_dt < current_time:
-                        reset_dt += datetime.timedelta(days=1)
-                    delta_seconds = (reset_dt - current_time).total_seconds()
-                    delta_minutes = max(1, int(round(delta_seconds / 60)))
-                sort_key = reset_dt.timestamp()
+            # Case B: pure numeric string
+            if sort_key is None and clean_str.replace(".", "", 1).isdigit():
+                try:
+                    val_f = float(clean_str)
+                    if math.isfinite(val_f) and 0 < val_f < 32503680000.0:
+                        sort_key = val_f
+                        dt = datetime.datetime.fromtimestamp(val_f, tz=datetime.timezone.utc)
+                        time_str = dt.strftime("%H:%M")
+                        if delta_minutes is None:
+                            delta_seconds = val_f - current_time.timestamp()
+                            delta_minutes = max(1, int(round(delta_seconds / 60)))
+                except Exception:
+                    pass
 
-    if time_str is not None and sort_key is not None and delta_minutes is not None:
-        if delta_minutes > 0:
-            # Recompute sort_key consistently based on delta_minutes if available
-            sort_key = current_time.timestamp() + delta_minutes * 60
-            return (sort_key, time_str, delta_minutes)
+            # Case C: "14:30 UTC" or "14:30"
+            if time_str is None:
+                time_match = re.search(r"\b(\d{1,2}):(\d{2})\b", clean_str)
+                if time_match:
+                    try:
+                        time_h = int(time_match.group(1))
+                        time_m = int(time_match.group(2))
+                        if 0 <= time_h <= 23 and 0 <= time_m <= 59:
+                            time_str = f"{time_h:02d}:{time_m:02d}"
+                            reset_dt = current_time.replace(hour=time_h, minute=time_m, second=0, microsecond=0)
+                            if delta_minutes is None:
+                                if reset_dt < current_time:
+                                    reset_dt += datetime.timedelta(days=1)
+                                delta_seconds = (reset_dt - current_time).total_seconds()
+                                delta_minutes = max(1, int(round(delta_seconds / 60)))
+                            sort_key = reset_dt.timestamp()
+                    except Exception:
+                        pass
 
-    return None
+        if time_str is not None and sort_key is not None and delta_minutes is not None:
+            if delta_minutes > 0:
+                # Recompute sort_key consistently based on delta_minutes if available
+                sort_key = current_time.timestamp() + delta_minutes * 60
+                return (sort_key, time_str, delta_minutes)
+
+        return None
+    except Exception:
+        return None
 
 
 def format_fleet_exhaustion_message(
@@ -615,63 +629,90 @@ def format_fleet_exhaustion_message(
 
     Adheres to [PANIC-ESC-003], [PANIC-ERR-003], [PANIC-EDGE-001], [PANIC-EDGE-002].
     """
-    if summary is None:
-        summary = get_fleet_summary(model=model)
-
-    curr_dt: datetime.datetime
-    if current_time is None:
-        summary_ts = getattr(summary, "timestamp", None) if summary is not None else None
-        if summary_ts is None and isinstance(summary, dict):
-            summary_ts = summary.get("timestamp")
-        if isinstance(summary_ts, (int, float)) and summary_ts > 0:
-            curr_dt = datetime.datetime.fromtimestamp(float(summary_ts), tz=datetime.timezone.utc)
-        else:
-            curr_dt = datetime.datetime.now(datetime.timezone.utc)
-    elif isinstance(current_time, (int, float)):
-        curr_dt = datetime.datetime.fromtimestamp(float(current_time), tz=datetime.timezone.utc)
-    elif isinstance(current_time, datetime.datetime):
-        curr_dt = current_time.astimezone(datetime.timezone.utc) if current_time.tzinfo else current_time.replace(tzinfo=datetime.timezone.utc)
-    else:
-        curr_dt = datetime.datetime.now(datetime.timezone.utc)
-
     default_msg = "⚠️ Seluruh kuota akun sedang habis. Silakan coba kembali dalam beberapa saat atau periksa status dengan /quota."
 
-    if summary is None:
-        logger.warning("Could not calculate numeric reset timestamp from fleet quota summary; falling back to default message")
+    try:
+        if summary is None:
+            summary = get_fleet_summary(model=model)
+
+        curr_dt: datetime.datetime
+        if current_time is None:
+            summary_ts = getattr(summary, "timestamp", None) if summary is not None else None
+            if summary_ts is None and isinstance(summary, dict):
+                summary_ts = summary.get("timestamp")
+            if isinstance(summary_ts, (int, float)) and not isinstance(summary_ts, bool) and summary_ts > 0:
+                try:
+                    curr_dt = datetime.datetime.fromtimestamp(float(summary_ts), tz=datetime.timezone.utc)
+                except Exception:
+                    curr_dt = datetime.datetime.now(datetime.timezone.utc)
+            else:
+                curr_dt = datetime.datetime.now(datetime.timezone.utc)
+        elif isinstance(current_time, (int, float)) and not isinstance(current_time, bool):
+            try:
+                curr_dt = datetime.datetime.fromtimestamp(float(current_time), tz=datetime.timezone.utc)
+            except Exception:
+                curr_dt = datetime.datetime.now(datetime.timezone.utc)
+        elif isinstance(current_time, datetime.datetime):
+            curr_dt = current_time.astimezone(datetime.timezone.utc) if current_time.tzinfo else current_time.replace(tzinfo=datetime.timezone.utc)
+        else:
+            curr_dt = datetime.datetime.now(datetime.timezone.utc)
+
+        if summary is None:
+            logger.warning(
+                "Could not calculate numeric reset timestamp from fleet quota summary "
+                "(corrupt or empty quota cache); falling back to default message"
+            )
+            return default_msg
+
+        accounts_map = getattr(summary, "accounts", None)
+        if accounts_map is None and isinstance(summary, dict):
+            accounts_map = summary.get("accounts")
+
+        if not isinstance(accounts_map, dict) or not accounts_map:
+            logger.warning(
+                "Fleet quota summary accounts is empty or not a dict "
+                "(empty or corrupt quota cache); falling back to default message"
+            )
+            return default_msg
+
+        earliest_candidate: Optional[tuple[float, str, int]] = None
+
+        for acc_name, acc_data in accounts_map.items():
+            if not isinstance(acc_data, dict):
+                continue
+            extracted = _extract_account_reset(acc_data, current_time=curr_dt, target_model=model)
+            if extracted is not None:
+                if earliest_candidate is None or extracted[0] < earliest_candidate[0]:
+                    earliest_candidate = extracted
+
+        if earliest_candidate is None:
+            logger.warning(
+                "Could not calculate numeric reset timestamp from fleet quota summary "
+                "(corrupt or empty quota cache); falling back to default message"
+            )
+            return default_msg
+
+        _, time_str, delta_minutes = earliest_candidate
+
+        if delta_minutes < 60:
+            countdown_str = f"{delta_minutes} menit lagi"
+        else:
+            h = delta_minutes // 60
+            m = delta_minutes % 60
+            countdown_str = f"{h} jam {m} menit lagi" if m > 0 else f"{h} jam lagi"
+
+        return f"⚠️ Seluruh kuota akun sedang dalam masa tunggu. Kuota diperkirakan pulih pada pk {time_str} ({countdown_str})."
+
+    except Exception as exc:
+        logger.warning(
+            "Could not calculate numeric reset timestamp from fleet quota summary "
+            "(corrupt or empty quota cache: %s); falling back to default message",
+            exc,
+        )
         return default_msg
 
-    accounts_map = getattr(summary, "accounts", None)
-    if accounts_map is None and isinstance(summary, dict):
-        accounts_map = summary.get("accounts")
 
-    if not isinstance(accounts_map, dict) or not accounts_map:
-        logger.warning("Fleet quota summary accounts is empty or not a dict; falling back to default message")
-        return default_msg
-
-    earliest_candidate: Optional[tuple[float, str, int]] = None
-
-    for acc_name, acc_data in accounts_map.items():
-        if not isinstance(acc_data, dict):
-            continue
-        extracted = _extract_account_reset(acc_data, current_time=curr_dt, target_model=model)
-        if extracted is not None:
-            if earliest_candidate is None or extracted[0] < earliest_candidate[0]:
-                earliest_candidate = extracted
-
-    if earliest_candidate is None:
-        logger.warning("Could not calculate numeric reset timestamp from fleet quota summary; falling back to default message")
-        return default_msg
-
-    _, time_str, delta_minutes = earliest_candidate
-
-    if delta_minutes < 60:
-        countdown_str = f"{delta_minutes} menit lagi"
-    else:
-        h = delta_minutes // 60
-        m = delta_minutes % 60
-        countdown_str = f"{h} jam {m} menit lagi" if m > 0 else f"{h} jam lagi"
-
-    return f"⚠️ Seluruh kuota akun sedang dalam masa tunggu. Kuota diperkirakan pulih pada pk {time_str} ({countdown_str})."
+format_fleet_exhaustion_notice = format_fleet_exhaustion_message
 
 
 class TurnRunner:
@@ -688,6 +729,7 @@ class TurnRunner:
         memory_db_path: Optional[Path | str] = None,
         memory_store: Optional[Any] = None,
         debounce_window: float = 300.0,
+        memory_lock_timeout: float = 5.0,
     ) -> None:
         self.db_path = db_path
         self.heartbeat_interval = heartbeat_interval
@@ -701,6 +743,7 @@ class TurnRunner:
         self.memory_db_path = Path(memory_db_path) if memory_db_path is not None else None
         self.memory_store = memory_store
         self.debounce_window = debounce_window
+        self.memory_lock_timeout = memory_lock_timeout
         self._active_proc: Optional[asyncio.subprocess.Process] = None
         self._fleet_exhausted: bool = False
         self._panic_message: Optional[str] = None
@@ -731,6 +774,7 @@ class TurnRunner:
 
     calculate_max_retries = _CalculateMaxRetriesDescriptor()
     format_fleet_exhaustion_message = staticmethod(format_fleet_exhaustion_message)
+    format_fleet_exhaustion_notice = staticmethod(format_fleet_exhaustion_message)
 
     @staticmethod
     def is_quota_exhaustion_error(
@@ -801,7 +845,7 @@ class TurnRunner:
                 rec_id = store.insert(record)
             logger.info("Recorded Panic Event in agy-memory store (%s): record id %s", target_path, rec_id)
             return rec_id
-        except sqlite3.OperationalError as exc:
+        except (sqlite3.OperationalError, sqlite3.DatabaseError, sqlite3.Error) as exc:
             logger.warning("Failed to record Panic Event to agy-memory store (database locked or error): %s", exc)
             return None
         except Exception as exc:
@@ -871,16 +915,42 @@ class TurnRunner:
                     self._panic_message = res
                 return res
 
-        # 1. Record Failure Report into agy-memory store
-        self._record_panic_memory(
-            memory_db_path=memory_db_path,
-            session=session,
-            debounce_window=debounce_window,
-            reference_time=reference_time,
-        )
+        # 1. Record Failure Report into agy-memory store with timeout guard
+        lock_timeout = getattr(self, "memory_lock_timeout", 5.0)
+        try:
+            if lock_timeout and lock_timeout > 0:
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._record_panic_memory,
+                        memory_db_path=memory_db_path,
+                        session=session,
+                        debounce_window=debounce_window,
+                        reference_time=reference_time,
+                    ),
+                    timeout=lock_timeout,
+                )
+            else:
+                self._record_panic_memory(
+                    memory_db_path=memory_db_path,
+                    session=session,
+                    debounce_window=debounce_window,
+                    reference_time=reference_time,
+                )
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(
+                "Timeout guard triggered: agy-memory store insertion timed out after %.2fs (database is locked or slow).",
+                lock_timeout,
+            )
+        except (sqlite3.OperationalError, sqlite3.DatabaseError, sqlite3.Error) as exc:
+            logger.warning(
+                "Failed to record Panic Event to agy-memory store (database locked or error): %s",
+                exc,
+            )
+        except Exception as exc:
+            logger.warning("Error recording Panic Event to agy-memory: %s", exc)
 
         # 2. Format polite user message displaying earliest reset ETA
-        msg = self.format_fleet_exhaustion_message(summary=summary, model=model, rotation_result=rotation_result)
+        msg = self.format_fleet_exhaustion_notice(summary=summary, model=model, rotation_result=rotation_result)
         self._panic_message = msg
         return msg
 
@@ -1459,7 +1529,7 @@ class TurnRunner:
             if self._panic_message:
                 final_content = self._panic_message
             else:
-                final_content = self.format_fleet_exhaustion_message(
+                final_content = self.format_fleet_exhaustion_notice(
                     model=selected_model,
                     rotation_result=rotation_result,
                 )

@@ -5165,5 +5165,388 @@ async def test_panic_debouncing_and_memory_absent(tmp_path: Path, caplog: pytest
         assert "pk 14:30" in sink_no_mem.errors[0]
 
 
+@pytest.mark.asyncio
+async def test_store_lock_resilience_and_corrupt_cache(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """[PANIC-ERR-002] & [PANIC-ERR-003] Database Lock Resilience and Corrupt Cache Fallback.
+
+    - [PANIC-ERR-002]: When store.db in agy-memory is locked by another process (sqlite3.OperationalError),
+      the Panic Event dispatcher catches it with a timeout guard and logs a warning without crashing.
+    - [PANIC-ERR-003]: When last_known_quota.json contains corrupt or empty data,
+      format_fleet_exhaustion_notice falls back to exact safe default notice and logs a warning.
+    """
+    import asyncio
+    import logging
+    import sqlite3
+    import sys
+    import unittest
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    try:
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-memory/src")
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+
+    try:
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+        import agy_switcher.api as switcher_api
+        from agy_switcher.vault import AgySwitchEngine
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+        import agy_switcher.api as switcher_api
+        from agy_switcher.vault import AgySwitchEngine
+
+    # Verify Target Seam availability in turn_runner module
+    import src.turn_runner as tr_module
+    from src.turn_runner import (
+        TurnRunner,
+        TurnSession,
+        InMemoryProgressSink,
+        format_fleet_exhaustion_notice,
+        format_fleet_exhaustion_message,
+    )
+
+    tc = unittest.TestCase()
+    safe_default_msg = (
+        "⚠️ Seluruh kuota akun sedang habis. Silakan coba kembali dalam beberapa saat atau periksa status dengan /quota."
+    )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # SCENARIO [PANIC-ERR-002]: SQLite locked database resilience & timeout guard
+    # ─────────────────────────────────────────────────────────────────────────
+    with tc.subTest("PANIC-ERR-002: Catches sqlite3.OperationalError database is locked and logs warning"):
+        caplog.clear()
+        runner = TurnRunner(process_launcher=AsyncMock())
+        mock_locked_store = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))
+
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "15:00 UTC", "remaining_minutes": 30},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            with patch("src.turn_runner._get_agy_memory", return_value=(Category, MemoryRecord, mock_locked_store)):
+                with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                    msg = await runner.dispatch_panic_event(model="gemini")
+
+        assert "pk 15:00" in msg and "30 menit lagi" in msg
+        assert any(
+            "database is locked" in r.message or "database locked" in r.message
+            for r in caplog.records
+            if r.levelno == logging.WARNING
+        ), "Expected warning log for database lock"
+
+    with tc.subTest("PANIC-ERR-002: Timeout guard catches slow/hanging store insertion"):
+        caplog.clear()
+        runner_timeout = TurnRunner(
+            process_launcher=AsyncMock(),
+            memory_lock_timeout=0.05,
+        )
+
+        def slow_store_insert(*args: Any, **kwargs: Any) -> Any:
+            import time
+            time.sleep(0.2)
+            return "delayed-id"
+
+        mock_slow_store_cls = MagicMock()
+        mock_slow_store_cls.return_value.insert = slow_store_insert
+
+        mock_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {"reset_time": "15:00 UTC", "remaining_minutes": 30}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            with patch("src.turn_runner._get_agy_memory", return_value=(Category, MemoryRecord, mock_slow_store_cls)):
+                with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                    msg = await runner_timeout.dispatch_panic_event(model="gemini")
+
+        assert "pk 15:00" in msg
+        assert any(
+            "timed out" in r.message.lower() or "timeout" in r.message.lower()
+            for r in caplog.records
+            if r.levelno == logging.WARNING
+        ), "Expected warning log for timeout guard trigger"
+
+    with tc.subTest("PANIC-ERR-002: TurnRunner flow completes without crashing when store is locked"):
+        mock_locked_store_cls = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc1",
+            model="gemini",
+            message="Fleet quota exhausted",
+        )
+        stream_chunks = [
+            b'{"event": "init", "conversation_id": "conv-locked-db"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+        ]
+        async def launcher_mock(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9301
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = list(stream_chunks)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner_flow = TurnRunner(
+            process_launcher=launcher_mock,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            total_accounts=2,
+        )
+        sink = InMemoryProgressSink()
+        session = TurnSession(chat_id=777, thread_id=888, conversation_id="conv-locked", model="gemini")
+
+        with patch("src.turn_runner._get_agy_memory", return_value=(Category, MemoryRecord, mock_locked_store_cls)):
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                result = await runner_flow.run_turn_with_failover(
+                    prompt="Test store lock resilience during turn completion",
+                    session=session,
+                    sink=sink,
+                    model="gemini",
+                )
+
+        assert result.is_fleet_exhausted is True
+        assert result.is_error is True
+        assert "pk 15:00" in result.final_text
+        assert len(sink.errors) >= 1
+        assert "pk 15:00" in sink.errors[0]
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # SCENARIO [PANIC-ERR-003]: Corrupted or empty quota cache fallback
+    # ─────────────────────────────────────────────────────────────────────────
+    with tc.subTest("PANIC-ERR-003: format_fleet_exhaustion_notice function and method seam parity"):
+        assert callable(format_fleet_exhaustion_notice)
+        assert callable(format_fleet_exhaustion_message)
+        runner_instance = TurnRunner(process_launcher=AsyncMock())
+        assert hasattr(runner_instance, "format_fleet_exhaustion_notice")
+        assert callable(runner_instance.format_fleet_exhaustion_notice)
+
+    with tc.subTest("PANIC-ERR-003: Corrupt cache JSON in vault falls back to default message and logs warning"):
+        caplog.clear()
+        vault_dir = tmp_path / "vault_corrupt"
+        cache_dir = vault_dir / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / "last_known_quota.json"
+        cache_file.write_text("CORRUPTED_NON_JSON_DATA{{{###", encoding="utf-8")
+
+        accounts_dir = vault_dir / "accounts"
+        acc1_dir = accounts_dir / "acc1"
+        acc1_dir.mkdir(parents=True, exist_ok=True)
+        (acc1_dir / "token.json").write_text('{"access_token": "tok1"}', encoding="utf-8")
+
+        custom_engine = AgySwitchEngine(vault_dir=vault_dir)
+        custom_engine.set_active_name("acc1")
+
+        with caplog.at_level(logging.WARNING):
+            corrupt_summary = switcher_api.get_fleet_quota_summary(model="gemini", engine=custom_engine)
+            msg = format_fleet_exhaustion_notice(summary=corrupt_summary, model="gemini")
+
+        assert msg == safe_default_msg, f"Expected {safe_default_msg!r}, got {msg!r}"
+        assert any(
+            "corrupt" in r.message.lower() or "numeric reset timestamp" in r.message.lower()
+            for r in caplog.records
+            if r.levelno == logging.WARNING
+        ), "Expected warning log for corrupt cache parsing failure"
+
+    with tc.subTest("PANIC-ERR-003: Empty cache file in vault falls back to default message and logs warning"):
+        caplog.clear()
+        vault_empty = tmp_path / "vault_empty"
+        cache_empty_dir = vault_empty / "cache"
+        cache_empty_dir.mkdir(parents=True, exist_ok=True)
+        cache_empty_file = cache_empty_dir / "last_known_quota.json"
+        cache_empty_file.write_text("", encoding="utf-8")
+
+        accounts_empty_dir = vault_empty / "accounts"
+        acc1_e_dir = accounts_empty_dir / "acc1"
+        acc1_e_dir.mkdir(parents=True, exist_ok=True)
+        (acc1_e_dir / "token.json").write_text('{"access_token": "tok1"}', encoding="utf-8")
+
+        engine_empty = AgySwitchEngine(vault_dir=vault_empty)
+        engine_empty.set_active_name("acc1")
+
+        with caplog.at_level(logging.WARNING):
+            empty_summary = switcher_api.get_fleet_quota_summary(model="gemini", engine=engine_empty)
+            msg = format_fleet_exhaustion_notice(summary=empty_summary, model="gemini")
+
+        assert msg == safe_default_msg, f"Expected {safe_default_msg!r}, got {msg!r}"
+        assert any(
+            "empty" in r.message.lower() or "numeric reset timestamp" in r.message.lower()
+            for r in caplog.records
+            if r.levelno == logging.WARNING
+        ), "Expected warning log for empty cache file fallback"
+
+    with tc.subTest("PANIC-ERR-003: TurnRunner flow outputs safe default notice when cache is corrupt"):
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc1",
+            model="gemini",
+            message="All accounts exhausted",
+        )
+        stream_chunks = [
+            b'{"event": "init", "conversation_id": "conv-corrupt-cache"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED"}}\n',
+        ]
+        async def launcher_corrupt(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9401
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = list(stream_chunks)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner_corrupt = TurnRunner(
+            process_launcher=launcher_corrupt,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            total_accounts=2,
+        )
+        sink_corrupt = InMemoryProgressSink()
+        session_corrupt = TurnSession(chat_id=999, thread_id=111, conversation_id="conv-corrupt", model="gemini")
+
+        corrupt_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=corrupt_summary):
+            res = await runner_corrupt.run_turn_with_failover(
+                prompt="Prompt encountering exhaustion with corrupt cache",
+                session=session_corrupt,
+                sink=sink_corrupt,
+                model="gemini",
+            )
+
+        assert res.is_fleet_exhausted is True
+        assert res.is_error is True
+        assert res.final_text == safe_default_msg
+        assert len(sink_corrupt.errors) >= 1
+        assert sink_corrupt.errors[0] == safe_default_msg
+
+    with tc.subTest("PANIC-ERR-002: SQLite database busy, table locked, and disk I/O error variants handled safely"):
+        caplog.clear()
+        runner_err_variants = TurnRunner(process_launcher=AsyncMock())
+        sqlite_variants = [
+            sqlite3.OperationalError("database table is locked: memory_records"),
+            sqlite3.OperationalError("database is busy"),
+            sqlite3.DatabaseError("disk I/O error"),
+            sqlite3.DatabaseError("database disk image is malformed"),
+        ]
+
+        for err in sqlite_variants:
+            caplog.clear()
+            mock_err_store = MagicMock(side_effect=err)
+            with caplog.at_level(logging.WARNING):
+                with patch("src.turn_runner._get_agy_memory", return_value=(Category, MemoryRecord, mock_err_store)):
+                    with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                        msg = await runner_err_variants.dispatch_panic_event(model="gemini")
+            assert "pk 15:00" in msg
+            assert any(
+                "database locked" in r.message.lower() or "error" in r.message.lower()
+                for r in caplog.records
+                if r.levelno == logging.WARNING
+            ), f"Expected warning log for {err}"
+
+    with tc.subTest("PANIC-ERR-003: Quota cache edge cases (whitespace, non-dict JSON, malformed timestamps)"):
+        cache_edge_cases = [
+            # Whitespace cache
+            ("   \n\t  ", "whitespace cache"),
+            # Non-dict JSON payloads
+            ('["corrupted", "list"]', "list json"),
+            ('"plain string json"', "string json"),
+            ("12345", "integer json"),
+        ]
+
+        for payload, label in cache_edge_cases:
+            caplog.clear()
+            vault_sub = tmp_path / f"vault_{label.replace(' ', '_')}"
+            cache_sub = vault_sub / "cache"
+            cache_sub.mkdir(parents=True, exist_ok=True)
+            (cache_sub / "last_known_quota.json").write_text(payload, encoding="utf-8")
+
+            acc_dir = vault_sub / "accounts" / "acc1"
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            (acc_dir / "token.json").write_text('{"access_token": "tok"}', encoding="utf-8")
+
+            engine_sub = AgySwitchEngine(vault_dir=vault_sub)
+            engine_sub.set_active_name("acc1")
+
+            with caplog.at_level(logging.WARNING):
+                sum_obj = switcher_api.get_fleet_quota_summary(model="gemini", engine=engine_sub)
+                msg = format_fleet_exhaustion_notice(summary=sum_obj, model="gemini")
+
+            assert msg == safe_default_msg, f"Failed for {label}: expected default message, got {msg!r}"
+
+    with tc.subTest("PANIC-ERR-003: Malformed timestamps and accounts structures in format_fleet_exhaustion_notice"):
+        malformed_summaries = [
+            # Invalid hour / minute
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": "99:99"}}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": "25:00"}}, "gemini", 1730902200.0),
+            # Non-finite or extreme timestamps
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": float("nan")}}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": float("inf")}}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": 1e25}}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": -500}}, "gemini", 1730902200.0),
+            # Empty / whitespace / None values
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": "   "}}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": None}}, "gemini", 1730902200.0),
+            # Malformed accounts shapes
+            FleetQuotaSummary(1, "acc1", {"acc1": None}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": "not-a-dict"}, "gemini", 1730902200.0),
+            # Non-dict / corrupted summaries passed directly
+            "corrupted_summary_string",
+            ["corrupted", "list"],
+            42,
+            None,
+            {"accounts": "not-a-dict"},
+            {"accounts": []},
+        ]
+
+        for malformed in malformed_summaries:
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                if malformed is None:
+                    with patch("src.turn_runner.get_fleet_summary", return_value=None):
+                        msg = format_fleet_exhaustion_notice(summary=malformed, model="gemini")
+                else:
+                    msg = format_fleet_exhaustion_notice(summary=malformed, model="gemini")
+            assert msg == safe_default_msg, f"Failed for {malformed!r}: expected safe default message, got {msg!r}"
+
+
+
 
 
