@@ -240,6 +240,7 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(CommandHandler("title", commands.title_handler))
     app.add_handler(CommandHandler("rename", commands.title_handler))
     app.add_handler(CommandHandler("effort", commands.effort_handler))
+    app.add_handler(CommandHandler("quota", commands.quota_handler))
 
     # Native Telegram Topic Event Handlers
     app.add_handler(MessageHandler(filters.StatusUpdate.FORUM_TOPIC_CREATED, topics.topic_created_handler))

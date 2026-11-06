@@ -1,4 +1,10 @@
+from datetime import datetime, timezone, timedelta
+import math
+from pathlib import Path
 import re
+import sys
+import time
+from typing import Any
 import psutil
 from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -40,6 +46,7 @@ from ..tasks import topic_queue
 
 
 _deleting_topics: set[tuple[int, int]] = set()
+switcher_api: Any = None
 
 
 def _get_project_display_info() -> tuple[str, str]:
@@ -1109,3 +1116,214 @@ async def directive_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         bot=context.bot,
     )
     await topic_queue.dispatch(ingested)
+
+
+def _format_countdown_display(
+    reset_val: Any,
+    remaining_mins: int | float | None = None,
+    current_ts: float | None = None,
+) -> str:
+    """Formats cooldown / reset countdown badge (e.g., '30m', '1h 15m')."""
+    if remaining_mins is not None and not isinstance(remaining_mins, bool):
+        try:
+            val_m = int(round(float(remaining_mins)))
+            if val_m > 0:
+                if val_m < 60:
+                    return f"{val_m}m"
+                h = val_m // 60
+                m = val_m % 60
+                return f"{h}h {m}m" if m > 0 else f"{h}h"
+        except (ValueError, TypeError):
+            pass
+
+    if reset_val is None or isinstance(reset_val, bool):
+        return ""
+
+    curr = current_ts if current_ts is not None else time.time()
+    try:
+        ts = float(reset_val)
+        if math.isfinite(ts) and ts > 0:
+            delta = ts - curr
+            if delta <= 0:
+                return "expired"
+            mins = max(1, int(round(delta / 60)))
+            if mins < 60:
+                return f"{mins}m"
+            h = mins // 60
+            m = mins % 60
+            return f"{h}h {m}m" if m > 0 else f"{h}h"
+    except (ValueError, TypeError):
+        pass
+
+    if isinstance(reset_val, str):
+        clean_str = reset_val.strip()
+        if "t" in clean_str.lower():
+            try:
+                dt = datetime.fromisoformat(clean_str.replace("Z", "+00:00")).astimezone(timezone.utc)
+                delta = dt.timestamp() - curr
+                if delta <= 0:
+                    return "expired"
+                mins = max(1, int(round(delta / 60)))
+                if mins < 60:
+                    return f"{mins}m"
+                h = mins // 60
+                m = mins % 60
+                return f"{h}h {m}m" if m > 0 else f"{h}h"
+            except Exception:
+                pass
+        time_match = re.search(r"\b(\d{1,2}):(\d{2})\b", clean_str)
+        if time_match:
+            try:
+                th = int(time_match.group(1))
+                tm = int(time_match.group(2))
+                if 0 <= th <= 23 and 0 <= tm <= 59:
+                    curr_dt = datetime.fromtimestamp(curr, tz=timezone.utc)
+                    reset_dt = curr_dt.replace(hour=th, minute=tm, second=0, microsecond=0)
+                    if reset_dt < curr_dt:
+                        reset_dt += timedelta(days=1)
+                    delta = (reset_dt - curr_dt).total_seconds()
+                    mins = max(1, int(round(delta / 60))) if delta > 0 else 0
+                    if mins > 0:
+                        if mins < 60:
+                            return f"{mins}m"
+                        h = mins // 60
+                        m = mins % 60
+                        return f"{h}h {m}m" if m > 0 else f"{h}h"
+            except Exception:
+                pass
+
+    return ""
+
+
+def _parse_account_model_quotas(
+    acc_data: Any,
+    current_ts: float | None = None,
+) -> list[tuple[str, str, str]]:
+    """Returns list of (model_name, quota_str, cooldown_str) for an account."""
+    if not isinstance(acc_data, dict):
+        return []
+
+    results: list[tuple[str, str, str]] = []
+    for model_key in ("gemini", "claude"):
+        if model_key in acc_data and isinstance(acc_data[model_key], dict):
+            m_dict = acc_data[model_key]
+            q_val = m_dict.get("quota")
+            q_str = f"{q_val}%" if q_val is not None else "N/A"
+            r_val = m_dict.get("reset_time")
+            rem_m = m_dict.get("remaining_minutes")
+            cd = _format_countdown_display(r_val, remaining_mins=rem_m, current_ts=current_ts)
+            results.append((model_key.capitalize(), q_str, cd))
+
+    if not results:
+        if "quota" in acc_data:
+            q_val = acc_data.get("quota")
+            q_str = f"{q_val}%" if q_val is not None else "N/A"
+            r_val = acc_data.get("reset_time")
+            rem_m = acc_data.get("remaining_minutes")
+            cd = _format_countdown_display(r_val, remaining_mins=rem_m, current_ts=current_ts)
+            results.append(("Quota", q_str, cd))
+
+    return results
+
+
+async def quota_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """[CMD-ALERT-001] & [CMD-ALERT-ERR-001]: Handles /quota command showing fleet balances or missing switcher notice."""
+    if not check_auth(update) or not update.message:
+        return
+
+    effective_api = globals().get("switcher_api")
+    if effective_api is None:
+        try:
+            import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+            effective_api = switcher_api
+        except ImportError:
+            try:
+                candidate_paths = [
+                    Path("/srv/agy-workspaces/booster/agy-switcher/scripts"),
+                    Path(__file__).resolve().parent.parent.parent / "agy-switcher" / "scripts",
+                ]
+                for p in candidate_paths:
+                    if p.is_dir() and str(p) not in sys.path:
+                        sys.path.insert(0, str(p))
+                import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+                effective_api = switcher_api
+            except ImportError:
+                await safe_reply(
+                    update.message,
+                    "ℹ️ Perintah /quota memerlukan plugin 'agy-switcher'. Ekstensi ini saat ini belum terpasang.",
+                )
+                return
+
+    try:
+        summary = effective_api.get_fleet_quota_summary(model="all")
+    except Exception as exc:
+        config.logger.warning("Error fetching fleet quota summary: %s", exc)
+        await safe_reply(update.message, "⚠️ Gagal mengambil ringkasan kuota armada.")
+        return
+
+    if not summary:
+        await safe_reply(
+            update.message,
+            "📊 *Fleet Quota Summary*\n────────────────────────\nℹ️ Tidak ada akun yang terdaftar di vault (~/.antigravity-vault).",
+        )
+        return
+
+    active_account = getattr(summary, "active_account", None)
+    accounts = getattr(summary, "accounts", {})
+    if isinstance(summary, dict):
+        active_account = summary.get("active_account")
+        accounts = summary.get("accounts", {})
+
+    if not isinstance(accounts, dict) or not accounts:
+        await safe_reply(
+            update.message,
+            "📊 *Fleet Quota Summary*\n────────────────────────\nℹ️ Tidak ada akun yang terdaftar di vault (~/.antigravity-vault).",
+        )
+        return
+
+    current_ts = getattr(summary, "timestamp", None)
+    if not isinstance(current_ts, (int, float)) or not math.isfinite(current_ts) or current_ts <= 0:
+        current_ts = time.time()
+
+    lines: list[str] = [
+        "📊 *Fleet Quota Summary*",
+        "────────────────────────",
+    ]
+
+    if active_account:
+        lines.append(f"🟢 *Active Account:* `{active_account}`")
+        active_data = accounts.get(active_account, {})
+        active_models = _parse_account_model_quotas(active_data, current_ts=current_ts)
+        if active_models:
+            for model_name, q_str, cd in active_models:
+                if cd and cd != "expired":
+                    lines.append(f"  • {model_name}: `{q_str}` ⏳ (cooldown: {cd} reset)")
+                else:
+                    lines.append(f"  • {model_name}: `{q_str}`")
+        else:
+            lines.append("  • _No quota data_")
+    else:
+        lines.append("⚠️ *Active Account:* _None (Belum aktif)_")
+
+    standby_names = [name for name in accounts.keys() if name != active_account]
+    lines.append("\n👥 *Standby Accounts:*")
+    if standby_names:
+        for standby_name in standby_names:
+            s_data = accounts.get(standby_name, {})
+            s_models = _parse_account_model_quotas(s_data, current_ts=current_ts)
+            if s_models:
+                model_parts = []
+                for model_name, q_str, cd in s_models:
+                    part = f"{model_name}: `{q_str}`"
+                    if cd and cd != "expired":
+                        part += f" ⏳ (cooldown: {cd} reset)"
+                    model_parts.append(part)
+                lines.append(f"• `{standby_name}`: {', '.join(model_parts)}")
+            else:
+                lines.append(f"• `{standby_name}`: _No quota data_")
+    else:
+        lines.append("_Tidak ada akun standby terdaftar di vault._")
+
+    msg = "\n".join(lines)
+    await safe_reply(update.message, msg)
+

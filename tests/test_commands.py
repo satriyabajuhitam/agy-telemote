@@ -6536,3 +6536,138 @@ setattr(
     "ERR-EFF-TG-CALLBACK-FAIL",
     True,
 )
+
+
+@pytest.mark.asyncio
+async def test_quota_command_and_missing_switcher(monkeypatch):
+    """[CMD-ALERT-001] & [CMD-ALERT-ERR-001]: Verifies /quota handler with fleet balances and missing switcher."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+
+    # ── [CMD-ALERT-001] Authorized user sends /quota with 3 accounts in vault ──
+    mock_summary = MagicMock()
+    mock_summary.active_account = "alpha"
+    mock_summary.total_accounts = 3
+    mock_summary.accounts = {
+        "alpha": {
+            "gemini": {"quota": 85, "reset_time": None, "remaining_minutes": None},
+            "claude": {"quota": 100, "reset_time": None, "remaining_minutes": None},
+        },
+        "beta": {
+            "gemini": {"quota": 45, "reset_time": None, "remaining_minutes": None},
+            "claude": {"quota": 60, "reset_time": None, "remaining_minutes": None},
+        },
+        "gamma": {
+            "gemini": {"quota": 0, "reset_time": 1730003600.0, "remaining_minutes": 30},
+            "claude": {"quota": 50, "reset_time": None, "remaining_minutes": None},
+        },
+    }
+
+    mock_switcher_api = MagicMock()
+    mock_switcher_api.get_fleet_quota_summary = MagicMock(return_value=mock_summary)
+
+    update, context = make_mock_update(user_id=123, text="/quota")
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.quota_handler(update, context)
+
+    mock_switcher_api.get_fleet_quota_summary.assert_called_once_with(model="all")
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+
+    # Verify active account and model quotas
+    assert "alpha" in reply_text
+    assert "Gemini" in reply_text
+    assert "85%" in reply_text
+    assert "Claude" in reply_text
+    assert "100%" in reply_text
+
+    # Verify standby accounts and percentages
+    assert "beta" in reply_text
+    assert "45%" in reply_text
+    assert "60%" in reply_text
+    assert "gamma" in reply_text
+    assert "50%" in reply_text
+
+    # Verify reset countdown for gamma in cooldown
+    assert "0%" in reply_text
+    assert "30m" in reply_text or "cooldown" in reply_text.lower() or "reset" in reply_text.lower()
+
+    # ── [CMD-ALERT-ERR-001] Missing agy-switcher catches ImportError ──
+    update_err, context_err = make_mock_update(user_id=123, text="/quota")
+
+    with patch.dict("sys.modules", {"agy_switcher": None, "agy_switcher.api": None}):
+        if hasattr(commands, "switcher_api"):
+            monkeypatch.setattr(commands, "switcher_api", None)
+        await commands.quota_handler(update_err, context_err)
+
+    update_err.message.reply_text.assert_called_once()
+    err_reply = update_err.message.reply_text.call_args[0][0]
+    assert err_reply == "ℹ️ Perintah /quota memerlukan plugin 'agy-switcher'. Ekstensi ini saat ini belum terpasang."
+
+    # ── Unauthorized user is silently ignored ──
+    update_unauth, context_unauth = make_mock_update(user_id=999, text="/quota")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.quota_handler(update_unauth, context_unauth)
+    update_unauth.message.reply_text.assert_not_called()
+
+    # ── Edge Case: get_fleet_quota_summary raises Exception ──
+    mock_switcher_err = MagicMock()
+    mock_switcher_err.get_fleet_quota_summary = MagicMock(side_effect=RuntimeError("Engine lock error"))
+    update_fail, context_fail = make_mock_update(user_id=123, text="/quota")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_err}):
+        await commands.quota_handler(update_fail, context_fail)
+    update_fail.message.reply_text.assert_called_once()
+    assert "⚠️ Gagal mengambil ringkasan kuota armada." in update_fail.message.reply_text.call_args[0][0]
+
+    # ── Edge Case: Empty accounts in vault ──
+    mock_switcher_empty = MagicMock()
+    mock_switcher_empty.get_fleet_quota_summary = MagicMock(return_value=None)
+    update_empty, context_empty = make_mock_update(user_id=123, text="/quota")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_empty}):
+        await commands.quota_handler(update_empty, context_empty)
+    update_empty.message.reply_text.assert_called_once()
+    assert "Tidak ada akun" in update_empty.message.reply_text.call_args[0][0]
+
+    # ── Real FleetQuotaSummary dataclass verification ──
+    try:
+        from agy_switcher.models import FleetQuotaSummary
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary
+
+    dataclass_summary = FleetQuotaSummary(
+        total_accounts=3,
+        active_account="alpha",
+        accounts={
+            "alpha": {
+                "gemini": {"quota": 90, "reset_time": None, "remaining_minutes": None},
+                "claude": {"quota": 95, "reset_time": None, "remaining_minutes": None},
+            },
+            "beta": {
+                "gemini": {"quota": 50, "reset_time": None, "remaining_minutes": None},
+                "claude": {"quota": 70, "reset_time": None, "remaining_minutes": None},
+            },
+            "gamma": {
+                "gemini": {"quota": 0, "reset_time": 1730003600.0, "remaining_minutes": 45},
+                "claude": {"quota": 10, "reset_time": None, "remaining_minutes": None},
+            },
+        },
+        model="all",
+        timestamp=1730000000.0,
+    )
+    mock_real_api = MagicMock()
+    mock_real_api.get_fleet_quota_summary = MagicMock(return_value=dataclass_summary)
+    update_dc, context_dc = make_mock_update(user_id=123, text="/quota")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_real_api}):
+        await commands.quota_handler(update_dc, context_dc)
+    update_dc.message.reply_text.assert_called_once()
+    dc_reply = update_dc.message.reply_text.call_args[0][0]
+    assert "alpha" in dc_reply
+    assert "90%" in dc_reply
+    assert "beta" in dc_reply
+    assert "50%" in dc_reply
+    assert "gamma" in dc_reply
+    assert "0%" in dc_reply
+    assert "45m" in dc_reply or "cooldown" in dc_reply.lower() or "reset" in dc_reply.lower()
+
+
