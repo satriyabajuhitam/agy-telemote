@@ -10,7 +10,7 @@ import os
 import signal
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Protocol, runtime_checkable, Callable, Awaitable, Sequence
+from typing import Any, Optional, Protocol, runtime_checkable, Callable, Awaitable, Sequence, overload
 from urllib.parse import unquote, urlparse
 
 from . import config, db, agentapi
@@ -309,6 +309,64 @@ def is_quota_exhaustion_error(
     return False
 
 
+def calculate_max_retries(total_accounts: Optional[int | Sequence[Any]] = None) -> int:
+    """Calculates the dynamic retry budget bounded by available vault accounts.
+
+    Evaluates max_retries = min(2, max(0, total_accounts - 1)).
+    If total_accounts is None, attempts dynamic discovery via agy_switcher.api,
+    falling back to 2 if switcher is absent or unconfigured.
+    """
+    if total_accounts is not None:
+        if isinstance(total_accounts, (int, float)):
+            count = int(total_accounts)
+        elif isinstance(total_accounts, str):
+            try:
+                count = int(total_accounts)
+            except (ValueError, TypeError):
+                count = 0
+        elif isinstance(total_accounts, (list, tuple, set)):
+            count = len(total_accounts)
+        elif isinstance(total_accounts, Sequence):
+            count = len(total_accounts)
+        else:
+            count = 0
+        return min(2, max(0, count - 1))
+
+    try:
+        import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+        summary = switcher_api.get_fleet_quota_summary()
+        discovered_count: object = getattr(summary, "total_accounts", None)
+        if isinstance(discovered_count, int):
+            return min(2, max(0, discovered_count - 1))
+    except Exception:
+        pass
+
+    return 2
+
+
+class _CalculateMaxRetriesProtocol(Protocol):
+    def __call__(self, total_accounts: Optional[int | Sequence[Any]] = None) -> int: ...
+
+
+class _CalculateMaxRetriesDescriptor:
+    """Descriptor supporting calculate_max_retries on TurnRunner class or instance."""
+
+    @overload
+    def __get__(self, instance: None, owner: Any = None) -> _CalculateMaxRetriesProtocol: ...
+
+    @overload
+    def __get__(self, instance: "TurnRunner", owner: Any = None) -> _CalculateMaxRetriesProtocol: ...
+
+    def __get__(self, instance: Optional["TurnRunner"], owner: Any = None) -> _CalculateMaxRetriesProtocol:
+        def _wrapper(total_accounts: Optional[int | Sequence[Any]] = None) -> int:
+            if instance is not None and total_accounts is None:
+                return calculate_max_retries(instance.total_accounts)
+            return calculate_max_retries(total_accounts)
+
+        _wrapper.__doc__ = calculate_max_retries.__doc__
+        return _wrapper
+
+
 class TurnRunner:
     def __init__(
         self,
@@ -316,12 +374,16 @@ class TurnRunner:
         heartbeat_interval: float = 4.0,
         process_launcher: Optional[Callable[..., Awaitable[asyncio.subprocess.Process]]] = None,
         failover_handler: Optional[Callable[..., Awaitable[Any] | Any]] = None,
+        total_accounts: Optional[int | Sequence[Any]] = None,
     ) -> None:
         self.db_path = db_path
         self.heartbeat_interval = heartbeat_interval
         self.process_launcher = process_launcher or asyncio.create_subprocess_exec
         self._launcher = self.process_launcher
         self.failover_handler = failover_handler
+        self.total_accounts = total_accounts
+
+    calculate_max_retries = _CalculateMaxRetriesDescriptor()
 
     @staticmethod
     def is_quota_exhaustion_error(
@@ -917,7 +979,8 @@ class TurnRunner:
         timeout: float = 600.0,
         max_total_timeout: float = 1800.0,
         effort: Optional[str] = None,
-        max_retries: int = 2,
+        max_retries: Optional[int] = None,
+        total_accounts: Optional[int | Sequence[Any]] = None,
     ) -> TurnResult:
         """Executes a turn with automatic failover retry loop upon quota exhaustion."""
         sess: TurnSession
@@ -939,6 +1002,22 @@ class TurnRunner:
             session["conversation_id"] = sess.conversation_id
 
         effective_sink: ProgressSink = sink if sink is not None else InMemoryProgressSink()
+
+        effective_accounts = (
+            total_accounts
+            if total_accounts is not None
+            else getattr(self, "total_accounts", None)
+        )
+        effective_max_retries: int
+        if max_retries is not None:
+            if effective_accounts is not None:
+                effective_max_retries = min(
+                    max_retries, self.calculate_max_retries(effective_accounts)
+                )
+            else:
+                effective_max_retries = max(0, max_retries)
+        else:
+            effective_max_retries = self.calculate_max_retries(effective_accounts)
 
         def _sync_dict_session(target_result: TurnResult) -> None:
             if isinstance(session, dict):
@@ -981,11 +1060,11 @@ class TurnRunner:
                 return result
 
             # Quota exhausted: check if budget is reached
-            if attempt >= max_retries:
+            if attempt >= effective_max_retries:
                 logger.warning(
                     "Failover retry budget exhausted (%d/%d retries attempted).",
                     attempt,
-                    max_retries,
+                    effective_max_retries,
                 )
                 _sync_dict_session(result)
                 if hasattr(effective_sink, "on_error"):
@@ -996,7 +1075,7 @@ class TurnRunner:
             logger.info(
                 "Initiating failover retry attempt %d/%d for chat %s thread %s",
                 attempt,
-                max_retries,
+                effective_max_retries,
                 sess.chat_id,
                 sess.thread_id,
             )

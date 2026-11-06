@@ -16,6 +16,7 @@ from src.turn_runner import (
     TurnRunner,
     TurnSession,
     TurnResult,
+    calculate_max_retries,
     resolve_and_validate_artifact_path,
 )
 
@@ -3628,4 +3629,199 @@ async def test_conversation_id_dict_session_full_synchronization(tmp_path: Path)
     assert dict_session["conversation_id"] == discovered_cid
     assert dict_session["last_synced_step_index"] >= 5
 
+@pytest.mark.asyncio
+async def test_retry_budget_bounding_and_abort_loop_005() -> None:
+    """[RETRY-LOOP-005] Dynamic retry budget bounded by total registered vault accounts.
 
+    GIVEN a vault configured with exactly 2 accounts ("acc1", "acc2"),
+    WHEN TurnRunner calculates the retry limit,
+    THEN it evaluates max_retries = min(2, max(0, total_accounts - 1)) yielding 1,
+    preventing redundant retry attempts when no further unexhausted standby accounts exist.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    # Verify calculation seam directly:
+    assert TurnRunner.calculate_max_retries(2) == 1
+    assert TurnRunner.calculate_max_retries(["acc1", "acc2"]) == 1
+    assert calculate_max_retries(2) == 1
+    assert calculate_max_retries(["acc1", "acc2"]) == 1
+
+    stream_quota_exhausted = [
+        b'{"event": "init", "conversation_id": "conv-loop-005"}\n',
+        b'{"error": {"message": "Resource has been exhausted"}}\n',
+    ]
+
+    launched_cmds: list[list[str]] = []
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        launched_cmds.append(list(args))
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 2000 + attempt
+        lines = list(stream_quota_exhausted)
+        proc.returncode = 1
+        proc.wait = AsyncMock(return_value=1)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(
+        return_value=RotationResult(
+            success=True,
+            previous_account="acc1",
+            new_account="acc2",
+            model="gemini",
+            message="Swapped to acc2",
+        )
+    )
+
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+        total_accounts=2,
+    )
+    assert runner.calculate_max_retries() == 1
+
+    sink = InMemoryProgressSink()
+    session = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-loop-005")
+
+    result = await runner.run_turn_with_failover(
+        prompt="Execute task with 2 accounts in vault",
+        session=session,
+        sink=sink,
+    )
+
+    # Initial attempt (1) + retry 1 (1) = 2 launches total
+    # Since budget is 1 for 2 accounts, it MUST NOT launch retry 2 (launch 3)
+    assert len(launched_cmds) == 2, (
+        f"RETRY-LOOP-005: Expected exactly 2 launches (initial + 1 retry) for 2 accounts, got {len(launched_cmds)}"
+    )
+    assert result.is_error is True
+    assert result.is_quota_exhausted is True
+    assert len(sink.errors) >= 1
+
+
+@pytest.mark.asyncio
+async def test_retry_budget_bounding_and_abort_err_001() -> None:
+    """[RETRY-ERR-001] Max retry budget exhaustion aborts turn and reports failure.
+
+    GIVEN a turn where initial attempt, retry 1, and retry 2 all fail due to repeated quota exhaustion,
+    WHEN the retry counter exceeds the maximum budget of 2,
+    THEN TurnRunner breaks the retry loop immediately,
+    does not spawn a third subprocess attempt,
+    and transitions to the Fleet Exhaustion handling protocol.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    stream_quota_exhausted = [
+        b'{"event": "init", "conversation_id": "conv-err-001"}\n',
+        b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+    ]
+
+    launched_cmds: list[list[str]] = []
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        launched_cmds.append(list(args))
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 3000 + attempt
+        lines = list(stream_quota_exhausted)
+        proc.returncode = 1
+        proc.wait = AsyncMock(return_value=1)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(
+        return_value=RotationResult(
+            success=True,
+            previous_account="acc1",
+            new_account="acc2",
+            model="gemini",
+            message="Rotated",
+        )
+    )
+
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+        total_accounts=3,
+    )
+    assert runner.calculate_max_retries() == 2
+
+    sink = InMemoryProgressSink()
+    session = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-err-001")
+
+    result = await runner.run_turn_with_failover(
+        prompt="Execute task exhausting max budget",
+        session=session,
+        sink=sink,
+    )
+
+    # Initial attempt (1) + retry 1 (1) + retry 2 (1) = 3 launches total
+    # When retry counter reaches max budget of 2, it breaks immediately: NO 4th launch
+    assert len(launched_cmds) == 3, (
+        f"RETRY-ERR-001: Expected exactly 3 launches (initial + 2 retries) when max budget is 2, got {len(launched_cmds)}"
+    )
+    assert result.is_error is True
+    assert result.is_quota_exhausted is True
+    assert len(sink.errors) >= 1
+
+
+def test_retry_budget_bounding_and_abort_edge_cases() -> None:
+    """Verify calculate_max_retries edge cases and dynamic discovery."""
+    # Direct formula checks: min(2, max(0, total_accounts - 1))
+    assert calculate_max_retries(0) == 0
+    assert calculate_max_retries(1) == 0
+    assert calculate_max_retries(2) == 1
+    assert calculate_max_retries(3) == 2
+    assert calculate_max_retries(4) == 2
+    assert calculate_max_retries(100) == 2
+    assert calculate_max_retries(-1) == 0
+    assert calculate_max_retries("invalid") == 0
+    assert calculate_max_retries(["a"]) == 0
+    assert calculate_max_retries(["a", "b"]) == 1
+    assert calculate_max_retries(["a", "b", "c", "d"]) == 2
+
+    # Class and instance methods
+    assert TurnRunner.calculate_max_retries(2) == 1
+    assert TurnRunner.calculate_max_retries(total_accounts=2) == 1
+    runner_2 = TurnRunner(total_accounts=2)
+    assert runner_2.calculate_max_retries() == 1
+    assert runner_2.calculate_max_retries(3) == 2
+
+    # Fallback when total_accounts is None and agy_switcher is absent
+    with patch.dict("sys.modules", {"agy_switcher.api": None}):
+        assert calculate_max_retries(None) == 2
