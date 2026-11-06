@@ -4000,3 +4000,437 @@ async def test_single_account_exit_and_mid_retry_error() -> None:
         )
         # Sink must have received an error notification
         assert len(sink_003.errors) >= 1, "RETRY-ERR-003: Expected at least one error notification"
+
+
+@pytest.mark.asyncio
+async def test_stale_brain_recovery_and_sink_exceptions() -> None:
+    """[RETRY-EDGE-001] & [RETRY-EDGE-002] Stale brain recovery and ProgressSink fault tolerance.
+
+    [RETRY-EDGE-001]: GIVEN a retry invocation where the underlying Antigravity brain directory
+    for `--conversation <id>` was purged, AND the `agy` binary returns an error indicating
+    conversation ID not found, WHEN `TurnRunner` catches the invalid conversation error during
+    failover, THEN it clears `sess.conversation_id = None` and launches a fresh conversation
+    turn rather than crashing the session.
+
+    [RETRY-EDGE-002]: GIVEN a Telegram network timeout occurs when `sink.on_status(...)` is called,
+    WHEN `TurnRunner` catches the exception raised by the sink, THEN it logs a warning without
+    interrupting the credential swap or subprocess re-invocation, proceeding with the retry
+    execution normally.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    import unittest
+    tc = unittest.TestCase()
+    tc.maxDiff = None
+
+    # ── [RETRY-EDGE-001] Failover Retry with Purged Brain Directory ──
+    with tc.subTest("RETRY-EDGE-001: stale brain purged during failover retry launches fresh turn without --conversation"):
+        conv_purged = "conv-purged-edge-001"
+        conv_fresh = "conv-fresh-edge-001"
+
+        stream_1_quota = [
+            f'{{"event": "init", "conversation_id": "{conv_purged}"}}\n'.encode(),
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+        ]
+        stream_2_purged = [
+            f'{{"event": "error", "error": "Conversation \'{conv_purged}\' not found. Brain directory was purged."}}\n'.encode(),
+        ]
+        stream_3_fresh = [
+            f'{{"event": "init", "conversation_id": "{conv_fresh}"}}\n'.encode(),
+            f'{{"event": "result", "result": {{"conversation_id": "{conv_fresh}", "response": "Recovered fresh session successfully", "status": "SUCCESS"}}}}\n'.encode(),
+        ]
+
+        launched_001: list[list[str]] = []
+
+        async def launcher_001(*args: Any, **kwargs: Any) -> AsyncMock:
+            cmd_args = list(args)
+            launched_001.append(cmd_args)
+            attempt = len(launched_001)
+            proc = AsyncMock()
+            proc.pid = 4000 + attempt
+            if attempt == 1:
+                lines = list(stream_1_quota)
+                retcode = 1
+            elif attempt == 2:
+                lines = list(stream_2_purged)
+                retcode = 1
+            else:
+                lines = list(stream_3_fresh)
+                retcode = 0
+
+            proc.returncode = retcode
+            proc.wait = AsyncMock(return_value=retcode)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover_001 = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="acc1",
+                new_account="acc2",
+                model="gemini",
+                message="Rotated",
+            )
+        )
+
+        runner_001 = TurnRunner(
+            process_launcher=launcher_001,
+            failover_handler=mock_failover_001,
+            total_accounts=3,
+        )
+
+        sink_001 = InMemoryProgressSink()
+        session_001 = TurnSession(chat_id=10, thread_id=20, conversation_id=conv_purged)
+
+        result_001 = await runner_001.run_turn_with_failover(
+            prompt="Stale brain recovery test",
+            session=session_001,
+            sink=sink_001,
+        )
+
+        # Must launch 3 times: initial (quota) -> retry 1 (conv not found) -> fresh turn (success)
+        assert len(launched_001) == 3, (
+            f"RETRY-EDGE-001: Expected 3 launches (initial + retry_purged + fresh_turn), got {len(launched_001)}"
+        )
+        # Attempt 1 and 2 had --conversation conv_purged
+        assert "--conversation" in launched_001[0] and conv_purged in launched_001[0]
+        assert "--conversation" in launched_001[1] and conv_purged in launched_001[1]
+        # Fresh turn (Attempt 3) MUST NOT contain --conversation flag
+        assert "--conversation" not in launched_001[2], (
+            f"RETRY-EDGE-001: Fresh turn must not pass stale --conversation. Got: {launched_001[2]}"
+        )
+        assert result_001.is_error is False, "RETRY-EDGE-001: Expected is_error=False on recovery"
+        assert result_001.final_text == "Recovered fresh session successfully"
+        assert session_001.conversation_id == conv_fresh
+        assert result_001.conversation_id == conv_fresh
+        assert sink_001.completed_text == "Recovered fresh session successfully"
+        assert len(sink_001.errors) == 0
+
+    # ── [RETRY-EDGE-001-init] Initial Turn with Stale/Purged Conversation ──
+    with tc.subTest("RETRY-EDGE-001-init: stale brain on initial turn clears conversation_id and succeeds fresh"):
+        conv_stale_init = "conv-stale-initial-001"
+        conv_fresh_init = "conv-fresh-initial-002"
+
+        stream_init_stale = [
+            f'{{"event": "error", "error": "Invalid conversation ID: \'{conv_stale_init}\' does not exist"}}\n'.encode(),
+        ]
+        stream_init_fresh = [
+            f'{{"event": "init", "conversation_id": "{conv_fresh_init}"}}\n'.encode(),
+            f'{{"event": "result", "result": {{"conversation_id": "{conv_fresh_init}", "response": "Fresh initial recovery success", "status": "SUCCESS"}}}}\n'.encode(),
+        ]
+
+        launched_init: list[list[str]] = []
+
+        async def launcher_init(*args: Any, **kwargs: Any) -> AsyncMock:
+            cmd_args = list(args)
+            launched_init.append(cmd_args)
+            attempt = len(launched_init)
+            proc = AsyncMock()
+            proc.pid = 5000 + attempt
+            lines = list(stream_init_stale) if attempt == 1 else list(stream_init_fresh)
+            retcode = 1 if attempt == 1 else 0
+            proc.returncode = retcode
+            proc.wait = AsyncMock(return_value=retcode)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        runner_init = TurnRunner(
+            process_launcher=launcher_init,
+            total_accounts=2,
+        )
+
+        sink_init = InMemoryProgressSink()
+        session_init = TurnSession(chat_id=10, thread_id=20, conversation_id=conv_stale_init)
+
+        result_init = await runner_init.run_turn_with_failover(
+            prompt="Initial stale brain recovery test",
+            session=session_init,
+            sink=sink_init,
+        )
+
+        assert len(launched_init) == 2, (
+            f"RETRY-EDGE-001-init: Expected 2 launches (stale + fresh), got {len(launched_init)}"
+        )
+        assert "--conversation" in launched_init[0] and conv_stale_init in launched_init[0]
+        assert "--conversation" not in launched_init[1], (
+            f"RETRY-EDGE-001-init: Fresh turn must not pass stale --conversation. Got: {launched_init[1]}"
+        )
+        assert result_init.is_error is False
+        assert result_init.final_text == "Fresh initial recovery success"
+        assert session_init.conversation_id == conv_fresh_init
+        assert result_init.conversation_id == conv_fresh_init
+
+    # ── [RETRY-EDGE-002] Telegram Network Timeout on ProgressSink.on_status ──
+    with tc.subTest("RETRY-EDGE-002: Telegram network timeout on sink.on_status does not interrupt retry"):
+        class FaultyProgressSink(InMemoryProgressSink):
+            def __init__(self) -> None:
+                super().__init__()
+                self.status_calls: list[str] = []
+
+            async def on_status(self, text: str) -> None:
+                self.status_calls.append(text)
+                raise TimeoutError("Telegram network timeout: Request timed out after 5000ms")
+
+        stream_quota_sink = [
+            b'{"event": "init", "conversation_id": "conv-sink-002"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit exceeded"}}\n',
+        ]
+        stream_retry_sink = [
+            b'{"event": "init", "conversation_id": "conv-sink-002"}\n',
+            b'{"event": "result", "result": {"conversation_id": "conv-sink-002", "response": "Retry succeeded despite sink failure!", "status": "SUCCESS"}}\n',
+        ]
+
+        launched_sink: list[list[str]] = []
+
+        async def launcher_sink(*args: Any, **kwargs: Any) -> AsyncMock:
+            cmd_args = list(args)
+            launched_sink.append(cmd_args)
+            attempt = len(launched_sink)
+            proc = AsyncMock()
+            proc.pid = 6000 + attempt
+            lines = list(stream_quota_sink) if attempt == 1 else list(stream_retry_sink)
+            retcode = 1 if attempt == 1 else 0
+            proc.returncode = retcode
+            proc.wait = AsyncMock(return_value=retcode)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover_sink = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="acc1",
+                new_account="acc2",
+                model="gemini",
+                message="Rotated to acc2",
+            )
+        )
+
+        runner_sink = TurnRunner(
+            process_launcher=launcher_sink,
+            failover_handler=mock_failover_sink,
+            total_accounts=3,
+        )
+
+        faulty_sink = FaultyProgressSink()
+        session_sink = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-sink-002")
+
+        result_sink = await runner_sink.run_turn_with_failover(
+            prompt="Faulty sink test",
+            session=session_sink,
+            sink=faulty_sink,
+        )
+
+        # Must execute initial + retry = 2 launches
+        assert len(launched_sink) == 2, (
+            f"RETRY-EDGE-002: Expected 2 launches, got {len(launched_sink)}"
+        )
+        # Credential swap must have occurred
+        assert mock_failover_sink.await_count == 1, (
+            f"RETRY-EDGE-002: Credential swap must not be interrupted. Got {mock_failover_sink.await_count}"
+        )
+        # Turn must have succeeded normally
+        assert result_sink.is_error is False, "RETRY-EDGE-002: Expected is_error=False"
+        assert result_sink.final_text == "Retry succeeded despite sink failure!"
+        assert faulty_sink.completed_text == "Retry succeeded despite sink failure!"
+        # Faulty sink status was called and raised, but did not abort the turn
+        assert len(faulty_sink.status_calls) >= 1, "RETRY-EDGE-002: on_status must have been called"
+
+    # ── [RETRY-EDGE-001-dict] Dict Session Stale Brain Recovery ──
+    with tc.subTest("RETRY-EDGE-001-dict: dict session clears conversation_id and syncs fresh conversation"):
+        conv_purged_dict = "conv-purged-dict-003"
+        conv_fresh_dict = "conv-fresh-dict-004"
+
+        stream_dict_quota = [
+            f'{{"event": "init", "conversation_id": "{conv_purged_dict}"}}\n'.encode(),
+            b'{"error": {"message": "Resource has been exhausted"}}\n',
+        ]
+        stream_dict_purged = [
+            f'{{"event": "error", "error": "Brain directory purged: {conv_purged_dict}"}}\n'.encode(),
+        ]
+        stream_dict_fresh = [
+            f'{{"event": "init", "conversation_id": "{conv_fresh_dict}"}}\n'.encode(),
+            f'{{"event": "result", "result": {{"conversation_id": "{conv_fresh_dict}", "response": "Dict session recovered!", "status": "SUCCESS"}}}}\n'.encode(),
+        ]
+
+        launched_dict: list[list[str]] = []
+
+        async def launcher_dict(*args: Any, **kwargs: Any) -> AsyncMock:
+            cmd_args = list(args)
+            launched_dict.append(cmd_args)
+            attempt = len(launched_dict)
+            proc = AsyncMock()
+            proc.pid = 7000 + attempt
+            if attempt == 1:
+                lines = list(stream_dict_quota)
+                retcode = 1
+            elif attempt == 2:
+                lines = list(stream_dict_purged)
+                retcode = 1
+            else:
+                lines = list(stream_dict_fresh)
+                retcode = 0
+
+            proc.returncode = retcode
+            proc.wait = AsyncMock(return_value=retcode)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover_dict = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="acc1",
+                new_account="acc2",
+                model="gemini",
+                message="Rotated",
+            )
+        )
+
+        runner_dict = TurnRunner(
+            process_launcher=launcher_dict,
+            failover_handler=mock_failover_dict,
+            total_accounts=3,
+        )
+
+        sink_dict = InMemoryProgressSink()
+        dict_session: dict[str, Any] = {
+            "chat_id": 99,
+            "thread_id": 100,
+            "conversation_id": conv_purged_dict,
+            "last_synced_step_index": 5,
+        }
+
+        result_dict = await runner_dict.run_turn_with_failover(
+            prompt="Dict session stale test",
+            session=dict_session,
+            sink=sink_dict,
+        )
+
+        assert len(launched_dict) == 3
+        assert "--conversation" in launched_dict[0] and conv_purged_dict in launched_dict[0]
+        assert "--conversation" in launched_dict[1] and conv_purged_dict in launched_dict[1]
+        assert "--conversation" not in launched_dict[2]
+        assert result_dict.is_error is False
+        assert result_dict.final_text == "Dict session recovered!"
+        assert dict_session["conversation_id"] == conv_fresh_dict
+        assert result_dict.conversation_id == conv_fresh_dict
+
+    # ── [RETRY-EDGE-002-stream] Streaming on_status Exception Tolerance ──
+    with tc.subTest("RETRY-EDGE-002-stream: sink.on_status timeout during streaming does not crash run_turn"):
+        class ExplodingStreamSink(InMemoryProgressSink):
+            async def on_status(self, text: str) -> None:
+                raise RuntimeError("Telegram network disconnected unexpectedly")
+
+        stream_tool_and_done = [
+            b'{"event": "init", "conversation_id": "conv-stream-005"}\n',
+            b'{"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "tool_name": "search", "state": "ACTIVE"}}\n',
+            b'{"event": "step_update", "step_update": {"step_index": 2, "step_type": "agent_response", "text_delta": "All good", "state": "DONE"}}\n',
+            b'{"event": "result", "result": {"conversation_id": "conv-stream-005", "response": "Turn succeeded through stream exceptions", "status": "SUCCESS"}}\n',
+        ]
+
+        async def launcher_stream(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 8000
+            lines = list(stream_tool_and_done)
+            proc.returncode = 0
+            proc.wait = AsyncMock(return_value=0)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        runner_stream = TurnRunner(process_launcher=launcher_stream)
+        stream_sink = ExplodingStreamSink()
+        session_stream = TurnSession(chat_id=1, thread_id=2, conversation_id="conv-stream-005")
+
+        result_stream = await runner_stream.run_turn(
+            prompt="Streaming status resilience test",
+            session=session_stream,
+            sink=stream_sink,
+        )
+
+        assert result_stream.is_error is False
+        assert "Turn succeeded through stream exceptions" in result_stream.final_text
+
+    # ── [RETRY-EDGE-PATTERNS] Pattern Classification Invariant Checks ──
+    with tc.subTest("RETRY-EDGE-PATTERNS: classifier correctly identifies conversation and brain errors"):
+        from src.turn_runner import is_invalid_conversation_error
+
+        # Positive matches
+        assert is_invalid_conversation_error("Conversation not found")
+        assert is_invalid_conversation_error("Conversation ID not found")
+        assert is_invalid_conversation_error("Conversation '123-abc' not found")
+        assert is_invalid_conversation_error("invalid conversation id: purged")
+        assert is_invalid_conversation_error("brain directory not found")
+        assert is_invalid_conversation_error("Brain directory purged: conv-xyz")
+        assert is_invalid_conversation_error("cannot find conversation")
+        assert is_invalid_conversation_error("no such conversation")
+        assert is_invalid_conversation_error("stale conversation detected")
+        assert is_invalid_conversation_error({"error": {"message": "Conversation does not exist"}})
+        assert is_invalid_conversation_error(stderr=b"Error: unknown conversation id conv-999")
+
+        # Negative non-matches (unrelated errors or quota errors)
+        assert not is_invalid_conversation_error("RESOURCE_EXHAUSTED: Rate limit reached")
+        assert not is_invalid_conversation_error("Panic: invalid memory address")
+        assert not is_invalid_conversation_error("SyntaxError: invalid syntax")
+        assert not is_invalid_conversation_error("")
+        assert not is_invalid_conversation_error(None)
+
+

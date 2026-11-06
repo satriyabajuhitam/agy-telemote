@@ -309,6 +309,60 @@ def is_quota_exhaustion_error(
     return False
 
 
+async def _safe_sink_status(sink_obj: Any, text: str) -> None:
+    """Invokes sink.on_status with error isolation so network exceptions never disrupt execution."""
+    if hasattr(sink_obj, "on_status"):
+        try:
+            status_coro = sink_obj.on_status(text)
+            if inspect.isawaitable(status_coro):
+                await status_coro
+        except Exception as exc:
+            logger.warning("ProgressSink.on_status failed: %s", exc)
+
+
+INVALID_CONVERSATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"conversation[_\s-]+(?:id[_\s-]+)?(?:not[_\s-]+found|invalid|does[_\s-]+not[_\s-]+exist|unknown|purged|stale|missing)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:not[_\s-]+found|invalid|unknown|stale|purged|missing)[_\s-]+(?:conversation|brain)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"conversation[_\s-].*not[_\s-]+found", re.IGNORECASE),
+    re.compile(r"invalid[_\s-]+conversation", re.IGNORECASE),
+    re.compile(
+        r"brain[_\s-]+(?:directory|dir)?[_\s-]+(?:not[_\s-]+found|purged|deleted|missing|does[_\s-]+not[_\s-]+exist)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"cannot[_\s-]+find[_\s-]+conversation", re.IGNORECASE),
+    re.compile(r"no[_\s-]+such[_\s-]+conversation", re.IGNORECASE),
+)
+
+
+def match_invalid_conversation_pattern(text: str) -> bool:
+    """Matches text against canonical invalid or stale conversation patterns."""
+    if not text or not isinstance(text, str):
+        return False
+    return any(p.search(text) is not None for p in INVALID_CONVERSATION_PATTERNS)
+
+
+def is_invalid_conversation_error(
+    error_or_data: Any = None,
+    stderr: Optional[str | bytes] = None,
+) -> bool:
+    """Classifies whether an error payload, message, or stderr indicates an invalid or stale conversation ID."""
+    texts_to_check: list[str] = _extract_error_strings(error_or_data)
+    if stderr is not None:
+        texts_to_check.extend(_extract_error_strings(stderr))
+
+    for text in texts_to_check:
+        if match_invalid_conversation_pattern(text):
+            return True
+
+    return False
+
+
 def calculate_max_retries(total_accounts: Optional[int | Sequence[Any]] = None) -> int:
     """Calculates the dynamic retry budget bounded by available vault accounts.
 
@@ -391,6 +445,13 @@ class TurnRunner:
         stderr: Optional[str | bytes] = None,
     ) -> bool:
         return is_quota_exhaustion_error(error_or_data, stderr)
+
+    @staticmethod
+    def is_invalid_conversation_error(
+        error_or_data: Any = None,
+        stderr: Optional[str | bytes] = None,
+    ) -> bool:
+        return is_invalid_conversation_error(error_or_data, stderr)
 
     async def trigger_failover(
         self,
@@ -701,14 +762,14 @@ class TurnRunner:
                             last_action_name = display_name
                             last_status_text = ""
                             status_text = f"⚙️ Running: `{display_name}`..."
-                            await sink.on_status(status_text)
+                            await _safe_sink_status(sink, status_text)
 
                     elif step_type in ("thinking", "thought") or su.get("thinking"):
                         raw_thinking = su.get("thinking") or su.get("text_delta", "")
                         transient_status = extract_transient_status(f"<thinking>{raw_thinking}</thinking>")
                         if transient_status and transient_status != last_status_text:
                             last_status_text = transient_status
-                            await sink.on_status(transient_status)
+                            await _safe_sink_status(sink, transient_status)
 
                     elif step_type == "agent_response":
                         delta = su.get("text_delta", "")
@@ -718,13 +779,13 @@ class TurnRunner:
                             transient_status = extract_transient_status(current_step_text)
                             if transient_status and transient_status != last_status_text:
                                 last_status_text = transient_status
-                                await sink.on_status(transient_status)
+                                await _safe_sink_status(sink, transient_status)
 
                         if state == "DONE":
                             transient_status = extract_transient_status(current_step_text)
                             if transient_status and transient_status != last_status_text:
                                 last_status_text = transient_status
-                                await sink.on_status(transient_status)
+                                await _safe_sink_status(sink, transient_status)
 
                             cleaned_milestone = clean_agent_response(current_step_text)
                             if cleaned_milestone:
@@ -1048,6 +1109,31 @@ class TurnRunner:
             if result.delivered_milestones:
                 sess.delivered_milestones = list(result.delivered_milestones)
 
+            # [RETRY-EDGE-001]: Stale conversation ID recovery if brain directory was deleted/purged.
+            if result.is_error and is_invalid_conversation_error(result.final_text) and (sess.conversation_id or result.conversation_id):
+                stale_id = sess.conversation_id or result.conversation_id
+                logger.warning(
+                    "Stale conversation ID %r detected (conversation not found / brain directory purged); "
+                    "clearing conversation_id and launching fresh conversation turn.",
+                    stale_id,
+                )
+                sess.conversation_id = None
+                sess.last_synced_step_index = 0
+                if isinstance(session, dict):
+                    session["conversation_id"] = None
+                    session["last_synced_step_index"] = 0
+                if sess.thread_id is not None:
+                    try:
+                        await db.update_conversation_id(
+                            sess.chat_id, sess.thread_id, None, db_path=self.db_path
+                        )
+                        await db.update_last_synced_step(
+                            sess.chat_id, sess.thread_id, 0, db_path=self.db_path
+                        )
+                    except Exception as exc:
+                        logger.debug("Failed to clear conversation_id / reset step in db: %s", exc)
+                continue
+
             # If the turn succeeded, or did not fail due to quota exhaustion:
             if not result.is_quota_exhausted or not result.is_error:
                 _sync_dict_session(result)
@@ -1095,12 +1181,8 @@ class TurnRunner:
                 sess.chat_id,
                 sess.thread_id,
             )
-            try:
-                if hasattr(effective_sink, "on_status"):
-                    status_coro = effective_sink.on_status("🔄 Kuota akun habis, beralih ke akun cadangan...")
-                    if inspect.isawaitable(status_coro):
-                        await status_coro
-            except Exception as exc:
-                logger.warning("Failed to emit transient status notification to sink: %s", exc)
+            await _safe_sink_status(
+                effective_sink, "🔄 Kuota akun habis, beralih ke akun cadangan..."
+            )
 
 
