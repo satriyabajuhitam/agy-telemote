@@ -2469,5 +2469,85 @@ async def test_failover_detection_stream_and_stderr_stdout_fallback_when_stderr_
     mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
 
 
+@pytest.mark.asyncio
+async def test_http_429_and_casing_patterns(mock_process_factory: pytest.FixtureRequest) -> None:
+    """[FAILOVER-DET-003, FAILOVER-EDGE-001] Verify HTTP 429 and mixed-casing patterns trigger quota rotation.
 
+    FAILOVER-DET-003: stderr containing Google API Error 429 string with rateLimitExceeded keyword triggers rotation.
+    FAILOVER-EDGE-001: stderr with mixed-case resource_exhausted triggers case-insensitive matching and rotation.
+    """
+    from src.turn_runner import match_quota_exhaustion_pattern, is_quota_exhaustion_error
 
+    # --- Unit-level seam assertions ---
+
+    # FAILOVER-DET-003: canonical HTTP 429 indicator with rateLimitExceeded
+    det_003_stderr = "googleapi: Error 429: Rate limit exceeded or quota exhausted, rateLimitExceeded"
+    assert match_quota_exhaustion_pattern(det_003_stderr) is True, (
+        "FAILOVER-DET-003: 429 indicator must match via re.IGNORECASE"
+    )
+    assert match_quota_exhaustion_pattern("rateLimitExceeded") is True, (
+        "FAILOVER-DET-003: rateLimitExceeded keyword must match case-insensitively"
+    )
+    assert match_quota_exhaustion_pattern("Error 429") is True, (
+        "FAILOVER-DET-003: 'Error 429' pattern must be recognised"
+    )
+
+    # FAILOVER-EDGE-001: mixed-case resource_exhausted with quota substring
+    edge_001_stderr = "resource_exhausted: Daily Quota Limit Reached"
+    assert match_quota_exhaustion_pattern(edge_001_stderr) is True, (
+        "FAILOVER-EDGE-001: resource_exhausted (mixed case) must trigger case-insensitive match"
+    )
+    assert match_quota_exhaustion_pattern("RESOURCE_EXHAUSTED") is True, (
+        "FAILOVER-EDGE-001: upper-case RESOURCE_EXHAUSTED must match"
+    )
+    assert match_quota_exhaustion_pattern("429") is True, (
+        "FAILOVER-EDGE-001: standalone '429' digit string must match via re.IGNORECASE pattern"
+    )
+
+    # --- Integration: FAILOVER-DET-003 end-to-end (returncode=2, stderr=429 string) ---
+    sink_det = InMemoryProgressSink()
+    mock_failover_det = AsyncMock()
+    runner_det = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=[],
+            returncode=2,
+            stderr_data=det_003_stderr.encode("utf-8"),
+        ),
+        failover_handler=mock_failover_det,
+    )
+    session_det = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+    res_det = await runner_det.run_turn(
+        prompt="Trigger 429 rotation",
+        session=session_det,
+        sink=sink_det,
+        model="gemini-3.8-flash",
+    )
+    assert res_det.is_error is True, "FAILOVER-DET-003: turn must report error on returncode=2"
+    assert res_det.is_quota_exhausted is True, "FAILOVER-DET-003: 429 stderr must set is_quota_exhausted"
+    assert mock_failover_det.await_count == 1, "FAILOVER-DET-003: failover handler must be called exactly once"
+
+    # --- Integration: FAILOVER-EDGE-001 end-to-end (mixed-case resource_exhausted) ---
+    sink_edge = InMemoryProgressSink()
+    mock_failover_edge = AsyncMock()
+    runner_edge = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=[],
+            returncode=1,
+            stderr_data=edge_001_stderr.encode("utf-8"),
+        ),
+        failover_handler=mock_failover_edge,
+    )
+    session_edge = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+    res_edge = await runner_edge.run_turn(
+        prompt="Trigger mixed-case resource_exhausted rotation",
+        session=session_edge,
+        sink=sink_edge,
+        model="gemini-3.8-flash",
+    )
+    assert res_edge.is_error is True, "FAILOVER-EDGE-001: turn must report error on non-zero returncode"
+    assert res_edge.is_quota_exhausted is True, (
+        "FAILOVER-EDGE-001: mixed-case resource_exhausted must set is_quota_exhausted"
+    )
+    assert mock_failover_edge.await_count == 1, (
+        "FAILOVER-EDGE-001: failover handler must be called exactly once"
+    )
