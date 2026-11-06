@@ -66,6 +66,7 @@ class TurnSession:
     last_synced_step_index: int = 0
     artifacts: Optional[list[str]] = None
     effort: Optional[str] = None
+    delivered_milestones: Optional[list[str]] = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], chat_id: int, thread_id: int) -> 'TurnSession':
@@ -79,6 +80,7 @@ class TurnSession:
             last_synced_step_index=data.get("last_synced_step_index", 0),
             artifacts=data.get("artifacts"),
             effort=data.get("effort"),
+            delivered_milestones=data.get("delivered_milestones"),
         )
 
 @dataclass(frozen=True)
@@ -89,6 +91,7 @@ class TurnResult:
     last_synced_step_index: int
     is_error: bool
     is_quota_exhausted: bool = False
+    delivered_milestones: tuple[str, ...] = ()
 
 def _preexec_setup():
     try:
@@ -418,7 +421,7 @@ class TurnRunner:
         await sink.on_heartbeat()
 
         collected_artifacts: set[str] = set()
-        delivered_milestones: list[str] = []
+        delivered_milestones: list[str] = list(sess.delivered_milestones or [])
         final_content = ""
         current_step_text = ""
         is_error = False
@@ -709,6 +712,55 @@ class TurnRunner:
 
                     break
 
+                elif (
+                    event_type == "error"
+                    or (event_type is None and "error" in data)
+                    or ("error" in data and not event_type)
+                    or is_quota_exhaustion_error(data)
+                ):
+                    err_obj = data.get("error") if "error" in data else data
+                    if isinstance(err_obj, dict):
+                        err_msg = (
+                            err_obj.get("message")
+                            or err_obj.get("error")
+                            or err_obj.get("details")
+                            or err_obj.get("reason")
+                            or str(err_obj)
+                        )
+                    elif isinstance(err_obj, str):
+                        err_msg = err_obj
+                    else:
+                        err_msg = str(err_obj)
+
+                    is_quota = is_quota_exhaustion_error(data) or is_quota_exhaustion_error(err_msg)
+                    is_error = True
+                    if is_quota:
+                        quota_exhausted = True
+                        error_details = (
+                            err_msg
+                            if isinstance(err_msg, str) and err_msg.strip()
+                            else "Resource has been exhausted"
+                        )
+                        await self.trigger_failover(model=selected_model, session=sess)
+                        if final_content and not final_content.endswith(f"`{error_details}`"):
+                            final_content = clean_agent_response(final_content)
+                            final_content += f"\n\n⚠️ **Agent Error:** `{error_details}`"
+                        else:
+                            final_content = f"⚠️ Agent execution failed: `{error_details}`"
+                    else:
+                        error_details = (
+                            err_msg
+                            if isinstance(err_msg, str) and err_msg.strip()
+                            else "Internal agent execution error."
+                        )
+                        if final_content:
+                            final_content = clean_agent_response(final_content)
+                            final_content += f"\n\n⚠️ **Agent Error:** `{error_details}`"
+                        else:
+                            final_content = f"⚠️ Agent execution failed: `{error_details}`"
+
+                    break
+
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -758,6 +810,12 @@ class TurnRunner:
             if is_quota_exhaustion_error(error_or_data=final_content, stderr=stderr_out):
                 quota_exhausted = True
                 await self.trigger_failover(model=selected_model, session=sess)
+            else:
+                logger.warning(
+                    "Subprocess exited with code %s (stderr length: %d bytes); no quota keywords detected, treating as abnormal exit without rotation.",
+                    proc.returncode,
+                    len(stderr_out),
+                )
 
         if proc and proc.returncode is not None and proc.returncode != 0 and not is_error:
             is_error = True
@@ -804,6 +862,8 @@ class TurnRunner:
 
             await sink.on_complete(final_content, list(verified_artifacts))
 
+        sess.delivered_milestones = list(delivered_milestones)
+
         return TurnResult(
             conversation_id=current_conv_id,
             final_text=final_content,
@@ -811,4 +871,5 @@ class TurnRunner:
             last_synced_step_index=max_step_index,
             is_error=is_error,
             is_quota_exhausted=quota_exhausted,
+            delivered_milestones=tuple(delivered_milestones),
         )

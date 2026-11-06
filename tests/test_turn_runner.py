@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 import pytest
@@ -2476,7 +2477,7 @@ async def test_http_429_and_casing_patterns(mock_process_factory: pytest.Fixture
     FAILOVER-DET-003: stderr containing Google API Error 429 string with rateLimitExceeded keyword triggers rotation.
     FAILOVER-EDGE-001: stderr with mixed-case resource_exhausted triggers case-insensitive matching and rotation.
     """
-    from src.turn_runner import match_quota_exhaustion_pattern, is_quota_exhaustion_error
+    from src.turn_runner import match_quota_exhaustion_pattern
 
     # --- Unit-level seam assertions ---
 
@@ -2649,3 +2650,138 @@ async def test_non_quota_bypass_and_malformed_json_err_003(mock_process_factory)
     mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
     # Error must reach the sink
     assert len(sink.errors) == 1, "ERR-003: error must be forwarded to progress sink"
+
+
+@pytest.mark.asyncio
+async def test_truncated_stderr_and_partial_milestones_edge_002(mock_process_factory) -> None:
+    """[FAILOVER-EDGE-002] Truncated or empty stderr on non-zero exit code handled gracefully without false rotation.
+
+    GIVEN an active turn where the subprocess exits with code 137 (SIGKILL)
+    AND stderr is completely empty due to immediate buffer truncation,
+    WHEN TurnRunner processes the exit code,
+    THEN it notes the absence of quota keywords in stderr and handles the termination
+    as an abnormal exit without triggering infinite false-rotation loops.
+    """
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=[],
+            returncode=137,
+            stderr_data=b"",
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    res = await runner.run_turn(
+        prompt="Test SIGKILL exit with empty stderr",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    assert res.is_error is True, "EDGE-002: code 137 exit must mark turn as error"
+    assert res.is_quota_exhausted is False, (
+        "EDGE-002: empty stderr on 137 must NOT trigger quota exhaustion"
+    )
+    assert mock_failover.await_count == 0, (
+        "EDGE-002: failover rotation must NOT be triggered when stderr lacks quota keywords"
+    )
+    assert len(sink.errors) == 1, "EDGE-002: abnormal exit error must reach sink"
+    assert "137" in sink.errors[0], "EDGE-002: error message must report exit code 137"
+
+
+@pytest.mark.asyncio
+async def test_truncated_stderr_and_partial_milestones_edge_003(mock_process_factory) -> None:
+    """[FAILOVER-EDGE-003] Partial output delivered before mid-stream connection reset and quota failure.
+
+    GIVEN an active turn where 5 milestones and partial responses were already delivered to the user,
+    AND the model abruptly cuts off mid-stream with {"error": {"message": "Resource has been exhausted"}},
+    WHEN TurnRunner detects the mid-turn failure,
+    THEN it preserves previously delivered milestones and triggers auto-rotation for the remaining turn retry.
+    """
+    milestones = [
+        "Milestone 1: Environment initialized.",
+        "Milestone 2: Database schemas synchronized.",
+        "Milestone 3: Telegram webhook listeners attached.",
+        "Milestone 4: Auth middleware mounted.",
+        "Milestone 5: Routing pipelines established.",
+    ]
+    stream = [
+        b'{"event": "init", "conversation_id": "conv-edge-003"}\n',
+    ]
+    for idx, m in enumerate(milestones):
+        stream.append(
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_type": "agent_response",
+                    "state": "DONE",
+                    "step_index": idx,
+                    "text_delta": f"{m}\n",
+                },
+            }).encode("utf-8") + b"\n"
+        )
+
+    # Partial response delivered before mid-stream cutoff
+    stream.append(
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 5,
+                "text_delta": "Commencing final integration verification... ",
+            },
+        }).encode("utf-8") + b"\n"
+    )
+
+    # Mid-stream error event abruptly cutting off the turn
+    stream.append(
+        b'{"error": {"message": "Resource has been exhausted"}}\n'
+    )
+
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=stream,
+            returncode=1,
+            stderr_data=b"",
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    res = await runner.run_turn(
+        prompt="Deploy complete architecture",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    assert res.is_error is True, "EDGE-003: mid-stream quota error must mark turn as error"
+    assert res.is_quota_exhausted is True, (
+        "EDGE-003: mid-stream 'Resource has been exhausted' must set is_quota_exhausted"
+    )
+    assert mock_failover.await_count == 1, (
+        "EDGE-003: auto-rotation must be triggered exactly once on mid-stream quota cutoff"
+    )
+    mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
+
+    # 5 milestones delivered to the user must be preserved
+    assert len(sink.milestones) == 5, "EDGE-003: all 5 delivered milestones must be preserved in sink"
+    assert sink.milestones == milestones, "EDGE-003: sink milestone content must match delivered list"
+    assert res.delivered_milestones == tuple(milestones), (
+        "EDGE-003: TurnResult must preserve delivered milestones tuple"
+    )
+
+    # Delivered milestones must NOT be repeated in final error payload
+    assert len(sink.errors) == 1, "EDGE-003: error must be forwarded to progress sink"
+    assert "Resource has been exhausted" in sink.errors[0], (
+        "EDGE-003: sink error must reflect mid-stream quota exhaustion message"
+    )
+    for m in milestones:
+        assert m not in sink.errors[0], (
+            f"EDGE-003: delivered milestone '{m}' must not be repeated in error payload"
+        )
