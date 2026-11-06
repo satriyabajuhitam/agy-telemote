@@ -1,13 +1,18 @@
 import asyncio
 import contextlib
+import datetime
 import inspect
-import logging
-import mimetypes
-import re
 import json
-import time
+import logging
+import math
+import mimetypes
 import os
+import re
 import signal
+import sqlite3
+import sys
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Protocol, runtime_checkable, Callable, Awaitable, Sequence, overload
@@ -423,6 +428,252 @@ class _CalculateMaxRetriesDescriptor:
         return _wrapper
 
 
+def _get_agy_memory() -> tuple[Any, Any, Any]:
+    """Dynamically resolves and soft-imports agy_memory core models and storage."""
+    try:
+        from agy_memory.core.models import Category, MemoryRecord  # type: ignore[import-untyped,import-not-found]
+        from agy_memory.storage.store import MemoryStore  # type: ignore[import-untyped,import-not-found]
+        return Category, MemoryRecord, MemoryStore
+    except ImportError:
+        pass
+
+    try:
+        candidate_paths = [
+            Path("/srv/agy-workspaces/booster/agy-memory/src"),
+            Path(__file__).resolve().parent.parent.parent / "agy-memory" / "src",
+        ]
+        for p in candidate_paths:
+            if p.is_dir() and str(p) not in sys.path:
+                sys.path.insert(0, str(p))
+                try:
+                    from agy_memory.core.models import Category, MemoryRecord  # type: ignore[import-untyped,import-not-found]
+                    from agy_memory.storage.store import MemoryStore  # type: ignore[import-untyped,import-not-found]
+                    return Category, MemoryRecord, MemoryStore
+                except ImportError:
+                    continue
+    except Exception:
+        pass
+    return None, None, None
+
+
+def get_fleet_summary(model: Optional[str] = None) -> Any:
+    """Soft-imports agy_switcher.api and queries get_fleet_quota_summary."""
+    family = "gemini" if model and "gemini" in model.lower() else ("claude" if model and "claude" in model.lower() else (model or "all"))
+    try:
+        import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+        return switcher_api.get_fleet_quota_summary(model=family)
+    except ImportError:
+        try:
+            candidate_paths = [
+                Path("/srv/agy-workspaces/booster/agy-switcher/scripts"),
+                Path(__file__).resolve().parent.parent.parent / "agy-switcher" / "scripts",
+            ]
+            for p in candidate_paths:
+                if p.is_dir() and str(p) not in sys.path:
+                    sys.path.insert(0, str(p))
+                    import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+                    return switcher_api.get_fleet_quota_summary(model=family)
+        except Exception as exc:
+            logger.warning("Failed to obtain fleet quota summary: %s", exc)
+            return None
+    except Exception as exc:
+        logger.warning("Failed to obtain fleet quota summary: %s", exc)
+        return None
+    return None
+
+
+def _extract_account_reset(
+    acc_data: dict[str, Any],
+    current_time: datetime.datetime,
+    target_model: Optional[str] = None,
+) -> Optional[tuple[float, str, int]]:
+    """Extracts (sort_key_timestamp, time_str, delta_minutes) from account quota dict.
+
+    Returns None if no valid future reset timestamp is found.
+    """
+    if not isinstance(acc_data, dict):
+        return None
+
+    norm_target = target_model.strip().lower() if target_model else None
+    family = "gemini" if norm_target and "gemini" in norm_target else ("claude" if norm_target and "claude" in norm_target else norm_target)
+
+    # If target model subdict exists, inspect it first
+    source_dict = acc_data
+    if family and family in acc_data and isinstance(acc_data[family], dict):
+        source_dict = acc_data[family]
+    elif norm_target and norm_target in acc_data and isinstance(acc_data[norm_target], dict):
+        source_dict = acc_data[norm_target]
+
+    raw_val = (
+        source_dict.get("reset_time")
+        or source_dict.get("resetTime")
+        or source_dict.get("resets_at")
+        or source_dict.get("reset_eta")
+        or source_dict.get("reset")
+        or acc_data.get("reset_time")
+        or acc_data.get("resetTime")
+        or acc_data.get("resets_at")
+        or acc_data.get("reset_eta")
+        or acc_data.get("reset")
+    )
+
+    if raw_val is None:
+        return None
+
+    # Check for explicit remaining minutes/countdown in dictionary
+    explicit_minutes: Optional[int] = None
+    for k in ("remaining_minutes", "remaining", "reset_delta", "delta_minutes", "minutes_remaining"):
+        val = source_dict.get(k) if k in source_dict else acc_data.get(k)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            explicit_minutes = max(1, int(round(val)))
+            break
+        elif isinstance(val, str) and val.strip():
+            m = re.search(r"(\d+)", val)
+            if m:
+                explicit_minutes = max(1, int(m.group(1)))
+                break
+
+    time_str: Optional[str] = None
+    sort_key: Optional[float] = None
+    delta_minutes: Optional[int] = explicit_minutes
+
+    if isinstance(raw_val, datetime.datetime):
+        dt = raw_val.astimezone(datetime.timezone.utc) if raw_val.tzinfo else raw_val.replace(tzinfo=datetime.timezone.utc)
+        sort_key = dt.timestamp()
+        time_str = dt.strftime("%H:%M")
+        if delta_minutes is None:
+            delta_seconds = dt.timestamp() - current_time.timestamp()
+            delta_minutes = max(1, int(round(delta_seconds / 60)))
+    elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        val_f = float(raw_val)
+        if math.isfinite(val_f) and val_f > 0:
+            sort_key = val_f
+            dt = datetime.datetime.fromtimestamp(val_f, tz=datetime.timezone.utc)
+            time_str = dt.strftime("%H:%M")
+            if delta_minutes is None:
+                delta_seconds = val_f - current_time.timestamp()
+                delta_minutes = max(1, int(round(delta_seconds / 60)))
+    elif isinstance(raw_val, str) and raw_val.strip():
+        clean_str = raw_val.strip()
+        # Case A: ISO timestamp string
+        if "T" in clean_str:
+            try:
+                dt = datetime.datetime.fromisoformat(clean_str.replace("Z", "+00:00")).astimezone(datetime.timezone.utc)
+                sort_key = dt.timestamp()
+                time_str = dt.strftime("%H:%M")
+                if delta_minutes is None:
+                    delta_seconds = dt.timestamp() - current_time.timestamp()
+                    delta_minutes = max(1, int(round(delta_seconds / 60)))
+            except Exception:
+                pass
+
+        # Case B: pure numeric string
+        if sort_key is None and clean_str.replace(".", "", 1).isdigit():
+            try:
+                val_f = float(clean_str)
+                if val_f > 0:
+                    sort_key = val_f
+                    dt = datetime.datetime.fromtimestamp(val_f, tz=datetime.timezone.utc)
+                    time_str = dt.strftime("%H:%M")
+                    if delta_minutes is None:
+                        delta_seconds = val_f - current_time.timestamp()
+                        delta_minutes = max(1, int(round(delta_seconds / 60)))
+            except Exception:
+                pass
+
+        # Case C: "14:30 UTC" or "14:30"
+        if time_str is None:
+            time_match = re.search(r"\b(\d{1,2}):(\d{2})\b", clean_str)
+            if time_match:
+                time_h = int(time_match.group(1))
+                time_m = int(time_match.group(2))
+                time_str = f"{time_h:02d}:{time_m:02d}"
+                reset_dt = current_time.replace(hour=time_h, minute=time_m, second=0, microsecond=0)
+                if delta_minutes is None:
+                    if reset_dt < current_time:
+                        reset_dt += datetime.timedelta(days=1)
+                    delta_seconds = (reset_dt - current_time).total_seconds()
+                    delta_minutes = max(1, int(round(delta_seconds / 60)))
+                sort_key = reset_dt.timestamp()
+
+    if time_str is not None and sort_key is not None and delta_minutes is not None:
+        if delta_minutes > 0:
+            # Recompute sort_key consistently based on delta_minutes if available
+            sort_key = current_time.timestamp() + delta_minutes * 60
+            return (sort_key, time_str, delta_minutes)
+
+    return None
+
+
+def format_fleet_exhaustion_message(
+    summary: Optional[Any] = None,
+    model: Optional[str] = None,
+    current_time: Optional[datetime.datetime | float] = None,
+    rotation_result: Optional[Any] = None,
+) -> str:
+    """Formats a user-facing failure response displaying earliest reset ETA.
+
+    Adheres to [PANIC-ESC-003], [PANIC-ERR-003], [PANIC-EDGE-001], [PANIC-EDGE-002].
+    """
+    if summary is None:
+        summary = get_fleet_summary(model=model)
+
+    curr_dt: datetime.datetime
+    if current_time is None:
+        summary_ts = getattr(summary, "timestamp", None) if summary is not None else None
+        if summary_ts is None and isinstance(summary, dict):
+            summary_ts = summary.get("timestamp")
+        if isinstance(summary_ts, (int, float)) and summary_ts > 0:
+            curr_dt = datetime.datetime.fromtimestamp(float(summary_ts), tz=datetime.timezone.utc)
+        else:
+            curr_dt = datetime.datetime.now(datetime.timezone.utc)
+    elif isinstance(current_time, (int, float)):
+        curr_dt = datetime.datetime.fromtimestamp(float(current_time), tz=datetime.timezone.utc)
+    elif isinstance(current_time, datetime.datetime):
+        curr_dt = current_time.astimezone(datetime.timezone.utc) if current_time.tzinfo else current_time.replace(tzinfo=datetime.timezone.utc)
+    else:
+        curr_dt = datetime.datetime.now(datetime.timezone.utc)
+
+    default_msg = "⚠️ Seluruh kuota akun sedang habis. Silakan coba kembali dalam beberapa saat atau periksa status dengan /quota."
+
+    if summary is None:
+        logger.warning("Could not calculate numeric reset timestamp from fleet quota summary; falling back to default message")
+        return default_msg
+
+    accounts_map = getattr(summary, "accounts", None)
+    if accounts_map is None and isinstance(summary, dict):
+        accounts_map = summary.get("accounts")
+
+    if not isinstance(accounts_map, dict) or not accounts_map:
+        logger.warning("Fleet quota summary accounts is empty or not a dict; falling back to default message")
+        return default_msg
+
+    earliest_candidate: Optional[tuple[float, str, int]] = None
+
+    for acc_name, acc_data in accounts_map.items():
+        if not isinstance(acc_data, dict):
+            continue
+        extracted = _extract_account_reset(acc_data, current_time=curr_dt, target_model=model)
+        if extracted is not None:
+            if earliest_candidate is None or extracted[0] < earliest_candidate[0]:
+                earliest_candidate = extracted
+
+    if earliest_candidate is None:
+        logger.warning("Could not calculate numeric reset timestamp from fleet quota summary; falling back to default message")
+        return default_msg
+
+    _, time_str, delta_minutes = earliest_candidate
+
+    if delta_minutes < 60:
+        countdown_str = f"{delta_minutes} menit lagi"
+    else:
+        h = delta_minutes // 60
+        m = delta_minutes % 60
+        countdown_str = f"{h} jam {m} menit lagi" if m > 0 else f"{h} jam lagi"
+
+    return f"⚠️ Seluruh kuota akun sedang dalam masa tunggu. Kuota diperkirakan pulih pada pk {time_str} ({countdown_str})."
+
+
 class TurnRunner:
     def __init__(
         self,
@@ -434,6 +685,8 @@ class TurnRunner:
         retry_delay: float = 0.0,
         panic_handler: Optional[Callable[..., Awaitable[Any] | Any]] = None,
         panic_event_handler: Optional[Callable[..., Awaitable[Any] | Any]] = None,
+        memory_db_path: Optional[Path | str] = None,
+        memory_store: Optional[Any] = None,
     ) -> None:
         self.db_path = db_path
         self.heartbeat_interval = heartbeat_interval
@@ -444,8 +697,11 @@ class TurnRunner:
         self.retry_delay = retry_delay
         self.panic_handler = panic_handler or panic_event_handler
         self.panic_event_handler = self.panic_handler
+        self.memory_db_path = Path(memory_db_path) if memory_db_path is not None else None
+        self.memory_store = memory_store
         self._active_proc: Optional[asyncio.subprocess.Process] = None
         self._fleet_exhausted: bool = False
+        self._panic_message: Optional[str] = None
 
     @property
     def active_proc(self) -> Optional[asyncio.subprocess.Process]:
@@ -472,6 +728,7 @@ class TurnRunner:
         self._fleet_exhausted = bool(val)
 
     calculate_max_retries = _CalculateMaxRetriesDescriptor()
+    format_fleet_exhaustion_message = staticmethod(format_fleet_exhaustion_message)
 
     @staticmethod
     def is_quota_exhaustion_error(
@@ -486,6 +743,59 @@ class TurnRunner:
         stderr: Optional[str | bytes] = None,
     ) -> bool:
         return is_invalid_conversation_error(error_or_data, stderr)
+
+    def _record_panic_memory(
+        self,
+        memory_db_path: Optional[Path | str] = None,
+        session: Optional[TurnSession] = None,
+    ) -> Optional[str]:
+        """Inserts a structured Failure Report into agy-memory's SQLite store."""
+        target_path: Optional[Path] = None
+        if memory_db_path is not None:
+            target_path = Path(memory_db_path)
+        elif self.memory_db_path is not None:
+            target_path = self.memory_db_path
+        else:
+            target_path = Path.home() / ".gemini" / "antigravity" / "memory" / "store.db"
+
+        Category, MemoryRecord, MemoryStore = _get_agy_memory()
+        if MemoryRecord is None or (MemoryStore is None and self.memory_store is None):
+            logger.warning("agy-memory is not installed or importable; skipping failure memory reflection.")
+            return None
+
+        cat = Category.FAILURE if Category is not None and hasattr(Category, "FAILURE") else "failure"
+        conv_id = session.conversation_id if session and session.conversation_id else ""
+
+        record = MemoryRecord(
+            id=uuid.uuid4().hex,
+            category=cat,
+            confidence=0.9,
+            tags=["fleet_exhaustion", "quota", "panic_event"],
+            content="[Fleet Quota Exhaustion] All registered vault accounts are exhausted or in cooldown.",
+            source_conversation_id=conv_id,
+        )
+
+        store = self.memory_store
+        should_close = False
+        try:
+            if store is None:
+                store = MemoryStore(db_path=target_path)
+                should_close = True
+            rec_id = store.insert(record)
+            logger.info("Recorded Panic Event in agy-memory store (%s): record id %s", target_path, rec_id)
+            return rec_id
+        except sqlite3.OperationalError as exc:
+            logger.warning("Failed to record Panic Event to agy-memory store (database locked or error): %s", exc)
+            return None
+        except Exception as exc:
+            logger.warning("Error recording Panic Event to agy-memory: %s", exc)
+            return None
+        finally:
+            if should_close and store is not None and hasattr(store, "close"):
+                try:
+                    store.close()
+                except Exception:
+                    pass
 
     async def trigger_failover(
         self,
@@ -523,6 +833,8 @@ class TurnRunner:
         session: Optional[TurnSession] = None,
         rotation_result: Optional[Any] = None,
         sink: Optional[ProgressSink] = None,
+        memory_db_path: Optional[Path | str] = None,
+        summary: Optional[Any] = None,
     ) -> Any:
         """Triggers the Panic Event escalation protocol upon Fleet Exhaustion."""
         self._fleet_exhausted = True
@@ -534,9 +846,19 @@ class TurnRunner:
         if handler is not None:
             res = handler(model=model, session=session, rotation_result=rotation_result)
             if asyncio.iscoroutine(res):
-                return await res
-            return res
-        return None
+                res = await res
+            if res is not None:
+                if isinstance(res, str):
+                    self._panic_message = res
+                return res
+
+        # 1. Record Failure Report into agy-memory store
+        self._record_panic_memory(memory_db_path=memory_db_path, session=session)
+
+        # 2. Format polite user message displaying earliest reset ETA
+        msg = self.format_fleet_exhaustion_message(summary=summary, model=model, rotation_result=rotation_result)
+        self._panic_message = msg
+        return msg
 
     def _kill_process_group(self, pid: int, sig: signal.Signals) -> None:
         try:
@@ -1110,8 +1432,13 @@ class TurnRunner:
 
         if is_fleet_exhausted or self._fleet_exhausted:
             is_fleet_exhausted = True
-            if rotation_result and getattr(rotation_result, "message", None):
-                final_content = f"⚠️ Fleet Exhaustion: {rotation_result.message}"
+            if self._panic_message:
+                final_content = self._panic_message
+            else:
+                final_content = self.format_fleet_exhaustion_message(
+                    model=selected_model,
+                    rotation_result=rotation_result,
+                )
 
         return TurnResult(
             conversation_id=current_conv_id,

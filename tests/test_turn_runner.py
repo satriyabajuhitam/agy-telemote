@@ -4720,4 +4720,207 @@ async def test_cancellation_cleanup_and_exhaustion_trigger() -> None:
             assert runner_direct.is_fleet_exhausted is True
 
 
+@pytest.mark.asyncio
+async def test_panic_event_dispatch_and_user_message(tmp_path: Path) -> None:
+    """[PANIC-ESC-002] & [PANIC-ESC-003] Panic Event Dispatch and agy-memory Failure Reflection.
+
+    - [PANIC-ESC-002]: Record Panic Event in agy-memory store with Category.FAILURE and 0.9 confidence.
+    - [PANIC-ESC-003]: User message formats earliest reset ETA and countdown.
+    - [PANIC-ESC-004]: Debouncing within window updates existing failure record without duplicating rows.
+    - [PANIC-ERR-001]: Graceful degradation when agy-memory is not installed.
+    - [PANIC-ERR-002]: SQLite operational error / locked db handled safely.
+    - [PANIC-ERR-003]: Corrupt quota cache falls back to default wait notice.
+    - [PANIC-EDGE-001]: Multiple model families in fleet summary.
+    - [PANIC-EDGE-002]: Missing or indefinite reset timestamps do not display 'None'.
+    """
+    import sys
+    import unittest
+    from unittest.mock import MagicMock, patch
+
+    try:
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-memory/src")
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+
+    try:
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+
+    tc = unittest.TestCase()
+
+    # ── [PANIC-ESC-002] agy-memory SQLite store insertion ──
+    with tc.subTest("PANIC-ESC-002: Panic Event recorded in agy-memory with structured Failure Report"):
+        test_db = tmp_path / "store.db"
+        runner = TurnRunner(
+            process_launcher=AsyncMock(),
+            failover_handler=None,
+            panic_handler=None,
+            memory_db_path=test_db,
+        )
+
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                "acc2": {"reset_time": "17:00 UTC", "remaining_minutes": 170},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+            msg = await runner.dispatch_panic_event(
+                model="gemini",
+                memory_db_path=test_db,
+            )
+
+        assert runner.fleet_exhausted is True
+        assert runner.is_fleet_exhausted is True
+
+        # Verify record in SQLite store
+        store = MemoryStore(db_path=test_db)
+        try:
+            records = store.search("Fleet Quota Exhaustion", limit=5)
+            assert len(records) >= 1, "PANIC-ESC-002: Expected failure record inserted in agy-memory"
+            rec = records[0].record
+            assert rec.category == "failure" or rec.category == Category.FAILURE
+            assert rec.confidence == 0.9
+            assert set(rec.tags) == {"fleet_exhaustion", "quota", "panic_event"}
+            assert rec.content.startswith("[Fleet Quota Exhaustion] All registered vault accounts are exhausted or in cooldown.")
+        finally:
+            store.close()
+
+    # ── [PANIC-ESC-003] Consolidated user message displays earliest reset ETA and countdown ──
+    with tc.subTest("PANIC-ESC-003: Formatted user message informs user with earliest reset ETA"):
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                "acc2": {"reset_time": "17:00 UTC", "remaining_minutes": 170},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        runner = TurnRunner(process_launcher=AsyncMock())
+        msg = runner.format_fleet_exhaustion_message(summary=mock_summary, model="gemini")
+        expected_msg = "⚠️ Seluruh kuota akun sedang dalam masa tunggu. Kuota diperkirakan pulih pada pk 14:30 (20 menit lagi)."
+        assert msg == expected_msg, f"PANIC-ESC-003: Expected {expected_msg!r}, got {msg!r}"
+
+    # ── [PANIC-ESC-004] Panic Event debouncing within cooldown window ──
+    with tc.subTest("PANIC-ESC-004: Debouncing updates existing record instead of creating duplicate"):
+        test_db_debounce = tmp_path / "debounce_store.db"
+        runner_db = TurnRunner(process_launcher=AsyncMock(), memory_db_path=test_db_debounce)
+
+        mock_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+            await runner_db.dispatch_panic_event(model="gemini", memory_db_path=test_db_debounce)
+            await runner_db.dispatch_panic_event(model="gemini", memory_db_path=test_db_debounce)
+
+        store = MemoryStore(db_path=test_db_debounce)
+        try:
+            records = store.search("Fleet Quota Exhaustion", limit=5)
+            assert len(records) == 1, "PANIC-ESC-004: Must debounce duplicate failure events"
+            assert "(seen 2x)" in records[0].record.content
+        finally:
+            store.close()
+
+    # ── [PANIC-ERR-001] Graceful degradation when agy-memory is not installed ──
+    with tc.subTest("PANIC-ERR-001: Graceful degradation when agy-memory is not installed"):
+        runner_no_mem = TurnRunner(process_launcher=AsyncMock())
+        mock_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with patch("src.turn_runner._get_agy_memory", return_value=(None, None, None)):
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                msg = await runner_no_mem.dispatch_panic_event(model="gemini")
+                assert msg == "⚠️ Seluruh kuota akun sedang dalam masa tunggu. Kuota diperkirakan pulih pada pk 14:30 (20 menit lagi)."
+
+    # ── [PANIC-ERR-002] SQLite operational error / locked db handled safely ──
+    with tc.subTest("PANIC-ERR-002: SQLite locked db caught gracefully"):
+        import sqlite3
+        runner_locked = TurnRunner(process_launcher=AsyncMock())
+        mock_store_cls = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))
+
+        with patch("src.turn_runner._get_agy_memory", return_value=(Category, MemoryRecord, mock_store_cls)):
+            mock_summary = FleetQuotaSummary(
+                total_accounts=1,
+                active_account="acc1",
+                accounts={"acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20}},
+                model="gemini",
+                timestamp=1730902200.0,
+            )
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                msg = await runner_locked.dispatch_panic_event(model="gemini")
+                assert msg == "⚠️ Seluruh kuota akun sedang dalam masa tunggu. Kuota diperkirakan pulih pada pk 14:30 (20 menit lagi)."
+
+    # ── [PANIC-ERR-003] Corrupted or empty quota cache falls back to default message ──
+    with tc.subTest("PANIC-ERR-003: Corrupt quota cache falls back to default message"):
+        runner_corrupt = TurnRunner(process_launcher=AsyncMock())
+        empty_summary = FleetQuotaSummary(
+            total_accounts=0,
+            active_account=None,
+            accounts={},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+        msg = runner_corrupt.format_fleet_exhaustion_message(summary=empty_summary, model="gemini")
+        expected_fallback = "⚠️ Seluruh kuota akun sedang habis. Silakan coba kembali dalam beberapa saat atau periksa status dengan /quota."
+        assert msg == expected_fallback, f"Expected {expected_fallback!r}, got {msg!r}"
+
+    # ── [PANIC-EDGE-001] Multiple model families exhausted concurrently ──
+    with tc.subTest("PANIC-EDGE-001: Independent reset countdown for gemini and claude"):
+        multi_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={
+                "acc1": {
+                    "gemini": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                    "claude": {"reset_time": "16:00 UTC", "remaining_minutes": 110},
+                }
+            },
+            model="all",
+            timestamp=1730902200.0,
+        )
+        runner_edge = TurnRunner(process_launcher=AsyncMock())
+        msg_gemini = runner_edge.format_fleet_exhaustion_message(summary=multi_summary, model="gemini")
+        assert "14:30" in msg_gemini and "20 menit lagi" in msg_gemini
+
+        msg_claude = runner_edge.format_fleet_exhaustion_message(summary=multi_summary, model="claude")
+        assert "16:00" in msg_claude and "1 jam 50 menit lagi" in msg_claude
+
+    # ── [PANIC-EDGE-002] Missing or indefinite reset timestamps ──
+    with tc.subTest("PANIC-EDGE-002: Indefinite reset timestamps fall back cleanly without None"):
+        indefinite_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {"quota": 0.0, "reset_time": None}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+        runner_indefinite = TurnRunner(process_launcher=AsyncMock())
+        msg_indef = runner_indefinite.format_fleet_exhaustion_message(summary=indefinite_summary, model="gemini")
+        assert "None" not in msg_indef
+        assert msg_indef == "⚠️ Seluruh kuota akun sedang habis. Silakan coba kembali dalam beberapa saat atau periksa status dengan /quota."
+
+
 
