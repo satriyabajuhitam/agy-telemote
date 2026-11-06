@@ -88,6 +88,7 @@ class TurnResult:
     artifacts: list[str]
     last_synced_step_index: int
     is_error: bool
+    is_quota_exhausted: bool = False
 
 def _preexec_setup():
     try:
@@ -233,6 +234,76 @@ def resolve_and_validate_artifact_path(
     return resolved_path
 
 
+QUOTA_EXHAUSTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"resource[_\s-]?(?:has[_\s-]+been[_\s-]+)?exhausted", re.IGNORECASE),
+    re.compile(r"quota[_\s:-]+(?:\w+[_\s:-]+){0,3}(?:exceeded|exhausted|limit)", re.IGNORECASE),
+    re.compile(r"(?:exceeded|exhausted)\s+(?:\w+\s+){0,3}quota", re.IGNORECASE),
+    re.compile(r"(?:insufficient|out[_\s-]+of|no)[_\s-]+quota", re.IGNORECASE),
+    re.compile(r"rate[_\s-]?limit(?:[_\s-]?(?:exceeded|reached))?", re.IGNORECASE),
+    re.compile(r"too\s+many\s+requests", re.IGNORECASE),
+    re.compile(r"(?:error\s+429|code\s*[:=]\s*429|\b429\b|status\s*[:=]\s*429)", re.IGNORECASE),
+)
+
+
+def match_quota_exhaustion_pattern(text: str) -> bool:
+    """Matches text against canonical quota exhaustion and rate limit patterns."""
+    if not text or not isinstance(text, str):
+        return False
+    return any(p.search(text) is not None for p in QUOTA_EXHAUSTION_PATTERNS)
+
+
+def _extract_error_strings(data: Any, depth: int = 0) -> list[str]:
+    """Recursively extracts candidate error strings from payloads, dicts, exceptions, and collections."""
+    if depth > 5 or data is None:
+        return []
+    res: list[str] = []
+    if isinstance(data, (str, bytes, bytearray)):
+        s = data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else data
+        res.append(s)
+    elif isinstance(data, BaseException):
+        res.append(str(data))
+        for arg in getattr(data, "args", ()):
+            res.extend(_extract_error_strings(arg, depth + 1))
+    elif isinstance(data, dict):
+        is_success = data.get("status") == "SUCCESS" and not data.get("error")
+        for key in (
+            "result",
+            "error",
+            "message",
+            "details",
+            "reason",
+            "status",
+            "response",
+            "text",
+            "detail",
+            "description",
+        ):
+            if key == "response" and is_success:
+                continue
+            val = data.get(key)
+            if val is not None:
+                res.extend(_extract_error_strings(val, depth + 1))
+    elif isinstance(data, (list, tuple, set)):
+        for item in data:
+            res.extend(_extract_error_strings(item, depth + 1))
+    return res
+
+
+def is_quota_exhaustion_error(
+    error_or_data: Any = None,
+    stderr: Optional[str | bytes] = None,
+) -> bool:
+    """Classifies whether an error payload, message, or stderr indicates quota exhaustion."""
+    texts_to_check: list[str] = _extract_error_strings(error_or_data)
+    if stderr is not None:
+        texts_to_check.extend(_extract_error_strings(stderr))
+
+    for text in texts_to_check:
+        if match_quota_exhaustion_pattern(text):
+            return True
+
+    return False
+
 
 class TurnRunner:
     def __init__(
@@ -240,11 +311,39 @@ class TurnRunner:
         db_path: Optional[Path] = None,
         heartbeat_interval: float = 4.0,
         process_launcher: Optional[Callable[..., Awaitable[asyncio.subprocess.Process]]] = None,
+        failover_handler: Optional[Callable[..., Awaitable[Any] | Any]] = None,
     ) -> None:
         self.db_path = db_path
         self.heartbeat_interval = heartbeat_interval
         self.process_launcher = process_launcher or asyncio.create_subprocess_exec
         self._launcher = self.process_launcher
+        self.failover_handler = failover_handler
+
+    @staticmethod
+    def is_quota_exhaustion_error(
+        error_or_data: Any = None,
+        stderr: Optional[str | bytes] = None,
+    ) -> bool:
+        return is_quota_exhaustion_error(error_or_data, stderr)
+
+    async def trigger_failover(
+        self,
+        model: Optional[str] = None,
+        session: Optional[TurnSession] = None,
+    ) -> Any:
+        """Initiates in-process failover procedure via soft-import of agy_switcher.api."""
+        if self.failover_handler is not None:
+            res = self.failover_handler(model=model, session=session)
+            if asyncio.iscoroutine(res):
+                return await res
+            return res
+        family = "gemini" if model and "gemini" in model.lower() else ("claude" if model and "claude" in model.lower() else model)
+        try:
+            import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+            return switcher_api.auto_rotate_on_exhaustion(model=family, reload_server=False)
+        except ImportError:
+            logger.warning("agy_switcher.api not available for auto-rotation")
+            return None
 
     def _kill_process_group(self, pid: int, sig: signal.Signals) -> None:
         try:
@@ -323,6 +422,7 @@ class TurnRunner:
         final_content = ""
         current_step_text = ""
         is_error = False
+        quota_exhausted = False
         forwarded_artifacts: set[str] = set()
         max_step_index = sess.last_synced_step_index
         candidate_artifacts: set[Path] = set()
@@ -577,7 +677,22 @@ class TurnRunner:
                     err_msg = res.get("error", "")
 
                     has_resp_text = bool(resp_text and resp_text.strip())
-                    if not has_resp_text and (status == "ERROR" or err_msg):
+                    is_quota = is_quota_exhaustion_error(data) or is_quota_exhaustion_error(res) or is_quota_exhaustion_error(err_msg)
+                    if is_quota:
+                        is_error = True
+                        quota_exhausted = True
+                        error_details = (
+                            err_msg
+                            if isinstance(err_msg, str) and err_msg.strip()
+                            else (resp_text if has_resp_text else "Quota limit exhausted.")
+                        )
+                        await self.trigger_failover(model=selected_model, session=sess)
+                        if final_content and not final_content.endswith(f"`{error_details}`"):
+                            final_content = clean_agent_response(final_content)
+                            final_content += f"\n\n⚠️ **Agent Error:** `{error_details}`"
+                        else:
+                            final_content = f"⚠️ Agent execution failed: `{error_details}`"
+                    elif not has_resp_text and (status == "ERROR" or err_msg):
                         is_error = True
                         error_details = err_msg or "Internal agent execution error."
                         if final_content:
@@ -636,9 +751,14 @@ class TurnRunner:
                     "Could not update last_synced_step for chat %d thread %d: %s", sess.chat_id, sess.thread_id, e
                 )
 
+        stderr_out = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+        if not quota_exhausted and proc and proc.returncode is not None and proc.returncode != 0:
+            if is_quota_exhaustion_error(error_or_data=final_content, stderr=stderr_out):
+                quota_exhausted = True
+                await self.trigger_failover(model=selected_model, session=sess)
+
         if proc and proc.returncode is not None and proc.returncode != 0 and not is_error:
             is_error = True
-            stderr_out = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
             err_details = stderr_out or f"Exited with code {proc.returncode}"
             clean_resp = clean_agent_response(final_content)
             if clean_resp:
@@ -688,4 +808,5 @@ class TurnRunner:
             artifacts=list(sorted(collected_artifacts)),
             last_synced_step_index=max_step_index,
             is_error=is_error,
+            is_quota_exhausted=quota_exhausted,
         )

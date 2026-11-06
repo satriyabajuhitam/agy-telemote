@@ -2246,4 +2246,228 @@ async def test_turn_runner_deduplicates_milestone_on_error_without_repeating_del
     assert "Eksekusi terhenti dengan kode 1" in sink.errors[0]
 
 
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_on_stream_result_event(mock_process_factory):
+    """[FAILOVER-DET-001] Verify TurnRunner detects quota exhaustion on stream result event and triggers failover."""
+    from src.turn_runner import is_quota_exhaustion_error
+
+    stream_payload = {
+        "event": "result",
+        "result": {
+            "status": "ERROR",
+            "error": "Quota exceeded for model gemini-3.8-flash: RESOURCE_EXHAUSTED",
+        },
+    }
+    assert is_quota_exhaustion_error(stream_payload) is True
+    assert is_quota_exhaustion_error(stream_payload["result"]) is True
+    assert is_quota_exhaustion_error("Quota exceeded for model gemini-3.8-flash: RESOURCE_EXHAUSTED") is True
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"status": "ERROR", "error": "Quota exceeded for model gemini-3.8-flash: RESOURCE_EXHAUSTED"}}\n',
+    ]
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(stream, returncode=0),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    res = await runner.run_turn(
+        prompt="Test quota stream error",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    assert res.is_error is True
+    assert res.is_quota_exhausted is True
+    assert mock_failover.await_count == 1
+    mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
+    assert len(sink.errors) == 1
+    assert "RESOURCE_EXHAUSTED" in sink.errors[0]
+
+
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_on_process_exit_code(mock_process_factory):
+    """[FAILOVER-DET-002] Verify TurnRunner detects quota exhaustion on non-zero exit code and stderr, triggering failover."""
+    from src.turn_runner import is_quota_exhaustion_error
+
+    stderr_msg = "rpc error: code = ResourceExhausted desc = Quota limit reached for project"
+    assert is_quota_exhaustion_error(stderr=stderr_msg) is True
+    assert is_quota_exhaustion_error(stderr_msg) is True
+
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=[],
+            returncode=1,
+            stderr_data=stderr_msg.encode("utf-8"),
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    res = await runner.run_turn(
+        prompt="Test quota stderr crash",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    assert res.is_error is True
+    assert res.is_quota_exhausted is True
+    assert mock_failover.await_count == 1
+    mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
+    assert len(sink.errors) == 1
+    assert "ResourceExhausted" in sink.errors[0] or "Eksekusi agent terhenti" in sink.errors[0]
+
+
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_adversarial_patterns():
+    """Adversarially verify all case-sensitivity, substring, and status variations of quota/rate-limit errors."""
+    from src.turn_runner import is_quota_exhaustion_error
+
+    positive_cases = [
+        "RESOURCE_EXHAUSTED",
+        "ResourceExhausted",
+        "resource_exhausted",
+        "resource-exhausted",
+        "resource exhausted",
+        "resource has been exhausted",
+        "Quota exceeded for model gemini-3.8-flash: RESOURCE_EXHAUSTED",
+        "rpc error: code = ResourceExhausted desc = Quota limit reached for project",
+        "Quota limit reached",
+        "quota limit exceeded",
+        "googleapi: Error 429: Rate limit exceeded or quota exhausted, rateLimitExceeded",
+        "Rate limit exceeded",
+        "rate_limit_exceeded",
+        "RateLimitExceeded",
+        "rate limit",
+        "Too Many Requests",
+        "429 Too Many Requests",
+        "insufficient_quota",
+        "out of quota",
+        "exceeded your current quota",
+        "no quota remaining",
+        b"RESOURCE_EXHAUSTED",
+        b"Rate limit exceeded",
+    ]
+    for case in positive_cases:
+        assert is_quota_exhaustion_error(case) is True, f"Failed for case: {case}"
+        assert is_quota_exhaustion_error(stderr=case) is True, f"Failed for stderr case: {case}"
+
+
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_false_positive_immunity(mock_process_factory):
+    """Verify that informational and benign messages containing 'quota' do not falsely trigger failover."""
+    from src.turn_runner import is_quota_exhaustion_error
+
+    negative_cases = [
+        "Quota balance is 100",
+        "Your quota is 500",
+        "User quota intact",
+        "Checking model quota...",
+        "quota policy updated",
+        "Execution successful",
+        "File not found: test.py",
+        "SyntaxError: invalid syntax",
+        "",
+        None,
+        429,
+    ]
+    for case in negative_cases:
+        assert is_quota_exhaustion_error(case) is False, f"False positive for case: {case}"
+        assert is_quota_exhaustion_error(stderr=case) is False, f"False positive for stderr: {case}"
+
+    # Verify a successful turn discussing quota does NOT trigger failover
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    stream = [
+        b'{"event": "result", "result": {"status": "SUCCESS", "response": "Your quota is 500 requests per day."}}\n',
+    ]
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(stream, returncode=0),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+    res = await runner.run_turn(
+        prompt="Check my quota",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+    assert res.is_error is False
+    assert res.is_quota_exhausted is False
+    assert mock_failover.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_fragile_dict_payloads():
+    """Verify robust extraction across unconventional, deeply nested, or malformed dict payloads."""
+    from src.turn_runner import is_quota_exhaustion_error
+
+    cases = [
+        # Top-level error with event=result
+        ({"event": "result", "error": "RESOURCE_EXHAUSTED"}, True),
+        # result=None with top-level error
+        ({"event": "result", "result": None, "error": "Quota limit reached"}, True),
+        # message instead of error
+        ({"event": "result", "result": {"status": "ERROR", "message": "Rate limit exceeded"}}, True),
+        # status directly indicates exhaustion
+        ({"event": "result", "result": {"status": "RESOURCE_EXHAUSTED"}}, True),
+        # Nested GCP error structure with details list
+        (
+            {
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [{"message": "Rate limit reached for project"}],
+                }
+            },
+            True,
+        ),
+        # List of error payloads
+        ([{"error": "RESOURCE_EXHAUSTED"}], True),
+        # Exception object
+        (RuntimeError("Quota limit reached for project"), True),
+        # Benign successful result
+        ({"event": "result", "result": {"status": "SUCCESS", "response": "OK"}}, False),
+    ]
+    for payload, expected in cases:
+        act = is_quota_exhaustion_error(payload)
+        assert act is expected, f"Failed for payload: {payload}, expected: {expected}, got: {act}"
+
+
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_stdout_fallback_when_stderr_empty(mock_process_factory):
+    """Verify that when stderr is empty on non-zero exit code, TurnRunner detects quota exhaustion in stdout."""
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    stream = [
+        b'{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "rpc error: code = ResourceExhausted desc = Quota limit reached"}}\n',
+    ]
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=stream,
+            returncode=1,
+            stderr_data=b"",
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+    res = await runner.run_turn(
+        prompt="Crash with stdout error and empty stderr",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+    assert res.is_error is True
+    assert res.is_quota_exhausted is True
+    assert mock_failover.await_count == 1
+    mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
+
+
+
 
