@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 import pytest
 from telegram.error import NetworkError, TelegramError, TimedOut
@@ -3011,4 +3012,620 @@ async def test_failover_retry_single_and_consecutive_loop_002() -> None:
     assert result.final_text == "Consecutive retry succeeded on acc3!"
     assert sink.completed_text == "Consecutive retry succeeded on acc3!"
     assert len(sink.errors) == 0
+
+
+@pytest.mark.asyncio
+async def test_conversation_id_preservation_and_status_retry_loop_003(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[RETRY-LOOP-003] Conversation ID preserved across failover retries maintaining Antigravity brain transcript.
+
+    GIVEN a user session with active conversation ID "conv-uuid-1234",
+    AND the initial turn fails mid-stream after appending 3 steps into ~/.gemini/antigravity-cli/brain/conv-uuid-1234/,
+    WHEN TurnRunner rotates account credentials and executes the retry subprocess,
+    THEN the subprocess command strictly includes --conversation conv-uuid-1234,
+    and the Antigravity CLI resumes reading and appending to conv-uuid-1234/ without creating a split or orphaned conversation.
+    """
+    from src import config
+
+    brain_base = tmp_path / ".gemini" / "antigravity-cli" / "brain"
+    monkeypatch.setattr(config, "BRAIN_DIR", brain_base)
+
+    conv_id = "conv-uuid-1234"
+    conv_brain_dir = brain_base / conv_id
+    conv_brain_dir.mkdir(parents=True, exist_ok=True)
+
+    prompt_text = "Execute step-based task with transcript continuity"
+    launched_cmds: list[list[str]] = []
+
+    stream_1 = [
+        b'{"event": "init", "conversation_id": "conv-uuid-1234"}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 0, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"error": {"message": "Quota exceeded: RESOURCE_EXHAUSTED"}}\n',
+    ]
+
+    stream_2 = [
+        b'{"event": "init", "conversation_id": "conv-uuid-1234"}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 3, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"event": "result", "result": {"conversation_id": "conv-uuid-1234", "response": "Completed seamlessly on conv-uuid-1234", "status": "SUCCESS"}}\n',
+    ]
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        cmd_args = list(args)
+        launched_cmds.append(cmd_args)
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 3000 + attempt
+
+        if attempt == 1:
+            (conv_brain_dir / "step_0.json").write_text(json.dumps({"step": 0, "status": "done"}))
+            (conv_brain_dir / "step_1.json").write_text(json.dumps({"step": 1, "status": "done"}))
+            (conv_brain_dir / "step_2.json").write_text(json.dumps({"step": 2, "status": "done"}))
+            lines = list(stream_1)
+            retcode = 1
+        else:
+            assert "--conversation" in cmd_args
+            conv_idx = cmd_args.index("--conversation")
+            assert cmd_args[conv_idx + 1] == conv_id
+            (conv_brain_dir / "step_3.json").write_text(json.dumps({"step": 3, "status": "done"}))
+            lines = list(stream_2)
+            retcode = 0
+
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True, "message": "Rotated"})
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+    )
+    sink = InMemoryProgressSink()
+    session = TurnSession(
+        chat_id=10,
+        thread_id=20,
+        conversation_id=conv_id,
+        workspace_path=str(tmp_path),
+    )
+
+    result = await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=sink,
+    )
+
+    assert len(launched_cmds) == 2, "RETRY-LOOP-003: initial + retry = 2 launches"
+    for idx, cmd in enumerate(launched_cmds):
+        assert "--conversation" in cmd, f"Attempt {idx+1} command must strictly include --conversation"
+        assert cmd[cmd.index("--conversation") + 1] == conv_id, f"Attempt {idx+1} must target {conv_id}"
+
+    assert (conv_brain_dir / "step_0.json").exists()
+    assert (conv_brain_dir / "step_1.json").exists()
+    assert (conv_brain_dir / "step_2.json").exists()
+    assert (conv_brain_dir / "step_3.json").exists()
+    all_brain_dirs = [d.name for d in brain_base.iterdir() if d.is_dir()]
+    assert all_brain_dirs == [conv_id], "No orphaned or split conversation directories created"
+
+    assert result.conversation_id == conv_id
+    assert result.is_error is False
+    assert result.final_text == "Completed seamlessly on conv-uuid-1234"
+
+
+@pytest.mark.asyncio
+async def test_conversation_id_preservation_and_status_retry_loop_004() -> None:
+    """[RETRY-LOOP-004] Transient status notification emitted to ProgressSink during retry pause.
+
+    GIVEN a turn encountering quota exhaustion during inferencing,
+    WHEN TurnRunner performs rotation and prepares the retry attempt,
+    THEN it calls sink.on_status("🔄 Kuota akun habis, beralih ke akun cadangan..."),
+    the Telegram bot UI reflects the transient status indicator to inform the user,
+    and the transient message is replaced upon turn completion without leaving duplicate chat history messages.
+    """
+
+    prompt_text = "Task that hits quota then succeeds"
+    selected_model = "gemini-2.5-flash"
+
+    stream_1 = [
+        b'{"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "read_file", "state": "ACTIVE"}}\n',
+        b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit exceeded"}}\n',
+    ]
+    stream_2 = [
+        b'{"event": "result", "result": {"response": "Success after account failover!", "status": "SUCCESS"}}\n',
+    ]
+
+    launched = 0
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        nonlocal launched
+        launched += 1
+        attempt = launched
+        proc = AsyncMock()
+        proc.pid = 4000 + attempt
+        lines = list(stream_1) if attempt == 1 else list(stream_2)
+        retcode = 1 if attempt == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if attempt == 2:
+                await asyncio.sleep(0.03)
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True, "message": "Rotated"})
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+    )
+
+    mock_bot = AsyncMock()
+    status_msg = AsyncMock()
+    status_msg.message_id = 888
+    mock_bot.send_message.return_value = status_msg
+
+    telegram_sink = TelegramProgressSink(
+        bot=mock_bot,
+        chat_id=10,
+        thread_id=20,
+        debounce_interval=0.01,
+    )
+
+    session = TurnSession(
+        chat_id=10,
+        thread_id=20,
+        conversation_id="conv-status-004",
+        model=selected_model,
+    )
+
+    result = await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=telegram_sink,
+        model=selected_model,
+    )
+
+    expected_status = "🔄 Kuota akun habis, beralih ke akun cadangan..."
+
+    sent_texts = [
+        call.kwargs.get("text", "")
+        for call in mock_bot.send_message.call_args_list
+    ]
+    edited_texts = [
+        call.kwargs.get("text", "")
+        for call in mock_bot.edit_message_text.call_args_list
+    ]
+    all_status_texts = sent_texts + edited_texts
+    assert any(expected_status in t for t in all_status_texts), (
+        f"Expected transient status '{expected_status}' to be reflected in Telegram bot UI messages, got: {all_status_texts}"
+    )
+
+    assert mock_bot.delete_message.call_count >= 1, "Transient status message must be deleted upon completion"
+    delete_call = mock_bot.delete_message.call_args_list[-1]
+    assert delete_call.kwargs.get("chat_id") == 10
+    assert delete_call.kwargs.get("message_id") == 888
+
+    assert result.is_error is False
+    assert result.final_text == "Success after account failover!"
+
+    in_memory_sink = InMemoryProgressSink()
+    launched = 0
+    await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=in_memory_sink,
+        model=selected_model,
+    )
+    assert expected_status in in_memory_sink.statuses, (
+        f"InMemoryProgressSink must record '{expected_status}', got: {in_memory_sink.statuses}"
+    )
+    assert in_memory_sink.completed_text == "Success after account failover!"
+    assert len(in_memory_sink.errors) == 0
+
+
+@pytest.mark.asyncio
+async def test_conversation_id_preservation_dynamic_discovery_retry_loop_003(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[RETRY-LOOP-003] Dynamically discovered conversation ID is preserved across failover retries."""
+    from src import config
+
+    brain_base = tmp_path / ".gemini" / "antigravity-cli" / "brain"
+    monkeypatch.setattr(config, "BRAIN_DIR", brain_base)
+
+    prompt_text = "Task starting without conversation ID"
+    discovered_conv_id = "conv-dynamically-discovered-003"
+    conv_brain_dir = brain_base / discovered_conv_id
+    conv_brain_dir.mkdir(parents=True, exist_ok=True)
+
+    launched_cmds: list[list[str]] = []
+    stream_1 = [
+        f'{{"event": "init", "conversation_id": "{discovered_conv_id}"}}\n'.encode(),
+        b'{"event": "step_update", "step_update": {"step_index": 0, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"error": {"message": "RESOURCE_EXHAUSTED: Model quota limit reached"}}\n',
+    ]
+    stream_2 = [
+        f'{{"event": "init", "conversation_id": "{discovered_conv_id}"}}\n'.encode(),
+        b'{"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "state": "DONE"}}\n',
+        f'{{"event": "result", "result": {{"conversation_id": "{discovered_conv_id}", "response": "Recovered dynamically!", "status": "SUCCESS"}}}}\n'.encode(),
+    ]
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        cmd_args = list(args)
+        launched_cmds.append(cmd_args)
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 5000 + attempt
+
+        if attempt == 1:
+            assert "--conversation" not in cmd_args, "Attempt 1 has no conversation_id yet"
+            (conv_brain_dir / "step_0.json").write_text(json.dumps({"step": 0}))
+            (conv_brain_dir / "step_1.json").write_text(json.dumps({"step": 1}))
+            lines = list(stream_1)
+            retcode = 1
+        else:
+            assert "--conversation" in cmd_args, "Attempt 2 must forward dynamically discovered conversation_id"
+            assert cmd_args[cmd_args.index("--conversation") + 1] == discovered_conv_id
+            (conv_brain_dir / "step_2.json").write_text(json.dumps({"step": 2}))
+            lines = list(stream_2)
+            retcode = 0
+
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True, "message": "Rotated"})
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+    )
+    sink = InMemoryProgressSink()
+    session = TurnSession(
+        chat_id=1,
+        thread_id=2,
+        conversation_id=None,
+        workspace_path=str(tmp_path),
+    )
+
+    result = await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=sink,
+    )
+
+    assert len(launched_cmds) == 2
+    assert result.conversation_id == discovered_conv_id
+    assert session.conversation_id == discovered_conv_id
+    assert result.is_error is False
+    assert result.final_text == "Recovered dynamically!"
+    assert (conv_brain_dir / "step_0.json").exists()
+    assert (conv_brain_dir / "step_1.json").exists()
+    assert (conv_brain_dir / "step_2.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_conversation_id_whitespace_normalization_retry_loop_003(tmp_path: Path) -> None:
+    """[RETRY-LOOP-003] Whitespace conversation_id is stripped and treated as None, not passed as invalid flag."""
+    launched_cmds: list[list[str]] = []
+    clean_conv_id = "conv-normalized-123"
+
+    stream_1 = [
+        f'{{"event": "init", "conversation_id": "{clean_conv_id}"}}\n'.encode(),
+        b'{"error": {"message": "Resource has been exhausted"}}\n',
+    ]
+    stream_2 = [
+        f'{{"event": "result", "result": {{"conversation_id": "{clean_conv_id}", "response": "Recovered clean", "status": "SUCCESS"}}}}\n'.encode(),
+    ]
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        cmd_args = list(args)
+        launched_cmds.append(cmd_args)
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 6000 + attempt
+        lines = list(stream_1) if attempt == 1 else list(stream_2)
+        retcode = 1 if attempt == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True})
+    runner = TurnRunner(process_launcher=mock_launcher, failover_handler=mock_failover)
+    sink = InMemoryProgressSink()
+
+    # Pass whitespace conversation_id
+    session = TurnSession(chat_id=1, thread_id=2, conversation_id="   \t  ", workspace_path=str(tmp_path))
+
+    result = await runner.run_turn_with_failover(
+        prompt="Test whitespace normalization",
+        session=session,
+        sink=sink,
+    )
+
+    assert len(launched_cmds) == 2
+    # Attempt 1 must NOT have passed "--conversation" with whitespace
+    assert "--conversation" not in launched_cmds[0]
+    # Attempt 2 must pass the clean discovered conversation ID
+    assert "--conversation" in launched_cmds[1]
+    assert launched_cmds[1][launched_cmds[1].index("--conversation") + 1] == clean_conv_id
+    assert session.conversation_id == clean_conv_id
+    assert result.is_error is False
+
+
+@pytest.mark.asyncio
+async def test_status_notification_sink_exception_resilience_retry_loop_004() -> None:
+    """[RETRY-EDGE-002] ProgressSink exception on on_status does not break failover retry execution."""
+    stream_1 = [
+        b'{"error": {"message": "quota exceeded (RESOURCE_EXHAUSTED)"}}\n',
+    ]
+    stream_2 = [
+        b'{"event": "result", "result": {"response": "Turn succeeded despite sink timeout", "status": "SUCCESS"}}\n',
+    ]
+
+    launched = 0
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        nonlocal launched
+        launched += 1
+        proc = AsyncMock()
+        proc.pid = 7000 + launched
+        lines = list(stream_1) if launched == 1 else list(stream_2)
+        retcode = 1 if launched == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True})
+    runner = TurnRunner(process_launcher=mock_launcher, failover_handler=mock_failover)
+
+    # Sink that raises NetworkError when on_status is called
+    faulty_sink = AsyncMock()
+    faulty_sink.on_status.side_effect = NetworkError("Telegram network connection timeout")
+    faulty_sink.on_complete = AsyncMock()
+
+    session = TurnSession(chat_id=1, thread_id=2, conversation_id="conv-fault-sink")
+
+    result = await runner.run_turn_with_failover(
+        prompt="Test resilient status",
+        session=session,
+        sink=faulty_sink,
+    )
+
+    assert launched == 2, "Failover retry must still execute even if sink.on_status throws exception"
+    assert result.is_error is False
+    assert result.final_text == "Turn succeeded despite sink timeout"
+    assert faulty_sink.on_status.called
+    assert faulty_sink.on_complete.called
+
+
+@pytest.mark.asyncio
+async def test_failover_retry_with_none_sink_resilience() -> None:
+    """Passing sink=None does not cause AttributeError or break failover execution."""
+    stream_1 = [
+        b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit"}}\n',
+    ]
+    stream_2 = [
+        b'{"event": "result", "result": {"response": "Completed with None sink", "status": "SUCCESS"}}\n',
+    ]
+
+    launched = 0
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        nonlocal launched
+        launched += 1
+        proc = AsyncMock()
+        proc.pid = 8000 + launched
+        lines = list(stream_1) if launched == 1 else list(stream_2)
+        retcode = 1 if launched == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True})
+    runner = TurnRunner(process_launcher=mock_launcher, failover_handler=mock_failover)
+    session = TurnSession(chat_id=1, thread_id=2, conversation_id="conv-none-sink")
+
+    result = await runner.run_turn_with_failover(
+        prompt="Test none sink",
+        session=session,
+        sink=None,
+    )
+
+    assert launched == 2
+    assert result.is_error is False
+    assert result.final_text == "Completed with None sink"
+
+
+@pytest.mark.asyncio
+async def test_status_notification_cleaned_up_on_retry_exhaustion_failure_retry_loop_004() -> None:
+    """[RETRY-LOOP-004] Transient status notification is deleted even when all failover retries fail."""
+    stream_fail = [
+        b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit exceeded"}}\n',
+    ]
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        proc = AsyncMock()
+        proc.pid = 9000
+        lines = list(stream_fail)
+        proc.returncode = 1
+        proc.wait = AsyncMock(return_value=1)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True})
+    runner = TurnRunner(process_launcher=mock_launcher, failover_handler=mock_failover)
+
+    mock_bot = AsyncMock()
+    status_msg = AsyncMock()
+    status_msg.message_id = 999
+    mock_bot.send_message.return_value = status_msg
+
+    telegram_sink = TelegramProgressSink(
+        bot=mock_bot,
+        chat_id=10,
+        thread_id=20,
+        debounce_interval=0.01,
+    )
+
+    session = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-status-fail")
+
+    result = await runner.run_turn_with_failover(
+        prompt="Task that exhausts all retries",
+        session=session,
+        sink=telegram_sink,
+        max_retries=1,
+    )
+
+    assert result.is_error is True
+    assert mock_bot.delete_message.call_count >= 1, "Status message must be deleted upon final turn error"
+    delete_call = mock_bot.delete_message.call_args_list[-1]
+    assert delete_call.kwargs.get("chat_id") == 10
+    assert delete_call.kwargs.get("message_id") == 999
+
+
+@pytest.mark.asyncio
+async def test_conversation_id_dict_session_full_synchronization(tmp_path: Path) -> None:
+    """[RETRY-LOOP-003] Dict session receives updated conversation_id and step state upon turn completion."""
+    discovered_cid = "conv-dict-sync-999"
+    stream_1 = [
+        f'{{"event": "init", "conversation_id": "{discovered_cid}"}}\n'.encode(),
+        b'{"event": "step_update", "step_update": {"step_index": 4, "state": "ACTIVE"}}\n',
+        b'{"error": {"message": "Resource has been exhausted"}}\n',
+    ]
+    stream_2 = [
+        b'{"event": "step_update", "step_update": {"step_index": 5, "state": "ACTIVE"}}\n',
+        f'{{"event": "result", "result": {{"conversation_id": "{discovered_cid}", "response": "Dict sync success", "status": "SUCCESS"}}}}\n'.encode(),
+    ]
+
+    launched = 0
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        nonlocal launched
+        launched += 1
+        proc = AsyncMock()
+        proc.pid = 9500 + launched
+        lines = list(stream_1) if launched == 1 else list(stream_2)
+        retcode = 1 if launched == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True})
+    runner = TurnRunner(process_launcher=mock_launcher, failover_handler=mock_failover)
+    sink = InMemoryProgressSink()
+
+    dict_session = {
+        "chat_id": 50,
+        "thread_id": 60,
+        "conversation_id": None,
+        "workspace_path": str(tmp_path),
+    }
+
+    result = await runner.run_turn_with_failover(
+        prompt="Sync dict session test",
+        session=dict_session,
+        sink=sink,
+    )
+
+    assert result.is_error is False
+    assert result.conversation_id == discovered_cid
+    assert dict_session["conversation_id"] == discovered_cid
+    assert dict_session["last_synced_step_index"] >= 5
+
 

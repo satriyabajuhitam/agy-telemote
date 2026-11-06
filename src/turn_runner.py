@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import inspect
 import logging
 import mimetypes
 import re
@@ -373,9 +374,18 @@ class TurnRunner:
         else:
             sess = session
 
+        effective_sink: ProgressSink = sink if sink is not None else InMemoryProgressSink()
+        sink = effective_sink
+
         workspace = str(cwd or sess.workspace_path or config.PROJECT_DIR)
         selected_model = model or sess.model or config.DEFAULT_MODEL
-        current_conv_id = sess.conversation_id
+        raw_cid = getattr(sess, "conversation_id", None)
+        current_conv_id = (
+            raw_cid.strip()
+            if isinstance(raw_cid, str) and raw_cid.strip()
+            else None
+        )
+        sess.conversation_id = current_conv_id
 
         raw_effort = effort or sess.effort
         if isinstance(raw_effort, str):
@@ -581,7 +591,12 @@ class TurnRunner:
                 event_type = data.get("event")
 
                 if event_type == "init":
-                    cid = data.get("conversation_id")
+                    raw_init_cid = data.get("conversation_id")
+                    cid = (
+                        raw_init_cid.strip()
+                        if isinstance(raw_init_cid, str) and raw_init_cid.strip()
+                        else None
+                    )
                     if cid and cid != current_conv_id:
                         current_conv_id = cid
                         sess.conversation_id = cid
@@ -663,7 +678,12 @@ class TurnRunner:
 
                 elif event_type == "result":
                     res = data.get("result") if isinstance(data.get("result"), dict) else {}
-                    cid = res.get("conversation_id") or current_conv_id
+                    raw_res_cid = res.get("conversation_id")
+                    cid = (
+                        raw_res_cid.strip()
+                        if isinstance(raw_res_cid, str) and raw_res_cid.strip()
+                        else current_conv_id
+                    )
                     if cid and cid != current_conv_id:
                         current_conv_id = cid
                         sess.conversation_id = cid
@@ -891,7 +911,7 @@ class TurnRunner:
         self,
         prompt: str,
         session: TurnSession | dict[str, Any],
-        sink: ProgressSink,
+        sink: Optional[ProgressSink] = None,
         cwd: Optional[str | Path] = None,
         model: Optional[str] = None,
         timeout: float = 600.0,
@@ -908,12 +928,33 @@ class TurnRunner:
         else:
             sess = session
 
+        raw_cid = getattr(sess, "conversation_id", None)
+        if isinstance(raw_cid, str):
+            clean_cid = raw_cid.strip()
+            sess.conversation_id = clean_cid if clean_cid else None
+        else:
+            sess.conversation_id = None
+
+        if isinstance(session, dict) and sess.conversation_id != session.get("conversation_id"):
+            session["conversation_id"] = sess.conversation_id
+
+        effective_sink: ProgressSink = sink if sink is not None else InMemoryProgressSink()
+
+        def _sync_dict_session(target_result: TurnResult) -> None:
+            if isinstance(session, dict):
+                session_cid = target_result.conversation_id or sess.conversation_id
+                if session_cid:
+                    session["conversation_id"] = session_cid
+                session["last_synced_step_index"] = target_result.last_synced_step_index
+                session["artifacts"] = list(target_result.artifacts)
+                session["delivered_milestones"] = list(target_result.delivered_milestones)
+
         attempt = 0
         while True:
             result = await self.run_turn(
                 prompt=prompt,
                 session=sess,
-                sink=sink,
+                sink=effective_sink,
                 cwd=cwd,
                 model=model,
                 timeout=timeout,
@@ -922,12 +963,21 @@ class TurnRunner:
                 suppress_sink_terminal=True,
             )
 
+            # Preserve conversation_id and delivered milestones immediately upon turn completion/failure
+            if result.conversation_id and isinstance(result.conversation_id, str) and result.conversation_id.strip():
+                sess.conversation_id = result.conversation_id.strip()
+            if result.delivered_milestones:
+                sess.delivered_milestones = list(result.delivered_milestones)
+
             # If the turn succeeded, or did not fail due to quota exhaustion:
             if not result.is_quota_exhausted or not result.is_error:
+                _sync_dict_session(result)
                 if result.is_error:
-                    await sink.on_error(result.final_text or "Agent execution failed.")
+                    if hasattr(effective_sink, "on_error"):
+                        await effective_sink.on_error(result.final_text or "Agent execution failed.")
                 else:
-                    await sink.on_complete(result.final_text, list(result.artifacts))
+                    if hasattr(effective_sink, "on_complete"):
+                        await effective_sink.on_complete(result.final_text, list(result.artifacts))
                 return result
 
             # Quota exhausted: check if budget is reached
@@ -937,14 +987,10 @@ class TurnRunner:
                     attempt,
                     max_retries,
                 )
-                await sink.on_error(result.final_text or "Agent execution failed.")
+                _sync_dict_session(result)
+                if hasattr(effective_sink, "on_error"):
+                    await effective_sink.on_error(result.final_text or "Agent execution failed.")
                 return result
-
-            # Preserve conversation_id and delivered milestones across retries
-            if result.conversation_id:
-                sess.conversation_id = result.conversation_id
-            if result.delivered_milestones:
-                sess.delivered_milestones = list(result.delivered_milestones)
 
             attempt += 1
             logger.info(
@@ -954,4 +1000,12 @@ class TurnRunner:
                 sess.chat_id,
                 sess.thread_id,
             )
+            try:
+                if hasattr(effective_sink, "on_status"):
+                    status_coro = effective_sink.on_status("🔄 Kuota akun habis, beralih ke akun cadangan...")
+                    if inspect.isawaitable(status_coro):
+                        await status_coro
+            except Exception as exc:
+                logger.warning("Failed to emit transient status notification to sink: %s", exc)
+
 
