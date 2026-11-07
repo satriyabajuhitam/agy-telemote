@@ -763,6 +763,8 @@ def test_no_redundant_badrequest_reply_wrappers_in_commands():
     import ast
 
     commands_file = Path("src/handlers/commands.py")
+    if not commands_file.is_file():
+        commands_file = Path(__file__).resolve().parent.parent / "src" / "handlers" / "commands.py"
     tree = ast.parse(commands_file.read_text(encoding="utf-8"))
 
     # Assert no BadRequest imports
@@ -1265,7 +1267,10 @@ async def test_status_handler_queries_topic_queue_counts(tmp_db_path, monkeypatc
 
 def test_no_triplicated_isawaitable_cancel_boilerplate_in_commands():
     """Verifies inspect.isawaitable cancellation boilerplate is completely removed from src/handlers/commands.py."""
-    src_text = Path("src/handlers/commands.py").read_text(encoding="utf-8")
+    commands_file = Path("src/handlers/commands.py")
+    if not commands_file.is_file():
+        commands_file = Path(__file__).resolve().parent.parent / "src" / "handlers" / "commands.py"
+    src_text = commands_file.read_text(encoding="utf-8")
     assert "isawaitable" not in src_text
     assert "task_registry" not in src_text
 
@@ -7007,4 +7012,243 @@ async def test_switch_callback_and_missing_account(monkeypatch):
         in update_real.callback_query.edit_message_text.call_args[0][0]
     )
     update_real.callback_query.answer.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_switch_auth_gate_and_duplicate_callback(monkeypatch):
+    """[CMD-ALERT-EDGE-003] & [CMD-ALERT-EDGE-004]: Authorization gate and duplicate callback idempotency."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+
+    def _make_callback_update(user_id=123, callback_data="switch_account:personal"):
+        update = MagicMock(spec=Update)
+        update.effective_user = MagicMock(spec=User, id=user_id)
+        update.effective_chat = MagicMock(spec=Chat, id=777)
+        query = MagicMock()
+        query.data = callback_data
+        query.message = MagicMock(spec=Message)
+        query.message.message_thread_id = 10
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update.callback_query = query
+        context = MagicMock()
+        return update, context
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # [CMD-ALERT-EDGE-003]: Unauthorized user blocked by check_auth for /quota, /switch, and switch callback
+    # ─────────────────────────────────────────────────────────────────────────
+    mock_switcher_api = MagicMock()
+    mock_switcher_api.get_fleet_quota_summary = MagicMock()
+    mock_switcher_api.get_accounts = MagicMock()
+    mock_switcher_api.list_accounts = MagicMock()
+    mock_switcher_api.switch_account = MagicMock(return_value=True)
+
+    # 1. Unauthenticated / unauthorized user sending /quota
+    update_quota_unauth, context_quota_unauth = make_mock_update(user_id=999, text="/quota")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.quota_handler(update_quota_unauth, context_quota_unauth)
+        if hasattr(commands, "quota_command_handler"):
+            await commands.quota_command_handler(update_quota_unauth, context_quota_unauth)
+
+    update_quota_unauth.message.reply_text.assert_not_called()
+    mock_switcher_api.get_fleet_quota_summary.assert_not_called()
+
+    # 2. Unauthenticated / unauthorized user sending /switch
+    update_switch_unauth, context_switch_unauth = make_mock_update(user_id=999, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.switch_handler(update_switch_unauth, context_switch_unauth)
+        if hasattr(commands, "switch_command_handler"):
+            await commands.switch_command_handler(update_switch_unauth, context_switch_unauth)
+
+    update_switch_unauth.message.reply_text.assert_not_called()
+    mock_switcher_api.get_accounts.assert_not_called()
+    mock_switcher_api.list_accounts.assert_not_called()
+
+    # 3. Unauthenticated / unauthorized user triggering switch callback
+    update_cb_unauth, context_cb_unauth = _make_callback_update(
+        user_id=999, callback_data="switch_account:personal"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.switch_callback_handler(update_cb_unauth, context_cb_unauth)
+
+    mock_switcher_api.switch_account.assert_not_called()
+    update_cb_unauth.callback_query.edit_message_text.assert_not_called()
+    update_cb_unauth.callback_query.answer.assert_called_once()
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # [CMD-ALERT-EDGE-004]: Active account is "work", user rapidly taps "personal" twice within 100ms
+    # ─────────────────────────────────────────────────────────────────────────
+    current_active_acc = "work"
+    switch_call_count = 0
+
+    mock_idempotent_api = MagicMock()
+
+    def _mock_get_active_account():
+        m = MagicMock()
+        m.name = current_active_acc
+        return m
+
+    def _mock_switch_account(name, reload_server=False):
+        nonlocal current_active_acc, switch_call_count
+        switch_call_count += 1
+        current_active_acc = name
+        return True
+
+    mock_idempotent_api.get_active_account = MagicMock(side_effect=_mock_get_active_account)
+    mock_idempotent_api.switch_account = MagicMock(side_effect=_mock_switch_account)
+
+    update1, context1 = _make_callback_update(user_id=123, callback_data="switch_account:personal")
+    update2, context2 = _make_callback_update(user_id=123, callback_data="switch_account:personal")
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_idempotent_api}):
+        # First callback switches account and answers query
+        await commands.switch_callback_handler(update1, context1)
+        # Second callback arrives rapidly (within 100ms)
+        await commands.switch_callback_handler(update2, context2)
+
+    # First callback switched account and edited message
+    update1.callback_query.edit_message_text.assert_called_once()
+    assert (
+        "✅ Berhasil beralih ke akun: personal"
+        in update1.callback_query.edit_message_text.call_args[0][0]
+    )
+    update1.callback_query.answer.assert_called_once()
+
+    # Second callback detected "personal" already active
+    # Assert switch_account called exactly once (no duplicate disk writes)
+    assert switch_call_count == 1
+    mock_idempotent_api.switch_account.assert_called_once_with(name="personal", reload_server=False)
+
+    # Second callback acknowledged with "Akun sudah aktif"
+    update2.callback_query.answer.assert_called_once_with("Akun sudah aktif")
+
+    # ── Concurrent rapid duplicate callback execution (within 100ms) ──
+    current_active_concurrent = "work"
+    concurrent_switch_count = 0
+
+    mock_concurrent_api = MagicMock()
+
+    def _mock_concurrent_get():
+        m = MagicMock()
+        m.name = current_active_concurrent
+        return m
+
+    def _mock_concurrent_switch(name, reload_server=False):
+        nonlocal current_active_concurrent, concurrent_switch_count
+        concurrent_switch_count += 1
+        current_active_concurrent = name
+        return True
+
+    mock_concurrent_api.get_active_account = MagicMock(side_effect=_mock_concurrent_get)
+    mock_concurrent_api.switch_account = MagicMock(side_effect=_mock_concurrent_switch)
+
+    update_c1, context_c1 = _make_callback_update(user_id=123, callback_data="switch_account:personal")
+    update_c2, context_c2 = _make_callback_update(user_id=123, callback_data="switch_account:personal")
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_concurrent_api}):
+        await asyncio.gather(
+            commands.switch_callback_handler(update_c1, context_c1),
+            commands.switch_callback_handler(update_c2, context_c2),
+        )
+
+    assert concurrent_switch_count == 1
+    # One answered normally, the other acknowledged with "Akun sudah aktif"
+    all_answers = [
+        str(update_c1.callback_query.answer.call_args),
+        str(update_c2.callback_query.answer.call_args),
+    ]
+    assert any("Akun sudah aktif" in a for a in all_answers)
+
+    # ── When account is already active before any tap ──
+    mock_already_active_api = MagicMock()
+    mock_active_info = MagicMock()
+    mock_active_info.name = "personal"
+    mock_already_active_api.get_active_account.return_value = mock_active_info
+    mock_already_active_api.switch_account = MagicMock(return_value=True)
+
+    update_already, context_already = _make_callback_update(
+        user_id=123, callback_data="switch_account:personal"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_already_active_api}):
+        await commands.switch_callback_handler(update_already, context_already)
+
+    mock_already_active_api.switch_account.assert_not_called()
+    update_already.callback_query.answer.assert_called_once_with("Akun sudah aktif")
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # [ADVERSARIAL STRESS-TEST]: Event-loop lock reusability & mutual exclusion
+    # ─────────────────────────────────────────────────────────────────────────
+    lock1 = commands._get_switch_lock()
+    lock2 = commands._get_switch_lock()
+    assert lock1 is lock2, "Switch lock must be a single shared instance within the running loop"
+
+    # Verify concurrency serialization with asynchronous delay
+    concurrent_switches_delayed = 0
+    mock_async_api = MagicMock()
+    async_active = "work"
+
+    def _async_get_active():
+        m = MagicMock()
+        m.name = async_active
+        return m
+
+    def _async_switch(name, reload_server=False):
+        nonlocal async_active, concurrent_switches_delayed
+        concurrent_switches_delayed += 1
+        async_active = name
+        return True
+
+    mock_async_api.get_active_account = MagicMock(side_effect=_async_get_active)
+    mock_async_api.switch_account = MagicMock(side_effect=_async_switch)
+
+    update_d1, context_d1 = _make_callback_update(user_id=123, callback_data="switch_account:personal")
+    update_d2, context_d2 = _make_callback_update(user_id=123, callback_data="switch_account:personal")
+
+    # Inject slight network delay in edit_message_text to test mutual exclusion across yield
+    async def _delayed_edit(*args, **kwargs):
+        await asyncio.sleep(0.01)
+
+    update_d1.callback_query.edit_message_text = AsyncMock(side_effect=_delayed_edit)
+    update_d2.callback_query.edit_message_text = AsyncMock(side_effect=_delayed_edit)
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_async_api}):
+        await asyncio.gather(
+            commands.switch_callback_handler(update_d1, context_d1),
+            commands.switch_callback_handler(update_d2, context_d2),
+        )
+
+    assert concurrent_switches_delayed == 1, "Concurrent switch calls must be serialized without duplicate disk writes"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # [ADVERSARIAL STRESS-TEST]: None & malformed update safety
+    # ─────────────────────────────────────────────────────────────────────────
+    from src.auth import check_auth
+    assert check_auth(None) is False
+    assert check_auth(MagicMock(effective_user=None)) is False
+
+    # Handlers must safely return on None without unhandled AttributeError
+    await commands.quota_handler(None, MagicMock())
+    await commands.switch_handler(None, MagicMock())
+    await commands.switch_callback_handler(None, MagicMock())
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # [ADVERSARIAL STRESS-TEST]: Empty callback data and Telegram edit error resilience
+    # ─────────────────────────────────────────────────────────────────────────
+    # Empty callback data
+    update_empty, context_empty = _make_callback_update(user_id=123, callback_data="switch_account:")
+    await commands.switch_callback_handler(update_empty, context_empty)
+    update_empty.callback_query.answer.assert_called_once()
+
+    # Telegram BadRequest resilience on edit_message_text
+    update_err, context_err = _make_callback_update(user_id=123, callback_data="switch_account:personal")
+    update_err.callback_query.edit_message_text = AsyncMock(
+        side_effect=BadRequest("Message is not modified")
+    )
+    mock_err_api = MagicMock()
+    mock_err_api.get_active_account.return_value = MagicMock(name="work")
+    mock_err_api.switch_account.return_value = True
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_err_api}):
+        await commands.switch_callback_handler(update_err, context_err)
+    update_err.callback_query.answer.assert_called_once()
+
 

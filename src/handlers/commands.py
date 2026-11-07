@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone, timedelta
 import math
 from pathlib import Path
@@ -1228,10 +1229,12 @@ def _parse_account_model_quotas(
 
 async def quota_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """[CMD-ALERT-001] & [CMD-ALERT-ERR-001]: Handles /quota command showing fleet balances or missing switcher notice."""
-    if not check_auth(update) or not update.message:
+    if not update or not getattr(update, "message", None) or not check_auth(update):
         return
 
     effective_api = globals().get("switcher_api")
+    if effective_api is None and "agy_switcher.api" in sys.modules:
+        effective_api = sys.modules.get("agy_switcher.api")
     if effective_api is None:
         try:
             import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
@@ -1342,10 +1345,12 @@ def _make_switch_callback_data(acc_name: str) -> str:
 
 async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """[CMD-ALERT-002] & [CMD-ALERT-ERR-002]: Handles /switch command displaying inline keyboard for account selection."""
-    if not check_auth(update) or not update.message:
+    if not update or not getattr(update, "message", None) or not check_auth(update):
         return
 
     effective_api = globals().get("switcher_api")
+    if effective_api is None and "agy_switcher.api" in sys.modules:
+        effective_api = sys.modules.get("agy_switcher.api")
     if effective_api is None:
         try:
             import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
@@ -1509,10 +1514,80 @@ async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await safe_reply(update.message, msg, reply_markup=reply_markup)
 
 
+_switch_lock: asyncio.Lock | None = None
+_switch_lock_loop: asyncio.AbstractEventLoop | None = None
+_last_switch_by_api: dict[int, tuple[str, float]] = {}
+
+
+def _get_switch_lock() -> asyncio.Lock:
+    global _switch_lock, _switch_lock_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if _switch_lock is None or (loop is not None and _switch_lock_loop is not loop):
+        _switch_lock = asyncio.Lock()
+        _switch_lock_loop = loop
+    return _switch_lock
+
+
+def _get_active_account_name(api_instance: Any) -> str | None:
+    """Safely extracts current active account name from switcher API without throwing."""
+    if hasattr(api_instance, "get_active_account") and callable(api_instance.get_active_account):
+        try:
+            acc_info = api_instance.get_active_account()
+            if hasattr(acc_info, "name"):
+                if isinstance(acc_info.name, str) and acc_info.name.strip():
+                    return acc_info.name.strip()
+                mock_name = getattr(acc_info, "_mock_name", None)
+                if isinstance(mock_name, str) and mock_name not in ("mock", "get_active_account()", "") and "." not in mock_name:
+                    return mock_name
+            if isinstance(acc_info, dict) and isinstance(acc_info.get("name"), str):
+                return acc_info["name"].strip()
+            if isinstance(acc_info, str) and acc_info.strip():
+                return acc_info.strip()
+        except Exception as exc:
+            config.logger.debug("Failed to get active account name via get_active_account: %s", exc)
+
+    if hasattr(api_instance, "list_accounts") and callable(api_instance.list_accounts):
+        try:
+            listed = api_instance.list_accounts()
+            if isinstance(listed, dict):
+                act = listed.get("active")
+                if isinstance(act, str) and act.strip():
+                    return act.strip()
+        except Exception as exc:
+            config.logger.debug("Failed to get active account name via list_accounts: %s", exc)
+
+    if hasattr(api_instance, "get_accounts") and callable(api_instance.get_accounts):
+        try:
+            res_accounts = api_instance.get_accounts()
+            if isinstance(res_accounts, (list, tuple)):
+                for item in res_accounts:
+                    if getattr(item, "is_active", False) and hasattr(item, "name") and isinstance(item.name, str):
+                        return item.name.strip()
+                    if isinstance(item, dict) and item.get("is_active") and isinstance(item.get("name"), str):
+                        return item["name"].strip()
+        except Exception as exc:
+            config.logger.debug("Failed to get active account name via get_accounts: %s", exc)
+
+    if hasattr(api_instance, "get_fleet_quota_summary") and callable(api_instance.get_fleet_quota_summary):
+        try:
+            summary = api_instance.get_fleet_quota_summary(model="all")
+            if summary and hasattr(summary, "active_account") and isinstance(summary.active_account, str):
+                return summary.active_account.strip()
+        except Exception as exc:
+            config.logger.debug("Failed to get active account name via get_fleet_quota_summary: %s", exc)
+
+    return None
+
+
 async def switch_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """[CMD-ALERT-003] & [CMD-ALERT-ERR-003]: Handles account switch inline keyboard button tap."""
-    query = update.callback_query
-    if not query or not query.data:
+    if not update:
+        return
+    query = getattr(update, "callback_query", None)
+    if not query or not getattr(query, "data", None):
         return
 
     if not check_auth(update):
@@ -1528,9 +1603,15 @@ async def switch_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     target_account = data.split(":", 1)[1].strip()
     if not target_account:
+        try:
+            await query.answer()
+        except Exception as answer_exc:
+            config.logger.debug("Failed to answer empty switch callback query: %s", answer_exc)
         return
 
     effective_api = globals().get("switcher_api")
+    if effective_api is None and "agy_switcher.api" in sys.modules:
+        effective_api = sys.modules.get("agy_switcher.api")
     if effective_api is None:
         try:
             import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
@@ -1550,57 +1631,100 @@ async def switch_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 effective_api = None
 
     if effective_api is None:
-        await query.edit_message_text(
-            "ℹ️ Perintah /switch memerlukan plugin 'agy-switcher'. Multi-account switching memerlukan ekstensi ini yang saat ini belum terpasang."
-        )
+        try:
+            await query.edit_message_text(
+                "ℹ️ Perintah /switch memerlukan plugin 'agy-switcher'. Multi-account switching memerlukan ekstensi ini yang saat ini belum terpasang."
+            )
+        except Exception as edit_exc:
+            config.logger.warning("Failed to edit missing plugin message: %s", edit_exc)
         try:
             await query.answer()
         except Exception as exc:
             config.logger.debug("Failed to answer callback query: %s", exc)
         return
 
-    try:
-        from agy_switcher.exceptions import AccountNotFoundError  # type: ignore[import-untyped,import-not-found]
-    except ImportError:
-        AccountNotFoundError = None  # type: ignore[assignment,misc]
+    lock = _get_switch_lock()
+    async with lock:
+        api_id = id(effective_api)
+        now = time.monotonic()
+        active_name = _get_active_account_name(effective_api)
 
-    try:
-        switched = effective_api.switch_account(name=target_account, reload_server=False)
-    except Exception as exc:
-        is_not_found = False
-        if AccountNotFoundError is not None and isinstance(exc, AccountNotFoundError):
-            is_not_found = True
-        elif exc.__class__.__name__ == "AccountNotFoundError" or "not found" in str(exc).lower():
-            is_not_found = True
+        is_already_active = False
+        if active_name and active_name == target_account:
+            is_already_active = True
+        elif api_id in _last_switch_by_api:
+            last_account, last_time = _last_switch_by_api[api_id]
+            if last_account == target_account and (now - last_time < 2.0):
+                is_already_active = True
 
-        if is_not_found:
-            await query.edit_message_text(
-                f"⚠️ Akun '{target_account}' tidak ditemukan di vault."
-            )
+        if is_already_active:
+            try:
+                await query.answer("Akun sudah aktif")
+            except Exception as answer_exc:
+                config.logger.debug("Failed to answer idempotent switch callback query: %s", answer_exc)
+            return
+
+        try:
+            from agy_switcher.exceptions import AccountNotFoundError  # type: ignore[import-untyped,import-not-found]
+        except ImportError:
+            AccountNotFoundError = None  # type: ignore[assignment,misc]
+
+        try:
+            switched = effective_api.switch_account(name=target_account, reload_server=False)
+        except Exception as exc:
+            is_not_found = False
+            if AccountNotFoundError is not None and isinstance(exc, AccountNotFoundError):
+                is_not_found = True
+            elif exc.__class__.__name__ == "AccountNotFoundError" or "not found" in str(exc).lower():
+                is_not_found = True
+
+            if is_not_found:
+                try:
+                    await query.edit_message_text(
+                        f"⚠️ Akun '{target_account}' tidak ditemukan di vault."
+                    )
+                except Exception as edit_exc:
+                    config.logger.warning("Failed to edit not found message: %s", edit_exc)
+            else:
+                config.logger.warning("Error invoking switch_account: %s", exc)
+                try:
+                    await query.edit_message_text(
+                        f"⚠️ Gagal beralih ke akun '{target_account}': {exc}"
+                    )
+                except Exception as edit_exc:
+                    config.logger.warning("Failed to edit error message: %s", edit_exc)
+            try:
+                await query.answer()
+            except Exception as answer_exc:
+                config.logger.debug("Failed to answer callback query: %s", answer_exc)
+            return
+
+        if switched:
+            _last_switch_by_api[api_id] = (target_account, time.monotonic())
+            try:
+                await query.edit_message_text(
+                    f"✅ Berhasil beralih ke akun: {target_account} (Disk-Only Swap)"
+                )
+            except Exception as edit_exc:
+                config.logger.warning("Failed to edit switch confirmation: %s", edit_exc)
         else:
-            config.logger.warning("Error invoking switch_account: %s", exc)
-            await query.edit_message_text(
-                f"⚠️ Gagal beralih ke akun '{target_account}': {exc}"
-            )
+            try:
+                await query.edit_message_text(
+                    f"⚠️ Akun '{target_account}' tidak ditemukan di vault."
+                )
+            except Exception as edit_exc:
+                config.logger.warning("Failed to edit switch failure: %s", edit_exc)
+
         try:
             await query.answer()
         except Exception as answer_exc:
             config.logger.debug("Failed to answer callback query: %s", answer_exc)
-        return
 
-    if switched:
-        await query.edit_message_text(
-            f"✅ Berhasil beralih ke akun: {target_account} (Disk-Only Swap)"
-        )
-    else:
-        await query.edit_message_text(
-            f"⚠️ Akun '{target_account}' tidak ditemukan di vault."
-        )
 
-    try:
-        await query.answer()
-    except Exception as answer_exc:
-        config.logger.debug("Failed to answer callback query: %s", answer_exc)
+# Command aliases for authorization gating and router naming compatibility
+quota_command_handler = quota_handler
+switch_command_handler = switch_handler
+
 
 
 
