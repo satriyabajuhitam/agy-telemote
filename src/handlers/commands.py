@@ -1509,3 +1509,98 @@ async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await safe_reply(update.message, msg, reply_markup=reply_markup)
 
 
+async def switch_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """[CMD-ALERT-003] & [CMD-ALERT-ERR-003]: Handles account switch inline keyboard button tap."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    if not check_auth(update):
+        try:
+            await query.answer()
+        except Exception as exc:
+            config.logger.warning("Failed to answer unauthorized callback query: %s", exc)
+        return
+
+    data = query.data
+    if not data.startswith("switch_account:"):
+        return
+
+    target_account = data.split(":", 1)[1].strip()
+    if not target_account:
+        return
+
+    effective_api = globals().get("switcher_api")
+    if effective_api is None:
+        try:
+            import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+            effective_api = switcher_api
+        except ImportError:
+            try:
+                candidate_paths = [
+                    Path("/srv/agy-workspaces/booster/agy-switcher/scripts"),
+                    Path(__file__).resolve().parent.parent.parent / "agy-switcher" / "scripts",
+                ]
+                for p in candidate_paths:
+                    if p.is_dir() and str(p) not in sys.path:
+                        sys.path.insert(0, str(p))
+                import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+                effective_api = switcher_api
+            except ImportError:
+                effective_api = None
+
+    if effective_api is None:
+        await query.edit_message_text(
+            "ℹ️ Perintah /switch memerlukan plugin 'agy-switcher'. Multi-account switching memerlukan ekstensi ini yang saat ini belum terpasang."
+        )
+        try:
+            await query.answer()
+        except Exception as exc:
+            config.logger.debug("Failed to answer callback query: %s", exc)
+        return
+
+    try:
+        from agy_switcher.exceptions import AccountNotFoundError  # type: ignore[import-untyped,import-not-found]
+    except ImportError:
+        AccountNotFoundError = None  # type: ignore[assignment,misc]
+
+    try:
+        switched = effective_api.switch_account(name=target_account, reload_server=False)
+    except Exception as exc:
+        is_not_found = False
+        if AccountNotFoundError is not None and isinstance(exc, AccountNotFoundError):
+            is_not_found = True
+        elif exc.__class__.__name__ == "AccountNotFoundError" or "not found" in str(exc).lower():
+            is_not_found = True
+
+        if is_not_found:
+            await query.edit_message_text(
+                f"⚠️ Akun '{target_account}' tidak ditemukan di vault."
+            )
+        else:
+            config.logger.warning("Error invoking switch_account: %s", exc)
+            await query.edit_message_text(
+                f"⚠️ Gagal beralih ke akun '{target_account}': {exc}"
+            )
+        try:
+            await query.answer()
+        except Exception as answer_exc:
+            config.logger.debug("Failed to answer callback query: %s", answer_exc)
+        return
+
+    if switched:
+        await query.edit_message_text(
+            f"✅ Berhasil beralih ke akun: {target_account} (Disk-Only Swap)"
+        )
+    else:
+        await query.edit_message_text(
+            f"⚠️ Akun '{target_account}' tidak ditemukan di vault."
+        )
+
+    try:
+        await query.answer()
+    except Exception as answer_exc:
+        config.logger.debug("Failed to answer callback query: %s", answer_exc)
+
+
+

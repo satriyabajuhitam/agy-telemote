@@ -805,7 +805,40 @@ def test_build_application_registers_effort_command_and_callback():
     assert match_eff is not None and bool(match_eff)
 
 
+def test_build_application_registers_switch_callback():
+    """Scenario [REG-SWITCH]: Bot Application Registers CallbackQueryHandler for switch_account."""
+    app = bot.build_application("123456:dummy_test_token")
+    registered_handlers = app.handlers[0]
+
+    callback_query_handlers = [
+        h for h in registered_handlers if isinstance(h, CallbackQueryHandler)
+    ]
+    switch_callbacks = [
+        h
+        for h in callback_query_handlers
+        if h.pattern is not None and h.pattern.pattern == r"^switch_account:"
+    ]
+    assert len(switch_callbacks) == 1, (
+        "Expected exactly one CallbackQueryHandler registered with pattern '^switch_account:'"
+    )
+    assert switch_callbacks[0].callback == commands.switch_callback_handler
+
+    dummy_user = User(id=1, first_name="TestUser", is_bot=False)
+    switch_update = Update(
+        update_id=202,
+        callback_query=CallbackQuery(
+            id="q_switch",
+            from_user=dummy_user,
+            chat_instance="ci_test",
+            data="switch_account:personal",
+        ),
+    )
+    match_switch = switch_callbacks[0].check_update(switch_update)
+    assert match_switch is not None and bool(match_switch)
+
+
 def test_unregistered_command_prefix_routes_to_standard_processing_err_07():
+
     """Scenario [ERR-07]: Unrecognized Command Prefix Does Not Trigger Directive Routing.
 
     GIVEN an incoming message containing an unregistered command '/unknown_directive test',

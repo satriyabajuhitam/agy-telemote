@@ -260,6 +260,11 @@ def build_application(token: Optional[str] = None) -> Application:
             commands.effort_callback_handler, pattern=r"^effort_set:"
         )
     )
+    app.add_handler(
+        CallbackQueryHandler(
+            commands.switch_callback_handler, pattern=r"^switch_account:"
+        )
+    )
 
     # Fallback Message Router (Text, Voice, Photos, Documents)
     app.add_handler(

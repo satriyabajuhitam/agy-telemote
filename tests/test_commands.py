@@ -6884,7 +6884,127 @@ async def test_switch_command_and_missing_switcher(monkeypatch):
     ]
 
 
+@pytest.mark.asyncio
+async def test_switch_callback_and_missing_account(monkeypatch):
+    """[CMD-ALERT-003] & [CMD-ALERT-ERR-003]: Tests switch_callback_handler execution and missing account error handling."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
 
+    def _make_callback_update(user_id=123, callback_data="switch_account:personal"):
+        update = MagicMock(spec=Update)
+        update.effective_user = MagicMock(spec=User, id=user_id)
+        update.effective_chat = MagicMock(spec=Chat, id=777)
+        query = MagicMock()
+        query.data = callback_data
+        query.message = MagicMock(spec=Message)
+        query.message.message_thread_id = 10
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update.callback_query = query
+        context = MagicMock()
+        return update, context
 
+    # ── [CMD-ALERT-003] Authorized user switches to personal account ──
+    mock_switcher_api = MagicMock()
+    mock_switcher_api.switch_account = MagicMock(return_value=True)
 
+    update_ok, context_ok = _make_callback_update(user_id=123, callback_data="switch_account:personal")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.switch_callback_handler(update_ok, context_ok)
+
+    mock_switcher_api.switch_account.assert_called_once_with(name="personal", reload_server=False)
+    update_ok.callback_query.edit_message_text.assert_called_once()
+    assert (
+        "✅ Berhasil beralih ke akun: personal (Disk-Only Swap)"
+        in update_ok.callback_query.edit_message_text.call_args[0][0]
+    )
+    update_ok.callback_query.answer.assert_called_once()
+
+    # ── [CMD-ALERT-ERR-003] Account deleted from vault: switch_account raises AccountNotFoundError ──
+    try:
+        from agy_switcher.exceptions import AccountNotFoundError
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.exceptions import AccountNotFoundError
+
+    mock_missing_api = MagicMock()
+    mock_missing_api.switch_account = MagicMock(
+        side_effect=AccountNotFoundError("Account 'deleted-acc' not found in vault")
+    )
+
+    update_err_exc, context_err_exc = _make_callback_update(
+        user_id=123, callback_data="switch_account:deleted-acc"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_missing_api}):
+        await commands.switch_callback_handler(update_err_exc, context_err_exc)
+
+    mock_missing_api.switch_account.assert_called_once_with(name="deleted-acc", reload_server=False)
+    update_err_exc.callback_query.edit_message_text.assert_called_once()
+    assert (
+        "⚠️ Akun 'deleted-acc' tidak ditemukan di vault."
+        in update_err_exc.callback_query.edit_message_text.call_args[0][0]
+    )
+    update_err_exc.callback_query.answer.assert_called_once()
+
+    # ── [CMD-ALERT-ERR-003] Account deleted from vault: switch_account returns False ──
+    mock_false_api = MagicMock()
+    mock_false_api.switch_account = MagicMock(return_value=False)
+
+    update_err_false, context_err_false = _make_callback_update(
+        user_id=123, callback_data="switch_account:deleted-acc"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_false_api}):
+        await commands.switch_callback_handler(update_err_false, context_err_false)
+
+    mock_false_api.switch_account.assert_called_once_with(name="deleted-acc", reload_server=False)
+    update_err_false.callback_query.edit_message_text.assert_called_once()
+    assert (
+        "⚠️ Akun 'deleted-acc' tidak ditemukan di vault."
+        in update_err_false.callback_query.edit_message_text.call_args[0][0]
+    )
+    update_err_false.callback_query.answer.assert_called_once()
+
+    # ── Unauthorized user is rejected without switching ──
+    mock_unauth_api = MagicMock()
+    mock_unauth_api.switch_account = MagicMock(return_value=True)
+
+    update_unauth, context_unauth = _make_callback_update(
+        user_id=999, callback_data="switch_account:personal"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_unauth_api}):
+        await commands.switch_callback_handler(update_unauth, context_unauth)
+
+    mock_unauth_api.switch_account.assert_not_called()
+    update_unauth.callback_query.edit_message_text.assert_not_called()
+
+    # ── Missing agy-switcher library error handling ──
+    update_no_plugin, context_no_plugin = _make_callback_update(
+        user_id=123, callback_data="switch_account:personal"
+    )
+    with patch.dict("sys.modules", {"agy_switcher": None, "agy_switcher.api": None}):
+        if hasattr(commands, "switcher_api"):
+            monkeypatch.setattr(commands, "switcher_api", None)
+        await commands.switch_callback_handler(update_no_plugin, context_no_plugin)
+
+    update_no_plugin.callback_query.edit_message_text.assert_called_once()
+    assert "agy-switcher" in update_no_plugin.callback_query.edit_message_text.call_args[0][0].lower()
+
+    # ── Real agy_switcher.api integration: missing account raises real AccountNotFoundError ──
+    try:
+        import agy_switcher.api as real_api
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        import agy_switcher.api as real_api
+
+    update_real, context_real = _make_callback_update(
+        user_id=123, callback_data="switch_account:nonexistent-vault-acc-xyz"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": real_api}):
+        await commands.switch_callback_handler(update_real, context_real)
+
+    update_real.callback_query.edit_message_text.assert_called_once()
+    assert (
+        "⚠️ Akun 'nonexistent-vault-acc-xyz' tidak ditemukan di vault."
+        in update_real.callback_query.edit_message_text.call_args[0][0]
+    )
+    update_real.callback_query.answer.assert_called_once()
 
