@@ -6671,3 +6671,220 @@ async def test_quota_command_and_missing_switcher(monkeypatch):
     assert "45m" in dc_reply or "cooldown" in dc_reply.lower() or "reset" in dc_reply.lower()
 
 
+@pytest.mark.asyncio
+async def test_switch_command_and_missing_switcher(monkeypatch):
+    """[CMD-ALERT-002] & [CMD-ALERT-ERR-002]: Verifies /switch command displays inline keyboard with account buttons or missing notice."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+
+    # ── [CMD-ALERT-002] Authorized user sends /switch with accounts in vault ──
+    mock_summary = MagicMock()
+    mock_summary.active_account = "work"
+    mock_summary.accounts = {
+        "work": {"gemini": {"quota": 90}},
+        "personal": {"gemini": {"quota": 80}},
+        "backup": {"gemini": {"quota": 70}},
+    }
+
+    mock_switcher_api = MagicMock()
+    mock_switcher_api.get_fleet_quota_summary = MagicMock(return_value=mock_summary)
+    del mock_switcher_api.list_accounts  # ensure fallback to get_fleet_quota_summary is tested
+
+    update, context = make_mock_update(user_id=123, text="/switch")
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.switch_handler(update, context)
+
+    mock_switcher_api.get_fleet_quota_summary.assert_called_once_with(model="all")
+    update.message.reply_text.assert_called_once()
+    reply_args, reply_kwargs = update.message.reply_text.call_args
+    assert "Pilih Akun" in reply_args[0] or "pilih" in reply_args[0].lower()
+
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, InlineKeyboardMarkup)
+
+    # Flatten keyboard buttons
+    buttons = [b for row in reply_markup.inline_keyboard for b in row]
+    button_texts = [b.text for b in buttons]
+    callback_datas = [b.callback_data for b in buttons]
+
+    assert button_texts == ["✅ work (Active)", "🔄 personal", "🔄 backup"]
+    assert callback_datas == [
+        "switch_account:work",
+        "switch_account:personal",
+        "switch_account:backup",
+    ]
+
+    # ── [CMD-ALERT-002] Alternative: list_accounts provided on switcher_api ──
+    mock_list_api = MagicMock()
+    mock_list_api.list_accounts = MagicMock(
+        return_value={
+            "active": "work",
+            "accounts": [
+                {"name": "work", "is_active": True},
+                {"name": "personal", "is_active": False},
+                {"name": "backup", "is_active": False},
+            ],
+        }
+    )
+    update_list, context_list = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_list_api}):
+        await commands.switch_handler(update_list, context_list)
+
+    mock_list_api.list_accounts.assert_called_once()
+    update_list.message.reply_text.assert_called_once()
+    markup_list = update_list.message.reply_text.call_args[1].get("reply_markup")
+    assert isinstance(markup_list, InlineKeyboardMarkup)
+    assert [b.text for row in markup_list.inline_keyboard for b in row] == [
+        "✅ work (Active)",
+        "🔄 personal",
+        "🔄 backup",
+    ]
+
+    # ── Edge Case: get_accounts() API support and empty list ──
+    mock_get_acc_api = MagicMock()
+    mock_get_acc_api.get_accounts = MagicMock(return_value=[])
+    update_get_empty, context_get_empty = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_get_acc_api}):
+        await commands.switch_handler(update_get_empty, context_get_empty)
+    update_get_empty.message.reply_text.assert_called_once()
+    assert "Tidak ada akun" in update_get_empty.message.reply_text.call_args[0][0]
+
+    # ── Edge Case: get_accounts() with objects & active account ──
+    mock_acc_1 = MagicMock()
+    mock_acc_1.name = "work"
+    mock_acc_1.is_active = True
+    mock_acc_2 = MagicMock()
+    mock_acc_2.name = "personal"
+    mock_acc_2.is_active = False
+
+    mock_get_acc_api.get_accounts = MagicMock(return_value=[mock_acc_1, mock_acc_2])
+    update_get_acc, context_get_acc = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_get_acc_api}):
+        await commands.switch_handler(update_get_acc, context_get_acc)
+    update_get_acc.message.reply_text.assert_called_once()
+    markup_get = update_get_acc.message.reply_text.call_args[1].get("reply_markup")
+    assert isinstance(markup_get, InlineKeyboardMarkup)
+    assert [b.text for row in markup_get.inline_keyboard for b in row] == [
+        "✅ work (Active)",
+        "🔄 personal",
+    ]
+
+    # ── Edge Case: No active account (all standby) ──
+    mock_no_active_api = MagicMock()
+    mock_no_active_api.list_accounts = MagicMock(
+        return_value={
+            "active": None,
+            "accounts": [
+                {"name": "acc1", "is_active": False},
+                {"name": "acc2", "is_active": False},
+            ],
+        }
+    )
+    mock_no_active_api.get_active_account = MagicMock(return_value=None)
+    update_no_act, context_no_act = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_no_active_api}):
+        await commands.switch_handler(update_no_act, context_no_act)
+    update_no_act.message.reply_text.assert_called_once()
+    markup_no_act = update_no_act.message.reply_text.call_args[1].get("reply_markup")
+    assert [b.text for row in markup_no_act.inline_keyboard for b in row] == [
+        "🔄 acc1",
+        "🔄 acc2",
+    ]
+
+    # ── Edge Case: switcher_api raises unexpected exception ──
+    mock_exploding_api = MagicMock()
+    mock_exploding_api.get_accounts = MagicMock(side_effect=RuntimeError("Vault filesystem corrupted"))
+    mock_exploding_api.list_accounts = MagicMock(side_effect=RuntimeError("Vault filesystem corrupted"))
+    mock_exploding_api.get_fleet_quota_summary = MagicMock(side_effect=RuntimeError("Vault filesystem corrupted"))
+    mock_exploding_api.get_active_account = MagicMock(side_effect=RuntimeError("Vault filesystem corrupted"))
+    update_exc, context_exc = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_exploding_api}):
+        await commands.switch_handler(update_exc, context_exc)
+    update_exc.message.reply_text.assert_called_once()
+    assert "Gagal mengambil daftar akun" in update_exc.message.reply_text.call_args[0][0]
+
+    # ── Edge Case: Long account alias bounded to 64 bytes in callback_data ──
+    long_alias = "a" * 60  # 60 chars + 15 chars prefix = 75 chars > 64 bytes
+    mock_long_api = MagicMock()
+    mock_long_api.list_accounts = MagicMock(
+        return_value={
+            "active": long_alias,
+            "accounts": [{"name": long_alias, "is_active": True}],
+        }
+    )
+    update_long, context_long = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_long_api}):
+        await commands.switch_handler(update_long, context_long)
+    update_long.message.reply_text.assert_called_once()
+    markup_long = update_long.message.reply_text.call_args[1].get("reply_markup")
+    long_button = markup_long.inline_keyboard[0][0]
+    assert len(long_button.callback_data.encode("utf-8")) <= 64
+    assert long_button.callback_data.startswith("switch_account:")
+
+
+    # ── [CMD-ALERT-ERR-002] Missing agy-switcher catches absence of switcher_api ──
+    update_err, context_err = make_mock_update(user_id=123, text="/switch")
+
+    with patch.dict("sys.modules", {"agy_switcher": None, "agy_switcher.api": None}):
+        if hasattr(commands, "switcher_api"):
+            monkeypatch.setattr(commands, "switcher_api", None)
+        await commands.switch_handler(update_err, context_err)
+
+    update_err.message.reply_text.assert_called_once()
+    err_reply = update_err.message.reply_text.call_args[0][0]
+    assert "agy-switcher" in err_reply.lower()
+    assert "multi-account" in err_reply.lower() or "perintah /switch" in err_reply.lower()
+
+    # ── Unauthorized user is silently ignored ──
+    update_unauth, context_unauth = make_mock_update(user_id=999, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.switch_handler(update_unauth, context_unauth)
+    update_unauth.message.reply_text.assert_not_called()
+
+    # ── Edge Case: Empty accounts in vault ──
+    mock_empty_api = MagicMock()
+    mock_empty_api.list_accounts = MagicMock(return_value={"active": None, "accounts": []})
+    update_empty, context_empty = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_empty_api}):
+        await commands.switch_handler(update_empty, context_empty)
+    update_empty.message.reply_text.assert_called_once()
+    assert "Tidak ada akun" in update_empty.message.reply_text.call_args[0][0]
+
+    # ── Real FleetQuotaSummary integration verification ──
+    try:
+        from agy_switcher.models import FleetQuotaSummary
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary
+
+    dataclass_summary = FleetQuotaSummary(
+        total_accounts=3,
+        active_account="work",
+        accounts={
+            "work": {"gemini": {"quota": 90}},
+            "personal": {"gemini": {"quota": 70}},
+            "backup": {"gemini": {"quota": 50}},
+        },
+        model="all",
+        timestamp=1730000000.0,
+    )
+    mock_real_api = MagicMock()
+    mock_real_api.get_fleet_quota_summary = MagicMock(return_value=dataclass_summary)
+    del mock_real_api.list_accounts
+    update_dc, context_dc = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_real_api}):
+        await commands.switch_handler(update_dc, context_dc)
+    update_dc.message.reply_text.assert_called_once()
+    dc_markup = update_dc.message.reply_text.call_args[1].get("reply_markup")
+    assert isinstance(dc_markup, InlineKeyboardMarkup)
+    assert [b.text for row in dc_markup.inline_keyboard for b in row] == [
+        "✅ work (Active)",
+        "🔄 personal",
+        "🔄 backup",
+    ]
+
+
+
+
+
+

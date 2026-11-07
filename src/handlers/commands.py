@@ -1327,3 +1327,185 @@ async def quota_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     msg = "\n".join(lines)
     await safe_reply(update.message, msg)
 
+
+def _make_switch_callback_data(acc_name: str) -> str:
+    """Constructs Telegram callback_data for account switching bounded to 64 bytes."""
+    prefix = "switch_account:"
+    max_payload = 64 - len(prefix.encode("utf-8"))
+    acc_bytes = acc_name.encode("utf-8")
+    if len(acc_bytes) > max_payload:
+        acc_payload = acc_bytes[:max_payload].decode("utf-8", "ignore")
+    else:
+        acc_payload = acc_name
+    return f"{prefix}{acc_payload}"
+
+
+async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """[CMD-ALERT-002] & [CMD-ALERT-ERR-002]: Handles /switch command displaying inline keyboard for account selection."""
+    if not check_auth(update) or not update.message:
+        return
+
+    effective_api = globals().get("switcher_api")
+    if effective_api is None:
+        try:
+            import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+            effective_api = switcher_api
+        except ImportError:
+            try:
+                candidate_paths = [
+                    Path("/srv/agy-workspaces/booster/agy-switcher/scripts"),
+                    Path(__file__).resolve().parent.parent.parent / "agy-switcher" / "scripts",
+                ]
+                for p in candidate_paths:
+                    if p.is_dir() and str(p) not in sys.path:
+                        sys.path.insert(0, str(p))
+                import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+                effective_api = switcher_api
+            except ImportError:
+                await safe_reply(
+                    update.message,
+                    "ℹ️ Perintah /switch memerlukan plugin 'agy-switcher'. Multi-account switching memerlukan ekstensi ini yang saat ini belum terpasang.",
+                )
+                return
+
+    if effective_api is None:
+        await safe_reply(
+            update.message,
+            "ℹ️ Perintah /switch memerlukan plugin 'agy-switcher'. Multi-account switching memerlukan ekstensi ini yang saat ini belum terpasang.",
+        )
+        return
+
+    active_account: str | None = None
+    account_names: list[str] = []
+    api_error: bool = False
+
+    if hasattr(effective_api, "get_accounts") and callable(effective_api.get_accounts):
+        try:
+            res_accounts = effective_api.get_accounts()
+            if isinstance(res_accounts, (list, tuple)):
+                for item in res_accounts:
+                    if hasattr(item, "name") and getattr(item, "name"):
+                        n = str(getattr(item, "name")).strip()
+                        if n and n not in account_names:
+                            account_names.append(n)
+                        if getattr(item, "is_active", False) and n:
+                            active_account = n
+                    elif isinstance(item, dict) and item.get("name"):
+                        n = str(item["name"]).strip()
+                        if n and n not in account_names:
+                            account_names.append(n)
+                        if item.get("is_active") and n:
+                            active_account = n
+                    elif isinstance(item, str) and item.strip():
+                        n = item.strip()
+                        if n not in account_names:
+                            account_names.append(n)
+        except Exception as exc:
+            config.logger.warning("Error calling switcher_api.get_accounts: %s", exc)
+            api_error = True
+
+    if not account_names and hasattr(effective_api, "list_accounts") and callable(effective_api.list_accounts):
+        try:
+            listed = effective_api.list_accounts()
+            if isinstance(listed, dict):
+                raw_active = listed.get("active")
+                if raw_active is not None and str(raw_active).strip():
+                    active_account = str(raw_active).strip()
+                for item in listed.get("accounts", []):
+                    if isinstance(item, dict):
+                        n = str(item["name"]).strip() if item.get("name") is not None else ""
+                        if n and n not in account_names:
+                            account_names.append(n)
+                        if item.get("is_active") and n:
+                            active_account = n
+                    elif isinstance(item, str) and item.strip() and item.strip() not in account_names:
+                        account_names.append(item.strip())
+            elif isinstance(listed, (list, tuple)):
+                for item in listed:
+                    if isinstance(item, str) and item.strip() and item.strip() not in account_names:
+                        account_names.append(item.strip())
+                    elif hasattr(item, "name") and getattr(item, "name"):
+                        item_name = str(getattr(item, "name")).strip()
+                        if item_name and item_name not in account_names:
+                            account_names.append(item_name)
+                    elif isinstance(item, dict) and item.get("name"):
+                        item_name = str(item["name"]).strip()
+                        if item_name and item_name not in account_names:
+                            account_names.append(item_name)
+        except Exception as exc:
+            config.logger.warning("Error calling switcher_api.list_accounts: %s", exc)
+            api_error = True
+
+    if not account_names and hasattr(effective_api, "get_fleet_quota_summary") and callable(effective_api.get_fleet_quota_summary):
+        try:
+            summary = effective_api.get_fleet_quota_summary(model="all")
+            if summary:
+                if active_account is None:
+                    raw_act = getattr(summary, "active_account", None)
+                    if raw_act is not None and str(raw_act).strip():
+                        active_account = str(raw_act).strip()
+                accs = getattr(summary, "accounts", {})
+                if isinstance(summary, dict):
+                    if active_account is None:
+                        raw_act = summary.get("active_account")
+                        if raw_act is not None and str(raw_act).strip():
+                            active_account = str(raw_act).strip()
+                    accs = summary.get("accounts", {})
+                if isinstance(accs, dict):
+                    for k in accs.keys():
+                        n = str(k).strip()
+                        if n and n not in account_names:
+                            account_names.append(n)
+                elif isinstance(accs, (list, tuple)):
+                    for k in accs:
+                        n = str(k).strip()
+                        if n and n not in account_names:
+                            account_names.append(n)
+        except Exception as exc:
+            config.logger.warning("Error calling switcher_api.get_fleet_quota_summary: %s", exc)
+            api_error = True
+
+    if active_account is None and hasattr(effective_api, "get_active_account") and callable(effective_api.get_active_account):
+        try:
+            active_info = effective_api.get_active_account()
+            if hasattr(active_info, "name") and getattr(active_info, "name"):
+                n = str(getattr(active_info, "name")).strip()
+                if n:
+                    active_account = n
+            elif isinstance(active_info, dict) and active_info.get("name"):
+                n = str(active_info["name"]).strip()
+                if n:
+                    active_account = n
+            elif isinstance(active_info, str) and active_info.strip():
+                active_account = active_info.strip()
+        except Exception as exc:
+            config.logger.warning("Error calling switcher_api.get_active_account: %s", exc)
+
+    if not account_names:
+        if api_error:
+            await safe_reply(
+                update.message,
+                "⚠️ Gagal mengambil daftar akun dari vault (~/.antigravity-vault).",
+            )
+        else:
+            await safe_reply(
+                update.message,
+                "⚠️ Tidak ada akun yang terdaftar di vault (~/.antigravity-vault).",
+            )
+        return
+
+    keyboard = [
+        [
+            InlineKeyboardButton(
+                f"✅ {acc} (Active)" if (active_account and acc == active_account) else f"🔄 {acc}",
+                callback_data=_make_switch_callback_data(acc),
+            )
+        ]
+        for acc in account_names
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    msg = "🔄 *Pilih Akun Antigravity*\n────────────────────────\nPilih akun di bawah untuk beralih (Disk-Only Swap):"
+    await safe_reply(update.message, msg, reply_markup=reply_markup)
+
+
