@@ -63,6 +63,8 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or update.message.message_id
+    if not thread_id:
+        return
     created = update.message.forum_topic_created
     raw_name = truncate_topic_title((created.name or "").strip()) if created else ""
 
@@ -70,7 +72,7 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
         "Native forum topic created in chat %d, thread %d: '%s'", chat_id, thread_id, raw_name
     )
 
-    # Skip if topic was already registered (e.g. by /new)
+    # [EDGE-GREET-03] Suppress duplicate greeting if topic is already registered in DB (e.g. by /new or prior event)
     existing = await db.get_topic(chat_id, thread_id)
     if existing:
         logger.info(

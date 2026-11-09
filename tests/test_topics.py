@@ -751,3 +751,96 @@ async def test_topic_created_handler_ERR_GREET_01_network_error_resilience(
     record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
     assert record is not None
     assert "Failed to deliver welcome message" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_EDGE_GREET_03_duplicate_suppression_preregistered(
+    tmp_db_path, monkeypatch
+):
+    """[EDGE-GREET-03] Duplicate forum_topic_created event for pre-registered topic suppresses duplicate greeting."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 77
+
+    # GIVEN a topic with thread_id = 77 already registered in db.save_topic (e.g. by /new command)
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name="Existing Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db_path,
+    )
+
+    # AND a duplicate FORUM_TOPIC_CREATED update arrives for thread_id = 77 with name = "Auth Service"
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Auth Service",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        # WHEN topic_created_handler(update, context) executes
+        await topics.topic_created_handler(update, context)
+
+        # THEN db.get_topic(chat_id, 77) MUST detect the existing topic
+        record = await db.get_topic(chat_id, 77, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == "Existing Topic"
+
+        # AND the handler MUST return immediately without calling deliver_text
+        mock_deliver.assert_not_called()
+
+        # AND no duplicate welcome message MUST be sent to the thread.
+        context.bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_EDGE_GREET_03_consecutive_duplicate_event_suppression(
+    tmp_db_path, monkeypatch
+):
+    """[EDGE-GREET-03] Consecutive duplicate forum_topic_created event suppresses duplicate greeting."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 77
+
+    update1, context1 = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Auth Service",
+    )
+
+    # First event: registers topic and sends initial welcome message
+    await topics.topic_created_handler(update1, context1)
+
+    record1 = await db.get_topic(chat_id, 77, db_path=tmp_db_path)
+    assert record1 is not None
+    assert record1["topic_name"] == "Auth Service"
+    context1.bot.send_message.assert_awaited_once()
+
+    # Second event: duplicate arrives for same thread_id = 77
+    update2, context2 = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Auth Service",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        await topics.topic_created_handler(update2, context2)
+
+        # THEN db.get_topic(chat_id, 77) MUST detect the existing topic
+        record2 = await db.get_topic(chat_id, 77, db_path=tmp_db_path)
+        assert record2 is not None
+        assert record2["topic_name"] == "Auth Service"
+
+        # AND deliver_text MUST NOT be called again
+        mock_deliver.assert_not_called()
+        context2.bot.send_message.assert_not_called()
