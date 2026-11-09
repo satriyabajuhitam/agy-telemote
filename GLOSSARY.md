@@ -154,5 +154,22 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
   The per-topic operational parameter (`low`, `medium`, `high`) controlling the agent's depth of thought during turn execution, persisted in the State Database and passed via CLI flags.
   _Avoid_: Think level, depth setting, model difficulty.
 
+---
+
+### Threaded Mode & Routing Domain (ADR-0015)
+
+- **Threaded Root**:
+  The topic-less container stream (`thread_id = 0` / `message_thread_id = None`) within a Forum Supergroup or Threaded 1-on-1 DM, strictly reserved for gateway status inspection and administrative navigation commands, and barred from Subprocess Runner Turn execution.
+  _Avoid_: General topic, root chat, main room, default channel.
+
+- **Topic Ingestion Barrier**:
+  The guard clause within `message_router` intercepting incoming non-command messages when Threaded Mode is active and rejecting execution if the message originates from the Threaded Root, preventing stray turns, status bubbles, and agent responses in the overview stream.
+  _Avoid_: Root filter, message drop check, intake firewall.
+
+- **Topic Greeting Filter**:
+  The evaluation rule within the forum topic creation handler suppressing automated template greetings for topics created with names matching Telegram slash commands (e.g. `/stop`, `/new`, `/clear`).
+  _Avoid_: Title validator, greeting blocker, command ignorer.
+
+
 
 

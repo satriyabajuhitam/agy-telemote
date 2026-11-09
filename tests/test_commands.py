@@ -1,7 +1,8 @@
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import httpx
 from pathlib import Path
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telegram import Chat, InlineKeyboardMarkup, Message, Update, User
@@ -724,7 +725,11 @@ async def test_model_handler_invalid_arg_displays_error(tmp_db_path, monkeypatch
     await db.init_db(tmp_db_path)
 
     update, context = make_mock_update(
-        user_id=123, chat_id=777, thread_id=10, text="/model invalid-model-name", args=["invalid-model-name"]
+        user_id=123,
+        chat_id=777,
+        thread_id=10,
+        text="/model invalid-model-name",
+        args=["invalid-model-name"],
     )
     await commands.model_handler(update, context)
 
@@ -763,6 +768,8 @@ def test_no_redundant_badrequest_reply_wrappers_in_commands():
     import ast
 
     commands_file = Path("src/handlers/commands.py")
+    if not commands_file.is_file():
+        commands_file = Path(__file__).resolve().parent.parent / "src" / "handlers" / "commands.py"
     tree = ast.parse(commands_file.read_text(encoding="utf-8"))
 
     # Assert no BadRequest imports
@@ -1265,7 +1272,10 @@ async def test_status_handler_queries_topic_queue_counts(tmp_db_path, monkeypatc
 
 def test_no_triplicated_isawaitable_cancel_boilerplate_in_commands():
     """Verifies inspect.isawaitable cancellation boilerplate is completely removed from src/handlers/commands.py."""
-    src_text = Path("src/handlers/commands.py").read_text(encoding="utf-8")
+    commands_file = Path("src/handlers/commands.py")
+    if not commands_file.is_file():
+        commands_file = Path(__file__).resolve().parent.parent / "src" / "handlers" / "commands.py"
+    src_text = commands_file.read_text(encoding="utf-8")
     assert "isawaitable" not in src_text
     assert "task_registry" not in src_text
 
@@ -2453,7 +2463,9 @@ async def test_title_rate_limit_or_timeout_err_11_rate_limit_float_delay_and_bac
 
 
 @pytest.mark.asyncio
-async def test_title_rate_limit_or_timeout_err_11_new_topic_sqlite_created(tmp_db_path, monkeypatch):
+async def test_title_rate_limit_or_timeout_err_11_new_topic_sqlite_created(
+    tmp_db_path, monkeypatch
+):
     """Scenario [ERR-11]: New topic row created in SQLite even when RetryAfter is raised."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -2533,7 +2545,9 @@ async def test_title_rate_limit_or_timeout_err_12_network_and_timeout_preserve_l
 
 
 @pytest.mark.asyncio
-async def test_title_rate_limit_or_timeout_err_12_network_error_backtick_sanitized(tmp_db_path, monkeypatch):
+async def test_title_rate_limit_or_timeout_err_12_network_error_backtick_sanitized(
+    tmp_db_path, monkeypatch
+):
     """Scenario [ERR-12]: NetworkError advisory notice strips backticks in safe_title and updates SQLite."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -2644,7 +2658,9 @@ async def test_title_rate_limit_or_timeout_err_12_text_fallback_timed_out(tmp_db
 
 
 @pytest.mark.asyncio
-async def test_title_rate_limit_or_timeout_err_12_new_topic_sqlite_created(tmp_db_path, monkeypatch):
+async def test_title_rate_limit_or_timeout_err_12_new_topic_sqlite_created(
+    tmp_db_path, monkeypatch
+):
     """Scenario [ERR-12]: New topic row created in SQLite even when NetworkError is raised."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -2704,7 +2720,9 @@ async def test_title_rate_limit_or_timeout_err_11_rate_limit_timedelta(tmp_db_pa
 
 
 @pytest.mark.asyncio
-async def test_title_rate_limit_or_timeout_err_11_rate_limit_sub_second_rounds_up(tmp_db_path, monkeypatch):
+async def test_title_rate_limit_or_timeout_err_11_rate_limit_sub_second_rounds_up(
+    tmp_db_path, monkeypatch
+):
     """Scenario [ERR-11]: Sub-second RetryAfter delay rounds up to at least 1s."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -2877,18 +2895,36 @@ test_title_handler_err_12_text_fallback_timed_out = (
     test_title_rate_limit_or_timeout_err_12_text_fallback_timed_out
 )
 
-setattr(test_title_rate_limit_or_timeout_err_11_rate_limit_retry_after_handled_gracefully, "ERR-11", True)
-setattr(test_title_rate_limit_or_timeout_err_11_rate_limit_float_delay_and_backtick_sanitization, "ERR-11", True)
+setattr(
+    test_title_rate_limit_or_timeout_err_11_rate_limit_retry_after_handled_gracefully,
+    "ERR-11",
+    True,
+)
+setattr(
+    test_title_rate_limit_or_timeout_err_11_rate_limit_float_delay_and_backtick_sanitization,
+    "ERR-11",
+    True,
+)
 setattr(test_title_rate_limit_or_timeout_err_11_new_topic_sqlite_created, "ERR-11", True)
 setattr(test_title_rate_limit_or_timeout_err_11_rate_limit_timedelta, "ERR-11", True)
 setattr(test_title_rate_limit_or_timeout_err_11_rate_limit_sub_second_rounds_up, "ERR-11", True)
-setattr(test_title_rate_limit_or_timeout_err_11_rate_limit_non_finite_delay_fallback, "ERR-11", True)
+setattr(
+    test_title_rate_limit_or_timeout_err_11_rate_limit_non_finite_delay_fallback, "ERR-11", True
+)
 setattr(test_title_handler_err_11_rate_limit_retry_after_handled_gracefully, "ERR-11", True)
 setattr(test_title_handler_err_11_rate_limit_float_delay_and_backtick_sanitization, "ERR-11", True)
 
-setattr(test_title_rate_limit_or_timeout_err_12_network_and_timeout_preserve_local_consistency, "ERR-12", True)
+setattr(
+    test_title_rate_limit_or_timeout_err_12_network_and_timeout_preserve_local_consistency,
+    "ERR-12",
+    True,
+)
 setattr(test_title_rate_limit_or_timeout_err_12_network_error_backtick_sanitized, "ERR-12", True)
-setattr(test_title_rate_limit_or_timeout_err_12_existing_metadata_preserved_under_network_error, "ERR-12", True)
+setattr(
+    test_title_rate_limit_or_timeout_err_12_existing_metadata_preserved_under_network_error,
+    "ERR-12",
+    True,
+)
 setattr(test_title_rate_limit_or_timeout_err_12_text_fallback_timed_out, "ERR-12", True)
 setattr(test_title_rate_limit_or_timeout_err_12_new_topic_sqlite_created, "ERR-12", True)
 setattr(test_title_rate_limit_or_timeout_err_12_httpx_and_os_errors, "ERR-12", True)
@@ -6448,7 +6484,9 @@ async def test_effort_db_query_failure_err_eff_db_fail_no_args(tmp_db_path, monk
 
 
 @pytest.mark.asyncio
-async def test_effort_callback_db_mutation_failure_err_eff_db_fail_save_topic(tmp_db_path, monkeypatch):
+async def test_effort_callback_db_mutation_failure_err_eff_db_fail_save_topic(
+    tmp_db_path, monkeypatch
+):
     """[ERR-EFF-DB-FAIL] Database save_topic failure on callback query logs error, prevents crash, and alerts user."""
     import sqlite3
 
@@ -6536,3 +6574,1414 @@ setattr(
     "ERR-EFF-TG-CALLBACK-FAIL",
     True,
 )
+
+
+@pytest.mark.asyncio
+async def test_quota_command_and_missing_switcher(monkeypatch):
+    """[CMD-ALERT-001] & [CMD-ALERT-ERR-001]: Verifies /quota handler with fleet balances and missing switcher."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+
+    # ── [CMD-ALERT-001] Authorized user sends /quota with 3 accounts in vault ──
+    mock_summary = MagicMock()
+    mock_summary.active_account = "alpha"
+    mock_summary.total_accounts = 3
+    mock_summary.accounts = {
+        "alpha": {
+            "gemini": {"quota": 85, "reset_time": None, "remaining_minutes": None},
+            "claude": {"quota": 100, "reset_time": None, "remaining_minutes": None},
+        },
+        "beta": {
+            "gemini": {"quota": 45, "reset_time": None, "remaining_minutes": None},
+            "claude": {"quota": 60, "reset_time": None, "remaining_minutes": None},
+        },
+        "gamma": {
+            "gemini": {"quota": 0, "reset_time": 1730003600.0, "remaining_minutes": 30},
+            "claude": {"quota": 50, "reset_time": None, "remaining_minutes": None},
+        },
+    }
+
+    mock_switcher_api = MagicMock()
+    mock_switcher_api.get_fleet_quota_summary = MagicMock(return_value=mock_summary)
+
+    update, context = make_mock_update(user_id=123, text="/quota")
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.quota_handler(update, context)
+
+    mock_switcher_api.get_fleet_quota_summary.assert_called_once_with(model="all")
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+
+    # Verify active account and model quotas
+    assert "alpha" in reply_text
+    assert "Gemini" in reply_text
+    assert "85%" in reply_text
+    assert "Claude" in reply_text
+    assert "100%" in reply_text
+
+    # Verify standby accounts and percentages
+    assert "beta" in reply_text
+    assert "45%" in reply_text
+    assert "60%" in reply_text
+    assert "gamma" in reply_text
+    assert "50%" in reply_text
+
+    # Verify reset countdown for gamma in cooldown
+    assert "0%" in reply_text
+    assert "30m" in reply_text or "cooldown" in reply_text.lower() or "reset" in reply_text.lower()
+
+    # ── [CMD-ALERT-ERR-001] Missing agy-switcher catches ImportError ──
+    update_err, context_err = make_mock_update(user_id=123, text="/quota")
+
+    with patch.dict("sys.modules", {"agy_switcher": None, "agy_switcher.api": None}):
+        if hasattr(commands, "switcher_api"):
+            monkeypatch.setattr(commands, "switcher_api", None)
+        await commands.quota_handler(update_err, context_err)
+
+    update_err.message.reply_text.assert_called_once()
+    err_reply = update_err.message.reply_text.call_args[0][0]
+    assert (
+        err_reply
+        == "ℹ️ Perintah /quota memerlukan plugin 'agy-switcher'. Ekstensi ini saat ini belum terpasang."
+    )
+
+    # ── Unauthorized user is silently ignored ──
+    update_unauth, context_unauth = make_mock_update(user_id=999, text="/quota")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.quota_handler(update_unauth, context_unauth)
+    update_unauth.message.reply_text.assert_not_called()
+
+    # ── Edge Case: get_fleet_quota_summary raises Exception ──
+    mock_switcher_err = MagicMock()
+    mock_switcher_err.get_fleet_quota_summary = MagicMock(
+        side_effect=RuntimeError("Engine lock error")
+    )
+    update_fail, context_fail = make_mock_update(user_id=123, text="/quota")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_err}):
+        await commands.quota_handler(update_fail, context_fail)
+    update_fail.message.reply_text.assert_called_once()
+    assert (
+        "⚠️ Gagal mengambil ringkasan kuota armada."
+        in update_fail.message.reply_text.call_args[0][0]
+    )
+
+    # ── Edge Case: Empty accounts in vault ──
+    mock_switcher_empty = MagicMock()
+    mock_switcher_empty.get_fleet_quota_summary = MagicMock(return_value=None)
+    update_empty, context_empty = make_mock_update(user_id=123, text="/quota")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_empty}):
+        await commands.quota_handler(update_empty, context_empty)
+    update_empty.message.reply_text.assert_called_once()
+    assert "Tidak ada akun" in update_empty.message.reply_text.call_args[0][0]
+
+    # ── Real FleetQuotaSummary dataclass verification ──
+    try:
+        from agy_switcher.models import FleetQuotaSummary
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary
+
+    dataclass_summary = FleetQuotaSummary(
+        total_accounts=3,
+        active_account="alpha",
+        accounts={
+            "alpha": {
+                "gemini": {"quota": 90, "reset_time": None, "remaining_minutes": None},
+                "claude": {"quota": 95, "reset_time": None, "remaining_minutes": None},
+            },
+            "beta": {
+                "gemini": {"quota": 50, "reset_time": None, "remaining_minutes": None},
+                "claude": {"quota": 70, "reset_time": None, "remaining_minutes": None},
+            },
+            "gamma": {
+                "gemini": {"quota": 0, "reset_time": 1730003600.0, "remaining_minutes": 45},
+                "claude": {"quota": 10, "reset_time": None, "remaining_minutes": None},
+            },
+        },
+        model="all",
+        timestamp=1730000000.0,
+    )
+    mock_real_api = MagicMock()
+    mock_real_api.get_fleet_quota_summary = MagicMock(return_value=dataclass_summary)
+    update_dc, context_dc = make_mock_update(user_id=123, text="/quota")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_real_api}):
+        await commands.quota_handler(update_dc, context_dc)
+    update_dc.message.reply_text.assert_called_once()
+    dc_reply = update_dc.message.reply_text.call_args[0][0]
+    assert "alpha" in dc_reply
+    assert "90%" in dc_reply
+    assert "beta" in dc_reply
+    assert "50%" in dc_reply
+    assert "gamma" in dc_reply
+    assert "0%" in dc_reply
+    assert "45m" in dc_reply or "cooldown" in dc_reply.lower() or "reset" in dc_reply.lower()
+
+
+@pytest.mark.asyncio
+async def test_switch_command_and_missing_switcher(monkeypatch):
+    """[CMD-ALERT-002] & [CMD-ALERT-ERR-002]: Verifies /switch command displays inline keyboard with account buttons or missing notice."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+
+    # ── [CMD-ALERT-002] Authorized user sends /switch with accounts in vault ──
+    mock_summary = MagicMock()
+    mock_summary.active_account = "work"
+    mock_summary.accounts = {
+        "work": {"gemini": {"quota": 90}},
+        "personal": {"gemini": {"quota": 80}},
+        "backup": {"gemini": {"quota": 70}},
+    }
+
+    mock_switcher_api = MagicMock()
+    mock_switcher_api.get_fleet_quota_summary = MagicMock(return_value=mock_summary)
+    del mock_switcher_api.list_accounts  # ensure fallback to get_fleet_quota_summary is tested
+
+    update, context = make_mock_update(user_id=123, text="/switch")
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.switch_handler(update, context)
+
+    mock_switcher_api.get_fleet_quota_summary.assert_called_once_with(model="all")
+    update.message.reply_text.assert_called_once()
+    reply_args, reply_kwargs = update.message.reply_text.call_args
+    assert "Pilih Akun" in reply_args[0] or "pilih" in reply_args[0].lower()
+
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, InlineKeyboardMarkup)
+
+    # Flatten keyboard buttons
+    buttons = [b for row in reply_markup.inline_keyboard for b in row]
+    button_texts = [b.text for b in buttons]
+    callback_datas = [b.callback_data for b in buttons]
+
+    assert button_texts == ["✅ work (Active)", "🔄 personal", "🔄 backup"]
+    assert callback_datas == [
+        "switch_account:work",
+        "switch_account:personal",
+        "switch_account:backup",
+    ]
+
+    # ── [CMD-ALERT-002] Alternative: list_accounts provided on switcher_api ──
+    mock_list_api = MagicMock()
+    mock_list_api.list_accounts = MagicMock(
+        return_value={
+            "active": "work",
+            "accounts": [
+                {"name": "work", "is_active": True},
+                {"name": "personal", "is_active": False},
+                {"name": "backup", "is_active": False},
+            ],
+        }
+    )
+    update_list, context_list = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_list_api}):
+        await commands.switch_handler(update_list, context_list)
+
+    mock_list_api.list_accounts.assert_called_once()
+    update_list.message.reply_text.assert_called_once()
+    markup_list = update_list.message.reply_text.call_args[1].get("reply_markup")
+    assert isinstance(markup_list, InlineKeyboardMarkup)
+    assert [b.text for row in markup_list.inline_keyboard for b in row] == [
+        "✅ work (Active)",
+        "🔄 personal",
+        "🔄 backup",
+    ]
+
+    # ── Edge Case: get_accounts() API support and empty list ──
+    mock_get_acc_api = MagicMock()
+    mock_get_acc_api.get_accounts = MagicMock(return_value=[])
+    update_get_empty, context_get_empty = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_get_acc_api}):
+        await commands.switch_handler(update_get_empty, context_get_empty)
+    update_get_empty.message.reply_text.assert_called_once()
+    assert "Tidak ada akun" in update_get_empty.message.reply_text.call_args[0][0]
+
+    # ── Edge Case: get_accounts() with objects & active account ──
+    mock_acc_1 = MagicMock()
+    mock_acc_1.name = "work"
+    mock_acc_1.is_active = True
+    mock_acc_2 = MagicMock()
+    mock_acc_2.name = "personal"
+    mock_acc_2.is_active = False
+
+    mock_get_acc_api.get_accounts = MagicMock(return_value=[mock_acc_1, mock_acc_2])
+    update_get_acc, context_get_acc = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_get_acc_api}):
+        await commands.switch_handler(update_get_acc, context_get_acc)
+    update_get_acc.message.reply_text.assert_called_once()
+    markup_get = update_get_acc.message.reply_text.call_args[1].get("reply_markup")
+    assert isinstance(markup_get, InlineKeyboardMarkup)
+    assert [b.text for row in markup_get.inline_keyboard for b in row] == [
+        "✅ work (Active)",
+        "🔄 personal",
+    ]
+
+    # ── Edge Case: No active account (all standby) ──
+    mock_no_active_api = MagicMock()
+    mock_no_active_api.list_accounts = MagicMock(
+        return_value={
+            "active": None,
+            "accounts": [
+                {"name": "acc1", "is_active": False},
+                {"name": "acc2", "is_active": False},
+            ],
+        }
+    )
+    mock_no_active_api.get_active_account = MagicMock(return_value=None)
+    update_no_act, context_no_act = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_no_active_api}):
+        await commands.switch_handler(update_no_act, context_no_act)
+    update_no_act.message.reply_text.assert_called_once()
+    markup_no_act = update_no_act.message.reply_text.call_args[1].get("reply_markup")
+    assert [b.text for row in markup_no_act.inline_keyboard for b in row] == [
+        "🔄 acc1",
+        "🔄 acc2",
+    ]
+
+    # ── Edge Case: switcher_api raises unexpected exception ──
+    mock_exploding_api = MagicMock()
+    mock_exploding_api.get_accounts = MagicMock(
+        side_effect=RuntimeError("Vault filesystem corrupted")
+    )
+    mock_exploding_api.list_accounts = MagicMock(
+        side_effect=RuntimeError("Vault filesystem corrupted")
+    )
+    mock_exploding_api.get_fleet_quota_summary = MagicMock(
+        side_effect=RuntimeError("Vault filesystem corrupted")
+    )
+    mock_exploding_api.get_active_account = MagicMock(
+        side_effect=RuntimeError("Vault filesystem corrupted")
+    )
+    update_exc, context_exc = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_exploding_api}):
+        await commands.switch_handler(update_exc, context_exc)
+    update_exc.message.reply_text.assert_called_once()
+    assert "Gagal mengambil daftar akun" in update_exc.message.reply_text.call_args[0][0]
+
+    # ── Edge Case: Long account alias bounded to 64 bytes in callback_data ──
+    long_alias = "a" * 60  # 60 chars + 15 chars prefix = 75 chars > 64 bytes
+    mock_long_api = MagicMock()
+    mock_long_api.list_accounts = MagicMock(
+        return_value={
+            "active": long_alias,
+            "accounts": [{"name": long_alias, "is_active": True}],
+        }
+    )
+    update_long, context_long = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_long_api}):
+        await commands.switch_handler(update_long, context_long)
+    update_long.message.reply_text.assert_called_once()
+    markup_long = update_long.message.reply_text.call_args[1].get("reply_markup")
+    long_button = markup_long.inline_keyboard[0][0]
+    assert len(long_button.callback_data.encode("utf-8")) <= 64
+    assert long_button.callback_data.startswith("switch_account:")
+
+    # ── [CMD-ALERT-ERR-002] Missing agy-switcher catches absence of switcher_api ──
+    update_err, context_err = make_mock_update(user_id=123, text="/switch")
+
+    with patch.dict("sys.modules", {"agy_switcher": None, "agy_switcher.api": None}):
+        if hasattr(commands, "switcher_api"):
+            monkeypatch.setattr(commands, "switcher_api", None)
+        await commands.switch_handler(update_err, context_err)
+
+    update_err.message.reply_text.assert_called_once()
+    err_reply = update_err.message.reply_text.call_args[0][0]
+    assert "agy-switcher" in err_reply.lower()
+    assert "multi-account" in err_reply.lower() or "perintah /switch" in err_reply.lower()
+
+    # ── Unauthorized user is silently ignored ──
+    update_unauth, context_unauth = make_mock_update(user_id=999, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.switch_handler(update_unauth, context_unauth)
+    update_unauth.message.reply_text.assert_not_called()
+
+    # ── Edge Case: Empty accounts in vault ──
+    mock_empty_api = MagicMock()
+    mock_empty_api.list_accounts = MagicMock(return_value={"active": None, "accounts": []})
+    update_empty, context_empty = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_empty_api}):
+        await commands.switch_handler(update_empty, context_empty)
+    update_empty.message.reply_text.assert_called_once()
+    assert "Tidak ada akun" in update_empty.message.reply_text.call_args[0][0]
+
+    # ── Real FleetQuotaSummary integration verification ──
+    try:
+        from agy_switcher.models import FleetQuotaSummary
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary
+
+    dataclass_summary = FleetQuotaSummary(
+        total_accounts=3,
+        active_account="work",
+        accounts={
+            "work": {"gemini": {"quota": 90}},
+            "personal": {"gemini": {"quota": 70}},
+            "backup": {"gemini": {"quota": 50}},
+        },
+        model="all",
+        timestamp=1730000000.0,
+    )
+    mock_real_api = MagicMock()
+    mock_real_api.get_fleet_quota_summary = MagicMock(return_value=dataclass_summary)
+    del mock_real_api.list_accounts
+    update_dc, context_dc = make_mock_update(user_id=123, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_real_api}):
+        await commands.switch_handler(update_dc, context_dc)
+    update_dc.message.reply_text.assert_called_once()
+    dc_markup = update_dc.message.reply_text.call_args[1].get("reply_markup")
+    assert isinstance(dc_markup, InlineKeyboardMarkup)
+    assert [b.text for row in dc_markup.inline_keyboard for b in row] == [
+        "✅ work (Active)",
+        "🔄 personal",
+        "🔄 backup",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_switch_callback_and_missing_account(monkeypatch):
+    """[CMD-ALERT-003] & [CMD-ALERT-ERR-003]: Tests switch_callback_handler execution and missing account error handling."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+
+    def _make_callback_update(user_id=123, callback_data="switch_account:personal"):
+        update = MagicMock(spec=Update)
+        update.effective_user = MagicMock(spec=User, id=user_id)
+        update.effective_chat = MagicMock(spec=Chat, id=777)
+        query = MagicMock()
+        query.data = callback_data
+        query.message = MagicMock(spec=Message)
+        query.message.message_thread_id = 10
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update.callback_query = query
+        context = MagicMock()
+        return update, context
+
+    # ── [CMD-ALERT-003] Authorized user switches to personal account ──
+    mock_switcher_api = MagicMock()
+    mock_switcher_api.switch_account = MagicMock(return_value=True)
+
+    update_ok, context_ok = _make_callback_update(
+        user_id=123, callback_data="switch_account:personal"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.switch_callback_handler(update_ok, context_ok)
+
+    mock_switcher_api.switch_account.assert_called_once_with(name="personal", reload_server=False)
+    update_ok.callback_query.edit_message_text.assert_called_once()
+    assert (
+        "✅ Berhasil beralih ke akun: personal (Disk-Only Swap)"
+        in update_ok.callback_query.edit_message_text.call_args[0][0]
+    )
+    update_ok.callback_query.answer.assert_called_once()
+
+    # ── [CMD-ALERT-ERR-003] Account deleted from vault: switch_account raises AccountNotFoundError ──
+    try:
+        from agy_switcher.exceptions import AccountNotFoundError
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.exceptions import AccountNotFoundError
+
+    mock_missing_api = MagicMock()
+    mock_missing_api.switch_account = MagicMock(
+        side_effect=AccountNotFoundError("Account 'deleted-acc' not found in vault")
+    )
+
+    update_err_exc, context_err_exc = _make_callback_update(
+        user_id=123, callback_data="switch_account:deleted-acc"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_missing_api}):
+        await commands.switch_callback_handler(update_err_exc, context_err_exc)
+
+    mock_missing_api.switch_account.assert_called_once_with(name="deleted-acc", reload_server=False)
+    update_err_exc.callback_query.edit_message_text.assert_called_once()
+    assert (
+        "⚠️ Akun 'deleted-acc' tidak ditemukan di vault."
+        in update_err_exc.callback_query.edit_message_text.call_args[0][0]
+    )
+    update_err_exc.callback_query.answer.assert_called_once()
+
+    # ── [CMD-ALERT-ERR-003] Account deleted from vault: switch_account returns False ──
+    mock_false_api = MagicMock()
+    mock_false_api.switch_account = MagicMock(return_value=False)
+
+    update_err_false, context_err_false = _make_callback_update(
+        user_id=123, callback_data="switch_account:deleted-acc"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_false_api}):
+        await commands.switch_callback_handler(update_err_false, context_err_false)
+
+    mock_false_api.switch_account.assert_called_once_with(name="deleted-acc", reload_server=False)
+    update_err_false.callback_query.edit_message_text.assert_called_once()
+    assert (
+        "⚠️ Akun 'deleted-acc' tidak ditemukan di vault."
+        in update_err_false.callback_query.edit_message_text.call_args[0][0]
+    )
+    update_err_false.callback_query.answer.assert_called_once()
+
+    # ── Unauthorized user is rejected without switching ──
+    mock_unauth_api = MagicMock()
+    mock_unauth_api.switch_account = MagicMock(return_value=True)
+
+    update_unauth, context_unauth = _make_callback_update(
+        user_id=999, callback_data="switch_account:personal"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_unauth_api}):
+        await commands.switch_callback_handler(update_unauth, context_unauth)
+
+    mock_unauth_api.switch_account.assert_not_called()
+    update_unauth.callback_query.edit_message_text.assert_not_called()
+
+    # ── Missing agy-switcher library error handling ──
+    update_no_plugin, context_no_plugin = _make_callback_update(
+        user_id=123, callback_data="switch_account:personal"
+    )
+    with patch.dict("sys.modules", {"agy_switcher": None, "agy_switcher.api": None}):
+        if hasattr(commands, "switcher_api"):
+            monkeypatch.setattr(commands, "switcher_api", None)
+        await commands.switch_callback_handler(update_no_plugin, context_no_plugin)
+
+    update_no_plugin.callback_query.edit_message_text.assert_called_once()
+    assert (
+        "agy-switcher" in update_no_plugin.callback_query.edit_message_text.call_args[0][0].lower()
+    )
+
+    # ── Real agy_switcher.api integration: missing account raises real AccountNotFoundError ──
+    try:
+        import agy_switcher.api as real_api
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        import agy_switcher.api as real_api
+
+    update_real, context_real = _make_callback_update(
+        user_id=123, callback_data="switch_account:nonexistent-vault-acc-xyz"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": real_api}):
+        await commands.switch_callback_handler(update_real, context_real)
+
+    update_real.callback_query.edit_message_text.assert_called_once()
+    assert (
+        "⚠️ Akun 'nonexistent-vault-acc-xyz' tidak ditemukan di vault."
+        in update_real.callback_query.edit_message_text.call_args[0][0]
+    )
+    update_real.callback_query.answer.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_switch_auth_gate_and_duplicate_callback(monkeypatch):
+    """[CMD-ALERT-EDGE-003] & [CMD-ALERT-EDGE-004]: Authorization gate and duplicate callback idempotency."""
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+
+    def _make_callback_update(user_id=123, callback_data="switch_account:personal"):
+        update = MagicMock(spec=Update)
+        update.effective_user = MagicMock(spec=User, id=user_id)
+        update.effective_chat = MagicMock(spec=Chat, id=777)
+        query = MagicMock()
+        query.data = callback_data
+        query.message = MagicMock(spec=Message)
+        query.message.message_thread_id = 10
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update.callback_query = query
+        context = MagicMock()
+        return update, context
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # [CMD-ALERT-EDGE-003]: Unauthorized user blocked by check_auth for /quota, /switch, and switch callback
+    # ─────────────────────────────────────────────────────────────────────────
+    mock_switcher_api = MagicMock()
+    mock_switcher_api.get_fleet_quota_summary = MagicMock()
+    mock_switcher_api.get_accounts = MagicMock()
+    mock_switcher_api.list_accounts = MagicMock()
+    mock_switcher_api.switch_account = MagicMock(return_value=True)
+
+    # 1. Unauthenticated / unauthorized user sending /quota
+    update_quota_unauth, context_quota_unauth = make_mock_update(user_id=999, text="/quota")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.quota_handler(update_quota_unauth, context_quota_unauth)
+        if hasattr(commands, "quota_command_handler"):
+            await commands.quota_command_handler(update_quota_unauth, context_quota_unauth)
+
+    update_quota_unauth.message.reply_text.assert_not_called()
+    mock_switcher_api.get_fleet_quota_summary.assert_not_called()
+
+    # 2. Unauthenticated / unauthorized user sending /switch
+    update_switch_unauth, context_switch_unauth = make_mock_update(user_id=999, text="/switch")
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.switch_handler(update_switch_unauth, context_switch_unauth)
+        if hasattr(commands, "switch_command_handler"):
+            await commands.switch_command_handler(update_switch_unauth, context_switch_unauth)
+
+    update_switch_unauth.message.reply_text.assert_not_called()
+    mock_switcher_api.get_accounts.assert_not_called()
+    mock_switcher_api.list_accounts.assert_not_called()
+
+    # 3. Unauthenticated / unauthorized user triggering switch callback
+    update_cb_unauth, context_cb_unauth = _make_callback_update(
+        user_id=999, callback_data="switch_account:personal"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_switcher_api}):
+        await commands.switch_callback_handler(update_cb_unauth, context_cb_unauth)
+
+    mock_switcher_api.switch_account.assert_not_called()
+    update_cb_unauth.callback_query.edit_message_text.assert_not_called()
+    update_cb_unauth.callback_query.answer.assert_called_once()
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # [CMD-ALERT-EDGE-004]: Active account is "work", user rapidly taps "personal" twice within 100ms
+    # ─────────────────────────────────────────────────────────────────────────
+    current_active_acc = "work"
+    switch_call_count = 0
+
+    mock_idempotent_api = MagicMock()
+
+    def _mock_get_active_account():
+        m = MagicMock()
+        m.name = current_active_acc
+        return m
+
+    def _mock_switch_account(name, reload_server=False):
+        nonlocal current_active_acc, switch_call_count
+        switch_call_count += 1
+        current_active_acc = name
+        return True
+
+    mock_idempotent_api.get_active_account = MagicMock(side_effect=_mock_get_active_account)
+    mock_idempotent_api.switch_account = MagicMock(side_effect=_mock_switch_account)
+
+    update1, context1 = _make_callback_update(user_id=123, callback_data="switch_account:personal")
+    update2, context2 = _make_callback_update(user_id=123, callback_data="switch_account:personal")
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_idempotent_api}):
+        # First callback switches account and answers query
+        await commands.switch_callback_handler(update1, context1)
+        # Second callback arrives rapidly (within 100ms)
+        await commands.switch_callback_handler(update2, context2)
+
+    # First callback switched account and edited message
+    update1.callback_query.edit_message_text.assert_called_once()
+    assert (
+        "✅ Berhasil beralih ke akun: personal"
+        in update1.callback_query.edit_message_text.call_args[0][0]
+    )
+    update1.callback_query.answer.assert_called_once()
+
+    # Second callback detected "personal" already active
+    # Assert switch_account called exactly once (no duplicate disk writes)
+    assert switch_call_count == 1
+    mock_idempotent_api.switch_account.assert_called_once_with(name="personal", reload_server=False)
+
+    # Second callback acknowledged with "Akun sudah aktif"
+    update2.callback_query.answer.assert_called_once_with("Akun sudah aktif")
+
+    # ── Concurrent rapid duplicate callback execution (within 100ms) ──
+    current_active_concurrent = "work"
+    concurrent_switch_count = 0
+
+    mock_concurrent_api = MagicMock()
+
+    def _mock_concurrent_get():
+        m = MagicMock()
+        m.name = current_active_concurrent
+        return m
+
+    def _mock_concurrent_switch(name, reload_server=False):
+        nonlocal current_active_concurrent, concurrent_switch_count
+        concurrent_switch_count += 1
+        current_active_concurrent = name
+        return True
+
+    mock_concurrent_api.get_active_account = MagicMock(side_effect=_mock_concurrent_get)
+    mock_concurrent_api.switch_account = MagicMock(side_effect=_mock_concurrent_switch)
+
+    update_c1, context_c1 = _make_callback_update(
+        user_id=123, callback_data="switch_account:personal"
+    )
+    update_c2, context_c2 = _make_callback_update(
+        user_id=123, callback_data="switch_account:personal"
+    )
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_concurrent_api}):
+        await asyncio.gather(
+            commands.switch_callback_handler(update_c1, context_c1),
+            commands.switch_callback_handler(update_c2, context_c2),
+        )
+
+    assert concurrent_switch_count == 1
+    # One answered normally, the other acknowledged with "Akun sudah aktif"
+    all_answers = [
+        str(update_c1.callback_query.answer.call_args),
+        str(update_c2.callback_query.answer.call_args),
+    ]
+    assert any("Akun sudah aktif" in a for a in all_answers)
+
+    # ── When account is already active before any tap ──
+    mock_already_active_api = MagicMock()
+    mock_active_info = MagicMock()
+    mock_active_info.name = "personal"
+    mock_already_active_api.get_active_account.return_value = mock_active_info
+    mock_already_active_api.switch_account = MagicMock(return_value=True)
+
+    update_already, context_already = _make_callback_update(
+        user_id=123, callback_data="switch_account:personal"
+    )
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_already_active_api}):
+        await commands.switch_callback_handler(update_already, context_already)
+
+    mock_already_active_api.switch_account.assert_not_called()
+    update_already.callback_query.answer.assert_called_once_with("Akun sudah aktif")
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # [ADVERSARIAL STRESS-TEST]: Event-loop lock reusability & mutual exclusion
+    # ─────────────────────────────────────────────────────────────────────────
+    lock1 = commands._get_switch_lock()
+    lock2 = commands._get_switch_lock()
+    assert lock1 is lock2, "Switch lock must be a single shared instance within the running loop"
+
+    # Verify concurrency serialization with asynchronous delay
+    concurrent_switches_delayed = 0
+    mock_async_api = MagicMock()
+    async_active = "work"
+
+    def _async_get_active():
+        m = MagicMock()
+        m.name = async_active
+        return m
+
+    def _async_switch(name, reload_server=False):
+        nonlocal async_active, concurrent_switches_delayed
+        concurrent_switches_delayed += 1
+        async_active = name
+        return True
+
+    mock_async_api.get_active_account = MagicMock(side_effect=_async_get_active)
+    mock_async_api.switch_account = MagicMock(side_effect=_async_switch)
+
+    update_d1, context_d1 = _make_callback_update(
+        user_id=123, callback_data="switch_account:personal"
+    )
+    update_d2, context_d2 = _make_callback_update(
+        user_id=123, callback_data="switch_account:personal"
+    )
+
+    # Inject slight network delay in edit_message_text to test mutual exclusion across yield
+    async def _delayed_edit(*args, **kwargs):
+        await asyncio.sleep(0.01)
+
+    update_d1.callback_query.edit_message_text = AsyncMock(side_effect=_delayed_edit)
+    update_d2.callback_query.edit_message_text = AsyncMock(side_effect=_delayed_edit)
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_async_api}):
+        await asyncio.gather(
+            commands.switch_callback_handler(update_d1, context_d1),
+            commands.switch_callback_handler(update_d2, context_d2),
+        )
+
+    assert concurrent_switches_delayed == 1, (
+        "Concurrent switch calls must be serialized without duplicate disk writes"
+    )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # [ADVERSARIAL STRESS-TEST]: None & malformed update safety
+    # ─────────────────────────────────────────────────────────────────────────
+    from src.auth import check_auth
+
+    assert check_auth(None) is False
+    assert check_auth(MagicMock(effective_user=None)) is False
+
+    # Handlers must safely return on None without unhandled AttributeError
+    await commands.quota_handler(None, MagicMock())
+    await commands.switch_handler(None, MagicMock())
+    await commands.switch_callback_handler(None, MagicMock())
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # [ADVERSARIAL STRESS-TEST]: Empty callback data and Telegram edit error resilience
+    # ─────────────────────────────────────────────────────────────────────────
+    # Empty callback data
+    update_empty, context_empty = _make_callback_update(
+        user_id=123, callback_data="switch_account:"
+    )
+    await commands.switch_callback_handler(update_empty, context_empty)
+    update_empty.callback_query.answer.assert_called_once()
+
+    # Telegram BadRequest resilience on edit_message_text
+    update_err, context_err = _make_callback_update(
+        user_id=123, callback_data="switch_account:personal"
+    )
+    update_err.callback_query.edit_message_text = AsyncMock(
+        side_effect=BadRequest("Message is not modified")
+    )
+    mock_err_api = MagicMock()
+    mock_err_api.get_active_account.return_value = MagicMock(name="work")
+    mock_err_api.switch_account.return_value = True
+
+    with patch.dict("sys.modules", {"agy_switcher.api": mock_err_api}):
+        await commands.switch_callback_handler(update_err, context_err)
+    update_err.callback_query.answer.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_status_handler_threaded_root_cmd_01(tmp_db_path, tmp_path, monkeypatch):
+    """[CMD-01] Administrative command (/status) executed in Threaded Root executes and replies to user."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+    from src.handlers import messages
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=501,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/status",
+        message_thread_id=None,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=501, message=msg)
+
+    # 1. Verify handler matching in application: CommandHandler matches, not dropped by message_router
+    matched_handlers = [h for h in app.handlers[0] if h.check_update(update)]
+    assert len(matched_handlers) >= 1
+    assert matched_handlers[0].callback == commands.status_handler
+
+    # 2. Verify status_handler execution delivers system status, active session info, and project details
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.status_handler(update, MagicMock())
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "Assistant & Gateway Status Report" in reply_text
+        assert "Target Project:" in reply_text
+        assert tmp_path.name in reply_text
+        assert "General Thread" in reply_text
+        assert "CPU Usage:" in reply_text
+        assert "Memory:" in reply_text
+
+    # 3. Verify topic ingestion barrier drops fallback non-command updates in Threaded Root
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        fallback_msg = Message(
+            message_id=502,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            text="regular message in root",
+            message_thread_id=None,
+        )
+        fallback_update = Update(update_id=502, message=fallback_msg)
+        context = MagicMock()
+        context.bot.has_topics_enabled = True
+        await messages.message_router(fallback_update, context)
+        mock_dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_status_handler_bot_mention_and_whitespace_edge_cmd_01(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[EDGE-CMD-01] Command with bot mention suffix and whitespace in Threaded Root executed cleanly without dropping."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=503,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="  /status@AntigravityBot  ",
+        message_thread_id=None,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=503, message=msg)
+
+    # 1. Verify CommandHandler recognizes padded command with bot mention
+    matched_handlers = [h for h in app.handlers[0] if h.check_update(update)]
+    assert len(matched_handlers) >= 1
+    assert matched_handlers[0].callback == commands.status_handler
+
+    # 2. Verify status_handler executes cleanly and safe_reply delivers in Threaded Root
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.status_handler(update, MagicMock())
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "Assistant & Gateway Status Report" in reply_text
+        assert "General Thread" in reply_text
+        assert "Active Target Project:" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_commands_other_bot_mention_ignored_cmd_01(tmp_db_path, tmp_path, monkeypatch):
+    """[CMD-01 / EDGE-CMD-01] Commands directed at another bot (@OtherBot) MUST NOT be matched by CommandHandler."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+
+    # Test 1: Update where bot is attached to update via set_bot
+    msg_other = Message(
+        message_id=601,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="  /status@OtherBot  ",
+        message_thread_id=None,
+    )
+    update_other = Update(update_id=601, message=msg_other)
+    update_other.set_bot(app.bot)
+
+    # Status handler MUST NOT match
+    status_handlers = [
+        h for h in app.handlers[0] if getattr(h, "callback", None) == commands.status_handler
+    ]
+    assert len(status_handlers) == 1
+    assert status_handlers[0].check_update(update_other) is None
+
+    # Test 2: Case insensitive bot username matching
+    msg_match_case = Message(
+        message_id=602,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/STATUS@antigravitybot",
+        message_thread_id=None,
+    )
+    update_match_case = Update(update_id=602, message=msg_match_case)
+    update_match_case.set_bot(app.bot)
+    assert status_handlers[0].check_update(update_match_case) is not None
+
+    # Test 3: Malformed bot mentions (multiple @ or empty mention)
+    for bad_text in ("/status@", "/status@AntigravityBot@Extra", "/status@@"):
+        bad_msg = Message(
+            message_id=603,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            text=bad_text,
+            message_thread_id=None,
+        )
+        bad_update = Update(update_id=603, message=bad_msg)
+        bad_update.set_bot(app.bot)
+        assert status_handlers[0].check_update(bad_update) is None
+
+
+@pytest.mark.asyncio
+async def test_administrative_commands_in_threaded_root_cmd_01(tmp_db_path, tmp_path, monkeypatch):
+    """[CMD-01] Ensure /help, /start, /quota, and /switch with whitespace and bot mentions match CommandHandler."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+
+    commands_to_test = [
+        ("  /start@AntigravityBot  ", commands.start_handler),
+        ("  /help@AntigravityBot  ", commands.help_handler),
+        ("  /quota@AntigravityBot  ", commands.quota_handler),
+        ("  /switch@AntigravityBot  ", commands.switch_handler),
+    ]
+
+    for text_cmd, expected_callback in commands_to_test:
+        msg = Message(
+            message_id=701,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            text=text_cmd,
+            message_thread_id=None,
+        )
+        update = Update(update_id=701, message=msg)
+        update.set_bot(app.bot)
+
+        matched = [h for h in app.handlers[0] if h.check_update(update)]
+        assert len(matched) >= 1, f"Expected command {text_cmd} to match a handler"
+        assert matched[0].callback == expected_callback, (
+            f"Expected {expected_callback} for {text_cmd}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_command_arguments_preservation_cmd_01(tmp_db_path, tmp_path, monkeypatch):
+    """[CMD-01] Ensure command arguments with extra whitespace and bot mentions are preserved in args."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+
+    msg = Message(
+        message_id=801,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="   /model@AntigravityBot    flash    fast   ",
+        message_thread_id=None,
+    )
+    update = Update(update_id=801, message=msg)
+    update.set_bot(app.bot)
+
+    model_handler = next(
+        h for h in app.handlers[0] if getattr(h, "callback", None) == commands.model_handler
+    )
+    check_result = model_handler.check_update(update)
+    assert check_result is not None
+    args, filter_res = check_result
+    assert args == ["flash", "fast"]
+
+
+@pytest.mark.asyncio
+async def test_new_handler_threaded_root_cmd_02(tmp_db_path, tmp_path, monkeypatch):
+    """[CMD-02] Session creation command (/new) executed in Threaded Root creates new forum topic."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+    from src.handlers import messages
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=901,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/new Feature Branch Refactor",
+        message_thread_id=None,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=901, message=msg)
+
+    matched_handlers = [h for h in app.handlers[0] if h.check_update(update)]
+    assert len(matched_handlers) >= 1
+    new_handler_entry = matched_handlers[0]
+    assert new_handler_entry.callback == commands.new_handler
+    check_res = new_handler_entry.check_update(update)
+    assert check_res is not None
+    args, _ = check_res
+    assert args == ["Feature", "Branch", "Refactor"]
+
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 105
+    context = MagicMock()
+    context.args = args
+    context.bot = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.create_forum_topic = AsyncMock(return_value=mock_topic)
+    context.bot.send_message = AsyncMock()
+    context.bot_data = {}
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.new_handler(update, context)
+
+        context.bot.create_forum_topic.assert_awaited_once_with(
+            chat_id=777, name="Feature Branch Refactor"
+        )
+
+        saved = await db.get_topic(777, 105, db_path=tmp_db_path)
+        assert saved is not None
+        assert saved["topic_name"] == "Feature Branch Refactor"
+        assert saved["workspace_path"] == str(tmp_path)
+
+        mock_reply.assert_called_once()
+        confirm_text = mock_reply.call_args[0][0]
+        assert "New Topic Session" in confirm_text
+        assert "Feature Branch Refactor" in confirm_text
+        assert "created in the adjacent tab" in confirm_text
+
+        context.bot.send_message.assert_called()
+        welcome_call = context.bot.send_message.call_args_list[0]
+        assert welcome_call.kwargs.get("message_thread_id") == 105
+        assert "Feature Branch Refactor" in welcome_call.kwargs.get("text", "")
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        fallback_msg = Message(
+            message_id=902,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            text="regular message in root",
+            message_thread_id=None,
+        )
+        fallback_update = Update(update_id=902, message=fallback_msg)
+        await messages.message_router(fallback_update, context)
+        mock_dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_new_handler_threaded_root_private_dm_cmd_02(tmp_db_path, tmp_path, monkeypatch):
+    """[CMD-02] Session creation in private 1-on-1 DM with Threaded Mode active."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=123, type="private")
+    user = User(id=123, first_name="Owner", is_bot=False)
+    msg = Message(
+        message_id=903,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/new Feature Branch Refactor",
+        message_thread_id=None,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=903, message=msg)
+
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 205
+    context = MagicMock()
+    context.args = ["Feature", "Branch", "Refactor"]
+    context.bot = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.create_forum_topic = AsyncMock(return_value=mock_topic)
+    context.bot.send_message = AsyncMock()
+    context.bot_data = {}
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.new_handler(update, context)
+
+        context.bot.create_forum_topic.assert_awaited_once_with(
+            chat_id=123, name="Feature Branch Refactor"
+        )
+        saved = await db.get_topic(123, 205, db_path=tmp_db_path)
+        assert saved is not None
+        assert saved["topic_name"] == "Feature Branch Refactor"
+
+        mock_reply.assert_called_once()
+        confirm_text = mock_reply.call_args[0][0]
+        assert "New Topic Session" in confirm_text
+        assert "Feature Branch Refactor" in confirm_text
+
+
+@pytest.mark.asyncio
+async def test_stop_handler_threaded_root_edge_cmd_02(tmp_db_path, tmp_path, monkeypatch):
+    """[EDGE-CMD-02] Turn cancellation (/stop) in Threaded Root executes safely without active turns."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=904,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/stop",
+        message_thread_id=None,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=904, message=msg)
+
+    matched_handlers = [h for h in app.handlers[0] if h.check_update(update)]
+    assert len(matched_handlers) >= 1
+    assert matched_handlers[0].callback == commands.stop_handler
+
+    with (
+        patch("src.tasks.topic_queue.is_active", return_value=False) as mock_is_active,
+        patch("src.tasks.topic_queue.drain", new=AsyncMock(return_value=0)) as mock_drain,
+        patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply,
+    ):
+        context = MagicMock()
+        context.bot = app.bot
+        await commands.stop_handler(update, context)
+
+        mock_is_active.assert_called_once_with(0, chat_id=777)
+        mock_drain.assert_awaited_once_with(0, chat_id=777)
+
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert reply_text == "ℹ️ No active Turn is currently running."
+
+
+@pytest.mark.asyncio
+async def test_new_and_stop_handler_bot_mention_cmd_02_edge_cmd_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[CMD-02] and [EDGE-CMD-02] with bot mentions and surrounding whitespace in Threaded Root."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+
+    msg_new = Message(
+        message_id=905,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="   /new@AntigravityBot   Feature Branch Refactor   ",
+        message_thread_id=None,
+    )
+    msg_new.set_bot(app.bot)
+    update_new = Update(update_id=905, message=msg_new)
+
+    new_handler_entry = next(
+        h for h in app.handlers[0] if getattr(h, "callback", None) == commands.new_handler
+    )
+    check_new = new_handler_entry.check_update(update_new)
+    assert check_new is not None
+    args_new, _ = check_new
+    assert args_new == ["Feature", "Branch", "Refactor"]
+
+    msg_stop = Message(
+        message_id=906,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="   /stop@AntigravityBot   ",
+        message_thread_id=None,
+    )
+    msg_stop.set_bot(app.bot)
+    update_stop = Update(update_id=906, message=msg_stop)
+
+    stop_handler_entry = next(
+        h for h in app.handlers[0] if getattr(h, "callback", None) == commands.stop_handler
+    )
+    check_stop = stop_handler_entry.check_update(update_stop)
+    assert check_stop is not None
+
+
+@pytest.mark.asyncio
+async def test_status_handler_unauthorized_user_threaded_root_err_cmd_01(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-CMD-01] Unauthorized user command in Threaded Root rejected by check_auth."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {12345})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+    from src.auth import check_auth
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    unauthorized_user = User(id=99999, first_name="Attacker", is_bot=False)
+    msg = Message(
+        message_id=907,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=unauthorized_user,
+        text="/status",
+        message_thread_id=None,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=907, message=msg)
+
+    # 1. Verify check_auth fails closed
+    assert check_auth(update) is False
+
+    # 2. Verify status_handler returns immediately without replying or disclosing system information
+    context = MagicMock()
+    context.bot = app.bot
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.status_handler(update, context)
+        mock_reply.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_new_handler_api_failure_threaded_root_err_cmd_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-CMD-02] Telegram API failure during topic creation in Threaded Root handled gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=908,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/new Invalid Topic Name",
+        message_thread_id=None,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=908, message=msg)
+
+    context = MagicMock()
+    context.args = ["Invalid", "Topic", "Name"]
+    context.bot = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.create_forum_topic = AsyncMock(
+        side_effect=BadRequest("TOPIC_NAME_INVALID")
+    )
+    context.bot_data = {}
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.new_handler(update, context)
+
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "Invalid topic title" in reply_text
+
+        # Verify no corrupt topic record in SQLite
+        root_topic = await db.get_topic(777, 0, db_path=tmp_db_path)
+        assert root_topic is None
+        all_topics = await db.list_topics(777, db_path=tmp_db_path)
+        assert len(all_topics) == 0
+
+
+@pytest.mark.asyncio
+async def test_new_handler_general_badrequest_threaded_root_err_cmd_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-CMD-02] General Telegram BadRequest during root topic creation notifies user and avoids corrupt topic."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=909,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/new Failing Topic",
+        message_thread_id=None,
+    )
+    update = Update(update_id=909, message=msg)
+
+    context = MagicMock()
+    context.args = ["Failing", "Topic"]
+    context.bot = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.create_forum_topic = AsyncMock(
+        side_effect=BadRequest("Chat_admin_required")
+    )
+    context.bot_data = {}
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.new_handler(update, context)
+
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "⚠️ Failed to create topic session" in reply_text
+
+        # Verify no corrupt topic record in SQLite (not fallen back to flat DM in thread 0)
+        root_topic = await db.get_topic(777, 0, db_path=tmp_db_path)
+        assert root_topic is None
+        all_topics = await db.list_topics(777, db_path=tmp_db_path)
+        assert len(all_topics) == 0
+

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 import pytest
 from telegram.error import NetworkError, TelegramError, TimedOut
@@ -14,6 +16,7 @@ from src.turn_runner import (
     TurnRunner,
     TurnSession,
     TurnResult,
+    calculate_max_retries,
     resolve_and_validate_artifact_path,
 )
 
@@ -2244,6 +2247,3647 @@ async def test_turn_runner_deduplicates_milestone_on_error_without_repeating_del
     assert len(sink.errors) == 1
     assert "First milestone delivered." not in sink.errors[0]
     assert "Eksekusi terhenti dengan kode 1" in sink.errors[0]
+
+
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_on_stream_result_event(mock_process_factory):
+    """[FAILOVER-DET-001] Verify TurnRunner detects quota exhaustion on stream result event and triggers failover."""
+    from src.turn_runner import is_quota_exhaustion_error
+
+    stream_payload = {
+        "event": "result",
+        "result": {
+            "status": "ERROR",
+            "error": "Quota exceeded for model gemini-3.8-flash: RESOURCE_EXHAUSTED",
+        },
+    }
+    assert is_quota_exhaustion_error(stream_payload) is True
+    assert is_quota_exhaustion_error(stream_payload["result"]) is True
+    assert is_quota_exhaustion_error("Quota exceeded for model gemini-3.8-flash: RESOURCE_EXHAUSTED") is True
+
+    sink = InMemoryProgressSink()
+    stream = [
+        b'{"event": "result", "result": {"status": "ERROR", "error": "Quota exceeded for model gemini-3.8-flash: RESOURCE_EXHAUSTED"}}\n',
+    ]
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(stream, returncode=0),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    res = await runner.run_turn(
+        prompt="Test quota stream error",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    assert res.is_error is True
+    assert res.is_quota_exhausted is True
+    assert mock_failover.await_count == 1
+    mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
+    assert len(sink.errors) == 1
+    assert "RESOURCE_EXHAUSTED" in sink.errors[0]
+
+
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_on_process_exit_code(mock_process_factory):
+    """[FAILOVER-DET-002] Verify TurnRunner detects quota exhaustion on non-zero exit code and stderr, triggering failover."""
+    from src.turn_runner import is_quota_exhaustion_error
+
+    stderr_msg = "rpc error: code = ResourceExhausted desc = Quota limit reached for project"
+    assert is_quota_exhaustion_error(stderr=stderr_msg) is True
+    assert is_quota_exhaustion_error(stderr_msg) is True
+
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=[],
+            returncode=1,
+            stderr_data=stderr_msg.encode("utf-8"),
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    res = await runner.run_turn(
+        prompt="Test quota stderr crash",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    assert res.is_error is True
+    assert res.is_quota_exhausted is True
+    assert mock_failover.await_count == 1
+    mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
+    assert len(sink.errors) == 1
+    assert "ResourceExhausted" in sink.errors[0] or "Eksekusi agent terhenti" in sink.errors[0]
+
+
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_adversarial_patterns():
+    """Adversarially verify all case-sensitivity, substring, and status variations of quota/rate-limit errors."""
+    from src.turn_runner import is_quota_exhaustion_error
+
+    positive_cases = [
+        "RESOURCE_EXHAUSTED",
+        "ResourceExhausted",
+        "resource_exhausted",
+        "resource-exhausted",
+        "resource exhausted",
+        "resource has been exhausted",
+        "Quota exceeded for model gemini-3.8-flash: RESOURCE_EXHAUSTED",
+        "rpc error: code = ResourceExhausted desc = Quota limit reached for project",
+        "Quota limit reached",
+        "quota limit exceeded",
+        "googleapi: Error 429: Rate limit exceeded or quota exhausted, rateLimitExceeded",
+        "Rate limit exceeded",
+        "rate_limit_exceeded",
+        "RateLimitExceeded",
+        "rate limit",
+        "Too Many Requests",
+        "429 Too Many Requests",
+        "insufficient_quota",
+        "out of quota",
+        "exceeded your current quota",
+        "no quota remaining",
+        b"RESOURCE_EXHAUSTED",
+        b"Rate limit exceeded",
+    ]
+    for case in positive_cases:
+        assert is_quota_exhaustion_error(case) is True, f"Failed for case: {case}"
+        assert is_quota_exhaustion_error(stderr=case) is True, f"Failed for stderr case: {case}"
+
+
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_false_positive_immunity(mock_process_factory):
+    """Verify that informational and benign messages containing 'quota' do not falsely trigger failover."""
+    from src.turn_runner import is_quota_exhaustion_error
+
+    negative_cases = [
+        "Quota balance is 100",
+        "Your quota is 500",
+        "User quota intact",
+        "Checking model quota...",
+        "quota policy updated",
+        "Execution successful",
+        "File not found: test.py",
+        "SyntaxError: invalid syntax",
+        "",
+        None,
+        429,
+    ]
+    for case in negative_cases:
+        assert is_quota_exhaustion_error(case) is False, f"False positive for case: {case}"
+        assert is_quota_exhaustion_error(stderr=case) is False, f"False positive for stderr: {case}"
+
+    # Verify a successful turn discussing quota does NOT trigger failover
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    stream = [
+        b'{"event": "result", "result": {"status": "SUCCESS", "response": "Your quota is 500 requests per day."}}\n',
+    ]
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(stream, returncode=0),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+    res = await runner.run_turn(
+        prompt="Check my quota",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+    assert res.is_error is False
+    assert res.is_quota_exhausted is False
+    assert mock_failover.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_fragile_dict_payloads():
+    """Verify robust extraction across unconventional, deeply nested, or malformed dict payloads."""
+    from src.turn_runner import is_quota_exhaustion_error
+
+    cases = [
+        # Top-level error with event=result
+        ({"event": "result", "error": "RESOURCE_EXHAUSTED"}, True),
+        # result=None with top-level error
+        ({"event": "result", "result": None, "error": "Quota limit reached"}, True),
+        # message instead of error
+        ({"event": "result", "result": {"status": "ERROR", "message": "Rate limit exceeded"}}, True),
+        # status directly indicates exhaustion
+        ({"event": "result", "result": {"status": "RESOURCE_EXHAUSTED"}}, True),
+        # Nested GCP error structure with details list
+        (
+            {
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [{"message": "Rate limit reached for project"}],
+                }
+            },
+            True,
+        ),
+        # List of error payloads
+        ([{"error": "RESOURCE_EXHAUSTED"}], True),
+        # Exception object
+        (RuntimeError("Quota limit reached for project"), True),
+        # Benign successful result
+        ({"event": "result", "result": {"status": "SUCCESS", "response": "OK"}}, False),
+    ]
+    for payload, expected in cases:
+        act = is_quota_exhaustion_error(payload)
+        assert act is expected, f"Failed for payload: {payload}, expected: {expected}, got: {act}"
+
+
+@pytest.mark.asyncio
+async def test_failover_detection_stream_and_stderr_stdout_fallback_when_stderr_empty(mock_process_factory):
+    """Verify that when stderr is empty on non-zero exit code, TurnRunner detects quota exhaustion in stdout."""
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    stream = [
+        b'{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "rpc error: code = ResourceExhausted desc = Quota limit reached"}}\n',
+    ]
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=stream,
+            returncode=1,
+            stderr_data=b"",
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+    res = await runner.run_turn(
+        prompt="Crash with stdout error and empty stderr",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+    assert res.is_error is True
+    assert res.is_quota_exhausted is True
+    assert mock_failover.await_count == 1
+    mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
+
+
+@pytest.mark.asyncio
+async def test_http_429_and_casing_patterns(mock_process_factory: pytest.FixtureRequest) -> None:
+    """[FAILOVER-DET-003, FAILOVER-EDGE-001] Verify HTTP 429 and mixed-casing patterns trigger quota rotation.
+
+    FAILOVER-DET-003: stderr containing Google API Error 429 string with rateLimitExceeded keyword triggers rotation.
+    FAILOVER-EDGE-001: stderr with mixed-case resource_exhausted triggers case-insensitive matching and rotation.
+    """
+    from src.turn_runner import match_quota_exhaustion_pattern
+
+    # --- Unit-level seam assertions ---
+
+    # FAILOVER-DET-003: canonical HTTP 429 indicator with rateLimitExceeded
+    det_003_stderr = "googleapi: Error 429: Rate limit exceeded or quota exhausted, rateLimitExceeded"
+    assert match_quota_exhaustion_pattern(det_003_stderr) is True, (
+        "FAILOVER-DET-003: 429 indicator must match via re.IGNORECASE"
+    )
+    assert match_quota_exhaustion_pattern("rateLimitExceeded") is True, (
+        "FAILOVER-DET-003: rateLimitExceeded keyword must match case-insensitively"
+    )
+    assert match_quota_exhaustion_pattern("Error 429") is True, (
+        "FAILOVER-DET-003: 'Error 429' pattern must be recognised"
+    )
+
+    # FAILOVER-EDGE-001: mixed-case resource_exhausted with quota substring
+    edge_001_stderr = "resource_exhausted: Daily Quota Limit Reached"
+    assert match_quota_exhaustion_pattern(edge_001_stderr) is True, (
+        "FAILOVER-EDGE-001: resource_exhausted (mixed case) must trigger case-insensitive match"
+    )
+    assert match_quota_exhaustion_pattern("RESOURCE_EXHAUSTED") is True, (
+        "FAILOVER-EDGE-001: upper-case RESOURCE_EXHAUSTED must match"
+    )
+    assert match_quota_exhaustion_pattern("429") is True, (
+        "FAILOVER-EDGE-001: standalone '429' digit string must match via re.IGNORECASE pattern"
+    )
+
+    # --- Integration: FAILOVER-DET-003 end-to-end (returncode=2, stderr=429 string) ---
+    sink_det = InMemoryProgressSink()
+    mock_failover_det = AsyncMock()
+    runner_det = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=[],
+            returncode=2,
+            stderr_data=det_003_stderr.encode("utf-8"),
+        ),
+        failover_handler=mock_failover_det,
+    )
+    session_det = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+    res_det = await runner_det.run_turn(
+        prompt="Trigger 429 rotation",
+        session=session_det,
+        sink=sink_det,
+        model="gemini-3.8-flash",
+    )
+    assert res_det.is_error is True, "FAILOVER-DET-003: turn must report error on returncode=2"
+    assert res_det.is_quota_exhausted is True, "FAILOVER-DET-003: 429 stderr must set is_quota_exhausted"
+    assert mock_failover_det.await_count == 1, "FAILOVER-DET-003: failover handler must be called exactly once"
+
+    # --- Integration: FAILOVER-EDGE-001 end-to-end (mixed-case resource_exhausted) ---
+    sink_edge = InMemoryProgressSink()
+    mock_failover_edge = AsyncMock()
+    runner_edge = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=[],
+            returncode=1,
+            stderr_data=edge_001_stderr.encode("utf-8"),
+        ),
+        failover_handler=mock_failover_edge,
+    )
+    session_edge = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+    res_edge = await runner_edge.run_turn(
+        prompt="Trigger mixed-case resource_exhausted rotation",
+        session=session_edge,
+        sink=sink_edge,
+        model="gemini-3.8-flash",
+    )
+    assert res_edge.is_error is True, "FAILOVER-EDGE-001: turn must report error on non-zero returncode"
+    assert res_edge.is_quota_exhausted is True, (
+        "FAILOVER-EDGE-001: mixed-case resource_exhausted must set is_quota_exhausted"
+    )
+    assert mock_failover_edge.await_count == 1, (
+        "FAILOVER-EDGE-001: failover handler must be called exactly once"
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_quota_bypass_and_malformed_json_err_002(mock_process_factory) -> None:
+    """[FAILOVER-ERR-002] Non-quota subprocess failure bypasses auto_rotate_on_exhaustion.
+
+    GIVEN the agy subprocess exits with code 1 AND stderr contains a SyntaxError
+    AND neither stream output nor stderr contains quota keywords or 429 indicators,
+    WHEN TurnRunner evaluates the error conditions,
+    THEN it determines the failure is not quota-related, bypasses failover entirely,
+    and returns the agent execution error directly to the progress sink.
+    """
+    syntax_error_stderr = "SyntaxError in user script: unexpected EOF while parsing"
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=[],
+            returncode=1,
+            stderr_data=syntax_error_stderr.encode("utf-8"),
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    res = await runner.run_turn(
+        prompt="Run script with syntax error",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    # Must be an error — the subprocess crashed
+    assert res.is_error is True, "ERR-002: non-zero exit must mark turn as error"
+    # Must NOT be quota exhausted — SyntaxError is not a quota error
+    assert res.is_quota_exhausted is False, (
+        "ERR-002: SyntaxError stderr must NOT be classified as quota exhaustion"
+    )
+    # Failover handler must NOT be called — non-quota error bypasses rotation
+    assert mock_failover.await_count == 0, (
+        "ERR-002: auto_rotate_on_exhaustion must be bypassed for non-quota errors"
+    )
+    # The agent error must have been delivered to the progress sink
+    assert len(sink.errors) == 1, "ERR-002: error must be forwarded to progress sink"
+    assert "SyntaxError" in sink.errors[0] or "kode 1" in sink.errors[0], (
+        "ERR-002: sink error message must reflect the subprocess error"
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_quota_bypass_and_malformed_json_err_003(mock_process_factory) -> None:
+    """[FAILOVER-ERR-003] Malformed JSON stream lines are silently ignored; stderr quota detection still fires.
+
+    GIVEN stdout contains corrupt, truncated, or non-JSON lines
+    AND the process exits with code 1 and stderr containing RESOURCE_EXHAUSTED,
+    WHEN TurnRunner parses each stream line,
+    THEN it safely ignores the malformed JSON without raising uncaught exceptions,
+    and falls back to inspecting process returncode and stderr to trigger failover.
+    """
+    corrupted_stream = [
+        b"not-json-at-all\n",
+        b"}{broken{json\n",
+        b"\xff\xfe truncated binary garbage\n",
+        b'{"event": "step_update", "step_update": {"step_type": "agent_resp\n',  # truncated
+    ]
+    stderr_msg = "rpc error: code = ResourceExhausted desc = RESOURCE_EXHAUSTED quota hit"
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=corrupted_stream,
+            returncode=1,
+            stderr_data=stderr_msg.encode("utf-8"),
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    # Must NOT raise any uncaught exception from malformed JSON parsing
+    res = await runner.run_turn(
+        prompt="Trigger corrupted stream with quota stderr",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    # Quota must be detected via stderr even when stdout was garbage
+    assert res.is_error is True, "ERR-003: non-zero exit with quota stderr must report error"
+    assert res.is_quota_exhausted is True, (
+        "ERR-003: RESOURCE_EXHAUSTED in stderr must set is_quota_exhausted even after corrupted stream"
+    )
+    # Failover must have been triggered exactly once via stderr detection
+    assert mock_failover.await_count == 1, (
+        "ERR-003: failover handler must be called once after stderr quota detection"
+    )
+    mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
+    # Error must reach the sink
+    assert len(sink.errors) == 1, "ERR-003: error must be forwarded to progress sink"
+
+
+@pytest.mark.asyncio
+async def test_truncated_stderr_and_partial_milestones_edge_002(mock_process_factory) -> None:
+    """[FAILOVER-EDGE-002] Truncated or empty stderr on non-zero exit code handled gracefully without false rotation.
+
+    GIVEN an active turn where the subprocess exits with code 137 (SIGKILL)
+    AND stderr is completely empty due to immediate buffer truncation,
+    WHEN TurnRunner processes the exit code,
+    THEN it notes the absence of quota keywords in stderr and handles the termination
+    as an abnormal exit without triggering infinite false-rotation loops.
+    """
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=[],
+            returncode=137,
+            stderr_data=b"",
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    res = await runner.run_turn(
+        prompt="Test SIGKILL exit with empty stderr",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    assert res.is_error is True, "EDGE-002: code 137 exit must mark turn as error"
+    assert res.is_quota_exhausted is False, (
+        "EDGE-002: empty stderr on 137 must NOT trigger quota exhaustion"
+    )
+    assert mock_failover.await_count == 0, (
+        "EDGE-002: failover rotation must NOT be triggered when stderr lacks quota keywords"
+    )
+    assert len(sink.errors) == 1, "EDGE-002: abnormal exit error must reach sink"
+    assert "137" in sink.errors[0], "EDGE-002: error message must report exit code 137"
+
+
+@pytest.mark.asyncio
+async def test_truncated_stderr_and_partial_milestones_edge_003(mock_process_factory) -> None:
+    """[FAILOVER-EDGE-003] Partial output delivered before mid-stream connection reset and quota failure.
+
+    GIVEN an active turn where 5 milestones and partial responses were already delivered to the user,
+    AND the model abruptly cuts off mid-stream with {"error": {"message": "Resource has been exhausted"}},
+    WHEN TurnRunner detects the mid-turn failure,
+    THEN it preserves previously delivered milestones and triggers auto-rotation for the remaining turn retry.
+    """
+    milestones = [
+        "Milestone 1: Environment initialized.",
+        "Milestone 2: Database schemas synchronized.",
+        "Milestone 3: Telegram webhook listeners attached.",
+        "Milestone 4: Auth middleware mounted.",
+        "Milestone 5: Routing pipelines established.",
+    ]
+    stream = [
+        b'{"event": "init", "conversation_id": "conv-edge-003"}\n',
+    ]
+    for idx, m in enumerate(milestones):
+        stream.append(
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_type": "agent_response",
+                    "state": "DONE",
+                    "step_index": idx,
+                    "text_delta": f"{m}\n",
+                },
+            }).encode("utf-8") + b"\n"
+        )
+
+    # Partial response delivered before mid-stream cutoff
+    stream.append(
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "step_index": 5,
+                "text_delta": "Commencing final integration verification... ",
+            },
+        }).encode("utf-8") + b"\n"
+    )
+
+    # Mid-stream error event abruptly cutting off the turn
+    stream.append(
+        b'{"error": {"message": "Resource has been exhausted"}}\n'
+    )
+
+    sink = InMemoryProgressSink()
+    mock_failover = AsyncMock()
+    runner = TurnRunner(
+        process_launcher=mock_process_factory(
+            stream_lines=stream,
+            returncode=1,
+            stderr_data=b"",
+        ),
+        failover_handler=mock_failover,
+    )
+    session = TurnSession(chat_id=1, thread_id=1, model="gemini-3.8-flash")
+
+    res = await runner.run_turn(
+        prompt="Deploy complete architecture",
+        session=session,
+        sink=sink,
+        model="gemini-3.8-flash",
+    )
+
+    assert res.is_error is True, "EDGE-003: mid-stream quota error must mark turn as error"
+    assert res.is_quota_exhausted is True, (
+        "EDGE-003: mid-stream 'Resource has been exhausted' must set is_quota_exhausted"
+    )
+    assert mock_failover.await_count == 1, (
+        "EDGE-003: auto-rotation must be triggered exactly once on mid-stream quota cutoff"
+    )
+    mock_failover.assert_awaited_once_with(model="gemini-3.8-flash", session=session)
+
+    # 5 milestones delivered to the user must be preserved
+    assert len(sink.milestones) == 5, "EDGE-003: all 5 delivered milestones must be preserved in sink"
+    assert sink.milestones == milestones, "EDGE-003: sink milestone content must match delivered list"
+    assert res.delivered_milestones == tuple(milestones), (
+        "EDGE-003: TurnResult must preserve delivered milestones tuple"
+    )
+
+    # Delivered milestones must NOT be repeated in final error payload
+    assert len(sink.errors) == 1, "EDGE-003: error must be forwarded to progress sink"
+    assert "Resource has been exhausted" in sink.errors[0], (
+        "EDGE-003: sink error must reflect mid-stream quota exhaustion message"
+    )
+    for m in milestones:
+        assert m not in sink.errors[0], (
+            f"EDGE-003: delivered milestone '{m}' must not be repeated in error payload"
+        )
+
+
+@pytest.mark.asyncio
+async def test_failover_retry_single_and_consecutive_loop_001() -> None:
+    """[RETRY-LOOP-001] First-attempt failover retry succeeds with rotated account.
+
+    GIVEN a turn execution where the initial attempt fails with quota exhaustion,
+    AND auto_rotate_on_exhaustion() successfully swaps credentials to standby account "acc2",
+    AND retry counter is 0 (budget = 2),
+    WHEN TurnRunner initiates retry attempt 1,
+    THEN it re-launches agy with the identical prompt, model, and --conversation <uuid>,
+    AND the second subprocess succeeds with returncode 0,
+    AND TurnRunner delivers the completed response to the user with is_error=False.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    conv_id = "conv-retry-001"
+    prompt_text = "Perform task needing retry"
+    selected_model = "gemini-3.8-flash"
+
+    # Attempt 1 fails with quota exhaustion
+    stream_attempt_1 = [
+        b'{"event": "init", "conversation_id": "conv-retry-001"}\n',
+        b'{"error": {"message": "Resource has been exhausted"}}\n',
+    ]
+    # Attempt 2 (retry 1) succeeds with code 0
+    stream_attempt_2 = [
+        b'{"event": "init", "conversation_id": "conv-retry-001"}\n',
+        b'{"event": "result", "result": {"conversation_id": "conv-retry-001", "response": "Retry succeeded!", "status": "SUCCESS"}}\n',
+    ]
+
+    launched_cmds: list[list[str]] = []
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        launched_cmds.append(list(args))
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 1000 + attempt
+        lines = list(stream_attempt_1 if attempt == 1 else stream_attempt_2)
+        retcode = 1 if attempt == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(
+        return_value=RotationResult(
+            success=True,
+            previous_account="acc1",
+            new_account="acc2",
+            model="gemini",
+            message="Swapped to acc2",
+        )
+    )
+
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+    )
+    sink = InMemoryProgressSink()
+    session = TurnSession(
+        chat_id=10,
+        thread_id=20,
+        conversation_id=conv_id,
+        model=selected_model,
+    )
+
+    result = await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=sink,
+        model=selected_model,
+    )
+
+    assert len(launched_cmds) == 2, "RETRY-LOOP-001: must launch initial attempt and exactly 1 retry"
+    # Verify identical prompt, model, and conversation across launches
+    assert "-p" in launched_cmds[0] and prompt_text in launched_cmds[0]
+    assert "-p" in launched_cmds[1] and prompt_text in launched_cmds[1]
+    assert "--conversation" in launched_cmds[0] and conv_id in launched_cmds[0]
+    assert "--conversation" in launched_cmds[1] and conv_id in launched_cmds[1]
+
+    assert mock_failover.await_count == 1
+    mock_failover.assert_awaited_once_with(model=selected_model, session=session)
+
+    assert result.is_error is False, "RETRY-LOOP-001: completed retry must yield is_error=False"
+    assert result.final_text == "Retry succeeded!"
+    assert sink.completed_text == "Retry succeeded!"
+    assert len(sink.errors) == 0, "RETRY-LOOP-001: sink.errors must be empty when retry recovers"
+
+
+@pytest.mark.asyncio
+async def test_failover_retry_single_and_consecutive_loop_002() -> None:
+    """[RETRY-LOOP-002] Second-attempt failover retry succeeds after consecutive quota exhaustion.
+
+    GIVEN a turn where initial attempt fails on account "acc1" and triggers rotation to "acc2",
+    AND retry attempt 1 also fails due to quota exhaustion on "acc2",
+    AND auto_rotate_on_exhaustion() successfully rotates from "acc2" to standby account "acc3",
+    WHEN TurnRunner executes retry attempt 2,
+    THEN it launches the subprocess with account "acc3" using the continuous --conversation <uuid>,
+    AND when attempt 2 completes successfully, TurnRunner marks the turn as resolved.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    conv_id = "conv-retry-002"
+    prompt_text = "Perform consecutive retry task"
+    selected_model = "gemini-3.8-flash"
+
+    # Attempt 1 fails on acc1
+    stream_attempt_1 = [
+        b'{"event": "init", "conversation_id": "conv-retry-002"}\n',
+        b'{"error": {"message": "Quota exceeded: RESOURCE_EXHAUSTED"}}\n',
+    ]
+    # Attempt 2 fails on acc2 (consecutive exhaustion)
+    stream_attempt_2 = [
+        b'{"event": "init", "conversation_id": "conv-retry-002"}\n',
+        b'{"error": {"message": "Rate limit exceeded (HTTP 429)"}}\n',
+    ]
+    # Attempt 3 succeeds on acc3
+    stream_attempt_3 = [
+        b'{"event": "init", "conversation_id": "conv-retry-002"}\n',
+        b'{"event": "result", "result": {"conversation_id": "conv-retry-002", "response": "Consecutive retry succeeded on acc3!", "status": "SUCCESS"}}\n',
+    ]
+
+    launched_cmds: list[list[str]] = []
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        launched_cmds.append(list(args))
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 2000 + attempt
+        if attempt == 1:
+            lines = list(stream_attempt_1)
+            retcode = 1
+        elif attempt == 2:
+            lines = list(stream_attempt_2)
+            retcode = 1
+        else:
+            lines = list(stream_attempt_3)
+            retcode = 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    # Rotation 1 (acc1 -> acc2), Rotation 2 (acc2 -> acc3)
+    rotation_results = [
+        RotationResult(
+            success=True,
+            previous_account="acc1",
+            new_account="acc2",
+            model="gemini",
+            message="Swapped to acc2",
+        ),
+        RotationResult(
+            success=True,
+            previous_account="acc2",
+            new_account="acc3",
+            model="gemini",
+            message="Swapped to acc3",
+        ),
+    ]
+    mock_failover = AsyncMock(side_effect=rotation_results)
+
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+    )
+    sink = InMemoryProgressSink()
+    session = TurnSession(
+        chat_id=10,
+        thread_id=20,
+        conversation_id=conv_id,
+        model=selected_model,
+    )
+
+    result = await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=sink,
+        model=selected_model,
+    )
+
+    assert len(launched_cmds) == 3, "RETRY-LOOP-002: initial + retry 1 + retry 2 = 3 launches"
+    for idx, cmd in enumerate(launched_cmds):
+        assert "-p" in cmd and prompt_text in cmd, f"Attempt {idx+1} must contain original prompt"
+        assert "--conversation" in cmd and conv_id in cmd, f"Attempt {idx+1} must preserve continuous conversation ID"
+
+    assert mock_failover.await_count == 2, "RETRY-LOOP-002: must trigger rotation twice"
+    assert result.is_error is False, "RETRY-LOOP-002: successful 2nd retry marks turn as resolved (not error)"
+    assert result.final_text == "Consecutive retry succeeded on acc3!"
+    assert sink.completed_text == "Consecutive retry succeeded on acc3!"
+    assert len(sink.errors) == 0
+
+
+@pytest.mark.asyncio
+async def test_conversation_id_preservation_and_status_retry_loop_003(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[RETRY-LOOP-003] Conversation ID preserved across failover retries maintaining Antigravity brain transcript.
+
+    GIVEN a user session with active conversation ID "conv-uuid-1234",
+    AND the initial turn fails mid-stream after appending 3 steps into ~/.gemini/antigravity-cli/brain/conv-uuid-1234/,
+    WHEN TurnRunner rotates account credentials and executes the retry subprocess,
+    THEN the subprocess command strictly includes --conversation conv-uuid-1234,
+    and the Antigravity CLI resumes reading and appending to conv-uuid-1234/ without creating a split or orphaned conversation.
+    """
+    from src import config
+
+    brain_base = tmp_path / ".gemini" / "antigravity-cli" / "brain"
+    monkeypatch.setattr(config, "BRAIN_DIR", brain_base)
+
+    conv_id = "conv-uuid-1234"
+    conv_brain_dir = brain_base / conv_id
+    conv_brain_dir.mkdir(parents=True, exist_ok=True)
+
+    prompt_text = "Execute step-based task with transcript continuity"
+    launched_cmds: list[list[str]] = []
+
+    stream_1 = [
+        b'{"event": "init", "conversation_id": "conv-uuid-1234"}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 0, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"error": {"message": "Quota exceeded: RESOURCE_EXHAUSTED"}}\n',
+    ]
+
+    stream_2 = [
+        b'{"event": "init", "conversation_id": "conv-uuid-1234"}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 3, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"event": "result", "result": {"conversation_id": "conv-uuid-1234", "response": "Completed seamlessly on conv-uuid-1234", "status": "SUCCESS"}}\n',
+    ]
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        cmd_args = list(args)
+        launched_cmds.append(cmd_args)
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 3000 + attempt
+
+        if attempt == 1:
+            (conv_brain_dir / "step_0.json").write_text(json.dumps({"step": 0, "status": "done"}))
+            (conv_brain_dir / "step_1.json").write_text(json.dumps({"step": 1, "status": "done"}))
+            (conv_brain_dir / "step_2.json").write_text(json.dumps({"step": 2, "status": "done"}))
+            lines = list(stream_1)
+            retcode = 1
+        else:
+            assert "--conversation" in cmd_args
+            conv_idx = cmd_args.index("--conversation")
+            assert cmd_args[conv_idx + 1] == conv_id
+            (conv_brain_dir / "step_3.json").write_text(json.dumps({"step": 3, "status": "done"}))
+            lines = list(stream_2)
+            retcode = 0
+
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True, "message": "Rotated"})
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+    )
+    sink = InMemoryProgressSink()
+    session = TurnSession(
+        chat_id=10,
+        thread_id=20,
+        conversation_id=conv_id,
+        workspace_path=str(tmp_path),
+    )
+
+    result = await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=sink,
+    )
+
+    assert len(launched_cmds) == 2, "RETRY-LOOP-003: initial + retry = 2 launches"
+    for idx, cmd in enumerate(launched_cmds):
+        assert "--conversation" in cmd, f"Attempt {idx+1} command must strictly include --conversation"
+        assert cmd[cmd.index("--conversation") + 1] == conv_id, f"Attempt {idx+1} must target {conv_id}"
+
+    assert (conv_brain_dir / "step_0.json").exists()
+    assert (conv_brain_dir / "step_1.json").exists()
+    assert (conv_brain_dir / "step_2.json").exists()
+    assert (conv_brain_dir / "step_3.json").exists()
+    all_brain_dirs = [d.name for d in brain_base.iterdir() if d.is_dir()]
+    assert all_brain_dirs == [conv_id], "No orphaned or split conversation directories created"
+
+    assert result.conversation_id == conv_id
+    assert result.is_error is False
+    assert result.final_text == "Completed seamlessly on conv-uuid-1234"
+
+
+@pytest.mark.asyncio
+async def test_conversation_id_preservation_and_status_retry_loop_004() -> None:
+    """[RETRY-LOOP-004] Transient status notification emitted to ProgressSink during retry pause.
+
+    GIVEN a turn encountering quota exhaustion during inferencing,
+    WHEN TurnRunner performs rotation and prepares the retry attempt,
+    THEN it calls sink.on_status("🔄 Kuota akun habis, beralih ke akun cadangan..."),
+    the Telegram bot UI reflects the transient status indicator to inform the user,
+    and the transient message is replaced upon turn completion without leaving duplicate chat history messages.
+    """
+
+    prompt_text = "Task that hits quota then succeeds"
+    selected_model = "gemini-2.5-flash"
+
+    stream_1 = [
+        b'{"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "read_file", "state": "ACTIVE"}}\n',
+        b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit exceeded"}}\n',
+    ]
+    stream_2 = [
+        b'{"event": "result", "result": {"response": "Success after account failover!", "status": "SUCCESS"}}\n',
+    ]
+
+    launched = 0
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        nonlocal launched
+        launched += 1
+        attempt = launched
+        proc = AsyncMock()
+        proc.pid = 4000 + attempt
+        lines = list(stream_1) if attempt == 1 else list(stream_2)
+        retcode = 1 if attempt == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if attempt == 2:
+                await asyncio.sleep(0.03)
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True, "message": "Rotated"})
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+    )
+
+    mock_bot = AsyncMock()
+    status_msg = AsyncMock()
+    status_msg.message_id = 888
+    mock_bot.send_message.return_value = status_msg
+
+    telegram_sink = TelegramProgressSink(
+        bot=mock_bot,
+        chat_id=10,
+        thread_id=20,
+        debounce_interval=0.01,
+    )
+
+    session = TurnSession(
+        chat_id=10,
+        thread_id=20,
+        conversation_id="conv-status-004",
+        model=selected_model,
+    )
+
+    result = await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=telegram_sink,
+        model=selected_model,
+    )
+
+    expected_status = "🔄 Kuota akun habis, beralih ke akun cadangan..."
+
+    sent_texts = [
+        call.kwargs.get("text", "")
+        for call in mock_bot.send_message.call_args_list
+    ]
+    edited_texts = [
+        call.kwargs.get("text", "")
+        for call in mock_bot.edit_message_text.call_args_list
+    ]
+    all_status_texts = sent_texts + edited_texts
+    assert any(expected_status in t for t in all_status_texts), (
+        f"Expected transient status '{expected_status}' to be reflected in Telegram bot UI messages, got: {all_status_texts}"
+    )
+
+    assert mock_bot.delete_message.call_count >= 1, "Transient status message must be deleted upon completion"
+    delete_call = mock_bot.delete_message.call_args_list[-1]
+    assert delete_call.kwargs.get("chat_id") == 10
+    assert delete_call.kwargs.get("message_id") == 888
+
+    assert result.is_error is False
+    assert result.final_text == "Success after account failover!"
+
+    in_memory_sink = InMemoryProgressSink()
+    launched = 0
+    await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=in_memory_sink,
+        model=selected_model,
+    )
+    assert expected_status in in_memory_sink.statuses, (
+        f"InMemoryProgressSink must record '{expected_status}', got: {in_memory_sink.statuses}"
+    )
+    assert in_memory_sink.completed_text == "Success after account failover!"
+    assert len(in_memory_sink.errors) == 0
+
+
+@pytest.mark.asyncio
+async def test_conversation_id_preservation_dynamic_discovery_retry_loop_003(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[RETRY-LOOP-003] Dynamically discovered conversation ID is preserved across failover retries."""
+    from src import config
+
+    brain_base = tmp_path / ".gemini" / "antigravity-cli" / "brain"
+    monkeypatch.setattr(config, "BRAIN_DIR", brain_base)
+
+    prompt_text = "Task starting without conversation ID"
+    discovered_conv_id = "conv-dynamically-discovered-003"
+    conv_brain_dir = brain_base / discovered_conv_id
+    conv_brain_dir.mkdir(parents=True, exist_ok=True)
+
+    launched_cmds: list[list[str]] = []
+    stream_1 = [
+        f'{{"event": "init", "conversation_id": "{discovered_conv_id}"}}\n'.encode(),
+        b'{"event": "step_update", "step_update": {"step_index": 0, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "state": "DONE"}}\n',
+        b'{"error": {"message": "RESOURCE_EXHAUSTED: Model quota limit reached"}}\n',
+    ]
+    stream_2 = [
+        f'{{"event": "init", "conversation_id": "{discovered_conv_id}"}}\n'.encode(),
+        b'{"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "state": "DONE"}}\n',
+        f'{{"event": "result", "result": {{"conversation_id": "{discovered_conv_id}", "response": "Recovered dynamically!", "status": "SUCCESS"}}}}\n'.encode(),
+    ]
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        cmd_args = list(args)
+        launched_cmds.append(cmd_args)
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 5000 + attempt
+
+        if attempt == 1:
+            assert "--conversation" not in cmd_args, "Attempt 1 has no conversation_id yet"
+            (conv_brain_dir / "step_0.json").write_text(json.dumps({"step": 0}))
+            (conv_brain_dir / "step_1.json").write_text(json.dumps({"step": 1}))
+            lines = list(stream_1)
+            retcode = 1
+        else:
+            assert "--conversation" in cmd_args, "Attempt 2 must forward dynamically discovered conversation_id"
+            assert cmd_args[cmd_args.index("--conversation") + 1] == discovered_conv_id
+            (conv_brain_dir / "step_2.json").write_text(json.dumps({"step": 2}))
+            lines = list(stream_2)
+            retcode = 0
+
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True, "message": "Rotated"})
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+    )
+    sink = InMemoryProgressSink()
+    session = TurnSession(
+        chat_id=1,
+        thread_id=2,
+        conversation_id=None,
+        workspace_path=str(tmp_path),
+    )
+
+    result = await runner.run_turn_with_failover(
+        prompt=prompt_text,
+        session=session,
+        sink=sink,
+    )
+
+    assert len(launched_cmds) == 2
+    assert result.conversation_id == discovered_conv_id
+    assert session.conversation_id == discovered_conv_id
+    assert result.is_error is False
+    assert result.final_text == "Recovered dynamically!"
+    assert (conv_brain_dir / "step_0.json").exists()
+    assert (conv_brain_dir / "step_1.json").exists()
+    assert (conv_brain_dir / "step_2.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_conversation_id_whitespace_normalization_retry_loop_003(tmp_path: Path) -> None:
+    """[RETRY-LOOP-003] Whitespace conversation_id is stripped and treated as None, not passed as invalid flag."""
+    launched_cmds: list[list[str]] = []
+    clean_conv_id = "conv-normalized-123"
+
+    stream_1 = [
+        f'{{"event": "init", "conversation_id": "{clean_conv_id}"}}\n'.encode(),
+        b'{"error": {"message": "Resource has been exhausted"}}\n',
+    ]
+    stream_2 = [
+        f'{{"event": "result", "result": {{"conversation_id": "{clean_conv_id}", "response": "Recovered clean", "status": "SUCCESS"}}}}\n'.encode(),
+    ]
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        cmd_args = list(args)
+        launched_cmds.append(cmd_args)
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 6000 + attempt
+        lines = list(stream_1) if attempt == 1 else list(stream_2)
+        retcode = 1 if attempt == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True})
+    runner = TurnRunner(process_launcher=mock_launcher, failover_handler=mock_failover)
+    sink = InMemoryProgressSink()
+
+    # Pass whitespace conversation_id
+    session = TurnSession(chat_id=1, thread_id=2, conversation_id="   \t  ", workspace_path=str(tmp_path))
+
+    result = await runner.run_turn_with_failover(
+        prompt="Test whitespace normalization",
+        session=session,
+        sink=sink,
+    )
+
+    assert len(launched_cmds) == 2
+    # Attempt 1 must NOT have passed "--conversation" with whitespace
+    assert "--conversation" not in launched_cmds[0]
+    # Attempt 2 must pass the clean discovered conversation ID
+    assert "--conversation" in launched_cmds[1]
+    assert launched_cmds[1][launched_cmds[1].index("--conversation") + 1] == clean_conv_id
+    assert session.conversation_id == clean_conv_id
+    assert result.is_error is False
+
+
+@pytest.mark.asyncio
+async def test_status_notification_sink_exception_resilience_retry_loop_004() -> None:
+    """[RETRY-EDGE-002] ProgressSink exception on on_status does not break failover retry execution."""
+    stream_1 = [
+        b'{"error": {"message": "quota exceeded (RESOURCE_EXHAUSTED)"}}\n',
+    ]
+    stream_2 = [
+        b'{"event": "result", "result": {"response": "Turn succeeded despite sink timeout", "status": "SUCCESS"}}\n',
+    ]
+
+    launched = 0
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        nonlocal launched
+        launched += 1
+        proc = AsyncMock()
+        proc.pid = 7000 + launched
+        lines = list(stream_1) if launched == 1 else list(stream_2)
+        retcode = 1 if launched == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True})
+    runner = TurnRunner(process_launcher=mock_launcher, failover_handler=mock_failover)
+
+    # Sink that raises NetworkError when on_status is called
+    faulty_sink = AsyncMock()
+    faulty_sink.on_status.side_effect = NetworkError("Telegram network connection timeout")
+    faulty_sink.on_complete = AsyncMock()
+
+    session = TurnSession(chat_id=1, thread_id=2, conversation_id="conv-fault-sink")
+
+    result = await runner.run_turn_with_failover(
+        prompt="Test resilient status",
+        session=session,
+        sink=faulty_sink,
+    )
+
+    assert launched == 2, "Failover retry must still execute even if sink.on_status throws exception"
+    assert result.is_error is False
+    assert result.final_text == "Turn succeeded despite sink timeout"
+    assert faulty_sink.on_status.called
+    assert faulty_sink.on_complete.called
+
+
+@pytest.mark.asyncio
+async def test_failover_retry_with_none_sink_resilience() -> None:
+    """Passing sink=None does not cause AttributeError or break failover execution."""
+    stream_1 = [
+        b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit"}}\n',
+    ]
+    stream_2 = [
+        b'{"event": "result", "result": {"response": "Completed with None sink", "status": "SUCCESS"}}\n',
+    ]
+
+    launched = 0
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        nonlocal launched
+        launched += 1
+        proc = AsyncMock()
+        proc.pid = 8000 + launched
+        lines = list(stream_1) if launched == 1 else list(stream_2)
+        retcode = 1 if launched == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True})
+    runner = TurnRunner(process_launcher=mock_launcher, failover_handler=mock_failover)
+    session = TurnSession(chat_id=1, thread_id=2, conversation_id="conv-none-sink")
+
+    result = await runner.run_turn_with_failover(
+        prompt="Test none sink",
+        session=session,
+        sink=None,
+    )
+
+    assert launched == 2
+    assert result.is_error is False
+    assert result.final_text == "Completed with None sink"
+
+
+@pytest.mark.asyncio
+async def test_status_notification_cleaned_up_on_retry_exhaustion_failure_retry_loop_004() -> None:
+    """[RETRY-LOOP-004] Transient status notification is deleted even when all failover retries fail."""
+    stream_fail = [
+        b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit exceeded"}}\n',
+    ]
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        proc = AsyncMock()
+        proc.pid = 9000
+        lines = list(stream_fail)
+        proc.returncode = 1
+        proc.wait = AsyncMock(return_value=1)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True})
+    runner = TurnRunner(process_launcher=mock_launcher, failover_handler=mock_failover)
+
+    mock_bot = AsyncMock()
+    status_msg = AsyncMock()
+    status_msg.message_id = 999
+    mock_bot.send_message.return_value = status_msg
+
+    telegram_sink = TelegramProgressSink(
+        bot=mock_bot,
+        chat_id=10,
+        thread_id=20,
+        debounce_interval=0.01,
+    )
+
+    session = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-status-fail")
+
+    result = await runner.run_turn_with_failover(
+        prompt="Task that exhausts all retries",
+        session=session,
+        sink=telegram_sink,
+        max_retries=1,
+    )
+
+    assert result.is_error is True
+    assert mock_bot.delete_message.call_count >= 1, "Status message must be deleted upon final turn error"
+    delete_call = mock_bot.delete_message.call_args_list[-1]
+    assert delete_call.kwargs.get("chat_id") == 10
+    assert delete_call.kwargs.get("message_id") == 999
+
+
+@pytest.mark.asyncio
+async def test_conversation_id_dict_session_full_synchronization(tmp_path: Path) -> None:
+    """[RETRY-LOOP-003] Dict session receives updated conversation_id and step state upon turn completion."""
+    discovered_cid = "conv-dict-sync-999"
+    stream_1 = [
+        f'{{"event": "init", "conversation_id": "{discovered_cid}"}}\n'.encode(),
+        b'{"event": "step_update", "step_update": {"step_index": 4, "state": "ACTIVE"}}\n',
+        b'{"error": {"message": "Resource has been exhausted"}}\n',
+    ]
+    stream_2 = [
+        b'{"event": "step_update", "step_update": {"step_index": 5, "state": "ACTIVE"}}\n',
+        f'{{"event": "result", "result": {{"conversation_id": "{discovered_cid}", "response": "Dict sync success", "status": "SUCCESS"}}}}\n'.encode(),
+    ]
+
+    launched = 0
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        nonlocal launched
+        launched += 1
+        proc = AsyncMock()
+        proc.pid = 9500 + launched
+        lines = list(stream_1) if launched == 1 else list(stream_2)
+        retcode = 1 if launched == 1 else 0
+        proc.returncode = retcode
+        proc.wait = AsyncMock(return_value=retcode)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(return_value={"success": True})
+    runner = TurnRunner(process_launcher=mock_launcher, failover_handler=mock_failover)
+    sink = InMemoryProgressSink()
+
+    dict_session = {
+        "chat_id": 50,
+        "thread_id": 60,
+        "conversation_id": None,
+        "workspace_path": str(tmp_path),
+    }
+
+    result = await runner.run_turn_with_failover(
+        prompt="Sync dict session test",
+        session=dict_session,
+        sink=sink,
+    )
+
+    assert result.is_error is False
+    assert result.conversation_id == discovered_cid
+    assert dict_session["conversation_id"] == discovered_cid
+    assert dict_session["last_synced_step_index"] >= 5
+
+@pytest.mark.asyncio
+async def test_retry_budget_bounding_and_abort_loop_005() -> None:
+    """[RETRY-LOOP-005] Dynamic retry budget bounded by total registered vault accounts.
+
+    GIVEN a vault configured with exactly 2 accounts ("acc1", "acc2"),
+    WHEN TurnRunner calculates the retry limit,
+    THEN it evaluates max_retries = min(2, max(0, total_accounts - 1)) yielding 1,
+    preventing redundant retry attempts when no further unexhausted standby accounts exist.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    # Verify calculation seam directly:
+    assert TurnRunner.calculate_max_retries(2) == 1
+    assert TurnRunner.calculate_max_retries(["acc1", "acc2"]) == 1
+    assert calculate_max_retries(2) == 1
+    assert calculate_max_retries(["acc1", "acc2"]) == 1
+
+    stream_quota_exhausted = [
+        b'{"event": "init", "conversation_id": "conv-loop-005"}\n',
+        b'{"error": {"message": "Resource has been exhausted"}}\n',
+    ]
+
+    launched_cmds: list[list[str]] = []
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        launched_cmds.append(list(args))
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 2000 + attempt
+        lines = list(stream_quota_exhausted)
+        proc.returncode = 1
+        proc.wait = AsyncMock(return_value=1)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(
+        return_value=RotationResult(
+            success=True,
+            previous_account="acc1",
+            new_account="acc2",
+            model="gemini",
+            message="Swapped to acc2",
+        )
+    )
+
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+        total_accounts=2,
+    )
+    assert runner.calculate_max_retries() == 1
+
+    sink = InMemoryProgressSink()
+    session = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-loop-005")
+
+    result = await runner.run_turn_with_failover(
+        prompt="Execute task with 2 accounts in vault",
+        session=session,
+        sink=sink,
+    )
+
+    # Initial attempt (1) + retry 1 (1) = 2 launches total
+    # Since budget is 1 for 2 accounts, it MUST NOT launch retry 2 (launch 3)
+    assert len(launched_cmds) == 2, (
+        f"RETRY-LOOP-005: Expected exactly 2 launches (initial + 1 retry) for 2 accounts, got {len(launched_cmds)}"
+    )
+    assert result.is_error is True
+    assert result.is_quota_exhausted is True
+    assert len(sink.errors) >= 1
+
+
+@pytest.mark.asyncio
+async def test_retry_budget_bounding_and_abort_err_001() -> None:
+    """[RETRY-ERR-001] Max retry budget exhaustion aborts turn and reports failure.
+
+    GIVEN a turn where initial attempt, retry 1, and retry 2 all fail due to repeated quota exhaustion,
+    WHEN the retry counter exceeds the maximum budget of 2,
+    THEN TurnRunner breaks the retry loop immediately,
+    does not spawn a third subprocess attempt,
+    and transitions to the Fleet Exhaustion handling protocol.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    stream_quota_exhausted = [
+        b'{"event": "init", "conversation_id": "conv-err-001"}\n',
+        b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+    ]
+
+    launched_cmds: list[list[str]] = []
+
+    async def mock_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+        launched_cmds.append(list(args))
+        attempt = len(launched_cmds)
+        proc = AsyncMock()
+        proc.pid = 3000 + attempt
+        lines = list(stream_quota_exhausted)
+        proc.returncode = 1
+        proc.wait = AsyncMock(return_value=1)
+
+        async def readline() -> bytes:
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(return_value=b"")
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    mock_failover = AsyncMock(
+        return_value=RotationResult(
+            success=True,
+            previous_account="acc1",
+            new_account="acc2",
+            model="gemini",
+            message="Rotated",
+        )
+    )
+
+    runner = TurnRunner(
+        process_launcher=mock_launcher,
+        failover_handler=mock_failover,
+        total_accounts=3,
+    )
+    assert runner.calculate_max_retries() == 2
+
+    sink = InMemoryProgressSink()
+    session = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-err-001")
+
+    result = await runner.run_turn_with_failover(
+        prompt="Execute task exhausting max budget",
+        session=session,
+        sink=sink,
+    )
+
+    # Initial attempt (1) + retry 1 (1) + retry 2 (1) = 3 launches total
+    # When retry counter reaches max budget of 2, it breaks immediately: NO 4th launch
+    assert len(launched_cmds) == 3, (
+        f"RETRY-ERR-001: Expected exactly 3 launches (initial + 2 retries) when max budget is 2, got {len(launched_cmds)}"
+    )
+    assert result.is_error is True
+    assert result.is_quota_exhausted is True
+    assert len(sink.errors) >= 1
+
+
+def test_retry_budget_bounding_and_abort_edge_cases() -> None:
+    """Verify calculate_max_retries edge cases and dynamic discovery."""
+    # Direct formula checks: min(2, max(0, total_accounts - 1))
+    assert calculate_max_retries(0) == 0
+    assert calculate_max_retries(1) == 0
+    assert calculate_max_retries(2) == 1
+    assert calculate_max_retries(3) == 2
+    assert calculate_max_retries(4) == 2
+    assert calculate_max_retries(100) == 2
+    assert calculate_max_retries(-1) == 0
+    assert calculate_max_retries("invalid") == 0
+    assert calculate_max_retries(["a"]) == 0
+    assert calculate_max_retries(["a", "b"]) == 1
+    assert calculate_max_retries(["a", "b", "c", "d"]) == 2
+
+    # Class and instance methods
+    assert TurnRunner.calculate_max_retries(2) == 1
+    assert TurnRunner.calculate_max_retries(total_accounts=2) == 1
+    runner_2 = TurnRunner(total_accounts=2)
+    assert runner_2.calculate_max_retries() == 1
+    assert runner_2.calculate_max_retries(3) == 2
+
+    # Fallback when total_accounts is None and agy_switcher is absent
+    with patch.dict("sys.modules", {"agy_switcher.api": None}):
+        assert calculate_max_retries(None) == 2
+
+
+@pytest.mark.asyncio
+async def test_single_account_exit_and_mid_retry_error() -> None:
+    """Combined test for [RETRY-ERR-002] and [RETRY-ERR-003].
+
+    [RETRY-ERR-002] Single-account vault — zero standby accounts, immediate halt.
+    [RETRY-ERR-003] Non-quota error during retry attempt — immediate halt.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    import unittest
+    tc = unittest.TestCase()
+    tc.maxDiff = None
+
+    # ── [RETRY-ERR-002] ──
+    with tc.subTest("RETRY-ERR-002: single-account vault halts immediately without retry"):
+        stream_quota = [
+            b'{"event": "init", "conversation_id": "conv-err-002"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+        ]
+
+        launched_002: list[int] = []
+
+        async def launcher_002(*args: Any, **kwargs: Any) -> AsyncMock:
+            launched_002.append(1)
+            proc = AsyncMock()
+            proc.pid = 2000
+            lines = list(stream_quota)
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover_002 = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="only-acc",
+                new_account="only-acc",
+                model="gemini",
+                message="No rotation possible",
+            )
+        )
+
+        runner_002 = TurnRunner(
+            process_launcher=launcher_002,
+            failover_handler=mock_failover_002,
+            total_accounts=1,  # single account → max_retries = 0
+        )
+        assert runner_002.calculate_max_retries() == 0
+
+        sink_002 = InMemoryProgressSink()
+        session_002 = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-err-002")
+
+        result_002 = await runner_002.run_turn_with_failover(
+            prompt="Single account quota test",
+            session=session_002,
+            sink=sink_002,
+        )
+
+        # Must have launched exactly once: no retry attempts
+        assert len(launched_002) == 1, (
+            f"RETRY-ERR-002: Expected exactly 1 launch (no retries), got {len(launched_002)}"
+        )
+        # Must be an error result
+        assert result_002.is_error is True, "RETRY-ERR-002: Expected is_error=True"
+        # Sink must have received an error notification
+        assert len(sink_002.errors) >= 1, "RETRY-ERR-002: Expected at least one error notification"
+        # Error message must inform about no alternative accounts
+        combined_errors = " ".join(sink_002.errors)
+        assert any(
+            phrase in combined_errors.lower()
+            for phrase in ("no alternative", "tidak ada akun", "single account", "no standby", "cadangan")
+        ), (
+            f"RETRY-ERR-002: Error message must inform user of no alternative accounts. Got: {combined_errors!r}"
+        )
+
+    # ── [RETRY-ERR-003] ──
+    with tc.subTest("RETRY-ERR-003: non-quota error during retry halts immediately without consuming retry 2"):
+        stream_quota_initial = [
+            b'{"event": "init", "conversation_id": "conv-err-003"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+        ]
+        stream_app_panic = [
+            b'{"event": "init", "conversation_id": "conv-err-003"}\n',
+            b'{"event": "result", "result": {"error": "Panic: invalid memory address", "status": "ERROR"}}\n',
+        ]
+
+        launched_003: list[int] = []
+
+        async def launcher_003(*args: Any, **kwargs: Any) -> AsyncMock:
+            attempt_num = len(launched_003) + 1
+            launched_003.append(attempt_num)
+            proc = AsyncMock()
+            proc.pid = 3000 + attempt_num
+            if attempt_num == 1:
+                lines = list(stream_quota_initial)
+                proc.returncode = 1
+                proc.wait = AsyncMock(return_value=1)
+            else:
+                lines = list(stream_app_panic)
+                proc.returncode = 2
+                proc.wait = AsyncMock(return_value=2)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover_003 = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="acc1",
+                new_account="acc2",
+                model="gemini",
+                message="Rotated",
+            )
+        )
+
+        runner_003 = TurnRunner(
+            process_launcher=launcher_003,
+            failover_handler=mock_failover_003,
+            total_accounts=3,  # 3 accounts → max_retries = 2
+        )
+        assert runner_003.calculate_max_retries() == 2
+
+        sink_003 = InMemoryProgressSink()
+        session_003 = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-err-003")
+
+        result_003 = await runner_003.run_turn_with_failover(
+            prompt="Non-quota retry halt test",
+            session=session_003,
+            sink=sink_003,
+        )
+
+        # Must have launched exactly twice: initial (quota fail) + retry 1 (app panic) → stop
+        assert len(launched_003) == 2, (
+            f"RETRY-ERR-003: Expected exactly 2 launches (initial + 1 retry), got {len(launched_003)}"
+        )
+        # Must be an error result
+        assert result_003.is_error is True, "RETRY-ERR-003: Expected is_error=True"
+        # Must NOT be a quota error (it's an app panic)
+        assert result_003.is_quota_exhausted is False, (
+            "RETRY-ERR-003: Non-quota error should not be classified as quota exhausted"
+        )
+        # Error message must contain the application panic details
+        assert "Panic: invalid memory address" in result_003.final_text, (
+            f"RETRY-ERR-003: Expected panic message in final_text, got: {result_003.final_text!r}"
+        )
+        # Sink must have received an error notification
+        assert len(sink_003.errors) >= 1, "RETRY-ERR-003: Expected at least one error notification"
+
+
+@pytest.mark.asyncio
+async def test_stale_brain_recovery_and_sink_exceptions() -> None:
+    """[RETRY-EDGE-001] & [RETRY-EDGE-002] Stale brain recovery and ProgressSink fault tolerance.
+
+    [RETRY-EDGE-001]: GIVEN a retry invocation where the underlying Antigravity brain directory
+    for `--conversation <id>` was purged, AND the `agy` binary returns an error indicating
+    conversation ID not found, WHEN `TurnRunner` catches the invalid conversation error during
+    failover, THEN it clears `sess.conversation_id = None` and launches a fresh conversation
+    turn rather than crashing the session.
+
+    [RETRY-EDGE-002]: GIVEN a Telegram network timeout occurs when `sink.on_status(...)` is called,
+    WHEN `TurnRunner` catches the exception raised by the sink, THEN it logs a warning without
+    interrupting the credential swap or subprocess re-invocation, proceeding with the retry
+    execution normally.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    import unittest
+    tc = unittest.TestCase()
+    tc.maxDiff = None
+
+    # ── [RETRY-EDGE-001] Failover Retry with Purged Brain Directory ──
+    with tc.subTest("RETRY-EDGE-001: stale brain purged during failover retry launches fresh turn without --conversation"):
+        conv_purged = "conv-purged-edge-001"
+        conv_fresh = "conv-fresh-edge-001"
+
+        stream_1_quota = [
+            f'{{"event": "init", "conversation_id": "{conv_purged}"}}\n'.encode(),
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+        ]
+        stream_2_purged = [
+            f'{{"event": "error", "error": "Conversation \'{conv_purged}\' not found. Brain directory was purged."}}\n'.encode(),
+        ]
+        stream_3_fresh = [
+            f'{{"event": "init", "conversation_id": "{conv_fresh}"}}\n'.encode(),
+            f'{{"event": "result", "result": {{"conversation_id": "{conv_fresh}", "response": "Recovered fresh session successfully", "status": "SUCCESS"}}}}\n'.encode(),
+        ]
+
+        launched_001: list[list[str]] = []
+
+        async def launcher_001(*args: Any, **kwargs: Any) -> AsyncMock:
+            cmd_args = list(args)
+            launched_001.append(cmd_args)
+            attempt = len(launched_001)
+            proc = AsyncMock()
+            proc.pid = 4000 + attempt
+            if attempt == 1:
+                lines = list(stream_1_quota)
+                retcode = 1
+            elif attempt == 2:
+                lines = list(stream_2_purged)
+                retcode = 1
+            else:
+                lines = list(stream_3_fresh)
+                retcode = 0
+
+            proc.returncode = retcode
+            proc.wait = AsyncMock(return_value=retcode)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover_001 = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="acc1",
+                new_account="acc2",
+                model="gemini",
+                message="Rotated",
+            )
+        )
+
+        runner_001 = TurnRunner(
+            process_launcher=launcher_001,
+            failover_handler=mock_failover_001,
+            total_accounts=3,
+        )
+
+        sink_001 = InMemoryProgressSink()
+        session_001 = TurnSession(chat_id=10, thread_id=20, conversation_id=conv_purged)
+
+        result_001 = await runner_001.run_turn_with_failover(
+            prompt="Stale brain recovery test",
+            session=session_001,
+            sink=sink_001,
+        )
+
+        # Must launch 3 times: initial (quota) -> retry 1 (conv not found) -> fresh turn (success)
+        assert len(launched_001) == 3, (
+            f"RETRY-EDGE-001: Expected 3 launches (initial + retry_purged + fresh_turn), got {len(launched_001)}"
+        )
+        # Attempt 1 and 2 had --conversation conv_purged
+        assert "--conversation" in launched_001[0] and conv_purged in launched_001[0]
+        assert "--conversation" in launched_001[1] and conv_purged in launched_001[1]
+        # Fresh turn (Attempt 3) MUST NOT contain --conversation flag
+        assert "--conversation" not in launched_001[2], (
+            f"RETRY-EDGE-001: Fresh turn must not pass stale --conversation. Got: {launched_001[2]}"
+        )
+        assert result_001.is_error is False, "RETRY-EDGE-001: Expected is_error=False on recovery"
+        assert result_001.final_text == "Recovered fresh session successfully"
+        assert session_001.conversation_id == conv_fresh
+        assert result_001.conversation_id == conv_fresh
+        assert sink_001.completed_text == "Recovered fresh session successfully"
+        assert len(sink_001.errors) == 0
+
+    # ── [RETRY-EDGE-001-init] Initial Turn with Stale/Purged Conversation ──
+    with tc.subTest("RETRY-EDGE-001-init: stale brain on initial turn clears conversation_id and succeeds fresh"):
+        conv_stale_init = "conv-stale-initial-001"
+        conv_fresh_init = "conv-fresh-initial-002"
+
+        stream_init_stale = [
+            f'{{"event": "error", "error": "Invalid conversation ID: \'{conv_stale_init}\' does not exist"}}\n'.encode(),
+        ]
+        stream_init_fresh = [
+            f'{{"event": "init", "conversation_id": "{conv_fresh_init}"}}\n'.encode(),
+            f'{{"event": "result", "result": {{"conversation_id": "{conv_fresh_init}", "response": "Fresh initial recovery success", "status": "SUCCESS"}}}}\n'.encode(),
+        ]
+
+        launched_init: list[list[str]] = []
+
+        async def launcher_init(*args: Any, **kwargs: Any) -> AsyncMock:
+            cmd_args = list(args)
+            launched_init.append(cmd_args)
+            attempt = len(launched_init)
+            proc = AsyncMock()
+            proc.pid = 5000 + attempt
+            lines = list(stream_init_stale) if attempt == 1 else list(stream_init_fresh)
+            retcode = 1 if attempt == 1 else 0
+            proc.returncode = retcode
+            proc.wait = AsyncMock(return_value=retcode)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        runner_init = TurnRunner(
+            process_launcher=launcher_init,
+            total_accounts=2,
+        )
+
+        sink_init = InMemoryProgressSink()
+        session_init = TurnSession(chat_id=10, thread_id=20, conversation_id=conv_stale_init)
+
+        result_init = await runner_init.run_turn_with_failover(
+            prompt="Initial stale brain recovery test",
+            session=session_init,
+            sink=sink_init,
+        )
+
+        assert len(launched_init) == 2, (
+            f"RETRY-EDGE-001-init: Expected 2 launches (stale + fresh), got {len(launched_init)}"
+        )
+        assert "--conversation" in launched_init[0] and conv_stale_init in launched_init[0]
+        assert "--conversation" not in launched_init[1], (
+            f"RETRY-EDGE-001-init: Fresh turn must not pass stale --conversation. Got: {launched_init[1]}"
+        )
+        assert result_init.is_error is False
+        assert result_init.final_text == "Fresh initial recovery success"
+        assert session_init.conversation_id == conv_fresh_init
+        assert result_init.conversation_id == conv_fresh_init
+
+    # ── [RETRY-EDGE-002] Telegram Network Timeout on ProgressSink.on_status ──
+    with tc.subTest("RETRY-EDGE-002: Telegram network timeout on sink.on_status does not interrupt retry"):
+        class FaultyProgressSink(InMemoryProgressSink):
+            def __init__(self) -> None:
+                super().__init__()
+                self.status_calls: list[str] = []
+
+            async def on_status(self, text: str) -> None:
+                self.status_calls.append(text)
+                raise TimeoutError("Telegram network timeout: Request timed out after 5000ms")
+
+        stream_quota_sink = [
+            b'{"event": "init", "conversation_id": "conv-sink-002"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit exceeded"}}\n',
+        ]
+        stream_retry_sink = [
+            b'{"event": "init", "conversation_id": "conv-sink-002"}\n',
+            b'{"event": "result", "result": {"conversation_id": "conv-sink-002", "response": "Retry succeeded despite sink failure!", "status": "SUCCESS"}}\n',
+        ]
+
+        launched_sink: list[list[str]] = []
+
+        async def launcher_sink(*args: Any, **kwargs: Any) -> AsyncMock:
+            cmd_args = list(args)
+            launched_sink.append(cmd_args)
+            attempt = len(launched_sink)
+            proc = AsyncMock()
+            proc.pid = 6000 + attempt
+            lines = list(stream_quota_sink) if attempt == 1 else list(stream_retry_sink)
+            retcode = 1 if attempt == 1 else 0
+            proc.returncode = retcode
+            proc.wait = AsyncMock(return_value=retcode)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover_sink = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="acc1",
+                new_account="acc2",
+                model="gemini",
+                message="Rotated to acc2",
+            )
+        )
+
+        runner_sink = TurnRunner(
+            process_launcher=launcher_sink,
+            failover_handler=mock_failover_sink,
+            total_accounts=3,
+        )
+
+        faulty_sink = FaultyProgressSink()
+        session_sink = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-sink-002")
+
+        result_sink = await runner_sink.run_turn_with_failover(
+            prompt="Faulty sink test",
+            session=session_sink,
+            sink=faulty_sink,
+        )
+
+        # Must execute initial + retry = 2 launches
+        assert len(launched_sink) == 2, (
+            f"RETRY-EDGE-002: Expected 2 launches, got {len(launched_sink)}"
+        )
+        # Credential swap must have occurred
+        assert mock_failover_sink.await_count == 1, (
+            f"RETRY-EDGE-002: Credential swap must not be interrupted. Got {mock_failover_sink.await_count}"
+        )
+        # Turn must have succeeded normally
+        assert result_sink.is_error is False, "RETRY-EDGE-002: Expected is_error=False"
+        assert result_sink.final_text == "Retry succeeded despite sink failure!"
+        assert faulty_sink.completed_text == "Retry succeeded despite sink failure!"
+        # Faulty sink status was called and raised, but did not abort the turn
+        assert len(faulty_sink.status_calls) >= 1, "RETRY-EDGE-002: on_status must have been called"
+
+    # ── [RETRY-EDGE-001-dict] Dict Session Stale Brain Recovery ──
+    with tc.subTest("RETRY-EDGE-001-dict: dict session clears conversation_id and syncs fresh conversation"):
+        conv_purged_dict = "conv-purged-dict-003"
+        conv_fresh_dict = "conv-fresh-dict-004"
+
+        stream_dict_quota = [
+            f'{{"event": "init", "conversation_id": "{conv_purged_dict}"}}\n'.encode(),
+            b'{"error": {"message": "Resource has been exhausted"}}\n',
+        ]
+        stream_dict_purged = [
+            f'{{"event": "error", "error": "Brain directory purged: {conv_purged_dict}"}}\n'.encode(),
+        ]
+        stream_dict_fresh = [
+            f'{{"event": "init", "conversation_id": "{conv_fresh_dict}"}}\n'.encode(),
+            f'{{"event": "result", "result": {{"conversation_id": "{conv_fresh_dict}", "response": "Dict session recovered!", "status": "SUCCESS"}}}}\n'.encode(),
+        ]
+
+        launched_dict: list[list[str]] = []
+
+        async def launcher_dict(*args: Any, **kwargs: Any) -> AsyncMock:
+            cmd_args = list(args)
+            launched_dict.append(cmd_args)
+            attempt = len(launched_dict)
+            proc = AsyncMock()
+            proc.pid = 7000 + attempt
+            if attempt == 1:
+                lines = list(stream_dict_quota)
+                retcode = 1
+            elif attempt == 2:
+                lines = list(stream_dict_purged)
+                retcode = 1
+            else:
+                lines = list(stream_dict_fresh)
+                retcode = 0
+
+            proc.returncode = retcode
+            proc.wait = AsyncMock(return_value=retcode)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover_dict = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="acc1",
+                new_account="acc2",
+                model="gemini",
+                message="Rotated",
+            )
+        )
+
+        runner_dict = TurnRunner(
+            process_launcher=launcher_dict,
+            failover_handler=mock_failover_dict,
+            total_accounts=3,
+        )
+
+        sink_dict = InMemoryProgressSink()
+        dict_session: dict[str, Any] = {
+            "chat_id": 99,
+            "thread_id": 100,
+            "conversation_id": conv_purged_dict,
+            "last_synced_step_index": 5,
+        }
+
+        result_dict = await runner_dict.run_turn_with_failover(
+            prompt="Dict session stale test",
+            session=dict_session,
+            sink=sink_dict,
+        )
+
+        assert len(launched_dict) == 3
+        assert "--conversation" in launched_dict[0] and conv_purged_dict in launched_dict[0]
+        assert "--conversation" in launched_dict[1] and conv_purged_dict in launched_dict[1]
+        assert "--conversation" not in launched_dict[2]
+        assert result_dict.is_error is False
+        assert result_dict.final_text == "Dict session recovered!"
+        assert dict_session["conversation_id"] == conv_fresh_dict
+        assert result_dict.conversation_id == conv_fresh_dict
+
+    # ── [RETRY-EDGE-002-stream] Streaming on_status Exception Tolerance ──
+    with tc.subTest("RETRY-EDGE-002-stream: sink.on_status timeout during streaming does not crash run_turn"):
+        class ExplodingStreamSink(InMemoryProgressSink):
+            async def on_status(self, text: str) -> None:
+                raise RuntimeError("Telegram network disconnected unexpectedly")
+
+        stream_tool_and_done = [
+            b'{"event": "init", "conversation_id": "conv-stream-005"}\n',
+            b'{"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "tool_name": "search", "state": "ACTIVE"}}\n',
+            b'{"event": "step_update", "step_update": {"step_index": 2, "step_type": "agent_response", "text_delta": "All good", "state": "DONE"}}\n',
+            b'{"event": "result", "result": {"conversation_id": "conv-stream-005", "response": "Turn succeeded through stream exceptions", "status": "SUCCESS"}}\n',
+        ]
+
+        async def launcher_stream(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 8000
+            lines = list(stream_tool_and_done)
+            proc.returncode = 0
+            proc.wait = AsyncMock(return_value=0)
+
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = lambda: None
+            proc._transport = transport_mock
+            return proc
+
+        runner_stream = TurnRunner(process_launcher=launcher_stream)
+        stream_sink = ExplodingStreamSink()
+        session_stream = TurnSession(chat_id=1, thread_id=2, conversation_id="conv-stream-005")
+
+        result_stream = await runner_stream.run_turn(
+            prompt="Streaming status resilience test",
+            session=session_stream,
+            sink=stream_sink,
+        )
+
+        assert result_stream.is_error is False
+        assert "Turn succeeded through stream exceptions" in result_stream.final_text
+
+    # ── [RETRY-EDGE-PATTERNS] Pattern Classification Invariant Checks ──
+    with tc.subTest("RETRY-EDGE-PATTERNS: classifier correctly identifies conversation and brain errors"):
+        from src.turn_runner import is_invalid_conversation_error
+
+        # Positive matches
+        assert is_invalid_conversation_error("Conversation not found")
+        assert is_invalid_conversation_error("Conversation ID not found")
+        assert is_invalid_conversation_error("Conversation '123-abc' not found")
+        assert is_invalid_conversation_error("invalid conversation id: purged")
+        assert is_invalid_conversation_error("brain directory not found")
+        assert is_invalid_conversation_error("Brain directory purged: conv-xyz")
+        assert is_invalid_conversation_error("cannot find conversation")
+        assert is_invalid_conversation_error("no such conversation")
+        assert is_invalid_conversation_error("stale conversation detected")
+        assert is_invalid_conversation_error({"error": {"message": "Conversation does not exist"}})
+        assert is_invalid_conversation_error(stderr=b"Error: unknown conversation id conv-999")
+
+        # Negative non-matches (unrelated errors or quota errors)
+        assert not is_invalid_conversation_error("RESOURCE_EXHAUSTED: Rate limit reached")
+        assert not is_invalid_conversation_error("Panic: invalid memory address")
+        assert not is_invalid_conversation_error("SyntaxError: invalid syntax")
+        assert not is_invalid_conversation_error("")
+        assert not is_invalid_conversation_error(None)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_cleanup_and_exhaustion_trigger() -> None:
+    """[RETRY-EDGE-003] & [PANIC-ESC-001] Cancellation cleanup and Fleet Exhaustion trigger.
+
+    [RETRY-EDGE-003]: GIVEN a user sends /stop or cancels the turn while TurnRunner is waiting
+    between failover retries, WHEN an asyncio.CancelledError is raised in the turn task,
+    THEN TurnRunner immediately terminates any active or spawning subprocess and cleans up
+    process group descriptors without leaving dangling zombie processes.
+
+    [PANIC-ESC-001]: GIVEN all accounts in the vault have exhausted their model quotas or remain
+    in active cooldown, WHEN TurnRunner invokes switcher_api.auto_rotate_on_exhaustion(model="gemini"),
+    THEN the call returns RotationResult(success=False, new_account=None, message="All accounts exhausted for model 'gemini'"),
+    AND TurnRunner declares a state of Fleet Exhaustion and triggers the Panic Event escalation protocol.
+    """
+    try:
+        from agy_switcher.models import RotationResult
+    except ImportError:
+        import sys
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import RotationResult
+
+    import signal
+    import unittest
+    tc = unittest.TestCase()
+    tc.maxDiff = None
+
+    # ── [RETRY-EDGE-003] Subprocess cancellation during retry pause ──
+    with tc.subTest("RETRY-EDGE-003: cancellation during retry pause terminates active subprocess and cleans up descriptors"):
+        kill_calls_edge_003: list[tuple[int, Any]] = []
+
+        stream_quota = [
+            b'{"event": "init", "conversation_id": "conv-cancel-003"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Daily quota exceeded"}}\n',
+        ]
+
+        attempt_counter = 0
+
+        async def launcher_cancel(*args: Any, **kwargs: Any) -> AsyncMock:
+            nonlocal attempt_counter
+            attempt_counter += 1
+            proc = AsyncMock()
+            proc.pid = 7700 + attempt_counter
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+
+            lines = list(stream_quota)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = AsyncMock()
+            proc._transport = transport_mock
+            return proc
+
+        mock_failover = AsyncMock(
+            return_value=RotationResult(
+                success=True,
+                previous_account="acc1",
+                new_account="acc2",
+                model="gemini",
+                message="Rotated to acc2",
+            )
+        )
+
+        runner = TurnRunner(
+            process_launcher=launcher_cancel,
+            failover_handler=mock_failover,
+            total_accounts=3,
+            retry_delay=5.0,
+        )
+
+        def mock_kill_pg(pid: int, sig: Any) -> None:
+            kill_calls_edge_003.append((pid, sig))
+
+        runner._kill_process_group = mock_kill_pg
+
+        # Mock an active/spawning subprocess that would dangle if not reaped
+        dangling_proc = AsyncMock()
+        dangling_proc.pid = 8888
+        dangling_proc.returncode = None
+        dangling_proc.wait = AsyncMock(return_value=0)
+        dangling_transport = AsyncMock()
+        dangling_transport.is_closing = lambda: False
+        dangling_transport.close = AsyncMock()
+        dangling_proc._transport = dangling_transport
+
+        class PauseSignalSink(InMemoryProgressSink):
+            def __init__(self) -> None:
+                super().__init__()
+                self.paused_event = asyncio.Event()
+
+            async def on_status(self, text: str) -> None:
+                await super().on_status(text)
+                if "beralih ke akun cadangan" in text:
+                    # Attach active process descriptor right as retry pause starts
+                    runner._active_proc = dangling_proc
+                    self.paused_event.set()
+
+        sink = PauseSignalSink()
+        session = TurnSession(chat_id=1, thread_id=2, conversation_id="conv-cancel-003")
+
+        turn_task = asyncio.create_task(
+            runner.run_turn_with_failover(
+                prompt="Test cancellation during pause",
+                session=session,
+                sink=sink,
+            )
+        )
+
+        # Wait until runner enters the retry pause
+        await asyncio.wait_for(sink.paused_event.wait(), timeout=2.0)
+
+        # User sends /stop -> cancels the turn task
+        turn_task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await turn_task
+
+        # Assert process group SIGTERM termination was called for the active/spawning process
+        assert (8888, signal.SIGTERM) in kill_calls_edge_003, (
+            f"RETRY-EDGE-003: Process group SIGTERM not called on cancellation. Calls: {kill_calls_edge_003}"
+        )
+        # Assert process descriptors closed without dangling zombies
+        assert dangling_transport.close.called, "RETRY-EDGE-003: Transport was not closed on cancellation"
+        assert dangling_proc.wait.called, "RETRY-EDGE-003: Subprocess was not awaited to prevent zombies"
+        assert runner.active_proc is None, "RETRY-EDGE-003: runner._active_proc was not cleared"
+
+    # ── [RETRY-EDGE-003-exec] Subprocess cancellation during active execution ──
+    with tc.subTest("RETRY-EDGE-003-exec: cancellation during active execution terminates process group and cleans up"):
+        kill_calls_exec: list[tuple[int, Any]] = []
+
+        exec_proc = AsyncMock()
+        exec_proc.pid = 9999
+        exec_proc.returncode = None
+        exec_proc.wait = AsyncMock(return_value=0)
+        exec_transport = AsyncMock()
+        exec_transport.is_closing = lambda: False
+        exec_transport.close = AsyncMock()
+        exec_proc._transport = exec_transport
+
+        async def hanging_readline() -> bytes:
+            await asyncio.sleep(10.0)
+            return b""
+
+        exec_proc.stdout.readline = AsyncMock(side_effect=hanging_readline)
+        exec_proc.stderr.read = AsyncMock(return_value=b"")
+
+        async def launcher_exec(*args: Any, **kwargs: Any) -> AsyncMock:
+            return exec_proc
+
+        runner_exec = TurnRunner(process_launcher=launcher_exec)
+        runner_exec._kill_process_group = lambda pid, sig: kill_calls_exec.append((pid, sig))
+
+        sink_exec = InMemoryProgressSink()
+        session_exec = TurnSession(chat_id=1, thread_id=2)
+
+        exec_task = asyncio.create_task(
+            runner_exec.run_turn_with_failover(
+                prompt="Test active exec cancellation",
+                session=session_exec,
+                sink=sink_exec,
+            )
+        )
+
+        await asyncio.sleep(0.05)
+        exec_task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await exec_task
+
+        assert (9999, signal.SIGTERM) in kill_calls_exec
+        assert exec_transport.close.called
+        assert exec_proc.wait.called
+        assert runner_exec.active_proc is None
+
+    # ── [PANIC-ESC-001] Fleet Exhaustion triggers when auto_rotate returns success=False ──
+    with tc.subTest("PANIC-ESC-001: Fleet Exhaustion triggers and executes Panic Event escalation protocol"):
+        stream_exhaustion = [
+            b'{"event": "init", "conversation_id": "conv-panic-001"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached for model gemini-1.5-pro"}}\n',
+        ]
+
+        async def launcher_panic(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 5501
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+
+            lines = list(stream_exhaustion)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport_mock = AsyncMock()
+            transport_mock.is_closing = lambda: False
+            transport_mock.close = AsyncMock()
+            proc._transport = transport_mock
+            return proc
+
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            new_account=None,
+            previous_account="acc1",
+            model="gemini",
+            message="All accounts exhausted for model 'gemini'",
+        )
+
+        mock_failover_panic = AsyncMock(return_value=mock_exhausted_rotation)
+        mock_panic_handler = AsyncMock(return_value="⚠️ Fleet Quota Exhausted. Earliest reset in 20m.")
+
+        runner_panic = TurnRunner(
+            process_launcher=launcher_panic,
+            failover_handler=mock_failover_panic,
+            panic_handler=mock_panic_handler,
+            total_accounts=3,
+        )
+
+        sink_panic = InMemoryProgressSink()
+        session_panic = TurnSession(chat_id=10, thread_id=20, conversation_id="conv-panic-001", model="gemini")
+
+        result_panic = await runner_panic.run_turn_with_failover(
+            prompt="Hello after exhaustion",
+            session=session_panic,
+            sink=sink_panic,
+            model="gemini",
+        )
+
+        # 1. auto_rotate_on_exhaustion / failover invoked
+        assert mock_failover_panic.await_count == 1, (
+            f"PANIC-ESC-001: Expected 1 failover invocation, got {mock_failover_panic.await_count}"
+        )
+
+        # 2. TurnRunner declares a state of Fleet Exhaustion
+        assert runner_panic.fleet_exhausted is True, "PANIC-ESC-001: runner.fleet_exhausted must be True"
+        assert runner_panic.is_fleet_exhausted is True, "PANIC-ESC-001: runner.is_fleet_exhausted must be True"
+        assert result_panic.is_fleet_exhausted is True, "PANIC-ESC-001: result.is_fleet_exhausted must be True"
+        assert result_panic.is_error is True, "PANIC-ESC-001: result.is_error must be True"
+        assert result_panic.is_quota_exhausted is True, "PANIC-ESC-001: result.is_quota_exhausted must be True"
+
+        # 3. Triggers the Panic Event escalation protocol
+        assert mock_panic_handler.await_count == 1, (
+            f"PANIC-ESC-001: Expected 1 panic escalation call, got {mock_panic_handler.await_count}"
+        )
+        _, panic_kwargs = mock_panic_handler.call_args
+        assert panic_kwargs.get("model") == "gemini", "PANIC-ESC-001: Model must be passed to panic handler"
+        assert panic_kwargs.get("rotation_result") == mock_exhausted_rotation, (
+            "PANIC-ESC-001: RotationResult must be passed to panic handler"
+        )
+
+        # 4. Halts retry loop immediately without launching a second subprocess
+        assert len(sink_panic.errors) >= 1, "PANIC-ESC-001: ProgressSink must receive error notification"
+
+    # ── [PANIC-ESC-001-direct] Direct switcher_api soft-import integration ──
+    with tc.subTest("PANIC-ESC-001-direct: trigger_failover soft-import calls switcher_api and declares fleet exhaustion"):
+        from unittest.mock import MagicMock, patch
+
+        mock_api = MagicMock()
+        mock_api.auto_rotate_on_exhaustion.return_value = RotationResult(
+            success=False,
+            new_account=None,
+            previous_account="acc-alpha",
+            model="gemini",
+            message="All accounts exhausted for model 'gemini'",
+        )
+        mock_pkg = MagicMock()
+        mock_pkg.api = mock_api
+
+        runner_direct = TurnRunner(process_launcher=AsyncMock(), failover_handler=None)
+
+        with patch.dict("sys.modules", {"agy_switcher": mock_pkg, "agy_switcher.api": mock_api}):
+            rotation_res = await runner_direct.trigger_failover(model="gemini")
+
+            mock_api.auto_rotate_on_exhaustion.assert_called_once_with(model="gemini", reload_server=False)
+            assert rotation_res.success is False
+            assert runner_direct.fleet_exhausted is True
+            assert runner_direct.is_fleet_exhausted is True
+
+
+@pytest.mark.asyncio
+async def test_panic_event_dispatch_and_user_message(tmp_path: Path) -> None:
+    """[PANIC-ESC-002] & [PANIC-ESC-003] Panic Event Dispatch and agy-memory Failure Reflection.
+
+    - [PANIC-ESC-002]: Record Panic Event in agy-memory store with Category.FAILURE and 0.9 confidence.
+    - [PANIC-ESC-003]: User message formats earliest reset ETA and countdown.
+    - [PANIC-ESC-004]: Debouncing within window updates existing failure record without duplicating rows.
+    - [PANIC-ERR-001]: Graceful degradation when agy-memory is not installed.
+    - [PANIC-ERR-002]: SQLite operational error / locked db handled safely.
+    - [PANIC-ERR-003]: Corrupt quota cache falls back to default wait notice.
+    - [PANIC-EDGE-001]: Multiple model families in fleet summary.
+    - [PANIC-EDGE-002]: Missing or indefinite reset timestamps do not display 'None'.
+    """
+    import sys
+    import unittest
+    from unittest.mock import MagicMock, patch
+
+    try:
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-memory/src")
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+
+    try:
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+
+    tc = unittest.TestCase()
+
+    # ── [PANIC-ESC-002] agy-memory SQLite store insertion ──
+    with tc.subTest("PANIC-ESC-002: Panic Event recorded in agy-memory with structured Failure Report"):
+        test_db = tmp_path / "store.db"
+        runner = TurnRunner(
+            process_launcher=AsyncMock(),
+            failover_handler=None,
+            panic_handler=None,
+            memory_db_path=test_db,
+        )
+
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                "acc2": {"reset_time": "17:00 UTC", "remaining_minutes": 170},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+            msg = await runner.dispatch_panic_event(
+                model="gemini",
+                memory_db_path=test_db,
+            )
+
+        assert runner.fleet_exhausted is True
+        assert runner.is_fleet_exhausted is True
+
+        # Verify record in SQLite store
+        store = MemoryStore(db_path=test_db)
+        try:
+            records = store.search("Fleet Quota Exhaustion", limit=5)
+            assert len(records) >= 1, "PANIC-ESC-002: Expected failure record inserted in agy-memory"
+            rec = records[0].record
+            assert rec.category == "failure" or rec.category == Category.FAILURE
+            assert rec.confidence == 0.9
+            assert set(rec.tags) == {"fleet_exhaustion", "quota", "panic_event"}
+            assert rec.content.startswith("[Fleet Quota Exhaustion] All registered vault accounts are exhausted or in cooldown.")
+        finally:
+            store.close()
+
+    # ── [PANIC-ESC-003] Consolidated user message displays earliest reset ETA and countdown ──
+    with tc.subTest("PANIC-ESC-003: Formatted user message informs user with earliest reset ETA"):
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                "acc2": {"reset_time": "17:00 UTC", "remaining_minutes": 170},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        runner = TurnRunner(process_launcher=AsyncMock())
+        msg = runner.format_fleet_exhaustion_message(summary=mock_summary, model="gemini")
+        expected_msg = "⚠️ Seluruh kuota akun sedang dalam masa tunggu. Kuota diperkirakan pulih pada pk 14:30 (20 menit lagi)."
+        assert msg == expected_msg, f"PANIC-ESC-003: Expected {expected_msg!r}, got {msg!r}"
+
+    # ── [PANIC-ESC-004] Panic Event debouncing within cooldown window ──
+    with tc.subTest("PANIC-ESC-004: Debouncing updates existing record instead of creating duplicate"):
+        test_db_debounce = tmp_path / "debounce_store.db"
+        runner_db = TurnRunner(process_launcher=AsyncMock(), memory_db_path=test_db_debounce)
+
+        mock_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+            await runner_db.dispatch_panic_event(model="gemini", memory_db_path=test_db_debounce)
+            await runner_db.dispatch_panic_event(model="gemini", memory_db_path=test_db_debounce)
+
+        store = MemoryStore(db_path=test_db_debounce)
+        try:
+            records = store.search("Fleet Quota Exhaustion", limit=5)
+            assert len(records) == 1, "PANIC-ESC-004: Must debounce duplicate failure events"
+            assert "(seen 2x)" in records[0].record.content
+        finally:
+            store.close()
+
+    # ── [PANIC-ERR-001] Graceful degradation when agy-memory is not installed ──
+    with tc.subTest("PANIC-ERR-001: Graceful degradation when agy-memory is not installed"):
+        runner_no_mem = TurnRunner(process_launcher=AsyncMock())
+        mock_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with patch("src.turn_runner._get_agy_memory", return_value=(None, None, None)):
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                msg = await runner_no_mem.dispatch_panic_event(model="gemini")
+                assert msg == "⚠️ Seluruh kuota akun sedang dalam masa tunggu. Kuota diperkirakan pulih pada pk 14:30 (20 menit lagi)."
+
+    # ── [PANIC-ERR-002] SQLite operational error / locked db handled safely ──
+    with tc.subTest("PANIC-ERR-002: SQLite locked db caught gracefully"):
+        import sqlite3
+        runner_locked = TurnRunner(process_launcher=AsyncMock())
+        mock_store_cls = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))
+
+        with patch("src.turn_runner._get_agy_memory", return_value=(Category, MemoryRecord, mock_store_cls)):
+            mock_summary = FleetQuotaSummary(
+                total_accounts=1,
+                active_account="acc1",
+                accounts={"acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20}},
+                model="gemini",
+                timestamp=1730902200.0,
+            )
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                msg = await runner_locked.dispatch_panic_event(model="gemini")
+                assert msg == "⚠️ Seluruh kuota akun sedang dalam masa tunggu. Kuota diperkirakan pulih pada pk 14:30 (20 menit lagi)."
+
+    # ── [PANIC-ERR-003] Corrupted or empty quota cache falls back to default message ──
+    with tc.subTest("PANIC-ERR-003: Corrupt quota cache falls back to default message"):
+        runner_corrupt = TurnRunner(process_launcher=AsyncMock())
+        empty_summary = FleetQuotaSummary(
+            total_accounts=0,
+            active_account=None,
+            accounts={},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+        msg = runner_corrupt.format_fleet_exhaustion_message(summary=empty_summary, model="gemini")
+        expected_fallback = "⚠️ Seluruh kuota akun sedang habis. Silakan coba kembali dalam beberapa saat atau periksa status dengan /quota."
+        assert msg == expected_fallback, f"Expected {expected_fallback!r}, got {msg!r}"
+
+    # ── [PANIC-EDGE-001] Multiple model families exhausted concurrently ──
+    with tc.subTest("PANIC-EDGE-001: Independent reset countdown for gemini and claude"):
+        multi_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={
+                "acc1": {
+                    "gemini": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                    "claude": {"reset_time": "16:00 UTC", "remaining_minutes": 110},
+                }
+            },
+            model="all",
+            timestamp=1730902200.0,
+        )
+        runner_edge = TurnRunner(process_launcher=AsyncMock())
+        msg_gemini = runner_edge.format_fleet_exhaustion_message(summary=multi_summary, model="gemini")
+        assert "14:30" in msg_gemini and "20 menit lagi" in msg_gemini
+
+        msg_claude = runner_edge.format_fleet_exhaustion_message(summary=multi_summary, model="claude")
+        assert "16:00" in msg_claude and "1 jam 50 menit lagi" in msg_claude
+
+    # ── [PANIC-EDGE-002] Missing or indefinite reset timestamps ──
+    with tc.subTest("PANIC-EDGE-002: Indefinite reset timestamps fall back cleanly without None"):
+        indefinite_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {"quota": 0.0, "reset_time": None}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+        runner_indefinite = TurnRunner(process_launcher=AsyncMock())
+        msg_indef = runner_indefinite.format_fleet_exhaustion_message(summary=indefinite_summary, model="gemini")
+        assert "None" not in msg_indef
+        assert msg_indef == "⚠️ Seluruh kuota akun sedang habis. Silakan coba kembali dalam beberapa saat atau periksa status dengan /quota."
+
+
+@pytest.mark.asyncio
+async def test_panic_debouncing_and_memory_absent(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """[PANIC-ESC-004] & [PANIC-ERR-001] Panic debouncing and agy-memory absence graceful degradation.
+
+    - [PANIC-ESC-004]: Panic Event debounced within cooldown window, updating existing failure record timestamp without duplicating rows.
+    - [PANIC-ERR-001]: Graceful degradation when agy-memory is not installed, logging exhaustion event to local logs without crashing.
+    """
+    import datetime
+    import logging
+    import sys
+    import unittest
+    from unittest.mock import MagicMock, patch
+
+    try:
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-memory/src")
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+
+    try:
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+
+    tc = unittest.TestCase()
+
+    # ── [PANIC-ESC-004] Panic Event debouncing within cooldown window ──
+    with tc.subTest("PANIC-ESC-004: Debounces duplicate failure records within cooldown window and updates timestamp"):
+        test_db = tmp_path / "panic_debounce.db"
+        runner = TurnRunner(
+            process_launcher=AsyncMock(),
+            memory_db_path=test_db,
+            total_accounts=2,
+        )
+
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                "acc2": {"reset_time": "17:00 UTC", "remaining_minutes": 170},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        # 1. GIVEN a Panic Event was recorded 30 seconds ago for Fleet Exhaustion
+        past_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=30)
+        past_iso = past_dt.isoformat()
+        initial_record = MemoryRecord(
+            id="panic-rec-30s-ago",
+            category="failure",
+            confidence=0.9,
+            tags=["fleet_exhaustion", "quota", "panic_event"],
+            content="[Fleet Quota Exhaustion] All registered vault accounts are exhausted or in cooldown.",
+            source_conversation_id="conv-first-message",
+            created_at=past_iso,
+            updated_at=past_iso,
+        )
+        store = MemoryStore(db_path=test_db)
+        try:
+            inserted_id = store.insert(initial_record)
+            assert inserted_id == "panic-rec-30s-ago"
+            recs = store.get_all_records()
+            assert len(recs) == 1
+            assert recs[0].updated_at == past_iso
+        finally:
+            store.close()
+
+        # 2. AND another incoming Telegram message immediately encounters Fleet Exhaustion
+        # WHEN the Panic Event dispatcher is invoked
+        session_second = TurnSession(
+            chat_id=101,
+            thread_id=202,
+            conversation_id="conv-second-message",
+            model="gemini",
+        )
+        with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+            msg = await runner.dispatch_panic_event(
+                model="gemini",
+                session=session_second,
+                memory_db_path=test_db,
+            )
+
+        # 3. THEN it checks recent failure timestamps in agy-memory and debounces the insertion,
+        # updating the existing failure record's timestamp rather than polluting the database with duplicate rows.
+        store = MemoryStore(db_path=test_db)
+        try:
+            all_records = store.get_all_records()
+            assert len(all_records) == 1, f"Expected 1 record after debounce, got {len(all_records)}"
+            updated_rec = all_records[0]
+            assert updated_rec.id == "panic-rec-30s-ago"
+            assert updated_rec.updated_at > past_iso, f"Expected updated_at > {past_iso}, got {updated_rec.updated_at}"
+            assert "(seen 2x)" in updated_rec.content
+            assert "pk 14:30" in msg and "20 menit lagi" in msg
+        finally:
+            store.close()
+
+        # 4. Also verify via run_turn_with_failover for an incoming Telegram turn encountering exhaustion
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc2",
+            model="gemini",
+            message="All accounts exhausted for model 'gemini'",
+        )
+        stream_exhaustion = [
+            b'{"event": "init", "conversation_id": "conv-stream-004"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached for model gemini-1.5-pro"}}\n',
+        ]
+        async def launcher_exhausted(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9101
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = list(stream_exhaustion)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner_flow = TurnRunner(
+            process_launcher=launcher_exhausted,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            memory_db_path=test_db,
+            total_accounts=2,
+        )
+        sink_flow = InMemoryProgressSink()
+        session_third = TurnSession(chat_id=101, thread_id=202, conversation_id="conv-third", model="gemini")
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+            turn_res = await runner_flow.run_turn_with_failover(
+                prompt="Another turn immediately encountering exhaustion",
+                session=session_third,
+                sink=sink_flow,
+                model="gemini",
+            )
+
+        assert turn_res.is_fleet_exhausted is True
+        assert runner_flow.is_fleet_exhausted is True
+        assert "pk 14:30" in turn_res.final_text
+        assert len(sink_flow.errors) >= 1
+
+        store = MemoryStore(db_path=test_db)
+        try:
+            records_flow = store.get_all_records()
+            assert len(records_flow) == 1, f"Expected still 1 record, got {len(records_flow)}"
+            assert "(seen 3x)" in records_flow[0].content
+        finally:
+            store.close()
+
+    # ── [PANIC-ERR-001] Graceful degradation when agy-memory is not installed ──
+    with tc.subTest("PANIC-ERR-001: Graceful degradation logs warning and delivers ETA message when agy-memory absent"):
+        runner_no_mem = TurnRunner(process_launcher=AsyncMock(), total_accounts=2)
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                "acc2": {"reset_time": "17:00 UTC", "remaining_minutes": 170},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            with patch("src.turn_runner._get_agy_memory", return_value=(None, None, None)):
+                with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                    msg = await runner_no_mem.dispatch_panic_event(model="gemini")
+
+        assert msg == "⚠️ Seluruh kuota akun sedang dalam masa tunggu. Kuota diperkirakan pulih pada pk 14:30 (20 menit lagi)."
+        warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("Fleet Exhaustion declared" in r.message for r in warning_records), (
+            "Expected warning log for Fleet Exhaustion declaration"
+        )
+        assert any("agy-memory is not installed" in r.message for r in warning_records), (
+            "Expected warning log for missing agy-memory"
+        )
+
+        # Also verify via run_turn_with_failover when agy-memory is not installed
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc2",
+            model="gemini",
+            message="All accounts exhausted for model 'gemini'",
+        )
+        stream_exhaustion_absent = [
+            b'{"event": "init", "conversation_id": "conv-absent-001"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+        ]
+        async def launcher_absent(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9202
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = list(stream_exhaustion_absent)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner_no_mem_turn = TurnRunner(
+            process_launcher=launcher_absent,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            total_accounts=2,
+        )
+        sink_no_mem = InMemoryProgressSink()
+        session_no_mem = TurnSession(chat_id=301, thread_id=402, conversation_id="conv-no-mem", model="gemini")
+
+        with patch("src.turn_runner._get_agy_memory", return_value=(None, None, None)):
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                turn_res = await runner_no_mem_turn.run_turn_with_failover(
+                    prompt="Turn when agy-memory is absent",
+                    session=session_no_mem,
+                    sink=sink_no_mem,
+                    model="gemini",
+                )
+
+        assert turn_res.is_fleet_exhausted is True
+        assert "pk 14:30" in turn_res.final_text
+        assert len(sink_no_mem.errors) >= 1
+        assert "pk 14:30" in sink_no_mem.errors[0]
+
+
+@pytest.mark.asyncio
+async def test_store_lock_resilience_and_corrupt_cache(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """[PANIC-ERR-002] & [PANIC-ERR-003] Database Lock Resilience and Corrupt Cache Fallback.
+
+    - [PANIC-ERR-002]: When store.db in agy-memory is locked by another process (sqlite3.OperationalError),
+      the Panic Event dispatcher catches it with a timeout guard and logs a warning without crashing.
+    - [PANIC-ERR-003]: When last_known_quota.json contains corrupt or empty data,
+      format_fleet_exhaustion_notice falls back to exact safe default notice and logs a warning.
+    """
+    import asyncio
+    import logging
+    import sqlite3
+    import sys
+    import unittest
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    try:
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-memory/src")
+        from agy_memory.core.models import Category, MemoryRecord
+        from agy_memory.storage.store import MemoryStore
+
+    try:
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+        import agy_switcher.api as switcher_api
+        from agy_switcher.vault import AgySwitchEngine
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+        import agy_switcher.api as switcher_api
+        from agy_switcher.vault import AgySwitchEngine
+
+    # Verify Target Seam availability in turn_runner module
+    import src.turn_runner as tr_module
+    from src.turn_runner import (
+        TurnRunner,
+        TurnSession,
+        InMemoryProgressSink,
+        format_fleet_exhaustion_notice,
+        format_fleet_exhaustion_message,
+    )
+
+    tc = unittest.TestCase()
+    safe_default_msg = (
+        "⚠️ Seluruh kuota akun sedang habis. Silakan coba kembali dalam beberapa saat atau periksa status dengan /quota."
+    )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # SCENARIO [PANIC-ERR-002]: SQLite locked database resilience & timeout guard
+    # ─────────────────────────────────────────────────────────────────────────
+    with tc.subTest("PANIC-ERR-002: Catches sqlite3.OperationalError database is locked and logs warning"):
+        caplog.clear()
+        runner = TurnRunner(process_launcher=AsyncMock())
+        mock_locked_store = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))
+
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "15:00 UTC", "remaining_minutes": 30},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            with patch("src.turn_runner._get_agy_memory", return_value=(Category, MemoryRecord, mock_locked_store)):
+                with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                    msg = await runner.dispatch_panic_event(model="gemini")
+
+        assert "pk 15:00" in msg and "30 menit lagi" in msg
+        assert any(
+            "database is locked" in r.message or "database locked" in r.message
+            for r in caplog.records
+            if r.levelno == logging.WARNING
+        ), "Expected warning log for database lock"
+
+    with tc.subTest("PANIC-ERR-002: Timeout guard catches slow/hanging store insertion"):
+        caplog.clear()
+        runner_timeout = TurnRunner(
+            process_launcher=AsyncMock(),
+            memory_lock_timeout=0.05,
+        )
+
+        def slow_store_insert(*args: Any, **kwargs: Any) -> Any:
+            import time
+            time.sleep(0.2)
+            return "delayed-id"
+
+        mock_slow_store_cls = MagicMock()
+        mock_slow_store_cls.return_value.insert = slow_store_insert
+
+        mock_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {"reset_time": "15:00 UTC", "remaining_minutes": 30}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            with patch("src.turn_runner._get_agy_memory", return_value=(Category, MemoryRecord, mock_slow_store_cls)):
+                with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                    msg = await runner_timeout.dispatch_panic_event(model="gemini")
+
+        assert "pk 15:00" in msg
+        assert any(
+            "timed out" in r.message.lower() or "timeout" in r.message.lower()
+            for r in caplog.records
+            if r.levelno == logging.WARNING
+        ), "Expected warning log for timeout guard trigger"
+
+    with tc.subTest("PANIC-ERR-002: TurnRunner flow completes without crashing when store is locked"):
+        mock_locked_store_cls = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc1",
+            model="gemini",
+            message="Fleet quota exhausted",
+        )
+        stream_chunks = [
+            b'{"event": "init", "conversation_id": "conv-locked-db"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED: Rate limit reached"}}\n',
+        ]
+        async def launcher_mock(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9301
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = list(stream_chunks)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner_flow = TurnRunner(
+            process_launcher=launcher_mock,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            total_accounts=2,
+        )
+        sink = InMemoryProgressSink()
+        session = TurnSession(chat_id=777, thread_id=888, conversation_id="conv-locked", model="gemini")
+
+        with patch("src.turn_runner._get_agy_memory", return_value=(Category, MemoryRecord, mock_locked_store_cls)):
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                result = await runner_flow.run_turn_with_failover(
+                    prompt="Test store lock resilience during turn completion",
+                    session=session,
+                    sink=sink,
+                    model="gemini",
+                )
+
+        assert result.is_fleet_exhausted is True
+        assert result.is_error is True
+        assert "pk 15:00" in result.final_text
+        assert len(sink.errors) >= 1
+        assert "pk 15:00" in sink.errors[0]
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # SCENARIO [PANIC-ERR-003]: Corrupted or empty quota cache fallback
+    # ─────────────────────────────────────────────────────────────────────────
+    with tc.subTest("PANIC-ERR-003: format_fleet_exhaustion_notice function and method seam parity"):
+        assert callable(format_fleet_exhaustion_notice)
+        assert callable(format_fleet_exhaustion_message)
+        runner_instance = TurnRunner(process_launcher=AsyncMock())
+        assert hasattr(runner_instance, "format_fleet_exhaustion_notice")
+        assert callable(runner_instance.format_fleet_exhaustion_notice)
+
+    with tc.subTest("PANIC-ERR-003: Corrupt cache JSON in vault falls back to default message and logs warning"):
+        caplog.clear()
+        vault_dir = tmp_path / "vault_corrupt"
+        cache_dir = vault_dir / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / "last_known_quota.json"
+        cache_file.write_text("CORRUPTED_NON_JSON_DATA{{{###", encoding="utf-8")
+
+        accounts_dir = vault_dir / "accounts"
+        acc1_dir = accounts_dir / "acc1"
+        acc1_dir.mkdir(parents=True, exist_ok=True)
+        (acc1_dir / "token.json").write_text('{"access_token": "tok1"}', encoding="utf-8")
+
+        custom_engine = AgySwitchEngine(vault_dir=vault_dir)
+        custom_engine.set_active_name("acc1")
+
+        with caplog.at_level(logging.WARNING):
+            corrupt_summary = switcher_api.get_fleet_quota_summary(model="gemini", engine=custom_engine)
+            msg = format_fleet_exhaustion_notice(summary=corrupt_summary, model="gemini")
+
+        assert msg == safe_default_msg, f"Expected {safe_default_msg!r}, got {msg!r}"
+        assert any(
+            "corrupt" in r.message.lower() or "numeric reset timestamp" in r.message.lower()
+            for r in caplog.records
+            if r.levelno == logging.WARNING
+        ), "Expected warning log for corrupt cache parsing failure"
+
+    with tc.subTest("PANIC-ERR-003: Empty cache file in vault falls back to default message and logs warning"):
+        caplog.clear()
+        vault_empty = tmp_path / "vault_empty"
+        cache_empty_dir = vault_empty / "cache"
+        cache_empty_dir.mkdir(parents=True, exist_ok=True)
+        cache_empty_file = cache_empty_dir / "last_known_quota.json"
+        cache_empty_file.write_text("", encoding="utf-8")
+
+        accounts_empty_dir = vault_empty / "accounts"
+        acc1_e_dir = accounts_empty_dir / "acc1"
+        acc1_e_dir.mkdir(parents=True, exist_ok=True)
+        (acc1_e_dir / "token.json").write_text('{"access_token": "tok1"}', encoding="utf-8")
+
+        engine_empty = AgySwitchEngine(vault_dir=vault_empty)
+        engine_empty.set_active_name("acc1")
+
+        with caplog.at_level(logging.WARNING):
+            empty_summary = switcher_api.get_fleet_quota_summary(model="gemini", engine=engine_empty)
+            msg = format_fleet_exhaustion_notice(summary=empty_summary, model="gemini")
+
+        assert msg == safe_default_msg, f"Expected {safe_default_msg!r}, got {msg!r}"
+        assert any(
+            "empty" in r.message.lower() or "numeric reset timestamp" in r.message.lower()
+            for r in caplog.records
+            if r.levelno == logging.WARNING
+        ), "Expected warning log for empty cache file fallback"
+
+    with tc.subTest("PANIC-ERR-003: TurnRunner flow outputs safe default notice when cache is corrupt"):
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc1",
+            model="gemini",
+            message="All accounts exhausted",
+        )
+        stream_chunks = [
+            b'{"event": "init", "conversation_id": "conv-corrupt-cache"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED"}}\n',
+        ]
+        async def launcher_corrupt(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9401
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = list(stream_chunks)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner_corrupt = TurnRunner(
+            process_launcher=launcher_corrupt,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            total_accounts=2,
+        )
+        sink_corrupt = InMemoryProgressSink()
+        session_corrupt = TurnSession(chat_id=999, thread_id=111, conversation_id="conv-corrupt", model="gemini")
+
+        corrupt_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=corrupt_summary):
+            res = await runner_corrupt.run_turn_with_failover(
+                prompt="Prompt encountering exhaustion with corrupt cache",
+                session=session_corrupt,
+                sink=sink_corrupt,
+                model="gemini",
+            )
+
+        assert res.is_fleet_exhausted is True
+        assert res.is_error is True
+        assert res.final_text == safe_default_msg
+        assert len(sink_corrupt.errors) >= 1
+        assert sink_corrupt.errors[0] == safe_default_msg
+
+    with tc.subTest("PANIC-ERR-002: SQLite database busy, table locked, and disk I/O error variants handled safely"):
+        caplog.clear()
+        runner_err_variants = TurnRunner(process_launcher=AsyncMock())
+        sqlite_variants = [
+            sqlite3.OperationalError("database table is locked: memory_records"),
+            sqlite3.OperationalError("database is busy"),
+            sqlite3.DatabaseError("disk I/O error"),
+            sqlite3.DatabaseError("database disk image is malformed"),
+        ]
+
+        for err in sqlite_variants:
+            caplog.clear()
+            mock_err_store = MagicMock(side_effect=err)
+            with caplog.at_level(logging.WARNING):
+                with patch("src.turn_runner._get_agy_memory", return_value=(Category, MemoryRecord, mock_err_store)):
+                    with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                        msg = await runner_err_variants.dispatch_panic_event(model="gemini")
+            assert "pk 15:00" in msg
+            assert any(
+                "database locked" in r.message.lower() or "error" in r.message.lower()
+                for r in caplog.records
+                if r.levelno == logging.WARNING
+            ), f"Expected warning log for {err}"
+
+    with tc.subTest("PANIC-ERR-003: Quota cache edge cases (whitespace, non-dict JSON, malformed timestamps)"):
+        cache_edge_cases = [
+            # Whitespace cache
+            ("   \n\t  ", "whitespace cache"),
+            # Non-dict JSON payloads
+            ('["corrupted", "list"]', "list json"),
+            ('"plain string json"', "string json"),
+            ("12345", "integer json"),
+        ]
+
+        for payload, label in cache_edge_cases:
+            caplog.clear()
+            vault_sub = tmp_path / f"vault_{label.replace(' ', '_')}"
+            cache_sub = vault_sub / "cache"
+            cache_sub.mkdir(parents=True, exist_ok=True)
+            (cache_sub / "last_known_quota.json").write_text(payload, encoding="utf-8")
+
+            acc_dir = vault_sub / "accounts" / "acc1"
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            (acc_dir / "token.json").write_text('{"access_token": "tok"}', encoding="utf-8")
+
+            engine_sub = AgySwitchEngine(vault_dir=vault_sub)
+            engine_sub.set_active_name("acc1")
+
+            with caplog.at_level(logging.WARNING):
+                sum_obj = switcher_api.get_fleet_quota_summary(model="gemini", engine=engine_sub)
+                msg = format_fleet_exhaustion_notice(summary=sum_obj, model="gemini")
+
+            assert msg == safe_default_msg, f"Failed for {label}: expected default message, got {msg!r}"
+
+    with tc.subTest("PANIC-ERR-003: Malformed timestamps and accounts structures in format_fleet_exhaustion_notice"):
+        malformed_summaries = [
+            # Invalid hour / minute
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": "99:99"}}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": "25:00"}}, "gemini", 1730902200.0),
+            # Non-finite or extreme timestamps
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": float("nan")}}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": float("inf")}}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": 1e25}}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": -500}}, "gemini", 1730902200.0),
+            # Empty / whitespace / None values
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": "   "}}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": {"reset_time": None}}, "gemini", 1730902200.0),
+            # Malformed accounts shapes
+            FleetQuotaSummary(1, "acc1", {"acc1": None}, "gemini", 1730902200.0),
+            FleetQuotaSummary(1, "acc1", {"acc1": "not-a-dict"}, "gemini", 1730902200.0),
+            # Non-dict / corrupted summaries passed directly
+            "corrupted_summary_string",
+            ["corrupted", "list"],
+            42,
+            None,
+            {"accounts": "not-a-dict"},
+            {"accounts": []},
+        ]
+
+        for malformed in malformed_summaries:
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                if malformed is None:
+                    with patch("src.turn_runner.get_fleet_summary", return_value=None):
+                        msg = format_fleet_exhaustion_notice(summary=malformed, model="gemini")
+                else:
+                    msg = format_fleet_exhaustion_notice(summary=malformed, model="gemini")
+            assert msg == safe_default_msg, f"Failed for {malformed!r}: expected safe default message, got {msg!r}"
+
+
+async def test_post_reset_recovery_and_concurrent_debounce(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Verify post-reset natural turn recovery and serialized concurrent panic event debouncing.
+
+    Acceptance criteria:
+    - [PANIC-EDGE-003]: Subsequent turn recovery after earliest reset ETA elapses.
+    - [PANIC-EDGE-004]: Concurrent fleet exhaustion turns debounce panic event without race conditions or duplicate records.
+    """
+    import asyncio
+    import datetime
+    import logging
+    import sys
+    import unittest
+    from unittest.mock import AsyncMock, patch
+
+    try:
+        from agy_memory.storage.store import MemoryStore
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-memory/src")
+        from agy_memory.storage.store import MemoryStore
+
+    try:
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+    except ImportError:
+        sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
+        from agy_switcher.models import FleetQuotaSummary, RotationResult
+
+    tc = unittest.TestCase()
+
+    # ── [PANIC-EDGE-003] Subsequent turn recovery after earliest reset ETA elapses ──
+    with tc.subTest("PANIC-EDGE-003: Natural turn recovery succeeds after reset ETA elapses"):
+        exhausted_summary = FleetQuotaSummary(
+            total_accounts=1,
+            active_account="acc1",
+            accounts={"acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20}},
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc1",
+            model="gemini",
+            message="All accounts exhausted for model 'gemini'",
+        )
+
+        mock_failover_handler = AsyncMock(return_value=mock_exhausted_rotation)
+        mock_panic_handler = AsyncMock()
+
+        # Turn 1 launcher: outputs RESOURCE_EXHAUSTED
+        stream_exhaustion = [
+            b'{"event": "init", "conversation_id": "conv-exhausted"}\n',
+            b'{"error": {"message": "RESOURCE_EXHAUSTED"}}\n',
+        ]
+        async def launcher_turn1(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9101
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = list(stream_exhaustion)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            err_done = False
+            async def read_err(*a: Any, **k: Any) -> bytes:
+                nonlocal err_done
+                if err_done:
+                    return b""
+                err_done = True
+                return b"RESOURCE_EXHAUSTED"
+            proc.stderr.read = AsyncMock(side_effect=read_err)
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner = TurnRunner(
+            process_launcher=launcher_turn1,
+            failover_handler=mock_failover_handler,
+            panic_handler=mock_panic_handler,
+            total_accounts=1,
+        )
+        session_turn1 = TurnSession(chat_id=1, thread_id=1, conversation_id="conv-t1", model="gemini")
+        sink_turn1 = InMemoryProgressSink()
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=exhausted_summary):
+            res1 = await runner.run_turn_with_failover(
+                prompt="First turn encountering exhaustion",
+                session=session_turn1,
+                sink=sink_turn1,
+                model="gemini",
+            )
+
+        assert res1.is_fleet_exhausted is True
+        assert runner.fleet_exhausted is True
+        assert mock_failover_handler.await_count == 1
+        assert mock_panic_handler.await_count == 1
+
+        # 2. AND a new turn arrives at 14:35 after quota has naturally replenished
+        mock_failover_handler.reset_mock()
+        mock_panic_handler.reset_mock()
+
+        stream_success = [
+            b'{"event": "init", "conversation_id": "conv-recovered"}\n',
+            b'{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Recovered response from naturally replenished quota"}}\n',
+        ]
+        async def launcher_turn2(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9102
+            proc.returncode = 0
+            proc.wait = AsyncMock(return_value=0)
+            lines = list(stream_success)
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            proc.stderr.read = AsyncMock(return_value=b"")
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner.process_launcher = launcher_turn2
+        session_turn2 = TurnSession(chat_id=1, thread_id=1, conversation_id="conv-t2", model="gemini")
+        sink_turn2 = InMemoryProgressSink()
+
+        # WHEN TurnRunner executes the turn at 14:35
+        res2 = await runner.run_turn_with_failover(
+            prompt="New turn at 14:35 after replenishment",
+            session=session_turn2,
+            sink=sink_turn2,
+            model="gemini",
+        )
+
+        # THEN the initial invocation succeeds without errors
+        assert res2.is_error is False, f"Expected is_error=False, got {res2.is_error} with text {res2.final_text}"
+        assert res2.is_fleet_exhausted is False, "Expected is_fleet_exhausted=False on replenished turn"
+        assert runner.fleet_exhausted is False, "Expected runner.fleet_exhausted to reset to False on successful turn"
+        assert "Recovered response from naturally replenished quota" in res2.final_text
+        # AND no failover or panic events are triggered
+        assert mock_failover_handler.await_count == 0, "No failover should be triggered on recovered turn"
+        assert mock_panic_handler.await_count == 0, "No panic handler should be triggered on recovered turn"
+        assert "⚠️" not in res2.final_text
+
+    # ── [PANIC-EDGE-004] Concurrent turns debouncing panic event without race conditions ──
+    with tc.subTest("PANIC-EDGE-004: Concurrent fleet exhaustion turns debounce panic event without race conditions"):
+        caplog.clear()
+        test_db = tmp_path / "concurrent_panic_debounce.db"
+        mock_summary = FleetQuotaSummary(
+            total_accounts=2,
+            active_account="acc1",
+            accounts={
+                "acc1": {"reset_time": "14:30 UTC", "remaining_minutes": 20},
+                "acc2": {"reset_time": "14:40 UTC", "remaining_minutes": 30},
+            },
+            model="gemini",
+            timestamp=1730902200.0,
+        )
+
+        runner_concurrent = TurnRunner(
+            process_launcher=AsyncMock(),
+            memory_db_path=test_db,
+            total_accounts=2,
+        )
+
+        ref_time = datetime.datetime.now(datetime.timezone.utc)
+
+        # Two concurrent turns experience Fleet Exhaustion within 10ms of each other
+        async def concurrent_turn_task(task_id: int, delay_ms: float) -> str:
+            if delay_ms > 0:
+                await asyncio.sleep(delay_ms / 1000.0)
+            session = TurnSession(
+                chat_id=100 + task_id,
+                thread_id=200 + task_id,
+                conversation_id=f"conv-concurrent-{task_id}",
+                model="gemini",
+            )
+            return await runner_concurrent.dispatch_panic_event(
+                model="gemini",
+                session=session,
+                memory_db_path=test_db,
+                reference_time=ref_time + datetime.timedelta(milliseconds=delay_ms),
+            )
+
+        with caplog.at_level(logging.WARNING):
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                msg1, msg2 = await asyncio.gather(
+                    concurrent_turn_task(1, 0.0),
+                    concurrent_turn_task(2, 5.0),  # Dispatched within 10ms (5ms)
+                )
+
+        assert "pk 14:30" in msg1 and "20 menit lagi" in msg1
+        assert "pk 14:30" in msg2 and "20 menit lagi" in msg2
+
+        # THEN the debounce logic serializes the check against store.db
+        # AND exactly one Panic Event record is persisted without primary key collisions or duplicate logs
+        store = MemoryStore(db_path=test_db)
+        try:
+            records = store.get_all_records()
+            assert len(records) == 1, f"PANIC-EDGE-004: Expected exactly 1 persisted Panic Event record, got {len(records)}"
+            assert "(seen 2x)" in records[0].content, f"Expected '(seen 2x)' in record content, got {records[0].content!r}"
+            assert records[0].tags == ["fleet_exhaustion", "quota", "panic_event"]
+        finally:
+            store.close()
+
+        # Verify duplicate warning logs were suppressed/debounced
+        warning_logs = [r for r in caplog.records if r.levelno == logging.WARNING and "Fleet Exhaustion declared" in r.message]
+        assert len(warning_logs) == 1, f"Expected exactly 1 Fleet Exhaustion warning log, got {len(warning_logs)}"
+
+    with tc.subTest("PANIC-EDGE-004: 5 concurrent turns within 10ms serialize check against store.db"):
+        caplog.clear()
+        test_db_multi = tmp_path / "multi_concurrent_panic.db"
+        runner_multi = TurnRunner(
+            process_launcher=AsyncMock(),
+            memory_db_path=test_db_multi,
+            total_accounts=2,
+        )
+
+        ref_multi = datetime.datetime.now(datetime.timezone.utc)
+
+        async def multi_task(i: int) -> str:
+            # Stagger randomly within 10ms (0ms to 9ms)
+            delay = (i * 2.0)
+            if delay > 0:
+                await asyncio.sleep(delay / 1000.0)
+            sess = TurnSession(chat_id=200 + i, thread_id=300 + i, conversation_id=f"conv-multi-{i}", model="gemini")
+            return await runner_multi.dispatch_panic_event(
+                model="gemini",
+                session=sess,
+                memory_db_path=test_db_multi,
+                reference_time=ref_multi + datetime.timedelta(milliseconds=delay),
+            )
+
+        with caplog.at_level(logging.WARNING):
+            with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+                results = await asyncio.gather(*(multi_task(i) for i in range(5)))
+
+        assert len(results) == 5
+        for res_text in results:
+            assert "pk 14:30" in res_text
+
+        store_multi = MemoryStore(db_path=test_db_multi)
+        try:
+            records = store_multi.get_all_records()
+            assert len(records) == 1, f"Expected exactly 1 record, got {len(records)}"
+            assert "(seen 5x)" in records[0].content, f"Expected (seen 5x), got {records[0].content!r}"
+        finally:
+            store_multi.close()
+
+        warning_logs_multi = [r for r in caplog.records if r.levelno == logging.WARNING and "Fleet Exhaustion declared" in r.message]
+        assert len(warning_logs_multi) == 1, f"Expected exactly 1 warning log across 5 concurrent tasks, got {len(warning_logs_multi)}"
+
+    with tc.subTest("PANIC-EDGE-004: Concurrent run_turn_with_failover tasks debouncing panic event"):
+        test_db_flows = tmp_path / "concurrent_flow_panic.db"
+        mock_exhausted_rotation = RotationResult(
+            success=False,
+            active_account=None,
+            previous_account="acc1",
+            model="gemini",
+            message="All accounts exhausted",
+        )
+
+        async def concurrent_launcher(*args: Any, **kwargs: Any) -> AsyncMock:
+            proc = AsyncMock()
+            proc.pid = 9200
+            proc.returncode = 1
+            proc.wait = AsyncMock(return_value=1)
+            lines = [
+                b'{"event": "init", "conversation_id": "conv-concurrent-flow"}\n',
+                b'{"error": {"message": "RESOURCE_EXHAUSTED"}}\n',
+            ]
+            async def readline() -> bytes:
+                if lines:
+                    return lines.pop(0)
+                return b""
+            proc.stdout.readline = AsyncMock(side_effect=readline)
+            err_done = False
+            async def read_err(*a: Any, **k: Any) -> bytes:
+                nonlocal err_done
+                if err_done:
+                    return b""
+                err_done = True
+                return b"RESOURCE_EXHAUSTED"
+            proc.stderr.read = AsyncMock(side_effect=read_err)
+            transport = AsyncMock()
+            transport.is_closing = lambda: False
+            transport.close = lambda: None
+            proc._transport = transport
+            return proc
+
+        runner_flow1 = TurnRunner(
+            process_launcher=concurrent_launcher,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            memory_db_path=test_db_flows,
+            total_accounts=1,
+        )
+        runner_flow2 = TurnRunner(
+            process_launcher=concurrent_launcher,
+            failover_handler=AsyncMock(return_value=mock_exhausted_rotation),
+            memory_db_path=test_db_flows,
+            total_accounts=1,
+        )
+
+        async def run_flow(r: TurnRunner, task_id: int, delay_ms: float) -> TurnResult:
+            if delay_ms > 0:
+                await asyncio.sleep(delay_ms / 1000.0)
+            sess = TurnSession(chat_id=500 + task_id, thread_id=600 + task_id, conversation_id=f"conv-flow-{task_id}", model="gemini")
+            sink = InMemoryProgressSink()
+            return await r.run_turn_with_failover(
+                prompt=f"Concurrent prompt {task_id}",
+                session=sess,
+                sink=sink,
+                model="gemini",
+            )
+
+        with patch("src.turn_runner.get_fleet_summary", return_value=mock_summary):
+            f_res1, f_res2 = await asyncio.gather(
+                run_flow(runner_flow1, 1, 0.0),
+                run_flow(runner_flow2, 2, 4.0),
+            )
+
+        assert f_res1.is_fleet_exhausted is True
+        assert f_res2.is_fleet_exhausted is True
+        assert "pk 14:30" in f_res1.final_text
+        assert "pk 14:30" in f_res2.final_text
+
+        store_flows = MemoryStore(db_path=test_db_flows)
+        try:
+            recs = store_flows.get_all_records()
+            assert len(recs) == 1, f"Expected 1 record in shared DB across concurrent runners, got {len(recs)}"
+            assert "(seen 2x)" in recs[0].content
+        finally:
+            store_flows.close()
+
+
+
+
 
 
 

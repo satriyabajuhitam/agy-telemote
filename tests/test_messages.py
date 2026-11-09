@@ -35,6 +35,7 @@ def _create_mock_update(
     update = MagicMock(spec=Update)
     update.effective_user = MagicMock(spec=User, id=user_id)
     update.effective_chat = MagicMock(spec=Chat, id=chat_id)
+    update.effective_chat.is_forum = False
     message = MagicMock(spec=Message)
     message.chat = update.effective_chat
     type(message).chat_id = property(lambda self: self.chat.id)
@@ -1487,7 +1488,10 @@ async def test_message_router_real_telegram_message_success(tmp_db_path, tmp_pat
         mock_dispatch.assert_called_once()
         (dispatched_prompt,) = mock_dispatch.call_args[0]
         assert dispatched_prompt.prompt.endswith("Fix the telemetry pipeline")
-        assert '<context source="telegram" sender="Developer" chat_type="supergroup" topic="General" message_id="42" />' in dispatched_prompt.prompt
+        assert (
+            '<context source="telegram" sender="Developer" chat_type="supergroup" topic="General" message_id="42" />'
+            in dispatched_prompt.prompt
+        )
         assert dispatched_prompt.chat_id == 777
         assert dispatched_prompt.thread_id == 0
 
@@ -1531,6 +1535,546 @@ async def test_message_router_real_telegram_message_forum_topic(tmp_db_path, tmp
         mock_dispatch.assert_called_once()
         (dispatched_prompt,) = mock_dispatch.call_args[0]
         assert dispatched_prompt.prompt.endswith("Check queue metrics")
-        assert '<context source="telegram" sender="Developer" chat_type="supergroup" topic="Topic-55" message_id="99" />' in dispatched_prompt.prompt
+        assert (
+            '<context source="telegram" sender="Developer" chat_type="supergroup" topic="Topic-55" message_id="99" />'
+            in dispatched_prompt.prompt
+        )
         assert dispatched_prompt.chat_id == 888
         assert dispatched_prompt.thread_id == 55
+
+
+@pytest.mark.asyncio
+async def test_barrier_01_threaded_root_silent_drop(tmp_db_path, tmp_path, monkeypatch):
+    """[BARRIER-01] Message in Threaded Root is dropped silently when Threaded Mode is active."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "barrier_01_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    # Sub-case 1: Bot DM with has_topics_enabled = True, chat is not a forum
+    chat_dm = Chat(id=777, type="private")
+    user = User(id=123, first_name="Developer", is_bot=False)
+    msg_dm = Message(
+        message_id=101,
+        date=datetime.now(timezone.utc),
+        chat=chat_dm,
+        from_user=user,
+        text="Refactor the database migrations",
+        message_thread_id=None,
+    )
+    update_dm = Update(update_id=1, message=msg_dm)
+    context_dm = MagicMock()
+    context_dm.bot.has_topics_enabled = True
+    context_dm.bot.set_message_reaction = AsyncMock()
+    context_dm.bot.send_message = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_dm, context_dm)
+
+        context_dm.bot.set_message_reaction.assert_not_called()
+        context_dm.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(777, 0) is None
+
+    # Sub-case 2: Telegram Forum Supergroup (is_forum = True), bot has_topics_enabled = False
+    chat_forum = Chat(id=888, type="supergroup", is_forum=True)
+    msg_forum = Message(
+        message_id=102,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        from_user=user,
+        text="Another message in root",
+        message_thread_id=None,
+    )
+    update_forum = Update(update_id=2, message=msg_forum)
+    context_forum = MagicMock()
+    context_forum.bot.has_topics_enabled = False
+    context_forum.bot.set_message_reaction = AsyncMock()
+    context_forum.bot.send_message = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_forum, context_forum)
+
+        context_forum.bot.set_message_reaction.assert_not_called()
+        context_forum.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(888, 0) is None
+
+    # Sub-case 3: Threaded Mode active and message_thread_id is explicitly 0
+    msg_zero = Message(
+        message_id=103,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        from_user=user,
+        text="Explicit thread 0 message",
+        message_thread_id=0,
+    )
+    update_zero = Update(update_id=3, message=msg_zero)
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_zero, context_forum)
+
+        context_forum.bot.set_message_reaction.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(888, 0) is None
+
+
+@pytest.mark.asyncio
+async def test_barrier_02_flat_mode_thread_zero(tmp_db_path, tmp_path, monkeypatch):
+    """[BARRIER-02] Message in non-threaded chat is routed to thread 0 for backward compatibility."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "barrier_02_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat = Chat(id=777, type="private")
+    user = User(id=123, first_name="Developer", is_bot=False)
+    msg = Message(
+        message_id=201,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="Run unit tests",
+        message_thread_id=None,
+    )
+    update = Update(update_id=4, message=msg)
+    context = MagicMock()
+    context.bot.has_topics_enabled = False
+    context.bot.set_message_reaction = AsyncMock()
+    context.bot.send_message = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update, context)
+
+        context.bot.set_message_reaction.assert_called_once()
+        reaction_args = context.bot.set_message_reaction.call_args[1]
+        assert reaction_args["reaction"][0].emoji == "⚡"
+
+        topic = await db.get_topic(777, 0)
+        assert topic is not None
+        assert topic["topic_name"] == "General"
+
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        assert dispatched_prompt.prompt.endswith("Run unit tests")
+        assert dispatched_prompt.chat_id == 777
+        assert dispatched_prompt.thread_id == 0
+
+
+@pytest.mark.asyncio
+async def test_barrier_03_dedicated_topic_dispatch(tmp_db_path, tmp_path, monkeypatch):
+    """[BARRIER-03] Dedicated topic message with thread_id > 0 is processed normally when threaded mode is active."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "barrier_03_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat_forum = Chat(id=999, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Developer", is_bot=False)
+    msg = Message(
+        message_id=301,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        from_user=user,
+        text="Add schema migration",
+        message_thread_id=42,
+    )
+    update = Update(update_id=5, message=msg)
+    context = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.set_message_reaction = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update, context)
+
+        context.bot.set_message_reaction.assert_called_once()
+        reaction_call = context.bot.set_message_reaction.call_args[1]
+        assert reaction_call["message_id"] == 301
+        assert reaction_call["reaction"][0].emoji == "⚡"
+
+        topic = await db.get_topic(999, 42)
+        assert topic is not None
+        assert topic["topic_name"] == "Topic-42"
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        assert dispatched_prompt.thread_id == 42
+        assert dispatched_prompt.chat_id == 999
+        assert "Add schema migration" in dispatched_prompt.prompt
+
+    await db.save_topic(
+        chat_id=999,
+        thread_id=44,
+        topic_name="Dedicated Topic 44",
+        workspace_path=str(mock_proj),
+        conversation_id="conv-44",
+        model=config.DEFAULT_MODEL,
+        last_synced_step_index=0,
+    )
+    msg_existing = Message(
+        message_id=302,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        from_user=user,
+        text="Continue migration work",
+        message_thread_id=44,
+    )
+    update_existing = Update(update_id=6, message=msg_existing)
+    context.bot.set_message_reaction.reset_mock()
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_existing, context)
+
+        context.bot.set_message_reaction.assert_called_once()
+        topic_existing = await db.get_topic(999, 44)
+        assert topic_existing is not None
+        assert topic_existing["topic_name"] == "Dedicated Topic 44"
+        assert topic_existing["conversation_id"] == "conv-44"
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        assert dispatched_prompt.thread_id == 44
+
+
+@pytest.mark.asyncio
+async def test_edge_barrier_02_out_of_order_topic_message(tmp_db_path, tmp_path, monkeypatch):
+    """[EDGE-BARRIER-02] Concurrency & out-of-order delivery: Dedicated topic message arriving before forum_topic_created status update."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "edge_barrier_02_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat = Chat(id=888, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Developer", is_bot=False)
+    msg = Message(
+        message_id=501,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="Refactor telemetry pipeline",
+        message_thread_id=105,
+    )
+    update = Update(update_id=105, message=msg)
+    context = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.set_message_reaction = AsyncMock()
+
+    assert await db.get_topic(888, 105) is None
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update, context)
+
+        context.bot.set_message_reaction.assert_called_once()
+        reaction_args = context.bot.set_message_reaction.call_args[1]
+        assert reaction_args["message_id"] == 501
+        assert reaction_args["reaction"][0].emoji == "⚡"
+
+        topic = await db.get_topic(888, 105)
+        assert topic is not None
+        assert topic["topic_name"] == "Topic-105"
+        assert topic["thread_id"] == 105
+        assert topic["workspace_path"] == str(mock_proj)
+
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        assert dispatched_prompt.thread_id == 105
+        assert dispatched_prompt.chat_id == 888
+        assert "Refactor telemetry pipeline" in dispatched_prompt.prompt
+
+
+@pytest.mark.asyncio
+async def test_err_barrier_01_defensive_introspection_fallback(tmp_db_path, tmp_path, monkeypatch):
+    """[ERR-BARRIER-01] Exception isolation: Bot introspection failure fails open or safe."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "barrier_err_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    user = User(id=123, first_name="Developer", is_bot=False)
+
+    # Sub-case 1: context.bot raises unexpected exception during capability inspection
+    class FlakyBot:
+        @property
+        def has_topics_enabled(self):
+            raise RuntimeError("Telegram capability inspection timeout")
+
+    chat = Chat(id=777, type="private")
+    msg1 = Message(
+        message_id=401,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="Resilience test 1",
+        message_thread_id=None,
+    )
+    update1 = Update(update_id=601, message=msg1)
+    flaky_bot = FlakyBot()
+    flaky_bot.set_message_reaction = AsyncMock()
+
+    context1 = MagicMock()
+    context1.bot = flaky_bot
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update1, context1)
+        flaky_bot.set_message_reaction.assert_called_once()
+        mock_dispatch.assert_called_once()
+
+    # Sub-case 2: context.bot lacks standard attributes AND update.effective_chat has no is_forum attribute
+    chat_without_forum = MagicMock(spec=["id", "type"])
+    chat_without_forum.id = 778
+    chat_without_forum.type = "private"
+
+    msg2 = MagicMock(spec=Message)
+    msg2.message_id = 402
+    msg2.chat = chat_without_forum
+    type(msg2).chat_id = property(lambda self: self.chat.id)
+    msg2.message_thread_id = None
+    msg2.forum_topic_created = None
+    msg2.forum_topic_edited = None
+    msg2.forum_topic_closed = None
+    msg2.text = "Resilience test 2"
+    msg2.photo = None
+    msg2.document = None
+    msg2.voice = None
+    msg2.caption = None
+    msg2.media_group_id = None
+    msg2.reply_text = AsyncMock()
+
+    update2 = MagicMock(spec=Update)
+    update2.effective_user = MagicMock(spec=User, id=123)
+    update2.effective_chat = chat_without_forum
+    update2.message = msg2
+
+    class PlainBot:
+        pass
+
+    plain_bot = PlainBot()
+    context2 = MagicMock()
+    context2.bot = plain_bot
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update2, context2)
+        mock_dispatch.assert_called_once()
+
+    # Sub-case 3: update.effective_chat raises unexpected exception on is_forum evaluation
+    flaky_chat = MagicMock()
+    flaky_chat.id = 779
+    flaky_chat.type = "supergroup"
+    type(flaky_chat).is_forum = property(
+        lambda self: (_ for _ in ()).throw(RuntimeError("Chat forum capability introspection failure"))
+    )
+
+    msg3 = MagicMock(spec=Message)
+    msg3.message_id = 403
+    msg3.chat = flaky_chat
+    type(msg3).chat_id = property(lambda self: self.chat.id)
+    msg3.message_thread_id = None
+    msg3.forum_topic_created = None
+    msg3.forum_topic_edited = None
+    msg3.forum_topic_closed = None
+    msg3.text = "Resilience test 3"
+    msg3.photo = None
+    msg3.document = None
+    msg3.voice = None
+    msg3.caption = None
+    msg3.media_group_id = None
+    msg3.reply_text = AsyncMock()
+
+    update3 = MagicMock(spec=Update)
+    update3.effective_user = MagicMock(spec=User, id=123)
+    update3.effective_chat = flaky_chat
+    update3.message = msg3
+
+    context3 = MagicMock()
+    context3.bot = MagicMock()
+    context3.bot.has_topics_enabled = False
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update3, context3)
+        context3.bot.set_message_reaction.assert_called_once()
+        mock_dispatch.assert_called_once()
+
+    # Sub-case 4: context itself raises when context.bot is accessed or context lacks bot
+    class FlakyContext:
+        @property
+        def bot(self):
+            raise RuntimeError("Bot context unexpectedly corrupted or unavailable")
+
+    msg4 = MagicMock(spec=Message)
+    msg4.message_id = 404
+    msg4.chat = chat
+    type(msg4).chat_id = property(lambda self: self.chat.id)
+    msg4.message_thread_id = None
+    msg4.forum_topic_created = None
+    msg4.forum_topic_edited = None
+    msg4.forum_topic_closed = None
+    msg4.text = "Resilience test 4"
+    msg4.photo = None
+    msg4.document = None
+    msg4.voice = None
+    msg4.caption = None
+    msg4.media_group_id = None
+    msg4.reply_text = AsyncMock()
+    msg4.get_bot = lambda: None
+
+    update4 = MagicMock(spec=Update)
+    update4.effective_user = MagicMock(spec=User, id=123)
+    update4.effective_chat = chat
+    update4.message = msg4
+    context4 = FlakyContext()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        # Router must not crash with unhandled exception
+        await messages.message_router(update4, context4)  # type: ignore[arg-type]
+        mock_dispatch.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_edge_barrier_01_album_debouncer_threaded_root(tmp_db_path, tmp_path, monkeypatch):
+    """[EDGE-BARRIER-01] Multi-message media group sent to Threaded Root is dropped silently without debouncing."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "edge_barrier_01_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat = Chat(id=777, type="private")
+    user = User(id=123, first_name="Developer", is_bot=False)
+
+    context = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.set_message_reaction = AsyncMock()
+    context.bot.send_message = AsyncMock()
+
+    # 3 photo updates sharing media_group_id = "album_root_999" sent to Threaded Root (message_thread_id = None)
+    updates = []
+    for i in range(1, 4):
+        msg = Message(
+            message_id=600 + i,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            caption=f"Photo {i} of album" if i == 1 else None,
+            photo=[PhotoSize(file_id=f"p_{i}", file_unique_id=f"u_{i}", width=100, height=100)],
+            media_group_id="album_root_999",
+            message_thread_id=None,
+        )
+        updates.append(Update(update_id=600 + i, message=msg))
+
+    intake_inst = messages.get_intake()
+    with patch.object(intake_inst, "handle_message", wraps=intake_inst.handle_message) as spy_handle_message, \
+         patch.object(intake_inst.album_debouncer, "add_message", wraps=intake_inst.album_debouncer.add_message) as spy_add_message, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+
+        for update in updates:
+            await messages.message_router(update, context)
+
+        context.bot.set_message_reaction.assert_not_called()
+        context.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        spy_handle_message.assert_not_called()
+        spy_add_message.assert_not_called()
+
+        assert "album_root_999" not in intake_inst.album_debouncer.buffers
+        assert len(intake_inst.album_debouncer.buffers) == 0
+        assert await db.get_topic(777, 0) is None
+
+
+@pytest.mark.asyncio
+async def test_err_barrier_02_explicit_zero_thread_id_dropped(tmp_db_path, tmp_path, monkeypatch):
+    """[ERR-BARRIER-02] Message with explicit integer zero message_thread_id in Threaded Mode is dropped cleanly."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "err_barrier_02_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    user = User(id=123, first_name="Developer", is_bot=False)
+
+    # Sub-case 1: has_topics_enabled = True with explicit message_thread_id = 0
+    chat_dm = Chat(id=777, type="private")
+    msg_dm = Message(
+        message_id=701,
+        date=datetime.now(timezone.utc),
+        chat=chat_dm,
+        from_user=user,
+        text="Query account quota",
+        message_thread_id=0,
+    )
+    update_dm = Update(update_id=701, message=msg_dm)
+    context_dm = MagicMock()
+    context_dm.bot.has_topics_enabled = True
+    context_dm.bot.set_message_reaction = AsyncMock()
+    context_dm.bot.send_message = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_dm, context_dm)
+
+        context_dm.bot.set_message_reaction.assert_not_called()
+        context_dm.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(777, 0) is None
+
+    # Sub-case 2: effective_chat.is_forum = True with explicit message_thread_id = 0
+    chat_forum = Chat(id=888, type="supergroup", is_forum=True)
+    msg_forum = Message(
+        message_id=702,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        from_user=user,
+        text="Query account quota",
+        message_thread_id=0,
+    )
+    update_forum = Update(update_id=702, message=msg_forum)
+    context_forum = MagicMock()
+    context_forum.bot.has_topics_enabled = False
+    context_forum.bot.set_message_reaction = AsyncMock()
+    context_forum.bot.send_message = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_forum, context_forum)
+
+        context_forum.bot.set_message_reaction.assert_not_called()
+        context_forum.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(888, 0) is None
+
+    # Sub-case 3: Edge schema payload with string "0" treated defensively as root
+    msg_str_zero = Message(
+        message_id=703,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        from_user=user,
+        text="Query account quota",
+        message_thread_id="0",  # type: ignore[arg-type]
+    )
+    update_str_zero = Update(update_id=703, message=msg_str_zero)
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_str_zero, context_forum)
+
+        context_forum.bot.set_message_reaction.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(888, 0) is None
+
