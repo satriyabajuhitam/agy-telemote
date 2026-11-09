@@ -1795,8 +1795,8 @@ async def test_edge_barrier_02_out_of_order_topic_message(tmp_db_path, tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_barrier_err_01_bot_introspection_resilience(tmp_db_path, tmp_path, monkeypatch):
-    """[ERR-BARRIER-01] Bot introspection failure resolves safely to default non-threaded mode."""
+async def test_err_barrier_01_defensive_introspection_fallback(tmp_db_path, tmp_path, monkeypatch):
+    """[ERR-BARRIER-01] Exception isolation: Bot introspection failure fails open or safe."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     mock_proj = tmp_path / "barrier_err_proj"
@@ -1806,33 +1806,142 @@ async def test_barrier_err_01_bot_introspection_resilience(tmp_db_path, tmp_path
     monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
+    user = User(id=123, first_name="Developer", is_bot=False)
+
+    # Sub-case 1: context.bot raises unexpected exception during capability inspection
     class FlakyBot:
         @property
         def has_topics_enabled(self):
             raise RuntimeError("Telegram capability inspection timeout")
 
     chat = Chat(id=777, type="private")
-    user = User(id=123, first_name="Developer", is_bot=False)
-    msg = Message(
+    msg1 = Message(
         message_id=401,
         date=datetime.now(timezone.utc),
         chat=chat,
         from_user=user,
-        text="Resilience test",
+        text="Resilience test 1",
         message_thread_id=None,
     )
-    update = Update(update_id=6, message=msg)
+    update1 = Update(update_id=601, message=msg1)
     flaky_bot = FlakyBot()
     flaky_bot.set_message_reaction = AsyncMock()
 
-    context = MagicMock()
-    context.bot = flaky_bot
+    context1 = MagicMock()
+    context1.bot = flaky_bot
 
     with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
-        await messages.message_router(update, context)
-
-        # Resolves safely and falls back to flat mode
+        await messages.message_router(update1, context1)
         flaky_bot.set_message_reaction.assert_called_once()
+        mock_dispatch.assert_called_once()
+
+    # Sub-case 2: context.bot lacks standard attributes AND update.effective_chat has no is_forum attribute
+    chat_without_forum = MagicMock(spec=["id", "type"])
+    chat_without_forum.id = 778
+    chat_without_forum.type = "private"
+
+    msg2 = MagicMock(spec=Message)
+    msg2.message_id = 402
+    msg2.chat = chat_without_forum
+    type(msg2).chat_id = property(lambda self: self.chat.id)
+    msg2.message_thread_id = None
+    msg2.forum_topic_created = None
+    msg2.forum_topic_edited = None
+    msg2.forum_topic_closed = None
+    msg2.text = "Resilience test 2"
+    msg2.photo = None
+    msg2.document = None
+    msg2.voice = None
+    msg2.caption = None
+    msg2.media_group_id = None
+    msg2.reply_text = AsyncMock()
+
+    update2 = MagicMock(spec=Update)
+    update2.effective_user = MagicMock(spec=User, id=123)
+    update2.effective_chat = chat_without_forum
+    update2.message = msg2
+
+    class PlainBot:
+        pass
+
+    plain_bot = PlainBot()
+    context2 = MagicMock()
+    context2.bot = plain_bot
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update2, context2)
+        mock_dispatch.assert_called_once()
+
+    # Sub-case 3: update.effective_chat raises unexpected exception on is_forum evaluation
+    flaky_chat = MagicMock()
+    flaky_chat.id = 779
+    flaky_chat.type = "supergroup"
+    type(flaky_chat).is_forum = property(
+        lambda self: (_ for _ in ()).throw(RuntimeError("Chat forum capability introspection failure"))
+    )
+
+    msg3 = MagicMock(spec=Message)
+    msg3.message_id = 403
+    msg3.chat = flaky_chat
+    type(msg3).chat_id = property(lambda self: self.chat.id)
+    msg3.message_thread_id = None
+    msg3.forum_topic_created = None
+    msg3.forum_topic_edited = None
+    msg3.forum_topic_closed = None
+    msg3.text = "Resilience test 3"
+    msg3.photo = None
+    msg3.document = None
+    msg3.voice = None
+    msg3.caption = None
+    msg3.media_group_id = None
+    msg3.reply_text = AsyncMock()
+
+    update3 = MagicMock(spec=Update)
+    update3.effective_user = MagicMock(spec=User, id=123)
+    update3.effective_chat = flaky_chat
+    update3.message = msg3
+
+    context3 = MagicMock()
+    context3.bot = MagicMock()
+    context3.bot.has_topics_enabled = False
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update3, context3)
+        context3.bot.set_message_reaction.assert_called_once()
+        mock_dispatch.assert_called_once()
+
+    # Sub-case 4: context itself raises when context.bot is accessed or context lacks bot
+    class FlakyContext:
+        @property
+        def bot(self):
+            raise RuntimeError("Bot context unexpectedly corrupted or unavailable")
+
+    msg4 = MagicMock(spec=Message)
+    msg4.message_id = 404
+    msg4.chat = chat
+    type(msg4).chat_id = property(lambda self: self.chat.id)
+    msg4.message_thread_id = None
+    msg4.forum_topic_created = None
+    msg4.forum_topic_edited = None
+    msg4.forum_topic_closed = None
+    msg4.text = "Resilience test 4"
+    msg4.photo = None
+    msg4.document = None
+    msg4.voice = None
+    msg4.caption = None
+    msg4.media_group_id = None
+    msg4.reply_text = AsyncMock()
+    msg4.get_bot = lambda: None
+
+    update4 = MagicMock(spec=Update)
+    update4.effective_user = MagicMock(spec=User, id=123)
+    update4.effective_chat = chat
+    update4.message = msg4
+    context4 = FlakyContext()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        # Router must not crash with unhandled exception
+        await messages.message_router(update4, context4)  # type: ignore[arg-type]
         mock_dispatch.assert_called_once()
 
 

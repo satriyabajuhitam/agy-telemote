@@ -51,8 +51,15 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             thread_id = int(raw_thread_id)
         except (ValueError, TypeError):
             thread_id = 0
+    bot = None
+    if context is not None:
+        try:
+            bot = getattr(context, "bot", None)
+        except Exception:
+            bot = None
+
     try:
-        has_topics_enabled = getattr(context.bot, "has_topics_enabled", False) is True
+        has_topics_enabled = getattr(bot, "has_topics_enabled", False) is True
     except Exception:
         has_topics_enabled = False
     try:
@@ -63,7 +70,7 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if (has_topics_enabled or is_forum) and thread_id == 0:
         return
 
-    await set_reaction(context.bot, chat_id, msg.message_id, "⚡")
+    await set_reaction(bot, chat_id, msg.message_id, "⚡")
     if not await db.get_topic(chat_id, thread_id):
         name = "General" if thread_id == 0 else f"Topic-{thread_id}"
         await db.save_topic(
@@ -78,4 +85,4 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         config.logger.info(
             "Auto-registered topic %d for project %s", thread_id, config.PROJECT_DIR.name
         )
-    await get_intake().handle_message(msg, context.bot)
+    await get_intake().handle_message(msg, bot)
