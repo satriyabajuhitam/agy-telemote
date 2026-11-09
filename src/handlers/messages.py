@@ -42,7 +42,15 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     msg = update.message
     if msg.forum_topic_created or msg.forum_topic_edited or msg.forum_topic_closed:
         return
-    chat_id, thread_id = update.effective_chat.id, msg.message_thread_id or 0
+    chat_id = update.effective_chat.id
+    raw_thread_id = getattr(msg, "message_thread_id", None)
+    if raw_thread_id is None:
+        thread_id = 0
+    else:
+        try:
+            thread_id = int(raw_thread_id)
+        except (ValueError, TypeError):
+            thread_id = 0
     try:
         has_topics_enabled = getattr(context.bot, "has_topics_enabled", False) is True
     except Exception:

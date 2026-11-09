@@ -1834,3 +1834,138 @@ async def test_barrier_err_01_bot_introspection_resilience(tmp_db_path, tmp_path
         # Resolves safely and falls back to flat mode
         flaky_bot.set_message_reaction.assert_called_once()
         mock_dispatch.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_edge_barrier_01_album_debouncer_threaded_root(tmp_db_path, tmp_path, monkeypatch):
+    """[EDGE-BARRIER-01] Multi-message media group sent to Threaded Root is dropped silently without debouncing."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "edge_barrier_01_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat = Chat(id=777, type="private")
+    user = User(id=123, first_name="Developer", is_bot=False)
+
+    context = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.set_message_reaction = AsyncMock()
+    context.bot.send_message = AsyncMock()
+
+    # 3 photo updates sharing media_group_id = "album_root_999" sent to Threaded Root (message_thread_id = None)
+    updates = []
+    for i in range(1, 4):
+        msg = Message(
+            message_id=600 + i,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            caption=f"Photo {i} of album" if i == 1 else None,
+            photo=[PhotoSize(file_id=f"p_{i}", file_unique_id=f"u_{i}", width=100, height=100)],
+            media_group_id="album_root_999",
+            message_thread_id=None,
+        )
+        updates.append(Update(update_id=600 + i, message=msg))
+
+    intake_inst = messages.get_intake()
+    with patch.object(intake_inst, "handle_message", wraps=intake_inst.handle_message) as spy_handle_message, \
+         patch.object(intake_inst.album_debouncer, "add_message", wraps=intake_inst.album_debouncer.add_message) as spy_add_message, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+
+        for update in updates:
+            await messages.message_router(update, context)
+
+        context.bot.set_message_reaction.assert_not_called()
+        context.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        spy_handle_message.assert_not_called()
+        spy_add_message.assert_not_called()
+
+        assert "album_root_999" not in intake_inst.album_debouncer.buffers
+        assert len(intake_inst.album_debouncer.buffers) == 0
+        assert await db.get_topic(777, 0) is None
+
+
+@pytest.mark.asyncio
+async def test_err_barrier_02_explicit_zero_thread_id_dropped(tmp_db_path, tmp_path, monkeypatch):
+    """[ERR-BARRIER-02] Message with explicit integer zero message_thread_id in Threaded Mode is dropped cleanly."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "err_barrier_02_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    user = User(id=123, first_name="Developer", is_bot=False)
+
+    # Sub-case 1: has_topics_enabled = True with explicit message_thread_id = 0
+    chat_dm = Chat(id=777, type="private")
+    msg_dm = Message(
+        message_id=701,
+        date=datetime.now(timezone.utc),
+        chat=chat_dm,
+        from_user=user,
+        text="Query account quota",
+        message_thread_id=0,
+    )
+    update_dm = Update(update_id=701, message=msg_dm)
+    context_dm = MagicMock()
+    context_dm.bot.has_topics_enabled = True
+    context_dm.bot.set_message_reaction = AsyncMock()
+    context_dm.bot.send_message = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_dm, context_dm)
+
+        context_dm.bot.set_message_reaction.assert_not_called()
+        context_dm.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(777, 0) is None
+
+    # Sub-case 2: effective_chat.is_forum = True with explicit message_thread_id = 0
+    chat_forum = Chat(id=888, type="supergroup", is_forum=True)
+    msg_forum = Message(
+        message_id=702,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        from_user=user,
+        text="Query account quota",
+        message_thread_id=0,
+    )
+    update_forum = Update(update_id=702, message=msg_forum)
+    context_forum = MagicMock()
+    context_forum.bot.has_topics_enabled = False
+    context_forum.bot.set_message_reaction = AsyncMock()
+    context_forum.bot.send_message = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_forum, context_forum)
+
+        context_forum.bot.set_message_reaction.assert_not_called()
+        context_forum.bot.send_message.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(888, 0) is None
+
+    # Sub-case 3: Edge schema payload with string "0" treated defensively as root
+    msg_str_zero = Message(
+        message_id=703,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        from_user=user,
+        text="Query account quota",
+        message_thread_id="0",  # type: ignore[arg-type]
+    )
+    update_str_zero = Update(update_id=703, message=msg_str_zero)
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_str_zero, context_forum)
+
+        context_forum.bot.set_message_reaction.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(888, 0) is None
+
