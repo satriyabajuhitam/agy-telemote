@@ -353,7 +353,10 @@ async def test_topic_closed_handler_cancels_task(monkeypatch, caplog):
         with caplog.at_level("INFO"):
             await topics.topic_closed_handler(update, context)
         mock_drain.assert_awaited_once_with(thread_id, chat_id=456)
-        assert "Topic 99 in chat 456 closed by user. Active Turn cancelled and 1 queued turns drained." in caplog.text
+        assert (
+            "Topic 99 in chat 456 closed by user. Active Turn cancelled and 1 queued turns drained."
+            in caplog.text
+        )
 
 
 @pytest.mark.asyncio
@@ -516,3 +519,158 @@ async def test_topic_edited_handler_surrogate_emoji_bounding(tmp_db_path, monkey
     assert record["topic_name"] == "🚀" * 64
     assert len(record["topic_name"].encode("utf-16-le")) <= 256
 
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_GREET_01_regular_title(tmp_db_path, monkeypatch):
+    """[GREET-01] Verifies that creating a regular topic delivers template greeting and saves topic."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1009988776655
+    thread_id = 456
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Refactor Auth Service",
+    )
+
+    await topics.topic_created_handler(update, context)
+
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert record["topic_name"] == "Refactor Auth Service"
+    assert record["workspace_path"] == str(config.PROJECT_DIR)
+
+    context.bot.send_message.assert_awaited_once()
+    sent_text = context.bot.send_message.call_args[1]["text"]
+    assert "• Target Project:" in sent_text
+    assert "• Path:" in sent_text
+    assert "• Model:" in sent_text
+    assert "• Status: 🟢 Ready" in sent_text
+    assert "Refactor Auth Service" in sent_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cmd_name",
+    [
+        "/stop",
+        "stop",
+        "/new",
+        "new",
+        "/clear",
+        "clear",
+        "/help",
+        "help",
+        "/status",
+        "status",
+        "/effort",
+        "effort",
+        "/quota",
+        "quota",
+        "/switch",
+        "switch",
+        "/model",
+        "model",
+        "/delete",
+        "delete",
+        "/title",
+        "title",
+        "/plan",
+        "plan",
+        "/boost",
+        "boost",
+        "/goal",
+        "goal",
+        "/grill_me",
+        "grill_me",
+        "/grill-me",
+        "grill-me",
+        "/teamwork",
+        "teamwork",
+        "/learn",
+        "learn",
+    ],
+)
+async def test_topic_created_handler_GREET_02_slash_command_suppression(
+    tmp_db_path, monkeypatch, cmd_name
+):
+    """[GREET-02] Verifies that creating a topic with slash command or alias suppresses template greeting."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1009988776655
+    thread_id = 789
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name=cmd_name,
+    )
+
+    await topics.topic_created_handler(update, context)
+
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert record["topic_name"] == cmd_name
+
+    context.bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_EDGE_GREET_01_leading_whitespace(tmp_db_path, monkeypatch):
+    """[EDGE-GREET-01] Verifies that topic title with leading whitespace before slash command is sanitized and suppressed."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1009988776655
+    thread_id = 790
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="   /help   ",
+    )
+
+    await topics.topic_created_handler(update, context)
+
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert record["topic_name"] == "/help"
+
+    context.bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_ERR_GREET_01_network_error_resilience(
+    tmp_db_path, monkeypatch, caplog
+):
+    """[ERR-GREET-01] Verifies delivery failure logs warning without crashing the handler."""
+    from telegram.error import NetworkError
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1009988776655
+    thread_id = 791
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Data Migration",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        mock_deliver.side_effect = NetworkError("Connection timed out")
+
+        with caplog.at_level("WARNING"):
+            await topics.topic_created_handler(update, context)
+
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert "Failed to deliver welcome message" in caplog.text

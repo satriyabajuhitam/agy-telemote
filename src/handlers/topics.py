@@ -10,6 +10,44 @@ from ..tasks import topic_queue
 
 logger = logging.getLogger("agy-telemote.topics")
 
+BOT_COMMAND_ALIASES: frozenset[str] = frozenset(
+    {
+        "start",
+        "help",
+        "create",
+        "new",
+        "model",
+        "bind",
+        "stop",
+        "clear",
+        "delete",
+        "list",
+        "status",
+        "plan",
+        "boost",
+        "goal",
+        "grill_me",
+        "grill-me",
+        "teamwork",
+        "teamwork-preview",
+        "learn",
+        "title",
+        "rename",
+        "effort",
+        "quota",
+        "switch",
+    }
+)
+
+
+def is_bot_command_name(name: str) -> bool:
+    stripped = name.strip()
+    if not stripped:
+        return False
+    if stripped.startswith("/"):
+        return True
+    return stripped.lower() in BOT_COMMAND_ALIASES
+
 
 async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
@@ -28,20 +66,24 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     created = update.message.forum_topic_created
     raw_name = truncate_topic_title((created.name or "").strip()) if created else ""
 
-    logger.info("Native forum topic created in chat %d, thread %d: '%s'", chat_id, thread_id, raw_name)
+    logger.info(
+        "Native forum topic created in chat %d, thread %d: '%s'", chat_id, thread_id, raw_name
+    )
 
     # Skip if topic was already registered (e.g. by /new)
     existing = await db.get_topic(chat_id, thread_id)
     if existing:
-        logger.info("Topic %d in chat %d already registered in DB, skipping native topic_created_handler", thread_id, chat_id)
+        logger.info(
+            "Topic %d in chat %d already registered in DB, skipping native topic_created_handler",
+            thread_id,
+            chat_id,
+        )
         return
 
     model = config.DEFAULT_MODEL
     default_name = truncate_topic_title(f"{config.PROJECT_DIR.name} (New Session)")
     topic_name = (
-        raw_name
-        if raw_name.lower() not in ["/start", "start", "new topic", ""]
-        else default_name
+        raw_name if raw_name.lower() not in ["/start", "start", "new topic", ""] else default_name
     )
 
     await db.save_topic(
@@ -54,8 +96,7 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
         last_synced_step_index=0,
     )
 
-    # If user created topic with /start, let start_handler handle the single greeting
-    if raw_name.lower() in ["/start", "start"]:
+    if is_bot_command_name(raw_name):
         return
 
     safe_title = topic_name.replace("`", "")
@@ -71,7 +112,9 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     try:
         await deliver_text(context.bot, chat_id, thread_id, msg)
     except Exception as e:
-        logger.warning("Failed to deliver welcome message in chat %d, thread %d: %s", chat_id, thread_id, e)
+        logger.warning(
+            "Failed to deliver welcome message in chat %d, thread %d: %s", chat_id, thread_id, e
+        )
 
 
 async def topic_edited_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -94,13 +137,24 @@ async def topic_edited_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     if not new_name or not thread_id:
         return
 
-    logger.info("Native forum topic rename event in chat %d, thread %d -> '%s'", chat_id, thread_id, new_name)
+    logger.info(
+        "Native forum topic rename event in chat %d, thread %d -> '%s'",
+        chat_id,
+        thread_id,
+        new_name,
+    )
 
     topic = await db.get_topic(chat_id, thread_id)
     if topic:
         old_name = topic.get("topic_name")
         await db.update_topic_name(chat_id, thread_id, new_name)
-        logger.info("Database sync: chat %d, thread %d topic_name updated from '%s' to '%s'", chat_id, thread_id, old_name, new_name)
+        logger.info(
+            "Database sync: chat %d, thread %d topic_name updated from '%s' to '%s'",
+            chat_id,
+            thread_id,
+            old_name,
+            new_name,
+        )
     else:
         await db.save_topic(
             chat_id=chat_id,
@@ -111,7 +165,12 @@ async def topic_edited_handler(update: Update, context: ContextTypes.DEFAULT_TYP
             model=config.DEFAULT_MODEL,
             last_synced_step_index=0,
         )
-        logger.info("Database sync: new thread %d in chat %d registered on rename event -> '%s'", thread_id, chat_id, new_name)
+        logger.info(
+            "Database sync: new thread %d in chat %d registered on rename event -> '%s'",
+            thread_id,
+            chat_id,
+            new_name,
+        )
 
 
 async def topic_closed_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -130,4 +189,9 @@ async def topic_closed_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     thread_id = update.message.message_thread_id
     if thread_id:
         drained = await topic_queue.drain(thread_id, chat_id=chat_id)
-        logger.info("Topic %d in chat %d closed by user. Active Turn cancelled and %d queued turns drained.", thread_id, chat_id, drained)
+        logger.info(
+            "Topic %d in chat %d closed by user. Active Turn cancelled and %d queued turns drained.",
+            thread_id,
+            chat_id,
+            drained,
+        )
