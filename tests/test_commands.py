@@ -7914,9 +7914,7 @@ async def test_status_handler_unauthorized_user_threaded_root_err_cmd_01(
 
 
 @pytest.mark.asyncio
-async def test_new_handler_api_failure_threaded_root_err_cmd_02(
-    tmp_db_path, tmp_path, monkeypatch
-):
+async def test_new_handler_api_failure_threaded_root_err_cmd_02(tmp_db_path, tmp_path, monkeypatch):
     """[ERR-CMD-02] Telegram API failure during topic creation in Threaded Root handled gracefully."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -7950,9 +7948,7 @@ async def test_new_handler_api_failure_threaded_root_err_cmd_02(
     context.args = ["Invalid", "Topic", "Name"]
     context.bot = MagicMock()
     context.bot.has_topics_enabled = True
-    context.bot.create_forum_topic = AsyncMock(
-        side_effect=BadRequest("TOPIC_NAME_INVALID")
-    )
+    context.bot.create_forum_topic = AsyncMock(side_effect=BadRequest("TOPIC_NAME_INVALID"))
     context.bot_data = {}
 
     with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
@@ -7996,9 +7992,7 @@ async def test_new_handler_general_badrequest_threaded_root_err_cmd_02(
     context.args = ["Failing", "Topic"]
     context.bot = MagicMock()
     context.bot.has_topics_enabled = True
-    context.bot.create_forum_topic = AsyncMock(
-        side_effect=BadRequest("Chat_admin_required")
-    )
+    context.bot.create_forum_topic = AsyncMock(side_effect=BadRequest("Chat_admin_required"))
     context.bot_data = {}
 
     with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
@@ -8071,7 +8065,8 @@ async def test_tittle_command_with_arguments_renames_topic_typo_01(
 
     # Verify CommandHandler matches and extracts args
     matched_handlers = [
-        h for h in app.handlers[0]
+        h
+        for h in app.handlers[0]
         if isinstance(h, src.bot.CommandHandler) and h.check_update(update)
     ]
     assert len(matched_handlers) >= 1, "No CommandHandler matched update for /tittle"
@@ -8108,9 +8103,7 @@ async def test_tittle_command_with_arguments_renames_topic_typo_01(
 
 
 @pytest.mark.asyncio
-async def test_tittle_bare_registers_pending_action_typo_02(
-    tmp_db_path, tmp_path, monkeypatch
-):
+async def test_tittle_bare_registers_pending_action_typo_02(tmp_db_path, tmp_path, monkeypatch):
     """[TYPO-02] Bare /tittle command registers PENDING_TITLE_RENAME and emits ForceReply.
 
     GIVEN an authorized user inside an active forum topic with thread_id = 44,
@@ -8161,7 +8154,8 @@ async def test_tittle_bare_registers_pending_action_typo_02(
 
     # Verify CommandHandler matches bare /tittle
     matched_handlers = [
-        h for h in app.handlers[0]
+        h
+        for h in app.handlers[0]
         if isinstance(h, src.bot.CommandHandler) and h.check_update(update)
     ]
     assert len(matched_handlers) >= 1, "No CommandHandler matched bare /tittle"
@@ -8278,14 +8272,14 @@ async def test_title_handler_root_rename_rejection_guard_root_rename_01(
     context.args = args
     context.bot = mock_bot
 
-    with patch("src.handlers.commands.sync_topic_title", new_callable=AsyncMock) as mock_sync, \
-         patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+    with (
+        patch("src.handlers.commands.sync_topic_title", new_callable=AsyncMock) as mock_sync,
+        patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply,
+    ):
         await commands.title_handler(update, context)
 
         # 1. safe_reply delivered rejection notice
-        expected_notice = (
-            "⚠️ Tab 'All' (Root) tidak dapat diubah namanya. Silakan jalankan /title <nama> di dalam tab topik yang bersangkutan."
-        )
+        expected_notice = "⚠️ Tab 'All' (Root) tidak dapat diubah namanya. Silakan jalankan /title <nama> di dalam tab topik yang bersangkutan."
         mock_reply.assert_called_once()
         assert mock_reply.call_args[0][0] == expected_notice
 
@@ -8362,8 +8356,10 @@ async def test_tittle_unauthorized_user_rejected_by_check_auth_err_typo_01(
     context.args = ["Malicious", "Rename"]
     context.bot = mock_bot
 
-    with patch("src.handlers.commands.sync_topic_title", new_callable=AsyncMock) as mock_sync, \
-         patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+    with (
+        patch("src.handlers.commands.sync_topic_title", new_callable=AsyncMock) as mock_sync,
+        patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply,
+    ):
         await commands.title_handler(update, context)
 
         # Handler returned immediately without replying
@@ -8382,3 +8378,145 @@ async def test_tittle_unauthorized_user_rejected_by_check_auth_err_typo_01(
 
 setattr(test_title_handler_root_rename_rejection_guard_root_rename_01, "ROOT-RENAME-01", True)
 setattr(test_tittle_unauthorized_user_rejected_by_check_auth_err_typo_01, "ERR-TYPO-01", True)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_bare_tittle_command_refreshes_pending_action_edge_typo_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[EDGE-TYPO-02] Duplicate bare /tittle command in same thread updates pending action idempotently.
+
+    GIVEN an authorized user in an active forum topic with thread_id = 44,
+    AND PENDING_TITLE_RENAME is already registered for (chat_id, 44),
+    AND the user issues a second bare "/tittle" command,
+    WHEN title_handler(update, context) executes,
+    THEN PendingActionTracker.set_pending MUST idempotently refresh the pending rename state with a renewed 5-minute TTL,
+    AND safe_reply MUST re-send the ForceReply prompt without creating duplicate database records.
+    """
+    from telegram import ForceReply
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
+
+    PendingActionTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    chat_id = 777
+    thread_id = 44
+
+    # 1. Pre-existing forum topic record in SQLite
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    # 2. PENDING_TITLE_RENAME is already registered for (chat_id, 44) at t = 1000.0
+    current_time = 1000.0
+    tracker = PendingActionTracker.get_default()
+    tracker.clock_fn = lambda: current_time
+    PendingActionTracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+    assert PendingActionTracker.get_pending(chat_id, thread_id) == PENDING_TITLE_RENAME
+
+    # 3. Time advances by 200 seconds (t = 1200.0).
+    # Without renewal, the pending action would expire at t = 1300.0 (300s TTL).
+    current_time = 1200.0
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=chat_id, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=4405,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/tittle",
+        message_thread_id=thread_id,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4405, message=msg)
+
+    # Verify CommandHandler matches bare /tittle
+    matched_handlers = [
+        h
+        for h in app.handlers[0]
+        if isinstance(h, src.bot.CommandHandler) and h.check_update(update)
+    ]
+    assert len(matched_handlers) >= 1, "No CommandHandler matched bare /tittle"
+    tittle_handler_obj = matched_handlers[0]
+    check_res = tittle_handler_obj.check_update(update)
+    assert check_res is not None and check_res is not False
+    extracted_args, _ = check_res
+    assert extracted_args == []
+
+    context = MagicMock()
+    context.args = extracted_args
+    context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock()
+
+    with (
+        patch("src.handlers.commands.safe_reply", wraps=commands.safe_reply) as spy_safe_reply,
+        patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply,
+    ):
+        await commands.title_handler(update, context)
+
+        # 4. safe_reply MUST re-send the ForceReply prompt
+        spy_safe_reply.assert_called_once()
+        mock_reply.assert_called_once()
+        reply_kwargs = mock_reply.call_args[1]
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+        reply_text = mock_reply.call_args[0][0]
+        assert "title" in reply_text.lower()
+
+        # 5. PendingActionTracker.set_pending MUST idempotently refresh the pending rename state with a renewed 5-minute TTL
+        # At t = 1400.0 (400 seconds after initial registration, past original 300s TTL):
+        # State MUST still be active because of renewed 5-minute TTL from t = 1200.0.
+        current_time = 1400.0
+        assert PendingActionTracker.get_pending(chat_id, thread_id) == PENDING_TITLE_RENAME
+
+        # Verify no duplicate entries in tracking table
+        matching_entries = [k for k in tracker._entries.keys() if k == (chat_id, thread_id)]
+        assert len(matching_entries) == 1
+
+        # At t = 1500.1 (300.1 seconds after the renewal at t = 1200.0):
+        # State MUST now be expired.
+        current_time = 1500.1
+        assert PendingActionTracker.get_pending(chat_id, thread_id) is None
+
+        # 6. Database records: without creating duplicate database records
+        async with db.get_db_connection(tmp_db_path) as conn:
+            async with conn.execute(
+                "SELECT COUNT(*) as cnt FROM topics WHERE chat_id = ? AND thread_id = ?",
+                (chat_id, thread_id),
+            ) as cursor:
+                row = await cursor.fetchone()
+                assert row is not None and row["cnt"] == 1
+            async with conn.execute("SELECT COUNT(*) as total FROM topics") as cursor:
+                row = await cursor.fetchone()
+                assert row is not None and row["total"] == 1
+
+        topic = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Original Name"
+
+        # Telegram visual forum tab NOT modified
+        context.bot.edit_forum_topic.assert_not_called()
+
+
+setattr(
+    test_duplicate_bare_tittle_command_refreshes_pending_action_edge_typo_02,
+    "EDGE-TYPO-02",
+    True,
+)

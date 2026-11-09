@@ -1,17 +1,36 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
+from typing import Any
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.error import NetworkError, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
 from .. import config, db
 from ..auth import check_auth
 from ..intake import IngestedPrompt, MessageIntake
-from ..presentation import deliver_text, set_reaction
+from ..presentation import deliver_text, safe_reply, set_reaction
 from ..tasks import topic_queue
 
+ROOT_ORIENTATION_NOTICE: str = (
+    "💡 Anda berada di tab Overview / All (Root).\n"
+    "Untuk mulai berinteraksi dengan asisten, silakan buka salah satu Topik yang ada atau buat topik baru dengan /new [judul]."
+)
+ROOT_GUIDANCE_DEBOUNCE_SECONDS: float = 30.0
+
+_root_guidance_debounce: dict[tuple[int, int], float] = {}
+
+
+def clear_root_guidance_debounce() -> None:
+    """Clear in-memory debounce tracking for test isolation."""
+    _root_guidance_debounce.clear()
+
+
 __all__ = [
+    "ROOT_ORIENTATION_NOTICE",
+    "clear_root_guidance_debounce",
     "get_intake",
     "intake",
     "is_threaded_mode",
@@ -44,28 +63,28 @@ def is_threaded_mode(bot: object | None = None, chat: object | None = None) -> b
         has_topics = False
         bot_dict = getattr(bot, "__dict__", {})
         if hasattr(type(bot), "has_topics_enabled") or "has_topics_enabled" in bot_dict:
-            has_topics = bot.has_topics_enabled is True
+            has_topics = bot.has_topics_enabled is True  # type: ignore[attr-defined]  # Dynamic introspection of bot capabilities
         elif hasattr(bot, "has_topics_enabled"):
             has_topics = getattr(bot, "has_topics_enabled", False) is True
 
         if not has_topics:
             inner_bot = None
             if hasattr(type(bot), "bot") or "bot" in bot_dict:
-                inner_bot = bot.bot
+                inner_bot = bot.bot  # type: ignore[attr-defined]  # Dynamic introspection of inner bot instance
             elif hasattr(bot, "bot"):
                 inner_bot = getattr(bot, "bot", None)
 
             if inner_bot is not None:
                 inner_dict = getattr(inner_bot, "__dict__", {})
                 if hasattr(type(inner_bot), "has_topics_enabled") or "has_topics_enabled" in inner_dict:
-                    has_topics = inner_bot.has_topics_enabled is True
+                    has_topics = inner_bot.has_topics_enabled is True  # type: ignore[attr-defined]  # Dynamic introspection of inner bot capabilities
                 elif hasattr(inner_bot, "has_topics_enabled"):
                     has_topics = getattr(inner_bot, "has_topics_enabled", False) is True
 
         is_forum = False
         chat_dict = getattr(chat, "__dict__", {})
         if hasattr(type(chat), "is_forum") or "is_forum" in chat_dict:
-            is_forum = chat.is_forum is True
+            is_forum = chat.is_forum is True  # type: ignore[attr-defined]  # Dynamic introspection of chat forum capability
         elif hasattr(chat, "is_forum"):
             is_forum = getattr(chat, "is_forum", False) is True
 
@@ -73,6 +92,43 @@ def is_threaded_mode(bot: object | None = None, chat: object | None = None) -> b
     except Exception as exc:
         config.logger.warning("Failed to introspect threaded mode capabilities: %s", exc)
         return False
+
+
+async def _deliver_root_orientation_notice(msg: Message, bot: Any, chat_id: int) -> None:
+    keyboard = [
+        [InlineKeyboardButton("🚀 Buat Topik Baru", callback_data="create_topic")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    try:
+        if isinstance(msg, Message) and getattr(msg, "_bot", None) is None and bot is not None:
+            try:
+                msg.set_bot(bot)
+            except Exception:
+                pass
+
+        sent = False
+        if hasattr(msg, "reply_text"):
+            try:
+                await safe_reply(msg, ROOT_ORIENTATION_NOTICE, reply_markup=reply_markup)
+                sent = True
+            except TelegramError as e:
+                if "not bound to a bot" in str(e).lower() and bot and hasattr(bot, "send_message"):
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=ROOT_ORIENTATION_NOTICE,
+                        reply_markup=reply_markup,
+                    )
+                    sent = True
+                else:
+                    raise
+        if not sent and bot and hasattr(bot, "send_message"):
+            await bot.send_message(
+                chat_id=chat_id,
+                text=ROOT_ORIENTATION_NOTICE,
+                reply_markup=reply_markup,
+            )
+    except (TelegramError, NetworkError, TimedOut, Exception) as exc:
+        config.logger.warning("Failed to deliver active guidance orientation notice: %s", exc)
 
 
 async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -98,6 +154,28 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             bot = None
 
     if is_threaded_mode(bot, update.effective_chat) and thread_id == 0:
+        if raw_thread_id is not None or getattr(msg, "media_group_id", None):
+            return
+        user_id = (
+            update.effective_user.id
+            if update.effective_user
+            else (msg.from_user.id if msg.from_user else 0)
+        )
+        debounce_key = (chat_id, user_id)
+        now = time.monotonic()
+        last_time = _root_guidance_debounce.get(debounce_key)
+        if last_time is not None and (now - last_time) < ROOT_GUIDANCE_DEBOUNCE_SECONDS:
+            return
+        if len(_root_guidance_debounce) > 1000:
+            expired = [
+                k
+                for k, ts in _root_guidance_debounce.items()
+                if now - ts >= ROOT_GUIDANCE_DEBOUNCE_SECONDS
+            ]
+            for k in expired:
+                _root_guidance_debounce.pop(k, None)
+        _root_guidance_debounce[debounce_key] = now
+        await _deliver_root_orientation_notice(msg, bot, chat_id)
         return
 
     await set_reaction(bot, chat_id, msg.message_id, "⚡")
