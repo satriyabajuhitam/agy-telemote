@@ -1590,6 +1590,7 @@ async def test_barrier_01_active_guidance_notice_delivered(_scenario, tmp_db_pat
     context_dm.bot.send_message = AsyncMock()
 
     with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply, \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle, \
          patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(update_dm, context_dm)
 
@@ -1614,6 +1615,7 @@ async def test_barrier_01_active_guidance_notice_delivered(_scenario, tmp_db_pat
         # 4. Status bubbles must not be delivered & Turn execution barred
         context_dm.bot.send_message.assert_not_called()
         mock_dispatch.assert_not_called()
+        mock_handle.assert_not_called()
 
         # 5. db.save_topic MUST NOT be invoked for thread_id = 0
         assert await db.get_topic(777, 0) is None
@@ -1640,6 +1642,7 @@ async def test_barrier_01_active_guidance_notice_delivered(_scenario, tmp_db_pat
     context_forum.bot.send_message = AsyncMock()
 
     with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply_forum, \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle_forum, \
          patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(update_forum, context_forum)
 
@@ -1647,7 +1650,84 @@ async def test_barrier_01_active_guidance_notice_delivered(_scenario, tmp_db_pat
         context_forum.bot.set_message_reaction.assert_not_called()
         context_forum.bot.send_message.assert_not_called()
         mock_dispatch.assert_not_called()
+        mock_handle_forum.assert_not_called()
         assert await db.get_topic(888, 0) is None
+
+    # Sub-case 3: msg.reply_text fails / returns None -> fallback to bot.send_message
+    if hasattr(messages, "clear_root_guidance_debounce"):
+        messages.clear_root_guidance_debounce()
+    elif hasattr(messages, "_root_guidance_debounce"):
+        messages._root_guidance_debounce.clear()
+
+    msg_fallback = Message(
+        message_id=103,
+        date=datetime.now(timezone.utc),
+        chat=chat_dm,
+        from_user=user,
+        text="Fallback delivery test in root",
+        message_thread_id=None,
+    )
+    update_fallback = Update(update_id=3, message=msg_fallback)
+    context_fallback = MagicMock()
+    context_fallback.bot.has_topics_enabled = True
+    context_fallback.bot.send_message = AsyncMock()
+    context_fallback.bot.set_message_reaction = AsyncMock()
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply_fail, \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle_fallback, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        # Simulate safe_reply returning None (e.g. reply_text raises an error caught by safe_reply)
+        mock_reply_fail.side_effect = RuntimeError("Reply not supported")
+
+        await messages.message_router(update_fallback, context_fallback)
+
+        # Fallback to bot.send_message succeeds
+        context_fallback.bot.send_message.assert_called_once()
+        fb_call = context_fallback.bot.send_message.call_args
+        assert fb_call[1]["chat_id"] == 777
+        assert "Overview / All (Root)" in fb_call[1]["text"]
+        assert isinstance(fb_call[1]["reply_markup"], InlineKeyboardMarkup)
+        mock_dispatch.assert_not_called()
+        mock_handle_fallback.assert_not_called()
+
+    # Sub-case 4: Anonymous admin / channel post via sender_chat
+    if hasattr(messages, "clear_root_guidance_debounce"):
+        messages.clear_root_guidance_debounce()
+    elif hasattr(messages, "_root_guidance_debounce"):
+        messages._root_guidance_debounce.clear()
+
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123, 999})
+    sender_channel = Chat(id=999, type="channel")
+    msg_channel = Message(
+        message_id=104,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        sender_chat=sender_channel,
+        text="Anonymous channel instruction in root",
+        message_thread_id=None,
+    )
+    # Effective user absent for channel posts
+    update_channel = MagicMock(spec=Update)
+    update_channel.message = msg_channel
+    update_channel.effective_chat = chat_forum
+    update_channel.effective_user = None
+
+    context_channel = MagicMock()
+    context_channel.bot.has_topics_enabled = False
+    context_channel.bot.send_message = AsyncMock()
+    context_channel.bot.set_message_reaction = AsyncMock()
+
+    with patch("src.handlers.messages.check_auth", return_value=True), \
+         patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply_channel, \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle_channel, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_channel, context_channel)
+
+        mock_reply_channel.assert_called_once()
+        debounce_tracker = getattr(messages, "_root_guidance_debounce", {})
+        assert (888, 999) in debounce_tracker
+        mock_dispatch.assert_not_called()
+        mock_handle_channel.assert_not_called()
 
 
 @pytest.mark.parametrize("_scenario", ["EDGE-BARRIER-03"])
@@ -1687,9 +1767,11 @@ async def test_edge_barrier_03_rapid_consecutive_messages_debounced(_scenario, t
     context.bot.send_message = AsyncMock()
 
     with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply, \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle, \
          patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(update1, context)
         assert mock_reply.call_count == 1
+        mock_handle.assert_not_called()
         mock_reply.reset_mock()
         context.bot.set_message_reaction.reset_mock()
         context.bot.send_message.reset_mock()
@@ -1710,6 +1792,7 @@ async def test_edge_barrier_03_rapid_consecutive_messages_debounced(_scenario, t
 
         # Message MUST be dropped silently without delivering a second guidance notice
         mock_reply.assert_not_called()
+        mock_handle.assert_not_called()
         context.bot.send_message.assert_not_called()
         context.bot.set_message_reaction.assert_not_called()
         mock_dispatch.assert_not_called()

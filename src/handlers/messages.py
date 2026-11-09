@@ -109,18 +109,13 @@ async def _deliver_root_orientation_notice(msg: Message, bot: Any, chat_id: int)
         sent = False
         if hasattr(msg, "reply_text"):
             try:
-                await safe_reply(msg, ROOT_ORIENTATION_NOTICE, reply_markup=reply_markup)
-                sent = True
-            except TelegramError as e:
-                if "not bound to a bot" in str(e).lower() and bot and hasattr(bot, "send_message"):
-                    await bot.send_message(
-                        chat_id=chat_id,
-                        text=ROOT_ORIENTATION_NOTICE,
-                        reply_markup=reply_markup,
-                    )
+                delivery_result = await safe_reply(
+                    msg, ROOT_ORIENTATION_NOTICE, reply_markup=reply_markup
+                )
+                if delivery_result is not None:
                     sent = True
-                else:
-                    raise
+            except Exception:
+                sent = False
         if not sent and bot and hasattr(bot, "send_message"):
             await bot.send_message(
                 chat_id=chat_id,
@@ -156,10 +151,12 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if is_threaded_mode(bot, update.effective_chat) and thread_id == 0:
         if raw_thread_id is not None or getattr(msg, "media_group_id", None):
             return
+        sender_chat = getattr(msg, "sender_chat", None)
+        sender_chat_id = sender_chat.id if sender_chat else 0
         user_id = (
             update.effective_user.id
             if update.effective_user
-            else (msg.from_user.id if msg.from_user else 0)
+            else (msg.from_user.id if msg.from_user else sender_chat_id)
         )
         debounce_key = (chat_id, user_id)
         now = time.monotonic()
