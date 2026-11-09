@@ -170,6 +170,23 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
   The evaluation rule within the forum topic creation handler suppressing automated template greetings for topics created with names matching Telegram slash commands (e.g. `/stop`, `/new`, `/clear`).
   _Avoid_: Title validator, greeting blocker, command ignorer.
 
+---
+
+### Topic Lifecycle & Desktop Synchronization Domain (ADR-0016)
+
+- **Active Guidance Barrier**:
+  The debounced interception mechanism within `message_router` that intercepts non-command messages originating from the Threaded Root (`thread_id = 0`) and delivers an actionable orientation notice with navigation shortcuts, replacing silent message dropping while preserving the turn execution ban in the root overview.
+  _Avoid_: Root message drop, silent barrier, root turn runner.
+
+- **Opportunistic Placeholder Reconciliation**:
+  The safe state synchronization in `topic_created_handler` that updates an auto-registered placeholder topic record (`Topic-<id>`) with the authentic title provided in a late-arriving `forum_topic_created` event without triggering duplicate welcome greetings or turn execution races.
+  _Avoid_: Late title fix, title overwrite, race patch.
+
+- **Default Desktop Topic Remediation**:
+  The dual-stage mitigation intercepting client-side default topic names (such as `"New Topic"` or `"Topik Baru"` emitted by Telegram Desktop), proactively synchronizing Telegram visual forum tabs via `edit_forum_topic`, and initiating interactive title prompt interception via `PendingActionTracker`.
+  _Avoid_: Desktop title hack, auto-rename workaround, default topic ignorer.
+
+
 
 
 
