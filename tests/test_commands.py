@@ -7837,3 +7837,151 @@ async def test_new_and_stop_handler_bot_mention_cmd_02_edge_cmd_02(
     )
     check_stop = stop_handler_entry.check_update(update_stop)
     assert check_stop is not None
+
+
+@pytest.mark.asyncio
+async def test_status_handler_unauthorized_user_threaded_root_err_cmd_01(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-CMD-01] Unauthorized user command in Threaded Root rejected by check_auth."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {12345})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+    from src.auth import check_auth
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    unauthorized_user = User(id=99999, first_name="Attacker", is_bot=False)
+    msg = Message(
+        message_id=907,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=unauthorized_user,
+        text="/status",
+        message_thread_id=None,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=907, message=msg)
+
+    # 1. Verify check_auth fails closed
+    assert check_auth(update) is False
+
+    # 2. Verify status_handler returns immediately without replying or disclosing system information
+    context = MagicMock()
+    context.bot = app.bot
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.status_handler(update, context)
+        mock_reply.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_new_handler_api_failure_threaded_root_err_cmd_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-CMD-02] Telegram API failure during topic creation in Threaded Root handled gracefully."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=908,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/new Invalid Topic Name",
+        message_thread_id=None,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=908, message=msg)
+
+    context = MagicMock()
+    context.args = ["Invalid", "Topic", "Name"]
+    context.bot = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.create_forum_topic = AsyncMock(
+        side_effect=BadRequest("TOPIC_NAME_INVALID")
+    )
+    context.bot_data = {}
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.new_handler(update, context)
+
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "Invalid topic title" in reply_text
+
+        # Verify no corrupt topic record in SQLite
+        root_topic = await db.get_topic(777, 0, db_path=tmp_db_path)
+        assert root_topic is None
+        all_topics = await db.list_topics(777, db_path=tmp_db_path)
+        assert len(all_topics) == 0
+
+
+@pytest.mark.asyncio
+async def test_new_handler_general_badrequest_threaded_root_err_cmd_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-CMD-02] General Telegram BadRequest during root topic creation notifies user and avoids corrupt topic."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=909,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/new Failing Topic",
+        message_thread_id=None,
+    )
+    update = Update(update_id=909, message=msg)
+
+    context = MagicMock()
+    context.args = ["Failing", "Topic"]
+    context.bot = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.create_forum_topic = AsyncMock(
+        side_effect=BadRequest("Chat_admin_required")
+    )
+    context.bot_data = {}
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.new_handler(update, context)
+
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "⚠️ Failed to create topic session" in reply_text
+
+        # Verify no corrupt topic record in SQLite (not fallen back to flat DM in thread 0)
+        root_topic = await db.get_topic(777, 0, db_path=tmp_db_path)
+        assert root_topic is None
+        all_topics = await db.list_topics(777, db_path=tmp_db_path)
+        assert len(all_topics) == 0
+

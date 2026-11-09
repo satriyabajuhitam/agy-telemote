@@ -147,6 +147,22 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     topic_name = (truncate_topic_title(clean_title).strip() if clean_title else "") or default_name
     target_project_path = str(config.PROJECT_DIR)
 
+    try:
+        has_topics_enabled = (
+            getattr(context.bot, "has_topics_enabled", False) is True if context and context.bot else False
+        )
+    except Exception:
+        has_topics_enabled = False
+    try:
+        is_forum = (
+            getattr(update.effective_chat, "is_forum", False) is True
+            if update.effective_chat
+            else False
+        )
+    except Exception:
+        is_forum = False
+    is_threaded = has_topics_enabled or is_forum
+
     created_topic = False
     thread_id = origin_thread
 
@@ -190,6 +206,15 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 "⚠️ Invalid topic title. Active Session preserved; please retry with a valid title.",
             )
             return
+        if is_threaded:
+            config.logger.warning(
+                "Telegram API error creating forum topic in chat %d: %s", chat_id, e
+            )
+            await safe_reply(
+                update.message,
+                f"⚠️ Failed to create topic session: {e}. Please try again.",
+            )
+            return
         config.logger.info(
             "Terminal failure creating forum topic in chat %d (falling back to flat DM): %s",
             chat_id,
@@ -198,6 +223,13 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         thread_id = origin_thread
         created_topic = False
     except Forbidden as e:
+        if is_threaded:
+            config.logger.warning("Forbidden creating forum topic in chat %d: %s", chat_id, e)
+            await safe_reply(
+                update.message,
+                "⚠️ Bot lacks permissions to create forum topics. Please ensure topic creation rights are enabled.",
+            )
+            return
         config.logger.info(
             "Terminal failure creating forum topic in chat %d (falling back to flat DM): %s",
             chat_id,
@@ -213,6 +245,15 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
     except Exception as e:
+        if is_threaded:
+            config.logger.error(
+                "Unexpected error creating forum topic in chat %d: %s", chat_id, e, exc_info=True
+            )
+            await safe_reply(
+                update.message,
+                "⚠️ An error occurred while creating the topic. Please try again.",
+            )
+            return
         config.logger.error(
             "Unexpected error creating forum topic in chat %d: %s", chat_id, e, exc_info=True
         )
