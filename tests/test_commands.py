@@ -2026,7 +2026,10 @@ async def test_title_handler_general_thread_zero_with_topics_enabled_warns_user(
 
     update.message.reply_text.assert_called_once()
     reply_text = update.message.reply_text.call_args[0][0]
-    assert "General / Root topic cannot be renamed" in reply_text
+    assert (
+        "General / Root topic cannot be renamed" in reply_text
+        or "tidak dapat diubah namanya" in reply_text
+    )
     context.bot.edit_forum_topic.assert_not_called()
 
 
@@ -7911,9 +7914,7 @@ async def test_status_handler_unauthorized_user_threaded_root_err_cmd_01(
 
 
 @pytest.mark.asyncio
-async def test_new_handler_api_failure_threaded_root_err_cmd_02(
-    tmp_db_path, tmp_path, monkeypatch
-):
+async def test_new_handler_api_failure_threaded_root_err_cmd_02(tmp_db_path, tmp_path, monkeypatch):
     """[ERR-CMD-02] Telegram API failure during topic creation in Threaded Root handled gracefully."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -7947,9 +7948,7 @@ async def test_new_handler_api_failure_threaded_root_err_cmd_02(
     context.args = ["Invalid", "Topic", "Name"]
     context.bot = MagicMock()
     context.bot.has_topics_enabled = True
-    context.bot.create_forum_topic = AsyncMock(
-        side_effect=BadRequest("TOPIC_NAME_INVALID")
-    )
+    context.bot.create_forum_topic = AsyncMock(side_effect=BadRequest("TOPIC_NAME_INVALID"))
     context.bot_data = {}
 
     with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
@@ -7993,9 +7992,7 @@ async def test_new_handler_general_badrequest_threaded_root_err_cmd_02(
     context.args = ["Failing", "Topic"]
     context.bot = MagicMock()
     context.bot.has_topics_enabled = True
-    context.bot.create_forum_topic = AsyncMock(
-        side_effect=BadRequest("Chat_admin_required")
-    )
+    context.bot.create_forum_topic = AsyncMock(side_effect=BadRequest("Chat_admin_required"))
     context.bot_data = {}
 
     with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
@@ -8011,3 +8008,753 @@ async def test_new_handler_general_badrequest_threaded_root_err_cmd_02(
         all_topics = await db.list_topics(777, db_path=tmp_db_path)
         assert len(all_topics) == 0
 
+
+@pytest.mark.asyncio
+async def test_tittle_command_with_arguments_renames_topic_typo_01(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[TYPO-01] Command /tittle with arguments renames topic via sync_topic_title identically to /title.
+
+    GIVEN an authorized user inside an active forum topic with thread_id = 44,
+    AND the user sends command "/tittle Core Pipeline Refactor",
+    WHEN the Telegram application processes the update via CommandHandler("tittle", commands.title_handler),
+    THEN title_handler MUST extract the argument "Core Pipeline Refactor",
+    AND sync_topic_title MUST be called with chat_id, thread_id = 44, title = "Core Pipeline Refactor", and bot,
+    AND the topic name in SQLite and Telegram visual forum tab MUST be updated,
+    AND a confirmation reply MUST be delivered to the user.
+    """
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    # Initial topic record
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Initial Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+    from src.handlers import topics
+
+    # 1. Verify BOT_COMMAND_ALIASES includes "tittle"
+    assert "tittle" in topics.BOT_COMMAND_ALIASES, "BOT_COMMAND_ALIASES must include 'tittle'"
+
+    # 2. Verify CommandHandler("tittle", commands.title_handler) is registered in build_application
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=4401,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/tittle Core Pipeline Refactor",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4401, message=msg)
+
+    # Verify CommandHandler matches and extracts args
+    matched_handlers = [
+        h
+        for h in app.handlers[0]
+        if isinstance(h, src.bot.CommandHandler) and h.check_update(update)
+    ]
+    assert len(matched_handlers) >= 1, "No CommandHandler matched update for /tittle"
+    tittle_handler_obj = matched_handlers[0]
+    assert "tittle" in tittle_handler_obj.commands
+    assert tittle_handler_obj.callback == commands.title_handler
+
+    check_res = tittle_handler_obj.check_update(update)
+    assert check_res is not None and check_res is not False
+    extracted_args, _ = check_res
+    assert extracted_args == ["Core", "Pipeline", "Refactor"]
+
+    # 3. Execute title_handler with the update and context
+    context = MagicMock()
+    context.args = extracted_args
+    context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock()
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # Topic in SQLite updated
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Core Pipeline Refactor"
+
+        # Telegram visual forum tab updated
+        context.bot.edit_forum_topic.assert_called_once_with(777, 44, name="Core Pipeline Refactor")
+
+        # Confirmation reply delivered to the user
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "Core Pipeline Refactor" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_tittle_bare_registers_pending_action_typo_02(tmp_db_path, tmp_path, monkeypatch):
+    """[TYPO-02] Bare /tittle command registers PENDING_TITLE_RENAME and emits ForceReply.
+
+    GIVEN an authorized user inside an active forum topic with thread_id = 44,
+    AND the user sends bare command "/tittle" without arguments,
+    WHEN title_handler(update, context) executes,
+    THEN PendingActionTracker.set_pending MUST register PENDING_TITLE_RENAME for (chat_id, 44),
+    AND safe_reply MUST send a prompt with ForceReply(selective=True) asking for the new title,
+    AND no database or Telegram API update MUST occur until the user replies.
+    """
+    from telegram import ForceReply
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
+
+    PendingActionTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    # Pre-existing topic
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=4402,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/tittle",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4402, message=msg)
+
+    # Verify CommandHandler matches bare /tittle
+    matched_handlers = [
+        h
+        for h in app.handlers[0]
+        if isinstance(h, src.bot.CommandHandler) and h.check_update(update)
+    ]
+    assert len(matched_handlers) >= 1, "No CommandHandler matched bare /tittle"
+    tittle_handler_obj = matched_handlers[0]
+    check_res = tittle_handler_obj.check_update(update)
+    assert check_res is not None and check_res is not False
+    extracted_args, _ = check_res
+    assert extracted_args == []
+
+    context = MagicMock()
+    context.args = extracted_args
+    context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock()
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # ForceReply sent
+        mock_reply.assert_called_once()
+        reply_kwargs = mock_reply.call_args[1]
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        reply_text = mock_reply.call_args[0][0]
+        assert "title" in reply_text.lower()
+
+        # PENDING_TITLE_RENAME registered for (777, 44)
+        assert PendingActionTracker.get_pending(777, 44) == PENDING_TITLE_RENAME
+
+        # No database or Telegram API update until user replies
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Original Name"
+        context.bot.edit_forum_topic.assert_not_called()
+
+
+setattr(test_tittle_command_with_arguments_renames_topic_typo_01, "TYPO-01", True)
+setattr(test_tittle_bare_registers_pending_action_typo_02, "TYPO-02", True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cmd_text,args,raw_thread_id",
+    [
+        ("/title Infrastructure Upgrades", ["Infrastructure", "Upgrades"], 0),
+        ("/title Infrastructure Upgrades", ["Infrastructure", "Upgrades"], None),
+        ("/tittle Infrastructure Upgrades", ["Infrastructure", "Upgrades"], 0),
+        ("/tittle Infrastructure Upgrades", ["Infrastructure", "Upgrades"], None),
+        ("/title", [], 0),
+        ("/tittle", [], 0),
+    ],
+)
+async def test_title_handler_root_rename_rejection_guard_root_rename_01(
+    tmp_db_path, tmp_path, monkeypatch, cmd_text, args, raw_thread_id
+):
+    """[ROOT-RENAME-01] Command /title or /tittle invoked in thread_id == 0 is rejected with explanatory message.
+
+    GIVEN a gateway instance with Threaded Mode active (is_threaded_mode(bot, chat) == True),
+    AND an authorized user sends "/title Infrastructure Upgrades" (or "/tittle") in Threaded Root (thread_id == 0),
+    WHEN title_handler(update, context) executes,
+    THEN the handler MUST detect thread_id == 0 under Threaded Mode,
+    AND safe_reply MUST deliver rejection notice "⚠️ Tab 'All' (Root) tidak dapat diubah namanya. Silakan jalankan /title <nama> di dalam tab topik yang bersangkutan.",
+    AND PendingActionTracker.set_pending MUST NOT register pending action for thread_id = 0,
+    AND sync_topic_title MUST NOT be invoked.
+    """
+    from src.intake import PendingActionTracker
+    from src.handlers.messages import is_threaded_mode
+
+    PendingActionTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=0,
+        topic_name="General",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=5001,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text=cmd_text,
+        message_thread_id=raw_thread_id,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=5001, message=msg)
+
+    # Verify is_threaded_mode returns True
+    assert is_threaded_mode(app.bot, chat) is True
+
+    mock_bot = MagicMock()
+    mock_bot.has_topics_enabled = True
+    mock_bot.edit_forum_topic = AsyncMock()
+
+    context = MagicMock()
+    context.args = args
+    context.bot = mock_bot
+
+    with (
+        patch("src.handlers.commands.sync_topic_title", new_callable=AsyncMock) as mock_sync,
+        patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply,
+    ):
+        await commands.title_handler(update, context)
+
+        # 1. safe_reply delivered rejection notice
+        expected_notice = "⚠️ Tab 'All' (Root) tidak dapat diubah namanya. Silakan jalankan /title <nama> di dalam tab topik yang bersangkutan."
+        mock_reply.assert_called_once()
+        assert mock_reply.call_args[0][0] == expected_notice
+
+        # 2. sync_topic_title must not be invoked
+        mock_sync.assert_not_called()
+        context.bot.edit_forum_topic.assert_not_called()
+
+        # 3. PendingActionTracker.set_pending must not register pending action for thread_id = 0
+        assert PendingActionTracker.get_pending(777, 0) is None
+
+        # 4. DB topic for thread 0 preserved unchanged
+        topic = await db.get_topic(777, 0, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "General"
+
+
+@pytest.mark.asyncio
+async def test_tittle_unauthorized_user_rejected_by_check_auth_err_typo_01(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-TYPO-01] Unauthorized user sending /tittle is rejected by check_auth.
+
+    GIVEN a gateway configured with TELEGRAM_ALLOWED_USERS = {12345},
+    AND an unauthorized user with user_id = 99999 sends "/tittle Malicious Rename",
+    WHEN title_handler(update, context) executes,
+    THEN check_auth(update) MUST return False,
+    AND the handler MUST return immediately without replying or modifying any topic title.
+    """
+    from src.auth import check_auth
+    from src.intake import PendingActionTracker
+
+    PendingActionTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {12345})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Existing Topic",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    unauthorized_user = User(id=99999, first_name="Attacker", is_bot=False)
+    msg = Message(
+        message_id=5002,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=unauthorized_user,
+        text="/tittle Malicious Rename",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=5002, message=msg)
+
+    # 1. Verify check_auth fails closed
+    assert check_auth(update) is False
+
+    mock_bot = MagicMock()
+    mock_bot.edit_forum_topic = AsyncMock()
+
+    context = MagicMock()
+    context.args = ["Malicious", "Rename"]
+    context.bot = mock_bot
+
+    with (
+        patch("src.handlers.commands.sync_topic_title", new_callable=AsyncMock) as mock_sync,
+        patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply,
+    ):
+        await commands.title_handler(update, context)
+
+        # Handler returned immediately without replying
+        mock_reply.assert_not_called()
+        mock_sync.assert_not_called()
+        context.bot.edit_forum_topic.assert_not_called()
+
+        # No pending action registered
+        assert PendingActionTracker.get_pending(777, 44) is None
+
+        # Topic unchanged in database
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Existing Topic"
+
+
+setattr(test_title_handler_root_rename_rejection_guard_root_rename_01, "ROOT-RENAME-01", True)
+setattr(test_tittle_unauthorized_user_rejected_by_check_auth_err_typo_01, "ERR-TYPO-01", True)
+
+
+@pytest.mark.asyncio
+async def test_tittle_forbidden_permission_failure_notifies_user_err_typo_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-TYPO-02] Command /tittle encountering Telegram Forbidden permission failure notifies user gracefully.
+
+    GIVEN an authorized user in an active forum topic with thread_id = 44,
+    AND the user sends "/tittle Autonomous Agent Pipeline",
+    AND sync_topic_title encounters telegram.error.Forbidden("Not enough rights to edit forum topic"),
+    WHEN title_handler(update, context) processes the rename,
+    THEN the local SQLite database MUST still reflect the updated topic name,
+    AND safe_reply MUST notify the user that Telegram permissions were insufficient to rename the visual tab,
+    AND the handler MUST terminate cleanly without unhandled exceptions.
+    """
+    from telegram.error import Forbidden
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    # Initial topic record
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Initial Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=4405,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/tittle Autonomous Agent Pipeline",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4405, message=msg)
+
+    context = MagicMock()
+    context.args = ["Autonomous", "Agent", "Pipeline"]
+    context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock(
+        side_effect=Forbidden("Not enough rights to edit forum topic")
+    )
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # 1. Local SQLite database reflects the updated topic name
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Autonomous Agent Pipeline"
+
+        # 2. safe_reply notified user that Telegram permissions were insufficient to rename visual tab
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "permission" in reply_text.lower()
+        assert "Autonomous Agent Pipeline" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_tittle_forbidden_direct_exception_from_sync_notifies_user_err_typo_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-TYPO-02] Telegram Forbidden permission failure handled gracefully via sync_topic_title seam.
+
+    GIVEN an authorized user in an active forum topic with thread_id = 44,
+    AND the user sends "/tittle Autonomous Agent Pipeline",
+    AND bot.edit_forum_topic encounters telegram.error.Forbidden("Not enough rights to edit forum topic"),
+    WHEN title_handler(update, context) processes the rename,
+    THEN sync_topic_title catches Forbidden and returns fallback TopicSyncResult,
+    AND the local SQLite database MUST still reflect the updated topic name,
+    AND safe_reply MUST notify the user that Telegram permissions were insufficient to rename the visual tab,
+    AND the handler MUST terminate cleanly without unhandled exceptions.
+    """
+    from telegram.error import Forbidden
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Initial Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=4407,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/tittle Autonomous Agent Pipeline",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4407, message=msg)
+
+    context = MagicMock()
+    context.args = ["Autonomous", "Agent", "Pipeline"]
+    context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock(
+        side_effect=Forbidden("Not enough rights to edit forum topic")
+    )
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # 1. Local SQLite database reflects the updated topic name
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Autonomous Agent Pipeline"
+
+        # 2. safe_reply notified user that Telegram permissions were insufficient to rename visual tab
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "permission" in reply_text.lower()
+        assert "Autonomous Agent Pipeline" in reply_text
+
+
+test_title_handler_forbidden_sync_fallback_err_typo_02 = (
+    test_tittle_forbidden_direct_exception_from_sync_notifies_user_err_typo_02
+)
+
+
+@pytest.mark.asyncio
+async def test_tittle_excessive_length_and_control_chars_edge_typo_01(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[EDGE-TYPO-01] Command /tittle with excessive length and control characters sanitizes and truncates to 128 characters.
+
+    GIVEN an authorized user in an active forum topic with thread_id = 44,
+    AND the user sends "/tittle " + "A" * 150 + "\\x00\\x07",
+    WHEN title_handler(update, context) executes,
+    THEN control characters MUST be stripped from the title,
+    AND the title MUST be truncated cleanly to 128 characters via truncate_topic_title,
+    AND sync_topic_title MUST be invoked with the sanitized, truncated title,
+    AND SQLite and Telegram visual forum tab MUST be updated with the sanitized title.
+    """
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    # Initial topic record
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Initial Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    raw_payload = "A" * 150 + "\x00\x07"
+    msg = Message(
+        message_id=4406,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text=f"/tittle {raw_payload}",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4406, message=msg)
+
+    context = MagicMock()
+    context.args = [raw_payload]
+    context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock()
+
+    expected_sanitized_title = "A" * 128
+    assert len(expected_sanitized_title) == 128
+
+    with patch("src.handlers.commands.sync_topic_title", wraps=commands.sync_topic_title) as spy_sync, \
+         patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # 1. sync_topic_title MUST be invoked with the sanitized, truncated title
+        spy_sync.assert_awaited_once_with(777, 44, expected_sanitized_title, context.bot)
+
+        # 2. SQLite updated with sanitized, truncated title
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == expected_sanitized_title
+        assert len(topic["topic_name"]) == 128
+        assert "\x00" not in topic["topic_name"]
+        assert "\x07" not in topic["topic_name"]
+
+        # 3. Telegram visual forum tab updated with sanitized title
+        context.bot.edit_forum_topic.assert_awaited_once_with(777, 44, name=expected_sanitized_title)
+
+        # 4. Confirmation reply delivered
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert expected_sanitized_title in reply_text
+
+
+setattr(test_tittle_forbidden_permission_failure_notifies_user_err_typo_02, "ERR-TYPO-02", True)
+setattr(test_tittle_forbidden_direct_exception_from_sync_notifies_user_err_typo_02, "ERR-TYPO-02", True)
+setattr(test_tittle_excessive_length_and_control_chars_edge_typo_01, "EDGE-TYPO-01", True)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_bare_tittle_command_refreshes_pending_action_edge_typo_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[EDGE-TYPO-02] Duplicate bare /tittle command in same thread updates pending action idempotently.
+
+    GIVEN an authorized user in an active forum topic with thread_id = 44,
+    AND PENDING_TITLE_RENAME is already registered for (chat_id, 44),
+    AND the user issues a second bare "/tittle" command,
+    WHEN title_handler(update, context) executes,
+    THEN PendingActionTracker.set_pending MUST idempotently refresh the pending rename state with a renewed 5-minute TTL,
+    AND safe_reply MUST re-send the ForceReply prompt without creating duplicate database records.
+    """
+    from telegram import ForceReply
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
+
+    PendingActionTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    chat_id = 777
+    thread_id = 44
+
+    # 1. Pre-existing forum topic record in SQLite
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    # 2. PENDING_TITLE_RENAME is already registered for (chat_id, 44) at t = 1000.0
+    current_time = 1000.0
+    tracker = PendingActionTracker.get_default()
+    tracker.clock_fn = lambda: current_time
+    PendingActionTracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+    assert PendingActionTracker.get_pending(chat_id, thread_id) == PENDING_TITLE_RENAME
+
+    # 3. Time advances by 200 seconds (t = 1200.0).
+    # Without renewal, the pending action would expire at t = 1300.0 (300s TTL).
+    current_time = 1200.0
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=chat_id, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=4405,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/tittle",
+        message_thread_id=thread_id,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4405, message=msg)
+
+    # Verify CommandHandler matches bare /tittle
+    matched_handlers = [
+        h
+        for h in app.handlers[0]
+        if isinstance(h, src.bot.CommandHandler) and h.check_update(update)
+    ]
+    assert len(matched_handlers) >= 1, "No CommandHandler matched bare /tittle"
+    tittle_handler_obj = matched_handlers[0]
+    check_res = tittle_handler_obj.check_update(update)
+    assert check_res is not None and check_res is not False
+    extracted_args, _ = check_res
+    assert extracted_args == []
+
+    context = MagicMock()
+    context.args = extracted_args
+    context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock()
+
+    with (
+        patch("src.handlers.commands.safe_reply", wraps=commands.safe_reply) as spy_safe_reply,
+        patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply,
+    ):
+        await commands.title_handler(update, context)
+
+        # 4. safe_reply MUST re-send the ForceReply prompt
+        spy_safe_reply.assert_called_once()
+        mock_reply.assert_called_once()
+        reply_kwargs = mock_reply.call_args[1]
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+        reply_text = mock_reply.call_args[0][0]
+        assert "title" in reply_text.lower()
+
+        # 5. PendingActionTracker.set_pending MUST idempotently refresh the pending rename state with a renewed 5-minute TTL
+        # At t = 1400.0 (400 seconds after initial registration, past original 300s TTL):
+        # State MUST still be active because of renewed 5-minute TTL from t = 1200.0.
+        current_time = 1400.0
+        assert PendingActionTracker.get_pending(chat_id, thread_id) == PENDING_TITLE_RENAME
+
+        # Verify no duplicate entries in tracking table
+        matching_entries = [k for k in tracker._entries.keys() if k == (chat_id, thread_id)]
+        assert len(matching_entries) == 1
+
+        # At t = 1500.1 (300.1 seconds after the renewal at t = 1200.0):
+        # State MUST now be expired.
+        current_time = 1500.1
+        assert PendingActionTracker.get_pending(chat_id, thread_id) is None
+
+        # 6. Database records: without creating duplicate database records
+        async with db.get_db_connection(tmp_db_path) as conn:
+            async with conn.execute(
+                "SELECT COUNT(*) as cnt FROM topics WHERE chat_id = ? AND thread_id = ?",
+                (chat_id, thread_id),
+            ) as cursor:
+                row = await cursor.fetchone()
+                assert row is not None and row["cnt"] == 1
+            async with conn.execute("SELECT COUNT(*) as total FROM topics") as cursor:
+                row = await cursor.fetchone()
+                assert row is not None and row["total"] == 1
+
+        topic = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Original Name"
+
+        # Telegram visual forum tab NOT modified
+        context.bot.edit_forum_topic.assert_not_called()
+
+
+setattr(
+    test_duplicate_bare_tittle_command_refreshes_pending_action_edge_typo_02,
+    "EDGE-TYPO-02",
+    True,
+)
