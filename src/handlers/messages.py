@@ -43,6 +43,18 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if msg.forum_topic_created or msg.forum_topic_edited or msg.forum_topic_closed:
         return
     chat_id, thread_id = update.effective_chat.id, msg.message_thread_id or 0
+    try:
+        has_topics_enabled = getattr(context.bot, "has_topics_enabled", False) is True
+    except Exception:
+        has_topics_enabled = False
+    try:
+        is_forum = getattr(update.effective_chat, "is_forum", False) is True
+    except Exception:
+        is_forum = False
+
+    if (has_topics_enabled or is_forum) and thread_id == 0:
+        return
+
     await set_reaction(context.bot, chat_id, msg.message_id, "⚡")
     if not await db.get_topic(chat_id, thread_id):
         name = "General" if thread_id == 0 else f"Topic-{thread_id}"
