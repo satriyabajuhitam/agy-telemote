@@ -2004,6 +2004,32 @@ async def test_title_handler_edge_05_general_thread_title_rename_updates_databas
     assert "Main Project Hub" in reply_text
 
 
+@pytest.mark.asyncio
+async def test_title_handler_general_thread_zero_with_topics_enabled_warns_user(
+    tmp_db_path, monkeypatch
+):
+    """When topics are enabled, running /title in thread_id=0 warns the user instead of false success."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=777,
+        thread_id=0,
+        text="/title My Renamed Topic",
+        args=["My", "Renamed", "Topic"],
+    )
+    context.bot.has_topics_enabled = True
+
+    await commands.title_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply_text = update.message.reply_text.call_args[0][0]
+    assert "General / Root topic cannot be renamed" in reply_text
+    context.bot.edit_forum_topic.assert_not_called()
+
+
 setattr(
     test_title_handler_ttl_03_title_truncation_and_control_character_sanitization, "TTL-03", True
 )
