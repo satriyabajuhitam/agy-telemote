@@ -1,5 +1,6 @@
 import logging
 from telegram import Update
+from telegram.error import NetworkError, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
 from .. import config
@@ -115,7 +116,7 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     )
     try:
         await deliver_text(context.bot, chat_id, thread_id, msg)
-    except Exception as e:
+    except (NetworkError, TimedOut, TelegramError) as e:
         logger.warning(
             "Failed to deliver welcome message in chat %d, thread %d: %s", chat_id, thread_id, e
         )

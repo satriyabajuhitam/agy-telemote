@@ -754,6 +754,68 @@ async def test_topic_created_handler_ERR_GREET_01_network_error_resilience(
 
 
 @pytest.mark.asyncio
+async def test_topic_created_handler_ERR_GREET_01_unexpected_error_propagates(
+    tmp_db_path, monkeypatch
+):
+    """[ERR-GREET-01] Verifies non-network unexpected exceptions propagate to global error handler."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1009988776655
+    thread_id = 792
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Data Migration",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        mock_deliver.side_effect = RuntimeError("Fatal DB or driver corruption")
+
+        with pytest.raises(RuntimeError, match="Fatal DB or driver corruption"):
+            await topics.topic_created_handler(update, context)
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_ERR_GREET_02_unauthorized(tmp_db_path, monkeypatch):
+    """[ERR-GREET-02] Unauthorized user creating forum topic in supergroup is ignored."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {12345})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 88
+    update, context = make_mock_topic_update(
+        user_id=99999,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Secret Topic",
+    )
+
+    with (
+        patch("src.handlers.topics.check_auth", wraps=topics.check_auth) as spy_check_auth,
+        patch("src.handlers.topics.db.save_topic", wraps=db.save_topic) as spy_save_topic,
+        patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver,
+    ):
+        await topics.topic_created_handler(update, context)
+
+        # THEN check_auth(update) MUST return False
+        spy_check_auth.assert_called_once_with(update)
+        assert topics.check_auth(update) is False
+
+        # AND the handler MUST return immediately without registering the topic in db.save_topic
+        spy_save_topic.assert_not_called()
+        record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+        assert record is None
+
+        # AND deliver_text MUST NOT be called
+        mock_deliver.assert_not_called()
+        context.bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_topic_created_handler_EDGE_GREET_03_duplicate_suppression_preregistered(
     tmp_db_path, monkeypatch
 ):
