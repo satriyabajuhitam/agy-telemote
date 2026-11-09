@@ -2,14 +2,15 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 import httpx
-import psutil
+import psutil  # type: ignore[import-untyped]
 from telegram import BotCommand, Update
 from telegram.error import NetworkError, TelegramError, TimedOut
 from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
     ApplicationBuilder,
-    CommandHandler,
+    BaseHandler,
+    CommandHandler as ExtCommandHandler,
     CallbackQueryHandler,
     ContextTypes,
     MessageHandler,
@@ -122,8 +123,8 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
             pass
 
 
-class DirectiveCommandHandler(CommandHandler):
-    """CommandHandler supporting hyphenated command aliases (e.g., /grill-me, /teamwork-preview).
+class DirectiveCommandHandler(ExtCommandHandler):
+    """CommandHandler supporting hyphenated command aliases, bot mentions, and whitespace.
 
     python-telegram-bot's default CommandHandler strictly validates commands against
     ^[\\da-z_]{1,32}$, rejecting hyphenated aliases that Telegram clients still deliver.
@@ -131,13 +132,13 @@ class DirectiveCommandHandler(CommandHandler):
 
     def __init__(
         self,
-        command: str | Sequence[str] | set[str],
+        command: str | Sequence[str] | set[str] | frozenset[str],
         callback: Callable[..., Any],
         filters: Optional[ext_filters.BaseFilter] = None,
         block: bool = True,
         has_args: Optional[bool | int] = None,
     ) -> None:
-        super(CommandHandler, self).__init__(callback, block=block)
+        BaseHandler.__init__(self, callback, block=block)
         if isinstance(command, str):
             commands = frozenset({command.lower()})
         else:
@@ -155,31 +156,48 @@ class DirectiveCommandHandler(CommandHandler):
     ) -> bool | tuple[list[str], bool | Optional[dict[str, Any]]] | None:
         if isinstance(update, Update) and update.effective_message:
             message = update.effective_message
-            if message.text and message.text.startswith("/"):
-                parts = message.text.split()
-                if not parts:
-                    return None
-                token = parts[0][1:]
-                bot_user = None
-                try:
-                    if message.get_bot():
-                        bot_user = message.get_bot().username
-                except Exception:
-                    bot_user = None
-                cmd_parts = token.split("@")
-                if len(cmd_parts) > 1 and bot_user:
-                    if cmd_parts[1].lower() != bot_user.lower():
+            if message.text:
+                stripped = message.text.strip()
+                if stripped.startswith("/"):
+                    parts = stripped.split()
+                    if not parts:
                         return None
-                cmd_name = cmd_parts[0].lower()
-                if cmd_name in self.commands:
-                    args = parts[1:]
-                    if not self._check_correct_args(args):
+                    token = parts[0][1:]
+                    bot = None
+                    try:
+                        bot = message.get_bot()
+                    except Exception:
+                        bot = None
+                    if not bot and hasattr(update, "get_bot"):
+                        try:
+                            bot = update.get_bot()
+                        except Exception:
+                            bot = None
+                    bot_user = getattr(bot, "username", None) if bot else None
+                    cmd_parts = token.split("@")
+                    if len(cmd_parts) > 2:
                         return None
-                    filter_result = self.filters.check_update(update)
-                    if filter_result:
-                        return args, filter_result
-                    return False
+                    if len(cmd_parts) == 2:
+                        target_bot = cmd_parts[1].strip()
+                        if not target_bot:
+                            return None
+                        if bot_user and target_bot.lower() != bot_user.lower():
+                            return None
+                    cmd_name = cmd_parts[0].lower()
+                    if cmd_name in self.commands:
+                        args = parts[1:]
+                        if not self._check_correct_args(args):
+                            return None
+                        filter_result = self.filters.check_update(update)
+                        if filter_result:
+                            return args, filter_result
+                        return False
         return None
+
+
+class CommandHandler(DirectiveCommandHandler):
+    """Resilient CommandHandler supporting leading/trailing whitespace, bot mentions, and standard commands."""
+
 
 
 def build_application(token: Optional[str] = None) -> Application:

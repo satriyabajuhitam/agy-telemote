@@ -1389,8 +1389,8 @@ async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             res_accounts = effective_api.get_accounts()
             if isinstance(res_accounts, (list, tuple)):
                 for item in res_accounts:
-                    if hasattr(item, "name") and getattr(item, "name"):
-                        n = str(getattr(item, "name")).strip()
+                    if hasattr(item, "name") and item.name:
+                        n = str(item.name).strip()
                         if n and n not in account_names:
                             account_names.append(n)
                         if getattr(item, "is_active", False) and n:
@@ -1429,8 +1429,8 @@ async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 for item in listed:
                     if isinstance(item, str) and item.strip() and item.strip() not in account_names:
                         account_names.append(item.strip())
-                    elif hasattr(item, "name") and getattr(item, "name"):
-                        item_name = str(getattr(item, "name")).strip()
+                    elif hasattr(item, "name") and item.name:
+                        item_name = str(item.name).strip()
                         if item_name and item_name not in account_names:
                             account_names.append(item_name)
                     elif isinstance(item, dict) and item.get("name"):
@@ -1473,8 +1473,8 @@ async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if active_account is None and hasattr(effective_api, "get_active_account") and callable(effective_api.get_active_account):
         try:
             active_info = effective_api.get_active_account()
-            if hasattr(active_info, "name") and getattr(active_info, "name"):
-                n = str(getattr(active_info, "name")).strip()
+            if hasattr(active_info, "name") and active_info.name:
+                n = str(active_info.name).strip()
                 if n:
                     active_account = n
             elif isinstance(active_info, dict) and active_info.get("name"):

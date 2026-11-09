@@ -1,7 +1,8 @@
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import httpx
 from pathlib import Path
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telegram import Chat, InlineKeyboardMarkup, Message, Update, User
@@ -7250,5 +7251,254 @@ async def test_switch_auth_gate_and_duplicate_callback(monkeypatch):
     with patch.dict("sys.modules", {"agy_switcher.api": mock_err_api}):
         await commands.switch_callback_handler(update_err, context_err)
     update_err.callback_query.answer.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_status_handler_threaded_root_cmd_01(tmp_db_path, tmp_path, monkeypatch):
+    """[CMD-01] Administrative command (/status) executed in Threaded Root executes and replies to user."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+    from src.handlers import messages
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot")
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=501,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/status",
+        message_thread_id=None,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=501, message=msg)
+
+    # 1. Verify handler matching in application: CommandHandler matches, not dropped by message_router
+    matched_handlers = [h for h in app.handlers[0] if h.check_update(update)]
+    assert len(matched_handlers) >= 1
+    assert matched_handlers[0].callback == commands.status_handler
+
+    # 2. Verify status_handler execution delivers system status, active session info, and project details
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.status_handler(update, MagicMock())
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "Assistant & Gateway Status Report" in reply_text
+        assert "Target Project:" in reply_text
+        assert tmp_path.name in reply_text
+        assert "General Thread" in reply_text
+        assert "CPU Usage:" in reply_text
+        assert "Memory:" in reply_text
+
+    # 3. Verify topic ingestion barrier drops fallback non-command updates in Threaded Root
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        fallback_msg = Message(
+            message_id=502,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            text="regular message in root",
+            message_thread_id=None,
+        )
+        fallback_update = Update(update_id=502, message=fallback_msg)
+        context = MagicMock()
+        context.bot.has_topics_enabled = True
+        await messages.message_router(fallback_update, context)
+        mock_dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_status_handler_bot_mention_and_whitespace_edge_cmd_01(tmp_db_path, tmp_path, monkeypatch):
+    """[EDGE-CMD-01] Command with bot mention suffix and whitespace in Threaded Root executed cleanly without dropping."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot")
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=503,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="  /status@AntigravityBot  ",
+        message_thread_id=None,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=503, message=msg)
+
+    # 1. Verify CommandHandler recognizes padded command with bot mention
+    matched_handlers = [h for h in app.handlers[0] if h.check_update(update)]
+    assert len(matched_handlers) >= 1
+    assert matched_handlers[0].callback == commands.status_handler
+
+    # 2. Verify status_handler executes cleanly and safe_reply delivers in Threaded Root
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.status_handler(update, MagicMock())
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "Assistant & Gateway Status Report" in reply_text
+        assert "General Thread" in reply_text
+        assert "Active Target Project:" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_commands_other_bot_mention_ignored_cmd_01(tmp_db_path, tmp_path, monkeypatch):
+    """[CMD-01 / EDGE-CMD-01] Commands directed at another bot (@OtherBot) MUST NOT be matched by CommandHandler."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot")
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+
+    # Test 1: Update where bot is attached to update via set_bot
+    msg_other = Message(
+        message_id=601,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="  /status@OtherBot  ",
+        message_thread_id=None,
+    )
+    update_other = Update(update_id=601, message=msg_other)
+    update_other.set_bot(app.bot)
+
+    # Status handler MUST NOT match
+    status_handlers = [h for h in app.handlers[0] if getattr(h, "callback", None) == commands.status_handler]
+    assert len(status_handlers) == 1
+    assert status_handlers[0].check_update(update_other) is None
+
+    # Test 2: Case insensitive bot username matching
+    msg_match_case = Message(
+        message_id=602,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/STATUS@antigravitybot",
+        message_thread_id=None,
+    )
+    update_match_case = Update(update_id=602, message=msg_match_case)
+    update_match_case.set_bot(app.bot)
+    assert status_handlers[0].check_update(update_match_case) is not None
+
+    # Test 3: Malformed bot mentions (multiple @ or empty mention)
+    for bad_text in ("/status@", "/status@AntigravityBot@Extra", "/status@@"):
+        bad_msg = Message(
+            message_id=603,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            text=bad_text,
+            message_thread_id=None,
+        )
+        bad_update = Update(update_id=603, message=bad_msg)
+        bad_update.set_bot(app.bot)
+        assert status_handlers[0].check_update(bad_update) is None
+
+
+@pytest.mark.asyncio
+async def test_administrative_commands_in_threaded_root_cmd_01(tmp_db_path, tmp_path, monkeypatch):
+    """[CMD-01] Ensure /help, /start, /quota, and /switch with whitespace and bot mentions match CommandHandler."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot")
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+
+    commands_to_test = [
+        ("  /start@AntigravityBot  ", commands.start_handler),
+        ("  /help@AntigravityBot  ", commands.help_handler),
+        ("  /quota@AntigravityBot  ", commands.quota_handler),
+        ("  /switch@AntigravityBot  ", commands.switch_handler),
+    ]
+
+    for text_cmd, expected_callback in commands_to_test:
+        msg = Message(
+            message_id=701,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            text=text_cmd,
+            message_thread_id=None,
+        )
+        update = Update(update_id=701, message=msg)
+        update.set_bot(app.bot)
+
+        matched = [h for h in app.handlers[0] if h.check_update(update)]
+        assert len(matched) >= 1, f"Expected command {text_cmd} to match a handler"
+        assert matched[0].callback == expected_callback, f"Expected {expected_callback} for {text_cmd}"
+
+
+@pytest.mark.asyncio
+async def test_command_arguments_preservation_cmd_01(tmp_db_path, tmp_path, monkeypatch):
+    """[CMD-01] Ensure command arguments with extra whitespace and bot mentions are preserved in args."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    await db.init_db(tmp_db_path)
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot")
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+
+    msg = Message(
+        message_id=801,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="   /model@AntigravityBot    flash    fast   ",
+        message_thread_id=None,
+    )
+    update = Update(update_id=801, message=msg)
+    update.set_bot(app.bot)
+
+    model_handler = next(h for h in app.handlers[0] if getattr(h, "callback", None) == commands.model_handler)
+    check_result = model_handler.check_update(update)
+    assert check_result is not None
+    args, filter_res = check_result
+    assert args == ["flash", "fast"]
+
+
 
 
