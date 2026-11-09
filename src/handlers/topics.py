@@ -33,6 +33,7 @@ BOT_COMMAND_ALIASES: frozenset[str] = frozenset(
         "teamwork-preview",
         "learn",
         "title",
+        "tittle",
         "rename",
         "effort",
         "quota",

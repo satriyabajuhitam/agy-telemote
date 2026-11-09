@@ -8011,3 +8011,192 @@ async def test_new_handler_general_badrequest_threaded_root_err_cmd_02(
         all_topics = await db.list_topics(777, db_path=tmp_db_path)
         assert len(all_topics) == 0
 
+
+@pytest.mark.asyncio
+async def test_tittle_command_with_arguments_renames_topic_typo_01(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[TYPO-01] Command /tittle with arguments renames topic via sync_topic_title identically to /title.
+
+    GIVEN an authorized user inside an active forum topic with thread_id = 44,
+    AND the user sends command "/tittle Core Pipeline Refactor",
+    WHEN the Telegram application processes the update via CommandHandler("tittle", commands.title_handler),
+    THEN title_handler MUST extract the argument "Core Pipeline Refactor",
+    AND sync_topic_title MUST be called with chat_id, thread_id = 44, title = "Core Pipeline Refactor", and bot,
+    AND the topic name in SQLite and Telegram visual forum tab MUST be updated,
+    AND a confirmation reply MUST be delivered to the user.
+    """
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    # Initial topic record
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Initial Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+    from src.handlers import topics
+
+    # 1. Verify BOT_COMMAND_ALIASES includes "tittle"
+    assert "tittle" in topics.BOT_COMMAND_ALIASES, "BOT_COMMAND_ALIASES must include 'tittle'"
+
+    # 2. Verify CommandHandler("tittle", commands.title_handler) is registered in build_application
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=4401,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/tittle Core Pipeline Refactor",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4401, message=msg)
+
+    # Verify CommandHandler matches and extracts args
+    matched_handlers = [
+        h for h in app.handlers[0]
+        if isinstance(h, src.bot.CommandHandler) and h.check_update(update)
+    ]
+    assert len(matched_handlers) >= 1, "No CommandHandler matched update for /tittle"
+    tittle_handler_obj = matched_handlers[0]
+    assert "tittle" in tittle_handler_obj.commands
+    assert tittle_handler_obj.callback == commands.title_handler
+
+    check_res = tittle_handler_obj.check_update(update)
+    assert check_res is not None and check_res is not False
+    extracted_args, _ = check_res
+    assert extracted_args == ["Core", "Pipeline", "Refactor"]
+
+    # 3. Execute title_handler with the update and context
+    context = MagicMock()
+    context.args = extracted_args
+    context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock()
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # Topic in SQLite updated
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Core Pipeline Refactor"
+
+        # Telegram visual forum tab updated
+        context.bot.edit_forum_topic.assert_called_once_with(777, 44, name="Core Pipeline Refactor")
+
+        # Confirmation reply delivered to the user
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "Core Pipeline Refactor" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_tittle_bare_registers_pending_action_typo_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[TYPO-02] Bare /tittle command registers PENDING_TITLE_RENAME and emits ForceReply.
+
+    GIVEN an authorized user inside an active forum topic with thread_id = 44,
+    AND the user sends bare command "/tittle" without arguments,
+    WHEN title_handler(update, context) executes,
+    THEN PendingActionTracker.set_pending MUST register PENDING_TITLE_RENAME for (chat_id, 44),
+    AND safe_reply MUST send a prompt with ForceReply(selective=True) asking for the new title,
+    AND no database or Telegram API update MUST occur until the user replies.
+    """
+    from telegram import ForceReply
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
+
+    PendingActionTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    # Pre-existing topic
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Original Name",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=4402,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/tittle",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4402, message=msg)
+
+    # Verify CommandHandler matches bare /tittle
+    matched_handlers = [
+        h for h in app.handlers[0]
+        if isinstance(h, src.bot.CommandHandler) and h.check_update(update)
+    ]
+    assert len(matched_handlers) >= 1, "No CommandHandler matched bare /tittle"
+    tittle_handler_obj = matched_handlers[0]
+    check_res = tittle_handler_obj.check_update(update)
+    assert check_res is not None and check_res is not False
+    extracted_args, _ = check_res
+    assert extracted_args == []
+
+    context = MagicMock()
+    context.args = extracted_args
+    context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock()
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # ForceReply sent
+        mock_reply.assert_called_once()
+        reply_kwargs = mock_reply.call_args[1]
+        reply_markup = reply_kwargs.get("reply_markup")
+        assert isinstance(reply_markup, ForceReply)
+        assert reply_markup.selective is True
+
+        reply_text = mock_reply.call_args[0][0]
+        assert "title" in reply_text.lower()
+
+        # PENDING_TITLE_RENAME registered for (777, 44)
+        assert PendingActionTracker.get_pending(777, 44) == PENDING_TITLE_RENAME
+
+        # No database or Telegram API update until user replies
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Original Name"
+        context.bot.edit_forum_topic.assert_not_called()
+
+
+setattr(test_tittle_command_with_arguments_renames_topic_typo_01, "TYPO-01", True)
+setattr(test_tittle_bare_registers_pending_action_typo_02, "TYPO-02", True)
+
+

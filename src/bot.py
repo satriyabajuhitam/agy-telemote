@@ -269,6 +269,7 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(DirectiveCommandHandler("teamwork-preview", commands.directive_handler))
     app.add_handler(CommandHandler("learn", commands.directive_handler))
     app.add_handler(CommandHandler("title", commands.title_handler))
+    app.add_handler(CommandHandler("tittle", commands.title_handler))
     app.add_handler(CommandHandler("rename", commands.title_handler))
     app.add_handler(CommandHandler("effort", commands.effort_handler))
     app.add_handler(CommandHandler("quota", commands.quota_handler))
