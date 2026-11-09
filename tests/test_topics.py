@@ -1,9 +1,10 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
-from telegram import Update, User, Chat, Message
+from telegram import Chat, ForceReply, Message, Update, User
 
 from src import config, db
 from src.handlers import topics
+from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
 from src.tasks import topic_queue
 
 
@@ -954,7 +955,6 @@ async def test_topic_created_handler_EDGE_GREET_03_duplicate_suppression_metadat
         context.bot.send_message.assert_not_called()
 
 
-
 @pytest.mark.asyncio
 @getattr(pytest.mark, "RECON-01")
 async def test_topic_created_handler_RECON_01_placeholder_reconciled(tmp_db_path, monkeypatch):
@@ -1168,4 +1168,136 @@ async def test_topic_created_handler_ERR_RECON_01_db_exception_resilience(tmp_db
         await topics.topic_created_handler(update, context)
         mock_update.assert_awaited_once()
         mock_deliver.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_name",
+    ["New Topic", "Topik Baru", "", "   ", "new topic", "topik baru"],
+)
+async def test_topic_created_handler_DESKTOP_01_proactive_rename_and_forcereply(
+    tmp_db_path, monkeypatch, raw_name
+):
+    """[DESKTOP-01] Native topic created with default name is proactively renamed in Telegram and triggers ForceReply."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 55
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name=raw_name,
+    )
+    context.bot.edit_forum_topic = AsyncMock()
+
+    PendingActionTracker.reset_default()
+
+    await topics.topic_created_handler(update, context)
+
+    expected_name = f"{config.PROJECT_DIR.name} (New Session)"
+
+    # THEN db.save_topic MUST be invoked with topic_name = f"{config.PROJECT_DIR.name} (New Session)"
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert record["topic_name"] == expected_name
+
+    # AND context.bot.edit_forum_topic MUST be called to proactively update the Telegram visual forum tab
+    context.bot.edit_forum_topic.assert_awaited_once_with(chat_id, thread_id, name=expected_name)
+
+    # AND PendingActionTracker.set_pending MUST register PENDING_TITLE_RENAME for (chat_id, 55)
+    assert PendingActionTracker.get_pending(chat_id, 55) == PENDING_TITLE_RENAME
+
+    # AND deliver_text MUST deliver a welcome greeting with a ForceReply(selective=True) prompt
+    context.bot.send_message.assert_awaited_once()
+    call_kwargs = context.bot.send_message.call_args[1]
+    assert call_kwargs["chat_id"] == chat_id
+    assert call_kwargs["message_thread_id"] == thread_id
+    assert "🏷️ Topik baru terdeteksi dengan judul default. Balas pesan ini untuk memberikan judul khusus untuk sesi topik ini." in call_kwargs["text"]
+    assert isinstance(call_kwargs.get("reply_markup"), ForceReply)
+    assert call_kwargs["reply_markup"].selective is True
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_DESKTOP_01_authentic_name_not_interfered(
+    tmp_db_path, monkeypatch
+):
+    """[DESKTOP-01] Authentic topic name does not trigger proactive rename or ForceReply."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 55
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Authentication Service",
+    )
+    context.bot.edit_forum_topic = AsyncMock()
+
+    PendingActionTracker.reset_default()
+
+    await topics.topic_created_handler(update, context)
+
+    # Database has authentic name
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert record["topic_name"] == "Authentication Service"
+
+    # edit_forum_topic NOT called
+    context.bot.edit_forum_topic.assert_not_called()
+
+    # No pending title rename registered
+    assert PendingActionTracker.get_pending(chat_id, 55) is None
+
+    # Normal greeting delivered without ForceReply
+    context.bot.send_message.assert_awaited_once()
+    call_kwargs = context.bot.send_message.call_args[1]
+    assert "🏷️ Topik baru terdeteksi" not in call_kwargs["text"]
+    assert call_kwargs.get("reply_markup") is None
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_ERR_DESKTOP_01_edit_forum_topic_exception_resilience(
+    tmp_db_path, monkeypatch
+):
+    """[ERR-DESKTOP-01] Telegram API error during proactive edit_forum_topic is handled gracefully without crashing."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 55
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="New Topic",
+    )
+    from telegram.error import TelegramError
+    context.bot.edit_forum_topic = AsyncMock(side_effect=TelegramError("Bot lacks can_manage_topics"))
+
+    PendingActionTracker.reset_default()
+
+    # Handler MUST NOT crash
+    await topics.topic_created_handler(update, context)
+
+    expected_name = f"{config.PROJECT_DIR.name} (New Session)"
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert record["topic_name"] == expected_name
+    assert PendingActionTracker.get_pending(chat_id, 55) == PENDING_TITLE_RENAME
+    context.bot.send_message.assert_awaited_once()
+
+
+setattr(test_topic_created_handler_DESKTOP_01_proactive_rename_and_forcereply, "DESKTOP-01", True)
+setattr(test_topic_created_handler_DESKTOP_01_authentic_name_not_interfered, "DESKTOP-01", True)
+setattr(test_topic_created_handler_ERR_DESKTOP_01_edit_forum_topic_exception_resilience, "DESKTOP-01", True)
+
+
+
 

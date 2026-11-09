@@ -1,12 +1,13 @@
 import logging
-from telegram import Update
+from telegram import ForceReply, Update
 from telegram.error import NetworkError, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
 from .. import config
 from .. import db
 from ..auth import check_auth
-from ..presentation import deliver_text, truncate_topic_title
+from ..intake import PendingActionTracker, PENDING_TITLE_RENAME
+from ..presentation import deliver_text, sync_topic_title, truncate_topic_title
 from ..tasks import topic_queue
 
 logger = logging.getLogger("agy-telemote.topics")
@@ -119,9 +120,11 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     model = config.DEFAULT_MODEL
     default_name = truncate_topic_title(f"{config.PROJECT_DIR.name} (New Session)")
+    clean_name = " ".join(raw_name.split()).lower()
+    is_default_desktop_name = (not clean_name) or (clean_name in ["new topic", "topik baru"])
     topic_name = (
         default_name
-        if not raw_name or raw_name.lower() in ["/start", "start", "new topic"]
+        if is_default_desktop_name or raw_name.lower() in ["/start", "start"]
         else raw_name
     )
 
@@ -138,6 +141,20 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     if is_bot_command_name(raw_name):
         return
 
+    reply_markup = None
+    if is_default_desktop_name:
+        try:
+            await sync_topic_title(chat_id, thread_id, default_name, context.bot)
+        except Exception as e:
+            logger.warning(
+                "Proactive desktop topic rename failed for chat %d, thread %d: %s",
+                chat_id,
+                thread_id,
+                e,
+            )
+        PendingActionTracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+        reply_markup = ForceReply(selective=True)
+
     safe_title = topic_name.replace("`", "")
     safe_project = config.PROJECT_DIR.name.replace("`", "")
     safe_path = str(config.PROJECT_DIR).replace("`", "")
@@ -148,8 +165,11 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
         f"• Model: `{model}`\n"
         "• Status: 🟢 Ready\n\n"
     )
+    if is_default_desktop_name:
+        msg += "🏷️ Topik baru terdeteksi dengan judul default. Balas pesan ini untuk memberikan judul khusus untuk sesi topik ini."
+
     try:
-        await deliver_text(context.bot, chat_id, thread_id, msg)
+        await deliver_text(context.bot, chat_id, thread_id, msg, reply_markup=reply_markup)
     except (NetworkError, TimedOut, TelegramError) as e:
         logger.warning(
             "Failed to deliver welcome message in chat %d, thread %d: %s", chat_id, thread_id, e
