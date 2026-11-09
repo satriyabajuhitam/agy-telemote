@@ -132,15 +132,23 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         current_topic.get("model", config.DEFAULT_MODEL) if current_topic else config.DEFAULT_MODEL
     )
 
-    args = context.args or []
-    custom_title = " ".join(args).strip() if args else ""
+    args = context.args if context else None
+    if args:
+        custom_title = " ".join(args).strip()
+    elif update.message and (update.message.text or update.message.caption):
+        raw_text = update.message.text or update.message.caption or ""
+        parts = raw_text.split(maxsplit=1)
+        custom_title = parts[1].strip() if len(parts) > 1 else ""
+    else:
+        custom_title = ""
 
     action_tracker: PendingActionTracker | None = None
     if context is not None and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
         action_tracker = context.bot_data.get("action_tracker")
     tracker = action_tracker or PendingActionTracker
     raw_title = custom_title if custom_title else f"{config.PROJECT_DIR.name} (New Session)"
-    clean_title = " ".join(raw_title.replace("\n", " ").split()).strip()
+    sanitized = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", raw_title)
+    clean_title = " ".join(sanitized.split()).strip()
     default_name = truncate_topic_title(
         " ".join(f"{config.PROJECT_DIR.name} (New Session)".replace("\n", " ").split())
     )
@@ -148,9 +156,11 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     target_project_path = str(config.PROJECT_DIR)
 
     try:
-        has_topics_enabled = (
-            getattr(context.bot, "has_topics_enabled", False) is True if context and context.bot else False
-        )
+        bot_has_topics = getattr(context.bot, "has_topics_enabled", False) if context and context.bot else False
+        bot_data_has_topics = False
+        if context and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+            bot_data_has_topics = bool(context.bot_data.get("has_topics_enabled", False))
+        has_topics_enabled = (bot_has_topics is True) or bot_data_has_topics
     except Exception:
         has_topics_enabled = False
     try:

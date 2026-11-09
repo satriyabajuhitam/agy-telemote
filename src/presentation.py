@@ -93,6 +93,35 @@ class TopicSyncResult(NamedTuple):
     message: str
 
 
+async def _persist_topic_title(
+    chat_id: int,
+    thread_id: int,
+    title: str,
+    db_path: Optional[Path] = None,
+) -> None:
+    topic = await db.get_topic(chat_id, thread_id, db_path=db_path)
+    if topic:
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=title,
+            workspace_path=topic.get("workspace_path"),
+            conversation_id=topic.get("conversation_id"),
+            model=topic.get("model", config.DEFAULT_MODEL),
+            last_synced_step_index=topic.get("last_synced_step_index"),
+            effort=topic.get("effort"),
+            db_path=db_path,
+        )
+    else:
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=title,
+            model=config.DEFAULT_MODEL,
+            db_path=db_path,
+        )
+
+
 async def sync_topic_title(
     chat_id: int,
     thread_id: int,
@@ -103,28 +132,11 @@ async def sync_topic_title(
     """Synchronizes topic title across local SQLite database and Telegram forum topic tabs."""
     safe_title = title.replace("`", "")
 
+    old_topic = await db.get_topic(chat_id, thread_id, db_path=db_path)
+    old_title = old_topic.get("topic_name") if old_topic else None
+
     try:
-        topic = await db.get_topic(chat_id, thread_id, db_path=db_path)
-        if topic:
-            await db.save_topic(
-                chat_id=chat_id,
-                thread_id=thread_id,
-                topic_name=title,
-                workspace_path=topic.get("workspace_path"),
-                conversation_id=topic.get("conversation_id"),
-                model=topic.get("model", config.DEFAULT_MODEL),
-                last_synced_step_index=topic.get("last_synced_step_index"),
-                effort=topic.get("effort"),
-                db_path=db_path,
-            )
-        else:
-            await db.save_topic(
-                chat_id=chat_id,
-                thread_id=thread_id,
-                topic_name=title,
-                model=config.DEFAULT_MODEL,
-                db_path=db_path,
-            )
+        await _persist_topic_title(chat_id, thread_id, title, db_path)
     except Exception as e:
         config.logger.error(
             "Database error saving topic title for chat %s thread %s: %s", chat_id, thread_id, e
@@ -140,7 +152,27 @@ async def sync_topic_title(
             if callable(edit_fn):
                 res = edit_fn(chat_id, thread_id, name=title)
                 if inspect.isawaitable(res):
-                    await res
+                    res = await res
+                if res is False:
+                    config.logger.warning(
+                        "Failed to rename forum topic %d in chat %d: Telegram API returned False",
+                        thread_id,
+                        chat_id,
+                    )
+                    if old_title:
+                        try:
+                            await _persist_topic_title(chat_id, thread_id, old_title, db_path)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            await db.delete_topic(chat_id, thread_id, db_path=db_path)
+                        except Exception:
+                            pass
+                    return TopicSyncResult(
+                        False,
+                        "⚠️ Failed to update topic title in Telegram.",
+                    )
         except RetryAfter as exc:
             delay = max(1, int(math.ceil(get_retry_delay(exc))))
             config.logger.warning(

@@ -62,6 +62,19 @@ async def post_init(application: Application) -> None:
             config.logger.info(
                 "Telegram Threaded Mode is DISABLED: 1-on-1 DMs will operate as single continuous sessions."
             )
+        try:
+            setattr(application.bot, "has_topics_enabled", bool(has_topics))
+            setattr(application.bot, "allows_users_to_create_topics", bool(allows_user_topics))
+        except (AttributeError, TypeError):
+            try:
+                object.__setattr__(application.bot, "has_topics_enabled", bool(has_topics))
+                object.__setattr__(application.bot, "allows_users_to_create_topics", bool(allows_user_topics))
+            except (AttributeError, TypeError):
+                setattr(type(application.bot), "has_topics_enabled", bool(has_topics))
+                setattr(type(application.bot), "allows_users_to_create_topics", bool(allows_user_topics))
+        if hasattr(application, "bot_data") and isinstance(application.bot_data, dict):
+            application.bot_data["has_topics_enabled"] = bool(has_topics)
+            application.bot_data["allows_users_to_create_topics"] = bool(allows_user_topics)
     except Exception as e:
         config.logger.warning("Failed to introspect bot capabilities during post_init: %s", e)
 
