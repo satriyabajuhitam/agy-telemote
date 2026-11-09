@@ -844,3 +844,50 @@ async def test_topic_created_handler_EDGE_GREET_03_consecutive_duplicate_event_s
         # AND deliver_text MUST NOT be called again
         mock_deliver.assert_not_called()
         context2.bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_EDGE_GREET_03_duplicate_suppression_metadata_preservation(
+    tmp_db_path, monkeypatch
+):
+    """[EDGE-GREET-03] Duplicate event with fallback message_id preserves custom session metadata without overwriting."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 77
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name="Original Session",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-preserved-777",
+        model="custom-high-effort",
+        last_synced_step_index=42,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=None,
+        created_name="Overwriting Attempt",
+    )
+    update.message.message_thread_id = None
+    update.message.message_id = thread_id
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        await topics.topic_created_handler(update, context)
+
+        record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == "Original Session"
+        assert record["conversation_id"] == "conv-preserved-777"
+        assert record["model"] == "custom-high-effort"
+        assert record["last_synced_step_index"] == 42
+
+        mock_deliver.assert_not_called()
+        context.bot.send_message.assert_not_called()
+
