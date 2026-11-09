@@ -57,9 +57,22 @@ def get_intake() -> MessageIntake:
 
 
 def is_threaded_mode(bot: object | None = None, chat: object | None = None) -> bool:
-    if bot is None or chat is None:
+    if chat is None:
         return False
     try:
+        is_forum = False
+        chat_dict = getattr(chat, "__dict__", {})
+        if hasattr(type(chat), "is_forum") or "is_forum" in chat_dict:
+            is_forum = chat.is_forum is True  # type: ignore[attr-defined]  # Dynamic introspection of chat forum capability
+        elif hasattr(chat, "is_forum"):
+            is_forum = getattr(chat, "is_forum", False) is True
+
+        if is_forum:
+            return True
+
+        if bot is None:
+            return False
+
         has_topics = False
         bot_dict = getattr(bot, "__dict__", {})
         if hasattr(type(bot), "has_topics_enabled") or "has_topics_enabled" in bot_dict:
@@ -81,14 +94,7 @@ def is_threaded_mode(bot: object | None = None, chat: object | None = None) -> b
                 elif hasattr(inner_bot, "has_topics_enabled"):
                     has_topics = getattr(inner_bot, "has_topics_enabled", False) is True
 
-        is_forum = False
-        chat_dict = getattr(chat, "__dict__", {})
-        if hasattr(type(chat), "is_forum") or "is_forum" in chat_dict:
-            is_forum = chat.is_forum is True  # type: ignore[attr-defined]  # Dynamic introspection of chat forum capability
-        elif hasattr(chat, "is_forum"):
-            is_forum = getattr(chat, "is_forum", False) is True
-
-        return bool(has_topics or is_forum)
+        return bool(has_topics)
     except Exception as exc:
         config.logger.warning("Failed to introspect threaded mode capabilities: %s", exc)
         return False
@@ -114,6 +120,8 @@ async def _deliver_root_orientation_notice(msg: Message, bot: Any, chat_id: int)
                 )
                 if delivery_result is not None:
                     sent = True
+            except (NetworkError, TimedOut):
+                raise
             except Exception:
                 sent = False
         if not sent and bot and hasattr(bot, "send_message"):
@@ -122,6 +130,9 @@ async def _deliver_root_orientation_notice(msg: Message, bot: Any, chat_id: int)
                 text=ROOT_ORIENTATION_NOTICE,
                 reply_markup=reply_markup,
             )
+            sent = True
+        elif not sent:
+            config.logger.warning("Failed to deliver active guidance orientation notice: delivery unconfirmed")
     except (TelegramError, NetworkError, TimedOut, Exception) as exc:
         config.logger.warning("Failed to deliver active guidance orientation notice: %s", exc)
 
@@ -172,7 +183,10 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             for k in expired:
                 _root_guidance_debounce.pop(k, None)
         _root_guidance_debounce[debounce_key] = now
-        await _deliver_root_orientation_notice(msg, bot, chat_id)
+        try:
+            await _deliver_root_orientation_notice(msg, bot, chat_id)
+        except (TelegramError, NetworkError, TimedOut, Exception) as exc:
+            config.logger.warning("Failed to deliver active guidance orientation notice: %s", exc)
         return
 
     await set_reaction(bot, chat_id, msg.message_id, "⚡")
