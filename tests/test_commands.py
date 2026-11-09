@@ -8381,6 +8381,240 @@ setattr(test_tittle_unauthorized_user_rejected_by_check_auth_err_typo_01, "ERR-T
 
 
 @pytest.mark.asyncio
+async def test_tittle_forbidden_permission_failure_notifies_user_err_typo_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-TYPO-02] Command /tittle encountering Telegram Forbidden permission failure notifies user gracefully.
+
+    GIVEN an authorized user in an active forum topic with thread_id = 44,
+    AND the user sends "/tittle Autonomous Agent Pipeline",
+    AND sync_topic_title encounters telegram.error.Forbidden("Not enough rights to edit forum topic"),
+    WHEN title_handler(update, context) processes the rename,
+    THEN the local SQLite database MUST still reflect the updated topic name,
+    AND safe_reply MUST notify the user that Telegram permissions were insufficient to rename the visual tab,
+    AND the handler MUST terminate cleanly without unhandled exceptions.
+    """
+    from telegram.error import Forbidden
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    # Initial topic record
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Initial Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=4405,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/tittle Autonomous Agent Pipeline",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4405, message=msg)
+
+    context = MagicMock()
+    context.args = ["Autonomous", "Agent", "Pipeline"]
+    context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock(
+        side_effect=Forbidden("Not enough rights to edit forum topic")
+    )
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # 1. Local SQLite database reflects the updated topic name
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Autonomous Agent Pipeline"
+
+        # 2. safe_reply notified user that Telegram permissions were insufficient to rename visual tab
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "permission" in reply_text.lower()
+        assert "Autonomous Agent Pipeline" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_tittle_forbidden_direct_exception_from_sync_notifies_user_err_typo_02(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-TYPO-02] Direct Forbidden exception from sync_topic_title caught gracefully by title_handler.
+
+    GIVEN an authorized user in an active forum topic with thread_id = 44,
+    AND the user sends "/tittle Autonomous Agent Pipeline",
+    AND sync_topic_title raises telegram.error.Forbidden("Not enough rights to edit forum topic"),
+    WHEN title_handler(update, context) processes the rename,
+    THEN title_handler MUST catch Forbidden,
+    AND the local SQLite database MUST still reflect the updated topic name,
+    AND safe_reply MUST notify the user that Telegram permissions were insufficient to rename the visual tab,
+    AND the handler MUST terminate cleanly without unhandled exceptions.
+    """
+    from telegram.error import Forbidden
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Initial Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=4407,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="/tittle Autonomous Agent Pipeline",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4407, message=msg)
+
+    context = MagicMock()
+    context.args = ["Autonomous", "Agent", "Pipeline"]
+    context.bot = MagicMock()
+
+    with patch(
+        "src.handlers.commands.sync_topic_title",
+        new_callable=AsyncMock,
+        side_effect=Forbidden("Not enough rights to edit forum topic"),
+    ), patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # 1. Local SQLite database reflects the updated topic name
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Autonomous Agent Pipeline"
+
+        # 2. safe_reply notified user that Telegram permissions were insufficient to rename visual tab
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert "permission" in reply_text.lower()
+        assert "Autonomous Agent Pipeline" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_tittle_excessive_length_and_control_chars_edge_typo_01(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[EDGE-TYPO-01] Command /tittle with excessive length and control characters sanitizes and truncates to 128 characters.
+
+    GIVEN an authorized user in an active forum topic with thread_id = 44,
+    AND the user sends "/tittle " + "A" * 150 + "\\x00\\x07",
+    WHEN title_handler(update, context) executes,
+    THEN control characters MUST be stripped from the title,
+    AND the title MUST be truncated cleanly to 128 characters via truncate_topic_title,
+    AND sync_topic_title MUST be invoked with the sanitized, truncated title,
+    AND SQLite and Telegram visual forum tab MUST be updated with the sanitized title.
+    """
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    # Initial topic record
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Initial Topic Name",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    raw_payload = "A" * 150 + "\x00\x07"
+    msg = Message(
+        message_id=4406,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text=f"/tittle {raw_payload}",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=4406, message=msg)
+
+    context = MagicMock()
+    context.args = [raw_payload]
+    context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock()
+
+    expected_sanitized_title = "A" * 128
+    assert len(expected_sanitized_title) == 128
+
+    with patch("src.handlers.commands.sync_topic_title", wraps=commands.sync_topic_title) as spy_sync, \
+         patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # 1. sync_topic_title MUST be invoked with the sanitized, truncated title
+        spy_sync.assert_awaited_once_with(777, 44, expected_sanitized_title, context.bot)
+
+        # 2. SQLite updated with sanitized, truncated title
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == expected_sanitized_title
+        assert len(topic["topic_name"]) == 128
+        assert "\x00" not in topic["topic_name"]
+        assert "\x07" not in topic["topic_name"]
+
+        # 3. Telegram visual forum tab updated with sanitized title
+        context.bot.edit_forum_topic.assert_awaited_once_with(777, 44, name=expected_sanitized_title)
+
+        # 4. Confirmation reply delivered
+        mock_reply.assert_called_once()
+        reply_text = mock_reply.call_args[0][0]
+        assert expected_sanitized_title in reply_text
+
+
+setattr(test_tittle_forbidden_permission_failure_notifies_user_err_typo_02, "ERR-TYPO-02", True)
+setattr(test_tittle_forbidden_direct_exception_from_sync_notifies_user_err_typo_02, "ERR-TYPO-02", True)
+setattr(test_tittle_excessive_length_and_control_chars_edge_typo_01, "EDGE-TYPO-01", True)
+
+
+@pytest.mark.asyncio
 async def test_duplicate_bare_tittle_command_refreshes_pending_action_edge_typo_02(
     tmp_db_path, tmp_path, monkeypatch
 ):
