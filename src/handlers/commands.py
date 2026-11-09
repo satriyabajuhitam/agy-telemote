@@ -1045,44 +1045,8 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     tracker.consume_pending(chat_id, thread_id)
-    try:
-        result = await sync_topic_title(chat_id, thread_id, sanitized_title, bot)
-        await safe_reply(update.message, result.message)
-    except Forbidden as exc:
-        config.logger.warning(
-            "Failed to rename forum topic %d in chat %d due to permissions: %s",
-            thread_id,
-            chat_id,
-            exc,
-        )
-        safe_title = sanitized_title.replace("`", "")
-        try:
-            topic = await db.get_topic(chat_id, thread_id)
-            if topic:
-                await db.save_topic(
-                    chat_id=chat_id,
-                    thread_id=thread_id,
-                    topic_name=sanitized_title,
-                    workspace_path=topic.get("workspace_path"),
-                    conversation_id=topic.get("conversation_id"),
-                    model=topic.get("model", config.DEFAULT_MODEL),
-                    last_synced_step_index=topic.get("last_synced_step_index"),
-                    effort=topic.get("effort"),
-                )
-            else:
-                await db.save_topic(
-                    chat_id=chat_id,
-                    thread_id=thread_id,
-                    topic_name=sanitized_title,
-                    model=config.DEFAULT_MODEL,
-                )
-        except Exception as db_exc:
-            config.logger.error("Database error saving topic title: %s", db_exc)
-
-        await safe_reply(
-            update.message,
-            f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed due to permissions.",
-        )
+    result = await sync_topic_title(chat_id, thread_id, sanitized_title, bot)
+    await safe_reply(update.message, result.message)
 
 
 rename_handler = title_handler

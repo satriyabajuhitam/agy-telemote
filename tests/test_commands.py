@@ -8457,13 +8457,13 @@ async def test_tittle_forbidden_permission_failure_notifies_user_err_typo_02(
 async def test_tittle_forbidden_direct_exception_from_sync_notifies_user_err_typo_02(
     tmp_db_path, tmp_path, monkeypatch
 ):
-    """[ERR-TYPO-02] Direct Forbidden exception from sync_topic_title caught gracefully by title_handler.
+    """[ERR-TYPO-02] Telegram Forbidden permission failure handled gracefully via sync_topic_title seam.
 
     GIVEN an authorized user in an active forum topic with thread_id = 44,
     AND the user sends "/tittle Autonomous Agent Pipeline",
-    AND sync_topic_title raises telegram.error.Forbidden("Not enough rights to edit forum topic"),
+    AND bot.edit_forum_topic encounters telegram.error.Forbidden("Not enough rights to edit forum topic"),
     WHEN title_handler(update, context) processes the rename,
-    THEN title_handler MUST catch Forbidden,
+    THEN sync_topic_title catches Forbidden and returns fallback TopicSyncResult,
     AND the local SQLite database MUST still reflect the updated topic name,
     AND safe_reply MUST notify the user that Telegram permissions were insufficient to rename the visual tab,
     AND the handler MUST terminate cleanly without unhandled exceptions.
@@ -8507,12 +8507,11 @@ async def test_tittle_forbidden_direct_exception_from_sync_notifies_user_err_typ
     context = MagicMock()
     context.args = ["Autonomous", "Agent", "Pipeline"]
     context.bot = MagicMock()
+    context.bot.edit_forum_topic = AsyncMock(
+        side_effect=Forbidden("Not enough rights to edit forum topic")
+    )
 
-    with patch(
-        "src.handlers.commands.sync_topic_title",
-        new_callable=AsyncMock,
-        side_effect=Forbidden("Not enough rights to edit forum topic"),
-    ), patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
         await commands.title_handler(update, context)
 
         # 1. Local SQLite database reflects the updated topic name
@@ -8525,6 +8524,11 @@ async def test_tittle_forbidden_direct_exception_from_sync_notifies_user_err_typ
         reply_text = mock_reply.call_args[0][0]
         assert "permission" in reply_text.lower()
         assert "Autonomous Agent Pipeline" in reply_text
+
+
+test_title_handler_forbidden_sync_fallback_err_typo_02 = (
+    test_tittle_forbidden_direct_exception_from_sync_notifies_user_err_typo_02
+)
 
 
 @pytest.mark.asyncio

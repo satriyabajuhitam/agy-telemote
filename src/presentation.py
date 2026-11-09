@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable, NamedTuple, Optional, TypeVar
 import httpx
 from telegram import ReactionTypeEmoji
 from telegram import error as tg_error
+from telegram._utils.types import ReplyMarkup
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 
@@ -288,7 +289,7 @@ async def deliver_text(
     thread_id: Optional[int],
     text: str,
     chunk_size: int = 2800,
-    reply_markup: Any = None,
+    reply_markup: ReplyMarkup | None = None,
 ) -> list[Any]:
     """Splits markdown text into clean Telegram HTML chunks, repairs tags,
     and delivers them sequentially with 3-attempt RetryAfter backoff and
