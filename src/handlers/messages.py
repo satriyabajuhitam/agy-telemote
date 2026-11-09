@@ -37,7 +37,7 @@ def get_intake() -> MessageIntake:
 
 
 async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not check_auth(update) or not update.message:
+    if not check_auth(update) or not update.message or not update.effective_chat:
         return
     msg = update.message
     if msg.forum_topic_created or msg.forum_topic_edited or msg.forum_topic_closed:

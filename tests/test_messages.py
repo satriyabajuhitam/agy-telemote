@@ -1488,7 +1488,10 @@ async def test_message_router_real_telegram_message_success(tmp_db_path, tmp_pat
         mock_dispatch.assert_called_once()
         (dispatched_prompt,) = mock_dispatch.call_args[0]
         assert dispatched_prompt.prompt.endswith("Fix the telemetry pipeline")
-        assert '<context source="telegram" sender="Developer" chat_type="supergroup" topic="General" message_id="42" />' in dispatched_prompt.prompt
+        assert (
+            '<context source="telegram" sender="Developer" chat_type="supergroup" topic="General" message_id="42" />'
+            in dispatched_prompt.prompt
+        )
         assert dispatched_prompt.chat_id == 777
         assert dispatched_prompt.thread_id == 0
 
@@ -1532,7 +1535,10 @@ async def test_message_router_real_telegram_message_forum_topic(tmp_db_path, tmp
         mock_dispatch.assert_called_once()
         (dispatched_prompt,) = mock_dispatch.call_args[0]
         assert dispatched_prompt.prompt.endswith("Check queue metrics")
-        assert '<context source="telegram" sender="Developer" chat_type="supergroup" topic="Topic-55" message_id="99" />' in dispatched_prompt.prompt
+        assert (
+            '<context source="telegram" sender="Developer" chat_type="supergroup" topic="Topic-55" message_id="99" />'
+            in dispatched_prompt.prompt
+        )
         assert dispatched_prompt.chat_id == 888
         assert dispatched_prompt.thread_id == 55
 
@@ -1693,12 +1699,99 @@ async def test_barrier_03_dedicated_topic_dispatch(tmp_db_path, tmp_path, monkey
         await messages.message_router(update, context)
 
         context.bot.set_message_reaction.assert_called_once()
+        reaction_call = context.bot.set_message_reaction.call_args[1]
+        assert reaction_call["message_id"] == 301
+        assert reaction_call["reaction"][0].emoji == "⚡"
+
         topic = await db.get_topic(999, 42)
         assert topic is not None
         assert topic["topic_name"] == "Topic-42"
         mock_dispatch.assert_called_once()
         (dispatched_prompt,) = mock_dispatch.call_args[0]
         assert dispatched_prompt.thread_id == 42
+        assert dispatched_prompt.chat_id == 999
+        assert "Add schema migration" in dispatched_prompt.prompt
+
+    await db.save_topic(
+        chat_id=999,
+        thread_id=44,
+        topic_name="Dedicated Topic 44",
+        workspace_path=str(mock_proj),
+        conversation_id="conv-44",
+        model=config.DEFAULT_MODEL,
+        last_synced_step_index=0,
+    )
+    msg_existing = Message(
+        message_id=302,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        from_user=user,
+        text="Continue migration work",
+        message_thread_id=44,
+    )
+    update_existing = Update(update_id=6, message=msg_existing)
+    context.bot.set_message_reaction.reset_mock()
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_existing, context)
+
+        context.bot.set_message_reaction.assert_called_once()
+        topic_existing = await db.get_topic(999, 44)
+        assert topic_existing is not None
+        assert topic_existing["topic_name"] == "Dedicated Topic 44"
+        assert topic_existing["conversation_id"] == "conv-44"
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        assert dispatched_prompt.thread_id == 44
+
+
+@pytest.mark.asyncio
+async def test_edge_barrier_02_out_of_order_topic_message(tmp_db_path, tmp_path, monkeypatch):
+    """[EDGE-BARRIER-02] Concurrency & out-of-order delivery: Dedicated topic message arriving before forum_topic_created status update."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "edge_barrier_02_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat = Chat(id=888, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Developer", is_bot=False)
+    msg = Message(
+        message_id=501,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="Refactor telemetry pipeline",
+        message_thread_id=105,
+    )
+    update = Update(update_id=105, message=msg)
+    context = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.set_message_reaction = AsyncMock()
+
+    assert await db.get_topic(888, 105) is None
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update, context)
+
+        context.bot.set_message_reaction.assert_called_once()
+        reaction_args = context.bot.set_message_reaction.call_args[1]
+        assert reaction_args["message_id"] == 501
+        assert reaction_args["reaction"][0].emoji == "⚡"
+
+        topic = await db.get_topic(888, 105)
+        assert topic is not None
+        assert topic["topic_name"] == "Topic-105"
+        assert topic["thread_id"] == 105
+        assert topic["workspace_path"] == str(mock_proj)
+
+        mock_dispatch.assert_called_once()
+        (dispatched_prompt,) = mock_dispatch.call_args[0]
+        assert dispatched_prompt.thread_id == 105
+        assert dispatched_prompt.chat_id == 888
+        assert "Refactor telemetry pipeline" in dispatched_prompt.prompt
 
 
 @pytest.mark.asyncio
@@ -1741,4 +1834,3 @@ async def test_barrier_err_01_bot_introspection_resilience(tmp_db_path, tmp_path
         # Resolves safely and falls back to flat mode
         flaky_bot.set_message_reaction.assert_called_once()
         mock_dispatch.assert_called_once()
-
