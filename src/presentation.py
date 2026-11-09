@@ -230,9 +230,12 @@ async def sync_topic_title(
                 f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed.",
             )
 
+    hint = ""
+    if thread_id > 0:
+        hint = " (if your Telegram app still displays the old title, switch topics or reopen the chat to refresh Telegram's cache)"
     return TopicSyncResult(
         True,
-        f"🏷️ Topic title updated to {safe_title}",
+        f"🏷️ Topic title updated to {safe_title}{hint}",
     )
 
 
