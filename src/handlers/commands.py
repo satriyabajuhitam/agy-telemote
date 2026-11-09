@@ -44,6 +44,7 @@ from ..presentation import (
     truncate_topic_title,
 )
 from ..tasks import topic_queue
+from .messages import is_threaded_mode
 
 
 _deleting_topics: set[tuple[int, int]] = set()
@@ -980,6 +981,12 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await safe_reply(update.message, msg)
 
 
+ROOT_RENAME_REJECTION_NOTICE: str = (
+    "⚠️ Tab 'All' (Root) tidak dapat diubah namanya. "
+    "Silakan jalankan /title <nama> di dalam tab topik yang bersangkutan."
+)
+
+
 async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
         return
@@ -989,24 +996,24 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     thread_id = update.message.message_thread_id or 0
 
-    try:
-        bot_has_topics = getattr(context.bot, "has_topics_enabled", False) if context and context.bot else False
-        bot_data_has_topics = False
-        if context and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
-            bot_data_has_topics = bool(context.bot_data.get("has_topics_enabled", False))
-        has_topics_enabled = (bot_has_topics is True) or bot_data_has_topics
-    except Exception:
-        has_topics_enabled = False
-    try:
-        is_forum = getattr(update.effective_chat, "is_forum", False) is True if update.effective_chat else False
-    except Exception:
-        is_forum = False
+    bot = None
+    if context is not None:
+        try:
+            bot = getattr(context, "bot", None)
+        except Exception:
+            bot = None
+    if bot is None and update.message is not None:
+        try:
+            bot = getattr(update.message, "get_bot", lambda: None)() or getattr(update.message, "_bot", None)
+        except Exception:
+            bot = None
 
-    if (has_topics_enabled or is_forum) and thread_id == 0:
-        await safe_reply(
-            update.message,
-            "⚠️ The General / Root topic cannot be renamed in Telegram. To rename a forum topic, please run `/title <new_title>` inside that specific topic tab.",
-        )
+    bot_data_has_topics = False
+    if context and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+        bot_data_has_topics = bool(context.bot_data.get("has_topics_enabled", False))
+
+    if (is_threaded_mode(bot, update.effective_chat) or bot_data_has_topics) and thread_id == 0:
+        await safe_reply(update.message, ROOT_RENAME_REJECTION_NOTICE)
         return
 
     action_tracker: PendingActionTracker | None = None
@@ -1028,6 +1035,7 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     sanitized_title = truncate_topic_title(clean_title).strip()
 
     if not sanitized_title:
+        # Idempotently register or refresh PENDING_TITLE_RENAME with renewed 5-minute TTL
         tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
         await safe_reply(
             update.message,

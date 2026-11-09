@@ -2026,7 +2026,10 @@ async def test_title_handler_general_thread_zero_with_topics_enabled_warns_user(
 
     update.message.reply_text.assert_called_once()
     reply_text = update.message.reply_text.call_args[0][0]
-    assert "General / Root topic cannot be renamed" in reply_text
+    assert (
+        "General / Root topic cannot be renamed" in reply_text
+        or "tidak dapat diubah namanya" in reply_text
+    )
     context.bot.edit_forum_topic.assert_not_called()
 
 
@@ -8200,3 +8203,182 @@ setattr(test_tittle_command_with_arguments_renames_topic_typo_01, "TYPO-01", Tru
 setattr(test_tittle_bare_registers_pending_action_typo_02, "TYPO-02", True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cmd_text,args,raw_thread_id",
+    [
+        ("/title Infrastructure Upgrades", ["Infrastructure", "Upgrades"], 0),
+        ("/title Infrastructure Upgrades", ["Infrastructure", "Upgrades"], None),
+        ("/tittle Infrastructure Upgrades", ["Infrastructure", "Upgrades"], 0),
+        ("/tittle Infrastructure Upgrades", ["Infrastructure", "Upgrades"], None),
+        ("/title", [], 0),
+        ("/tittle", [], 0),
+    ],
+)
+async def test_title_handler_root_rename_rejection_guard_root_rename_01(
+    tmp_db_path, tmp_path, monkeypatch, cmd_text, args, raw_thread_id
+):
+    """[ROOT-RENAME-01] Command /title or /tittle invoked in thread_id == 0 is rejected with explanatory message.
+
+    GIVEN a gateway instance with Threaded Mode active (is_threaded_mode(bot, chat) == True),
+    AND an authorized user sends "/title Infrastructure Upgrades" (or "/tittle") in Threaded Root (thread_id == 0),
+    WHEN title_handler(update, context) executes,
+    THEN the handler MUST detect thread_id == 0 under Threaded Mode,
+    AND safe_reply MUST deliver rejection notice "⚠️ Tab 'All' (Root) tidak dapat diubah namanya. Silakan jalankan /title <nama> di dalam tab topik yang bersangkutan.",
+    AND PendingActionTracker.set_pending MUST NOT register pending action for thread_id = 0,
+    AND sync_topic_title MUST NOT be invoked.
+    """
+    from src.intake import PendingActionTracker
+    from src.handlers.messages import is_threaded_mode
+
+    PendingActionTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=0,
+        topic_name="General",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+    monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Admin", is_bot=False)
+    msg = Message(
+        message_id=5001,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text=cmd_text,
+        message_thread_id=raw_thread_id,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=5001, message=msg)
+
+    # Verify is_threaded_mode returns True
+    assert is_threaded_mode(app.bot, chat) is True
+
+    mock_bot = MagicMock()
+    mock_bot.has_topics_enabled = True
+    mock_bot.edit_forum_topic = AsyncMock()
+
+    context = MagicMock()
+    context.args = args
+    context.bot = mock_bot
+
+    with patch("src.handlers.commands.sync_topic_title", new_callable=AsyncMock) as mock_sync, \
+         patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # 1. safe_reply delivered rejection notice
+        expected_notice = (
+            "⚠️ Tab 'All' (Root) tidak dapat diubah namanya. Silakan jalankan /title <nama> di dalam tab topik yang bersangkutan."
+        )
+        mock_reply.assert_called_once()
+        assert mock_reply.call_args[0][0] == expected_notice
+
+        # 2. sync_topic_title must not be invoked
+        mock_sync.assert_not_called()
+        context.bot.edit_forum_topic.assert_not_called()
+
+        # 3. PendingActionTracker.set_pending must not register pending action for thread_id = 0
+        assert PendingActionTracker.get_pending(777, 0) is None
+
+        # 4. DB topic for thread 0 preserved unchanged
+        topic = await db.get_topic(777, 0, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "General"
+
+
+@pytest.mark.asyncio
+async def test_tittle_unauthorized_user_rejected_by_check_auth_err_typo_01(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-TYPO-01] Unauthorized user sending /tittle is rejected by check_auth.
+
+    GIVEN a gateway configured with TELEGRAM_ALLOWED_USERS = {12345},
+    AND an unauthorized user with user_id = 99999 sends "/tittle Malicious Rename",
+    WHEN title_handler(update, context) executes,
+    THEN check_auth(update) MUST return False,
+    AND the handler MUST return immediately without replying or modifying any topic title.
+    """
+    from src.auth import check_auth
+    from src.intake import PendingActionTracker
+
+    PendingActionTracker.reset_default()
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {12345})
+    monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "GATEWAY_DIR", tmp_path / ".gateway")
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=777,
+        thread_id=44,
+        topic_name="Existing Topic",
+        db_path=tmp_db_path,
+    )
+
+    import src.bot
+
+    app = src.bot.build_application("123456:dummytoken")
+    mock_bot_user = User(
+        id=999, first_name="AntigravityBot", is_bot=True, username="AntigravityBot"
+    )
+    app.bot._bot_user = mock_bot_user
+
+    chat = Chat(id=777, type="supergroup", is_forum=True)
+    unauthorized_user = User(id=99999, first_name="Attacker", is_bot=False)
+    msg = Message(
+        message_id=5002,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=unauthorized_user,
+        text="/tittle Malicious Rename",
+        message_thread_id=44,
+    )
+    msg.set_bot(app.bot)
+    update = Update(update_id=5002, message=msg)
+
+    # 1. Verify check_auth fails closed
+    assert check_auth(update) is False
+
+    mock_bot = MagicMock()
+    mock_bot.edit_forum_topic = AsyncMock()
+
+    context = MagicMock()
+    context.args = ["Malicious", "Rename"]
+    context.bot = mock_bot
+
+    with patch("src.handlers.commands.sync_topic_title", new_callable=AsyncMock) as mock_sync, \
+         patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply:
+        await commands.title_handler(update, context)
+
+        # Handler returned immediately without replying
+        mock_reply.assert_not_called()
+        mock_sync.assert_not_called()
+        context.bot.edit_forum_topic.assert_not_called()
+
+        # No pending action registered
+        assert PendingActionTracker.get_pending(777, 44) is None
+
+        # Topic unchanged in database
+        topic = await db.get_topic(777, 44, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Existing Topic"
+
+
+setattr(test_title_handler_root_rename_rejection_guard_root_rename_01, "ROOT-RENAME-01", True)
+setattr(test_tittle_unauthorized_user_rejected_by_check_auth_err_typo_01, "ERR-TYPO-01", True)
