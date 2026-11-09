@@ -4746,10 +4746,10 @@ async def test_panic_event_dispatch_and_user_message(tmp_path: Path) -> None:
         from agy_memory.storage.store import MemoryStore
 
     try:
-        from agy_switcher.models import FleetQuotaSummary, RotationResult
+        from agy_switcher.models import FleetQuotaSummary, RotationResult  # noqa: F401
     except ImportError:
         sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
-        from agy_switcher.models import FleetQuotaSummary, RotationResult
+        from agy_switcher.models import FleetQuotaSummary
 
     tc = unittest.TestCase()
 
@@ -4934,18 +4934,18 @@ async def test_panic_debouncing_and_memory_absent(tmp_path: Path, caplog: pytest
     import logging
     import sys
     import unittest
-    from unittest.mock import MagicMock, patch
+    from unittest.mock import patch
 
     try:
-        from agy_memory.core.models import Category, MemoryRecord
-        from agy_memory.storage.store import MemoryStore
+        from agy_memory.core.models import Category, MemoryRecord  # noqa: F401
+        from agy_memory.storage.store import MemoryStore  # noqa: F401
     except ImportError:
         sys.path.insert(0, "/srv/agy-workspaces/booster/agy-memory/src")
-        from agy_memory.core.models import Category, MemoryRecord
-        from agy_memory.storage.store import MemoryStore
+        from agy_memory.core.models import MemoryRecord
+        from agy_memory.storage.store import MemoryStore  # noqa: F401
 
     try:
-        from agy_switcher.models import FleetQuotaSummary, RotationResult
+        from agy_switcher.models import FleetQuotaSummary, RotationResult  # noqa: F401
     except ImportError:
         sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
         from agy_switcher.models import FleetQuotaSummary, RotationResult
@@ -5174,7 +5174,6 @@ async def test_store_lock_resilience_and_corrupt_cache(tmp_path: Path, caplog: p
     - [PANIC-ERR-003]: When last_known_quota.json contains corrupt or empty data,
       format_fleet_exhaustion_notice falls back to exact safe default notice and logs a warning.
     """
-    import asyncio
     import logging
     import sqlite3
     import sys
@@ -5183,14 +5182,13 @@ async def test_store_lock_resilience_and_corrupt_cache(tmp_path: Path, caplog: p
 
     try:
         from agy_memory.core.models import Category, MemoryRecord
-        from agy_memory.storage.store import MemoryStore
+        from agy_memory.storage.store import MemoryStore  # noqa: F401
     except ImportError:
         sys.path.insert(0, "/srv/agy-workspaces/booster/agy-memory/src")
         from agy_memory.core.models import Category, MemoryRecord
-        from agy_memory.storage.store import MemoryStore
 
     try:
-        from agy_switcher.models import FleetQuotaSummary, RotationResult
+        from agy_switcher.models import FleetQuotaSummary, RotationResult  # noqa: F401
         import agy_switcher.api as switcher_api
         from agy_switcher.vault import AgySwitchEngine
     except ImportError:
@@ -5200,7 +5198,6 @@ async def test_store_lock_resilience_and_corrupt_cache(tmp_path: Path, caplog: p
         from agy_switcher.vault import AgySwitchEngine
 
     # Verify Target Seam availability in turn_runner module
-    import src.turn_runner as tr_module
     from src.turn_runner import (
         TurnRunner,
         TurnSession,
@@ -5568,7 +5565,7 @@ async def test_post_reset_recovery_and_concurrent_debounce(tmp_path: Path, caplo
         from agy_memory.storage.store import MemoryStore
 
     try:
-        from agy_switcher.models import FleetQuotaSummary, RotationResult
+        from agy_switcher.models import FleetQuotaSummary, RotationResult  # noqa: F401
     except ImportError:
         sys.path.insert(0, "/srv/agy-workspaces/booster/agy-switcher/scripts")
         from agy_switcher.models import FleetQuotaSummary, RotationResult

@@ -2078,3 +2078,186 @@ async def test_err_barrier_02_explicit_zero_thread_id_dropped(tmp_db_path, tmp_p
         mock_dispatch.assert_not_called()
         assert await db.get_topic(888, 0) is None
 
+
+@pytest.mark.parametrize("_scenario", ["INTRO-01"])
+@pytest.mark.asyncio
+async def test_intro_01_bot_bot_capability_activates_threaded_mode(_scenario, tmp_db_path, tmp_path, monkeypatch):
+    """Scenario [INTRO-01]: Bot instance with has_topics_enabled on bot.bot detects Threaded Mode."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "intro_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat_dm = Chat(id=777, type="private", is_forum=False)
+
+    mock_bot = MagicMock()
+    mock_bot.has_topics_enabled = False
+    mock_user_bot = MagicMock()
+    mock_user_bot.has_topics_enabled = True
+    mock_bot.bot = mock_user_bot
+
+    assert messages.is_threaded_mode(mock_bot, chat_dm) is True
+
+    user = User(id=123, first_name="Developer", is_bot=False)
+    msg_dm = Message(
+        message_id=801,
+        date=datetime.now(timezone.utc),
+        chat=chat_dm,
+        from_user=user,
+        text="Hello world",
+        message_thread_id=0,
+    )
+    update_dm = Update(update_id=801, message=msg_dm)
+    context = MagicMock()
+    context.bot = mock_bot
+    context.bot.set_message_reaction = AsyncMock()
+    context.bot.send_message = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_dm, context)
+
+        context.bot.set_message_reaction.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(777, 0) is None
+
+
+@pytest.mark.parametrize("_scenario", ["INTRO-02"])
+@pytest.mark.asyncio
+async def test_intro_02_bot_lacks_capability_falls_back_to_flat_mode(_scenario, tmp_db_path, tmp_path, monkeypatch):
+    """Scenario [INTRO-02]: Bot lacking has_topics_enabled detects Flat Mode and routes root message."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "intro_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat_dm = Chat(id=777, type="private", is_forum=False)
+
+    mock_bot = MagicMock()
+    mock_bot.has_topics_enabled = False
+    mock_user_bot = MagicMock()
+    mock_user_bot.has_topics_enabled = False
+    mock_bot.bot = mock_user_bot
+
+    assert messages.is_threaded_mode(mock_bot, chat_dm) is False
+    assert messages.is_threaded_mode(None, None) is False
+    assert messages.is_threaded_mode(mock_bot, None) is False
+    assert messages.is_threaded_mode(None, chat_dm) is False
+
+    user = User(id=123, first_name="Developer", is_bot=False)
+    msg_dm = Message(
+        message_id=802,
+        date=datetime.now(timezone.utc),
+        chat=chat_dm,
+        from_user=user,
+        text="Hello flat mode",
+        message_thread_id=0,
+    )
+    update_dm = Update(update_id=802, message=msg_dm)
+    context = MagicMock()
+    context.bot = mock_bot
+    context.bot.set_message_reaction = AsyncMock()
+    context.bot.send_message = AsyncMock()
+
+    with patch.object(messages.get_intake(), "handle_message", new=AsyncMock()) as mock_handle:
+        await messages.message_router(update_dm, context)
+
+        topic = await db.get_topic(777, 0)
+        assert topic is not None
+        assert topic["topic_name"] == "General"
+        mock_handle.assert_called_once_with(msg_dm, mock_bot)
+
+
+@pytest.mark.parametrize(
+    "error_type,error_factory",
+    [
+        ("RuntimeError", lambda: RuntimeError("bot property inspection failed")),
+        ("AttributeError", lambda: AttributeError("dynamic descriptor error on bot")),
+    ],
+)
+def test_is_threaded_mode_bot_bot_exception_resilience(error_type, error_factory):
+    """Stress-test: bot.bot property raising exception logs warning and returns False."""
+    chat = Chat(id=777, type="private", is_forum=False)
+
+    class BrokenBotBot:
+        @property
+        def bot(self):
+            raise error_factory()
+
+    mock_logger = MagicMock()
+    with patch.object(config, "logger", mock_logger):
+        result = messages.is_threaded_mode(BrokenBotBot(), chat)
+        assert result is False
+        assert mock_logger.warning.called
+        assert "Failed to introspect threaded mode capabilities" in mock_logger.warning.call_args[0][0]
+
+
+@pytest.mark.parametrize(
+    "error_type,error_factory",
+    [
+        ("RuntimeError", lambda: RuntimeError("topics property inspection failed")),
+        ("AttributeError", lambda: AttributeError("dynamic descriptor error on has_topics_enabled")),
+    ],
+)
+def test_is_threaded_mode_has_topics_exception_resilience(error_type, error_factory):
+    """Stress-test: has_topics_enabled property raising exception logs warning and returns False."""
+    chat = Chat(id=777, type="private", is_forum=False)
+
+    class BrokenTopicsBot:
+        @property
+        def has_topics_enabled(self):
+            raise error_factory()
+
+    mock_logger = MagicMock()
+    with patch.object(config, "logger", mock_logger):
+        result = messages.is_threaded_mode(BrokenTopicsBot(), chat)
+        assert result is False
+        assert mock_logger.warning.called
+        assert "Failed to introspect threaded mode capabilities" in mock_logger.warning.call_args[0][0]
+
+
+@pytest.mark.parametrize(
+    "error_type,error_factory",
+    [
+        ("RuntimeError", lambda: RuntimeError("chat is_forum inspection failed")),
+        ("AttributeError", lambda: AttributeError("dynamic descriptor error on is_forum")),
+    ],
+)
+def test_is_threaded_mode_chat_is_forum_exception_resilience(error_type, error_factory):
+    """Stress-test: chat.is_forum property raising exception logs warning and returns False."""
+    bot = MagicMock()
+    bot.has_topics_enabled = False
+    bot.bot = None
+
+    class BrokenChat:
+        @property
+        def is_forum(self):
+            raise error_factory()
+
+    mock_logger = MagicMock()
+    with patch.object(config, "logger", mock_logger):
+        result = messages.is_threaded_mode(bot, BrokenChat())
+        assert result is False
+        assert mock_logger.warning.called
+        assert "Failed to introspect threaded mode capabilities" in mock_logger.warning.call_args[0][0]
+
+
+def test_is_threaded_mode_none_parameters_resilience():
+    """Stress-test: None parameters safely return False without logging warnings."""
+    mock_logger = MagicMock()
+    with patch.object(config, "logger", mock_logger):
+        assert messages.is_threaded_mode(None, None) is False
+        assert messages.is_threaded_mode(MagicMock(), None) is False
+        assert messages.is_threaded_mode(None, Chat(id=777, type="private")) is False
+        mock_logger.warning.assert_not_called()
+
+
+
+
