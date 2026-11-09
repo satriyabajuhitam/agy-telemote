@@ -65,7 +65,7 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     chat_id = update.effective_chat.id
     thread_id = update.message.message_thread_id or update.message.message_id
-    if not thread_id:
+    if not thread_id or thread_id <= 0:
         return
     created = update.message.forum_topic_created
     raw_name = truncate_topic_title((created.name or "").strip()) if created else ""
@@ -74,14 +74,47 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
         "Native forum topic created in chat %d, thread %d: '%s'", chat_id, thread_id, raw_name
     )
 
-    # [EDGE-GREET-03] Suppress duplicate greeting if topic is already registered in DB (e.g. by /new or prior event)
+    # [EDGE-GREET-03] / [RECON-01] Opportunistic placeholder reconciliation or duplicate greeting suppression
     existing = await db.get_topic(chat_id, thread_id)
     if existing:
-        logger.info(
-            "Topic %d in chat %d already registered in DB, skipping native topic_created_handler",
-            thread_id,
-            chat_id,
-        )
+        existing_name = existing.get("topic_name")
+        if existing_name in [f"Topic-{thread_id}", "General"]:
+            is_authentic = (
+                bool(raw_name)
+                and not is_bot_command_name(raw_name)
+                and raw_name.lower() not in ["new topic", "topik baru", ""]
+            )
+            if is_authentic:
+                try:
+                    await db.update_topic_name(chat_id, thread_id, raw_name)
+                    logger.info(
+                        "Reconciled placeholder topic %d in chat %d ('%s' -> '%s')",
+                        thread_id,
+                        chat_id,
+                        existing_name,
+                        raw_name,
+                    )
+                except Exception as e:
+                    logger.error(
+                        "Failed to reconcile placeholder topic name for chat %d, thread %d: %s",
+                        chat_id,
+                        thread_id,
+                        e,
+                    )
+            else:
+                logger.info(
+                    "Topic %d in chat %d has placeholder '%s' but raw_name '%s' is not authentic; skipping reconciliation",
+                    thread_id,
+                    chat_id,
+                    existing_name,
+                    raw_name,
+                )
+        else:
+            logger.info(
+                "Topic %d in chat %d already registered with authentic title in DB, skipping native topic_created_handler",
+                thread_id,
+                chat_id,
+            )
         return
 
     model = config.DEFAULT_MODEL

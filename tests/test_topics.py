@@ -953,3 +953,219 @@ async def test_topic_created_handler_EDGE_GREET_03_duplicate_suppression_metadat
         mock_deliver.assert_not_called()
         context.bot.send_message.assert_not_called()
 
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "RECON-01")
+async def test_topic_created_handler_RECON_01_placeholder_reconciled(tmp_db_path, monkeypatch):
+    """[RECON-01] Late-arriving forum_topic_created updates placeholder Topic-<id> to authentic title."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 88
+
+    # GIVEN an out-of-order message auto-registered thread_id = 88 with placeholder "Topic-88"
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=f"Topic-{thread_id}",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db_path,
+    )
+
+    # AND the subsequent FORUM_TOPIC_CREATED update arrives with authentic title
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Database Migration Engine",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        # WHEN topic_created_handler(update, context) executes
+        await topics.topic_created_handler(update, context)
+
+        # THEN db.get_topic(chat_id, 88) detects placeholder and updates to authentic title
+        record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == "Database Migration Engine"
+
+        # AND deliver_text MUST NOT send a duplicate welcome greeting
+        mock_deliver.assert_not_called()
+        context.bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "RECON-01")
+async def test_topic_created_handler_RECON_01_general_placeholder_reconciled(tmp_db_path, monkeypatch):
+    """[RECON-01] Late-arriving forum_topic_created updates placeholder 'General' to authentic title."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 88
+
+    # GIVEN an out-of-order message auto-registered thread_id = 88 with placeholder "General"
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name="General",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Database Migration Engine",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        await topics.topic_created_handler(update, context)
+
+        record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == "Database Migration Engine"
+
+        mock_deliver.assert_not_called()
+        context.bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "RECON-02")
+async def test_topic_created_handler_RECON_02_authentic_title_preserved(tmp_db_path, monkeypatch):
+    """[RECON-02] Duplicate forum_topic_created for already-named topic is skipped without altering title."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 88
+
+    # GIVEN a topic with thread_id = 88 already registered in SQLite with authentic title "Authentication Service"
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name="Authentication Service",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db_path,
+    )
+
+    # AND a duplicate FORUM_TOPIC_CREATED update arrives with name "Authentication Service"
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Authentication Service",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver, \
+         patch("src.db.update_topic_name", new_callable=AsyncMock) as mock_update_name:
+        # WHEN topic_created_handler(update, context) executes
+        await topics.topic_created_handler(update, context)
+
+        # THEN db.get_topic detects authentic title, returns immediately without updating db
+        record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == "Authentication Service"
+        mock_update_name.assert_not_called()
+
+        # AND no duplicate greeting message MUST be sent
+        mock_deliver.assert_not_called()
+        context.bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_RECON_non_authentic_raw_name_ignored(tmp_db_path, monkeypatch):
+    """[RECON-01] Non-authentic raw_name (bot command, New Topic, Topik Baru) does not overwrite placeholder."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 88
+
+    for invalid_name in ["/stop", "stop", "New Topic", "Topik Baru", ""]:
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=f"Topic-{thread_id}",
+            workspace_path=str(config.PROJECT_DIR),
+            db_path=tmp_db_path,
+        )
+
+        update, context = make_mock_topic_update(
+            user_id=123,
+            chat_id=chat_id,
+            thread_id=thread_id,
+            created_name=invalid_name,
+        )
+
+        with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+            await topics.topic_created_handler(update, context)
+
+            record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+            assert record is not None
+            assert record["topic_name"] == f"Topic-{thread_id}"
+            mock_deliver.assert_not_called()
+            context.bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_RECON_invalid_thread_id(tmp_db_path, monkeypatch):
+    """[RECON] Invalid thread_id (<= 0) returns immediately without modifying database."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=0,
+        created_name="Some Title",
+    )
+    update.message.message_thread_id = 0
+    update.message.message_id = 0
+
+    with patch("src.db.get_topic", new_callable=AsyncMock) as mock_get:
+        await topics.topic_created_handler(update, context)
+        mock_get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_ERR_RECON_01_db_exception_resilience(tmp_db_path, monkeypatch):
+    """[ERR-RECON-01] Database error during placeholder reconciliation logs error without crashing handler."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 88
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=f"Topic-{thread_id}",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Search Indexing",
+    )
+
+    with patch("src.db.update_topic_name", side_effect=RuntimeError("SQLite write failure")) as mock_update, \
+         patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        # Handler MUST NOT crash
+        await topics.topic_created_handler(update, context)
+        mock_update.assert_awaited_once()
+        mock_deliver.assert_not_called()
+
