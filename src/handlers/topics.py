@@ -65,9 +65,14 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     chat_id = update.effective_chat.id
-    thread_id = update.message.message_thread_id or update.message.message_id
-    if not thread_id or thread_id <= 0:
+    raw_thread_id = (
+        update.message.message_thread_id
+        if update.message.message_thread_id is not None
+        else update.message.message_id
+    )
+    if type(raw_thread_id) is not int or raw_thread_id <= 0:
         return
+    thread_id = raw_thread_id
     created = update.message.forum_topic_created
     raw_name = truncate_topic_title((created.name or "").strip()) if created else ""
 
@@ -76,14 +81,25 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
     # [EDGE-GREET-03] / [RECON-01] Opportunistic placeholder reconciliation or duplicate greeting suppression
-    existing = await db.get_topic(chat_id, thread_id)
+    try:
+        existing = await db.get_topic(chat_id, thread_id)
+    except Exception as e:
+        logger.error(
+            "Failed to retrieve existing topic for chat %d, thread %d during reconciliation: %s",
+            chat_id,
+            thread_id,
+            e,
+        )
+        return
+
     if existing:
         existing_name = existing.get("topic_name")
         if existing_name in [f"Topic-{thread_id}", "General"]:
+            clean_raw_name = " ".join(raw_name.split()).lower()
             is_authentic = (
-                bool(raw_name)
+                bool(clean_raw_name)
                 and not is_bot_command_name(raw_name)
-                and raw_name.lower() not in ["new topic", "topik baru", ""]
+                and clean_raw_name not in ["new topic", "topik baru"]
             )
             if is_authentic:
                 try:
@@ -128,15 +144,24 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
         else raw_name
     )
 
-    await db.save_topic(
-        chat_id=chat_id,
-        thread_id=thread_id,
-        topic_name=topic_name,
-        workspace_path=str(config.PROJECT_DIR),
-        conversation_id=None,
-        model=model,
-        last_synced_step_index=0,
-    )
+    try:
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=topic_name,
+            workspace_path=str(config.PROJECT_DIR),
+            conversation_id=None,
+            model=model,
+            last_synced_step_index=0,
+        )
+    except Exception as e:
+        logger.error(
+            "Failed to save topic in chat %d, thread %d: %s",
+            chat_id,
+            thread_id,
+            e,
+        )
+        return
 
     if is_bot_command_name(raw_name):
         return
@@ -144,7 +169,14 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     reply_markup = None
     if is_default_desktop_name:
         try:
-            await sync_topic_title(chat_id, thread_id, default_name, context.bot)
+            sync_res = await sync_topic_title(chat_id, thread_id, default_name, context.bot)
+            if not sync_res.success:
+                logger.warning(
+                    "Proactive desktop topic rename failed for chat %d, thread %d: %s",
+                    chat_id,
+                    thread_id,
+                    sync_res.message,
+                )
         except Exception as e:
             logger.warning(
                 "Proactive desktop topic rename failed for chat %d, thread %d: %s",

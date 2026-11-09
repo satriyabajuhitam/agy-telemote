@@ -1,6 +1,7 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telegram import Chat, ForceReply, Message, Update, User
+from telegram.error import NetworkError, TelegramError, TimedOut
 
 from src import config, db
 from src.handlers import topics
@@ -1138,7 +1139,10 @@ async def test_topic_created_handler_RECON_invalid_thread_id(tmp_db_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_topic_created_handler_ERR_RECON_01_db_exception_resilience(tmp_db_path, monkeypatch):
+@getattr(pytest.mark, "ERR-RECON-01")
+async def test_topic_created_handler_ERR_RECON_01_db_exception_resilience(
+    tmp_db_path, monkeypatch, caplog
+):
     """[ERR-RECON-01] Database error during placeholder reconciliation logs error without crashing handler."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -1163,11 +1167,99 @@ async def test_topic_created_handler_ERR_RECON_01_db_exception_resilience(tmp_db
     )
 
     with patch("src.db.update_topic_name", side_effect=RuntimeError("SQLite write failure")) as mock_update, \
-         patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+         patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver, \
+         caplog.at_level("ERROR"):
         # Handler MUST NOT crash
         await topics.topic_created_handler(update, context)
         mock_update.assert_awaited_once()
         mock_deliver.assert_not_called()
+        assert "Failed to reconcile placeholder topic name" in caplog.text
+        assert "SQLite write failure" in caplog.text
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-RECON-01")
+async def test_topic_created_handler_ERR_RECON_01_get_topic_exception_resilience(
+    tmp_db_path, monkeypatch, caplog
+):
+    """[ERR-RECON-01] Unexpected exception during get_topic lookup logs error without crashing handler."""
+    import sqlite3
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 88
+
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Search Indexing",
+    )
+
+    with patch("src.db.get_topic", side_effect=sqlite3.OperationalError("database is locked")) as mock_get, \
+         patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver, \
+         caplog.at_level("ERROR"):
+        # Handler MUST NOT crash
+        await topics.topic_created_handler(update, context)
+        mock_get.assert_awaited_once()
+        mock_deliver.assert_not_called()
+        assert "database is locked" in caplog.text
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-RECON-01")
+@pytest.mark.parametrize(
+    "incoming_name",
+    ["/stop", "New Topic", "stop", "Topik Baru", "  /stop  ", "new topic"],
+)
+async def test_topic_created_handler_EDGE_RECON_01_command_or_desktop_placeholder(
+    tmp_db_path, monkeypatch, incoming_name
+):
+    """[EDGE-RECON-01] Late-arriving forum_topic_created with slash command or default desktop title does not overwrite placeholder."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 92
+
+    # GIVEN thread_id = 92 auto-registered in SQLite with placeholder name "Topic-92"
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=f"Topic-{thread_id}",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name=incoming_name,
+    )
+
+    with patch("src.db.update_topic_name", wraps=db.update_topic_name) as spy_update, \
+         patch("src.db.save_topic", wraps=db.save_topic) as spy_save, \
+         patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        # WHEN topic_created_handler executes
+        await topics.topic_created_handler(update, context)
+
+        # THEN update_topic_name and save_topic MUST NOT be called to overwrite the topic name
+        spy_update.assert_not_called()
+        spy_save.assert_not_called()
+
+        # AND the database record must remain untouched as "Topic-92"
+        record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == f"Topic-{thread_id}"
+
+        # AND template welcome greetings MUST remain suppressed
+        mock_deliver.assert_not_called()
+        context.bot.send_message.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1262,10 +1354,20 @@ async def test_topic_created_handler_DESKTOP_01_authentic_name_not_interfered(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "api_error",
+    [
+        TelegramError("Bot lacks can_manage_topics"),
+        TimedOut("Request timed out after 10s"),
+        NetworkError("Failed to reach Telegram servers"),
+    ],
+)
 async def test_topic_created_handler_ERR_DESKTOP_01_edit_forum_topic_exception_resilience(
-    tmp_db_path, monkeypatch
+    tmp_db_path, monkeypatch, caplog: pytest.LogCaptureFixture, api_error: Exception
 ):
-    """[ERR-DESKTOP-01] Telegram API error during proactive edit_forum_topic is handled gracefully without crashing."""
+    """[ERR-DESKTOP-01] Telegram API error during proactive edit_forum_topic is handled gracefully with error log without crashing."""
+    import logging
+
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     await db.init_db(tmp_db_path)
@@ -1278,13 +1380,13 @@ async def test_topic_created_handler_ERR_DESKTOP_01_edit_forum_topic_exception_r
         thread_id=thread_id,
         created_name="New Topic",
     )
-    from telegram.error import TelegramError
-    context.bot.edit_forum_topic = AsyncMock(side_effect=TelegramError("Bot lacks can_manage_topics"))
+    context.bot.edit_forum_topic = AsyncMock(side_effect=api_error)
 
     PendingActionTracker.reset_default()
 
-    # Handler MUST NOT crash
-    await topics.topic_created_handler(update, context)
+    with caplog.at_level(logging.WARNING):
+        # Handler MUST NOT crash
+        await topics.topic_created_handler(update, context)
 
     expected_name = f"{config.PROJECT_DIR.name} (New Session)"
     record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
@@ -1292,12 +1394,134 @@ async def test_topic_created_handler_ERR_DESKTOP_01_edit_forum_topic_exception_r
     assert record["topic_name"] == expected_name
     assert PendingActionTracker.get_pending(chat_id, 55) == PENDING_TITLE_RENAME
     context.bot.send_message.assert_awaited_once()
+    send_kwargs = context.bot.send_message.call_args[1]
+    assert isinstance(send_kwargs.get("reply_markup"), ForceReply)
+
+    # A warning or error log MUST be recorded with failure details
+    assert any(
+        record.name == "agy-telemote.topics"
+        and record.levelno >= logging.WARNING
+        and "proactive desktop topic rename failed" in record.message.lower()
+        and str(thread_id) in record.message
+        for record in caplog.records
+    )
 
 
 setattr(test_topic_created_handler_DESKTOP_01_proactive_rename_and_forcereply, "DESKTOP-01", True)
 setattr(test_topic_created_handler_DESKTOP_01_authentic_name_not_interfered, "DESKTOP-01", True)
 setattr(test_topic_created_handler_ERR_DESKTOP_01_edit_forum_topic_exception_resilience, "DESKTOP-01", True)
+setattr(test_topic_created_handler_ERR_DESKTOP_01_edit_forum_topic_exception_resilience, "ERR-DESKTOP-01", True)
 
 
+@pytest.mark.parametrize(
+    ("thread_id_val", "message_id_val"),
+    [
+        (None, 0),
+        (None, -1),
+        (None, None),
+        (None, "invalid"),
+        (None, True),
+        (None, 12.34),
+        (0, 0),
+        (0, 100),
+        (-1, 100),
+        (True, 100),
+    ],
+)
+@pytest.mark.asyncio
+async def test_topic_created_handler_EDGE_RECON_02_invalid_thread_identifier_defense(
+    thread_id_val, message_id_val, tmp_db_path, monkeypatch
+):
+    """[EDGE-RECON-02] Invalid or missing thread identifier is dropped immediately without DB queries or messages."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id_val,
+        created_name="Test Topic",
+    )
+    update.message.message_thread_id = thread_id_val
+    update.message.message_id = message_id_val
+
+    with (
+        patch("src.db.get_topic", new_callable=AsyncMock) as mock_get,
+        patch("src.db.save_topic", new_callable=AsyncMock) as mock_save,
+        patch("src.db.update_topic_name", new_callable=AsyncMock) as mock_update,
+        patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver,
+    ):
+        await topics.topic_created_handler(update, context)
+
+        mock_get.assert_not_called()
+        mock_save.assert_not_called()
+        mock_update.assert_not_called()
+        mock_deliver.assert_not_called()
+        context.bot.send_message.assert_not_called()
+        context.bot.edit_forum_topic.assert_not_called()
 
 
+setattr(
+    test_topic_created_handler_EDGE_RECON_02_invalid_thread_identifier_defense,
+    "EDGE-RECON-02",
+    True,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_name",
+    ["   ", "Topik Baru", "   \t\n  ", "  Topik Baru  "],
+)
+async def test_topic_created_handler_EDGE_DESKTOP_01_empty_or_whitespace_remediation(
+    tmp_db_path, monkeypatch, raw_name
+):
+    """[EDGE-DESKTOP-01] Topic created with empty or whitespace title triggers remediation."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 55
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name=raw_name,
+    )
+    context.bot.edit_forum_topic = AsyncMock()
+
+    PendingActionTracker.reset_default()
+
+    await topics.topic_created_handler(update, context)
+
+    expected_name = f"{config.PROJECT_DIR.name} (New Session)"
+
+    # THEN db.save_topic MUST be invoked with topic_name = f"{config.PROJECT_DIR.name} (New Session)"
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert record["topic_name"] == expected_name
+
+    # AND context.bot.edit_forum_topic MUST be called to synchronize the Telegram visual tab
+    context.bot.edit_forum_topic.assert_awaited_once_with(chat_id, thread_id, name=expected_name)
+
+    # AND PendingActionTracker.set_pending MUST register PENDING_TITLE_RENAME for the thread
+    assert PendingActionTracker.get_pending(chat_id, thread_id) == PENDING_TITLE_RENAME
+
+    # AND deliver_text MUST send the welcome greeting with ForceReply prompt
+    context.bot.send_message.assert_awaited_once()
+    call_kwargs = context.bot.send_message.call_args[1]
+    assert call_kwargs["chat_id"] == chat_id
+    assert call_kwargs["message_thread_id"] == thread_id
+    assert "🏷️ Topik baru terdeteksi dengan judul default. Balas pesan ini untuk memberikan judul khusus untuk sesi topik ini." in call_kwargs["text"]
+    assert isinstance(call_kwargs.get("reply_markup"), ForceReply)
+    assert call_kwargs["reply_markup"].selective is True
+
+
+setattr(
+    test_topic_created_handler_EDGE_DESKTOP_01_empty_or_whitespace_remediation,
+    "EDGE-DESKTOP-01",
+    True,
+)
