@@ -621,7 +621,18 @@ async def test_topic_created_handler_GREET_02_slash_command_suppression(
 
 
 @pytest.mark.asyncio
-async def test_topic_created_handler_EDGE_GREET_01_leading_whitespace(tmp_db_path, monkeypatch):
+@pytest.mark.parametrize(
+    "cmd_name,expected_sanitized",
+    [
+        ("   /help   ", "/help"),
+        ("   /stop   ", "/stop"),
+        ("\t/new\t", "/new"),
+        (" \n /status ", "/status"),
+    ],
+)
+async def test_topic_created_handler_EDGE_GREET_01_leading_whitespace(
+    tmp_db_path, monkeypatch, cmd_name, expected_sanitized
+):
     """[EDGE-GREET-01] Verifies that topic title with leading whitespace before slash command is sanitized and suppressed."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -633,16 +644,82 @@ async def test_topic_created_handler_EDGE_GREET_01_leading_whitespace(tmp_db_pat
         user_id=123,
         chat_id=chat_id,
         thread_id=thread_id,
-        created_name="   /help   ",
+        created_name=cmd_name,
     )
 
     await topics.topic_created_handler(update, context)
 
     record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
     assert record is not None
-    assert record["topic_name"] == "/help"
+    assert record["topic_name"] == expected_sanitized
 
     context.bot.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_name", ["", "   ", "\t  \n  ", " \t "])
+async def test_topic_created_handler_EDGE_GREET_02_empty_or_whitespace(
+    tmp_db_path, monkeypatch, empty_name
+):
+    """[EDGE-GREET-02] Verifies that empty or whitespace-only topic name defaults to Target Project session title."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1009988776655
+    thread_id = 792
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name=empty_name,
+    )
+
+    await topics.topic_created_handler(update, context)
+
+    expected_fallback = f"{config.PROJECT_DIR.name} (New Session)"
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert record["topic_name"] == expected_fallback
+    assert record["workspace_path"] == str(config.PROJECT_DIR)
+
+    context.bot.send_message.assert_awaited_once()
+    sent_text = context.bot.send_message.call_args[1]["text"]
+    assert expected_fallback in sent_text
+    assert "• Target Project:" in sent_text
+    assert "• Status: 🟢 Ready" in sent_text
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_EDGE_GREET_02_none_name(tmp_db_path, monkeypatch):
+    """[EDGE-GREET-02] Verifies that when forum_topic_created.name is None, topic_name falls back to default title."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1009988776655
+    thread_id = 793
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="",
+    )
+    update.message.forum_topic_created.name = None
+
+    await topics.topic_created_handler(update, context)
+
+    expected_fallback = f"{config.PROJECT_DIR.name} (New Session)"
+    record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+    assert record is not None
+    assert record["topic_name"] == expected_fallback
+    assert record["workspace_path"] == str(config.PROJECT_DIR)
+
+    context.bot.send_message.assert_awaited_once()
+    sent_text = context.bot.send_message.call_args[1]["text"]
+    assert expected_fallback in sent_text
+    assert "• Target Project:" in sent_text
+    assert "• Status: 🟢 Ready" in sent_text
 
 
 @pytest.mark.asyncio

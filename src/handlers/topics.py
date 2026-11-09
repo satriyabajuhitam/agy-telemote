@@ -83,7 +83,9 @@ async def topic_created_handler(update: Update, context: ContextTypes.DEFAULT_TY
     model = config.DEFAULT_MODEL
     default_name = truncate_topic_title(f"{config.PROJECT_DIR.name} (New Session)")
     topic_name = (
-        raw_name if raw_name.lower() not in ["/start", "start", "new topic", ""] else default_name
+        default_name
+        if not raw_name or raw_name.lower() in ["/start", "start", "new topic"]
+        else raw_name
     )
 
     await db.save_topic(
