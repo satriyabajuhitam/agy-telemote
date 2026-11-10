@@ -698,9 +698,9 @@ class TelegramProgressSink(ProgressSink):
         except Exception as e:
             logger.debug("Typing action failed: %s", e)
 
-    async def on_status(self, text: str) -> None:
+    async def on_status(self, text: Optional[str]) -> None:
         """Update ephemeral status message, debouncing frequent rapid edits."""
-        if not text:
+        if not text or not text.strip():
             return
 
         self._typing_suppressed = False

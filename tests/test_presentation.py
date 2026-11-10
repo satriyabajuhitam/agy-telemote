@@ -360,6 +360,120 @@ async def test_telegram_progress_sink_status_debouncing():
 
 
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-DEBOUNCE-RAPID-UPDATES")
+async def test_telegram_progress_sink_debounce_rapid_updates_edge_debounce_rapid_updates() -> None:
+    """[EDGE-DEBOUNCE-RAPID-UPDATES] Rapid status updates debounce cleanly without entity parse errors.
+
+    GIVEN a TelegramProgressSink instance with debounce_interval = 0.8,
+    AND three rapid status updates arrive within 0.2 seconds, each containing raw formatting characters (`_`, `*`, ` ` `),
+    WHEN on_status(text) is invoked for each update,
+    THEN intermediate updates MUST be debounced into a single edit task,
+    AND the final edit dispatched to Telegram MUST use parse_mode=None,
+    AND all raw formatting characters MUST render as literal plain text.
+    """
+    bot = AsyncMock()
+    bot.edit_message_text.return_value = MagicMock()
+    sink = TelegramProgressSink(
+        bot=bot, chat_id=10, thread_id=20, status_msg_id=123, debounce_interval=0.8
+    )
+    sink._last_edit_time = time.time()
+
+    u1 = "[Step 1] Initializing _container_ with *flags* `run_v1`"
+    u2 = "[Step 2] Processing _ast_ nodes with *scanner* `token_v2`"
+    u3 = "[Step 3] Finalizing _execution_ with *result* `output_v3`"
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        # 3 rapid status updates within 0.2s window
+        await sink.on_status(u1)
+        await sink.on_status(u2)
+        await sink.on_status(u3)
+
+        # Before debounce task resolves, intermediate updates are held back
+        assert bot.edit_message_text.call_count == 0
+        assert sink._debounce_task is not None
+
+        # Resolve debounce task
+        await sink._debounce_task
+
+    # Intermediate updates debounced into a single edit task
+    assert bot.edit_message_text.call_count == 1
+    call_kwargs = bot.edit_message_text.call_args.kwargs
+    assert call_kwargs["chat_id"] == 10
+    assert call_kwargs["message_id"] == 123
+    assert call_kwargs["text"] == u3
+    assert call_kwargs["parse_mode"] is None
+    # All raw formatting characters render as literal plain text
+    assert "_execution_" in call_kwargs["text"]
+    assert "*result*" in call_kwargs["text"]
+    assert "`output_v3`" in call_kwargs["text"]
+
+    # Also verify debounce behavior following initial status creation
+    init_bot = AsyncMock()
+    init_bot.send_message.return_value = MagicMock(message_id=456)
+    init_bot.edit_message_text.return_value = MagicMock()
+    fresh_sink = TelegramProgressSink(
+        bot=init_bot, chat_id=10, thread_id=20, debounce_interval=0.8
+    )
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        # Initial message send
+        await fresh_sink.on_status("Initial status")
+        assert init_bot.send_message.call_count == 1
+        assert init_bot.edit_message_text.call_count == 0
+
+        # Rapid updates within 0.2s of message creation
+        await fresh_sink.on_status(u1)
+        await fresh_sink.on_status(u2)
+        await fresh_sink.on_status(u3)
+
+        assert init_bot.edit_message_text.call_count == 0
+        assert fresh_sink._debounce_task is not None
+        await fresh_sink._debounce_task
+
+    assert init_bot.edit_message_text.call_count == 1
+    fresh_kwargs = init_bot.edit_message_text.call_args.kwargs
+    assert fresh_kwargs["text"] == u3
+    assert fresh_kwargs["parse_mode"] is None
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-EMPTY-STATUS-NOOP")
+async def test_telegram_progress_sink_empty_status_noop_edge_empty_status_noop() -> None:
+    """[EDGE-EMPTY-STATUS-NOOP] Empty or whitespace-only status updates are silent no-ops.
+
+    GIVEN a TelegramProgressSink instance,
+    AND a status invocation with empty string "" or None (or whitespace-only),
+    WHEN on_status(text) is called,
+    THEN on_status MUST return immediately without creating or editing messages,
+    AND no network requests MUST be dispatched to Telegram.
+    """
+    # 1. Fresh sink with no status message yet
+    bot_fresh = AsyncMock()
+    sink_fresh = TelegramProgressSink(bot=bot_fresh, chat_id=10, thread_id=20)
+
+    for empty_input in ("", None, "   ", "\t\r\n "):
+        await sink_fresh.on_status(empty_input)  # type: ignore[arg-type]
+
+    assert bot_fresh.send_message.call_count == 0
+    assert bot_fresh.edit_message_text.call_count == 0
+    assert sink_fresh.status_msg_id is None
+    assert sink_fresh._debounce_task is None
+
+    # 2. Existing sink with active status bubble
+    bot_active = AsyncMock()
+    sink_active = TelegramProgressSink(
+        bot=bot_active, chat_id=10, thread_id=20, status_msg_id=789
+    )
+
+    for empty_input in ("", None, "   ", "\t\r\n "):
+        await sink_active.on_status(empty_input)  # type: ignore[arg-type]
+
+    assert bot_active.send_message.call_count == 0
+    assert bot_active.edit_message_text.call_count == 0
+    assert sink_active.status_msg_id == 789
+    assert sink_active._debounce_task is None
+
+
+@pytest.mark.asyncio
 async def test_telegram_progress_sink_edit_status_error_handling():
     """Verify _edit_status_text handles RetryAfter, message not modified, and fallback."""
     bot = AsyncMock()
@@ -2206,4 +2320,275 @@ async def test_telegram_progress_sink_status_message_not_modified_EDGE_STATUS_ME
         assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 0
 
 
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_empty_milestone_noop_EDGE_EMPTY_MILESTONE_NOOP() -> None:
+    """[EDGE-EMPTY-MILESTONE-NOOP]: Empty or whitespace milestone returns False immediately
+    without calling delivery_fn, preserving _typing_suppressed state.
+    """
+    bot = AsyncMock()
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        status_msg_id=777,
+        delivery_fn=mock_delivery,
+    )
+    assert sink._typing_suppressed is False
+
+    # 1. Empty string milestone returns False and preserves suppression state
+    res_empty = await sink.on_milestone("")
+    assert res_empty is False
+    mock_delivery.assert_not_called()
+    assert sink._typing_suppressed is False
+    assert sink.status_msg_id == 777
+    bot.delete_message.assert_not_called()
+
+    # 2. Whitespace-only milestone returns False and preserves suppression state
+    res_spaces = await sink.on_milestone("   ")
+    assert res_spaces is False
+    mock_delivery.assert_not_called()
+    assert sink._typing_suppressed is False
+    assert sink.status_msg_id == 777
+
+    # 3. Multiline whitespace milestone
+    res_multiline = await sink.on_milestone("  \t\n  \r\n  ")
+    assert res_multiline is False
+    mock_delivery.assert_not_called()
+    assert sink._typing_suppressed is False
+
+    # 4. Verify typing heartbeat continues normally since typing was not suppressed
+    sink._last_typing_time -= 5.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_called_once_with(
+        chat_id=10,
+        message_thread_id=20,
+        action=ChatAction.TYPING,
+    )
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_default_complete_msg_suppression_EDGE_COMPLETE_DEFAULT_MSG() -> None:
+    """[EDGE-COMPLETE-DEFAULT-MSG]: Turns completing with empty text and no artifacts
+    deliver default completion banner and suppress typing indicators.
+    """
+    bot = AsyncMock()
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    assert sink._has_delivered_milestone is False
+    assert sink._typing_suppressed is False
+
+    # 1. Empty text and empty artifacts with no prior milestone delivers default banner
+    await sink.on_complete("", [])
+    bot.send_message.assert_called_once_with(
+        chat_id=10,
+        message_thread_id=20,
+        text="✅ Done! All instructions completed successfully.",
+    )
+    mock_delivery.assert_not_called()
+    assert sink._typing_suppressed is True
+
+    # Subsequent heartbeat must be silenced due to typing suppression
+    sink._last_typing_time -= 5.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_not_called()
+
+    # 2. Whitespace-only text and empty artifacts also delivers default banner and suppresses typing
+    bot_ws = AsyncMock()
+    sink_ws = TelegramProgressSink(
+        bot=bot_ws,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    assert sink_ws._has_delivered_milestone is False
+    assert sink_ws._typing_suppressed is False
+
+    await sink_ws.on_complete("   \n\t  ", [])
+    bot_ws.send_message.assert_called_once_with(
+        chat_id=10,
+        message_thread_id=20,
+        text="✅ Done! All instructions completed successfully.",
+    )
+    assert sink_ws._typing_suppressed is True
+
+    sink_ws._last_typing_time -= 5.0
+    await sink_ws.on_heartbeat()
+    bot_ws.send_chat_action.assert_not_called()
+
+    # 3. Direct message (root chat with thread_id=None) default banner delivery
+    bot_dm = AsyncMock()
+    sink_dm = TelegramProgressSink(
+        bot=bot_dm,
+        chat_id=10,
+        thread_id=None,
+        delivery_fn=mock_delivery,
+    )
+    await sink_dm.on_complete("", [])
+    bot_dm.send_message.assert_called_once_with(
+        chat_id=10,
+        message_thread_id=None,
+        text="✅ Done! All instructions completed successfully.",
+    )
+    assert sink_dm._typing_suppressed is True
+
+    # 4. Failed delivery of default completion message does not suppress typing
+    bot_fail = AsyncMock()
+    bot_fail.send_message.side_effect = RuntimeError("Telegram network drop")
+    sink_fail = TelegramProgressSink(
+        bot=bot_fail,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    await sink_fail.on_complete("", [])
+    assert sink_fail._typing_suppressed is False
+
+    sink_fail._last_typing_time -= 5.0
+    await sink_fail.on_heartbeat()
+    bot_fail.send_chat_action.assert_called_once_with(
+        chat_id=10,
+        message_thread_id=20,
+        action=ChatAction.TYPING,
+    )
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "FORMAT-DELIVERY-HTML-01")
+async def test_content_delivery_formatting_html_FORMAT_DELIVERY_HTML_01() -> None:
+    """[FORMAT-DELIVERY-HTML-01]: Milestone and completion content rendered via HTML parser.
+    GIVEN formatted agent response text containing markdown headers, code blocks, bold text, and lists,
+    WHEN on_milestone(text) or on_complete(text, artifacts) delegates to delivery_fn (deliver_text),
+    THEN text chunks MUST be transformed via markdown_to_telegram_html,
+    AND effective_bot.send_message MUST be invoked with parse_mode=ParseMode.HTML.
+    """
+    sample_text = (
+        "## Execution Summary\n\n"
+        "Here is the **critical finding** for our investigation:\n\n"
+        "```python\n"
+        "def compute_hash(data: bytes) -> str:\n"
+        "    return hashlib.sha256(data).hexdigest()\n"
+        "```\n\n"
+        "- Item Alpha: verified\n"
+        "- Item Beta: completed\n"
+    )
+
+    # 1. on_milestone delegation to default delivery_fn (deliver_text)
+    bot = AsyncMock()
+    msg_milestone = MagicMock(message_id=201)
+    bot.send_message.return_value = msg_milestone
+
+    sink = TelegramProgressSink(bot=bot, chat_id=123, thread_id=456)
+    milestone_ok = await sink.on_milestone(sample_text)
+    assert milestone_ok is True
+    bot.send_message.assert_called_once()
+    m_call = bot.send_message.call_args.kwargs
+    assert m_call["chat_id"] == 123
+    assert m_call["message_thread_id"] == 456
+    assert m_call["parse_mode"] == ParseMode.HTML
+    assert "<b>Execution Summary</b>" in m_call["text"]
+    assert "<b>critical finding</b>" in m_call["text"]
+    assert "<pre><code>" in m_call["text"]
+    assert "def compute_hash" in m_call["text"]
+    assert "• Item Alpha: verified" in m_call["text"]
+    assert "• Item Beta: completed" in m_call["text"]
+
+    # 2. on_complete delegation to default delivery_fn (deliver_text)
+    bot.send_message.reset_mock()
+    msg_complete = MagicMock(message_id=202)
+    bot.send_message.return_value = msg_complete
+
+    sink_complete = TelegramProgressSink(bot=bot, chat_id=123, thread_id=456)
+    await sink_complete.on_complete(sample_text, [])
+    bot.send_message.assert_called_once()
+    c_call = bot.send_message.call_args.kwargs
+    assert c_call["chat_id"] == 123
+    assert c_call["message_thread_id"] == 456
+    assert c_call["parse_mode"] == ParseMode.HTML
+    assert "<b>Execution Summary</b>" in c_call["text"]
+    assert "<b>critical finding</b>" in c_call["text"]
+    assert "<pre><code>" in c_call["text"]
+    assert "• Item Alpha: verified" in c_call["text"]
+
+    # 3. Delegation using effective_bot context wrapper
+    effective_bot = AsyncMock()
+    effective_bot.send_message.return_value = MagicMock(message_id=203)
+    bot_wrapper = MagicMock(spec=["bot"])
+    bot_wrapper.bot = effective_bot
+
+    sink_wrapper = TelegramProgressSink(bot=bot_wrapper, chat_id=789, thread_id=None)
+    wrapper_ok = await sink_wrapper.on_milestone(sample_text)
+    assert wrapper_ok is True
+    effective_bot.send_message.assert_called_once()
+    w_call = effective_bot.send_message.call_args.kwargs
+    assert w_call["chat_id"] == 789
+    assert w_call["message_thread_id"] is None
+    assert w_call["parse_mode"] == ParseMode.HTML
+    assert "<b>Execution Summary</b>" in w_call["text"]
+
+    # 4. on_complete with artifacts and markdown headers, code block without lang, and asterisk lists
+    effective_bot.send_message.reset_mock()
+    rich_completion = (
+        "# Root Title\n\n"
+        "```\n"
+        "raw code without language\n"
+        "```\n\n"
+        "* Bullet point one\n"
+        "* Bullet point two\n"
+    )
+    await sink_wrapper.on_complete(rich_completion, [])
+    effective_bot.send_message.assert_called_once()
+    rc_call = effective_bot.send_message.call_args.kwargs
+    assert rc_call["parse_mode"] == ParseMode.HTML
+    assert "<b>Root Title</b>" in rc_call["text"]
+    assert "<pre><code>raw code without language\n</code></pre>" in rc_call["text"]
+    assert "• Bullet point one" in rc_call["text"]
+    assert "• Bullet point two" in rc_call["text"]
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-DELIVERY-EMPTY-PAYLOAD")
+async def test_deliver_text_empty_whitespace_payload_EDGE_DELIVERY_EMPTY_PAYLOAD() -> None:
+    """[EDGE-DELIVERY-EMPTY-PAYLOAD]: Empty or whitespace-only delivery request returns empty list
+    without Telegram API dispatch.
+    GIVEN a delivery call to deliver_text with empty string "" or whitespace-only "   ",
+    WHEN deliver_text(bot, chat_id, thread_id, text) executes,
+    THEN deliver_text MUST return an empty list [] immediately,
+    AND zero Telegram send_message requests MUST be dispatched.
+    """
+    bot = AsyncMock()
+
+    # 1. Empty string returns [] immediately without dispatch
+    assert await deliver_text(bot, chat_id=123, thread_id=456, text="") == []
+    bot.send_message.assert_not_called()
+
+    # 2. Spaces-only string returns [] immediately without dispatch
+    assert await deliver_text(bot, chat_id=123, thread_id=456, text="   ") == []
+    bot.send_message.assert_not_called()
+
+    # 3. Newlines, tabs, carriage returns, mixed whitespace
+    for ws in ["\n", "\t", "\r\n", "  \n  \t  \r\n  "]:
+        assert await deliver_text(bot, chat_id=123, thread_id=None, text=ws) == []
+    bot.send_message.assert_not_called()
+
+    # 4. Zero thread_id or negative thread_id with whitespace payload
+    assert await deliver_text(bot, chat_id=123, thread_id=0, text="    ") == []
+    assert await deliver_text(bot, chat_id=123, thread_id=-1, text=" \t ") == []
+    bot.send_message.assert_not_called()
+
+    # 5. Effective bot wrapper with empty payload returns [] without dispatch
+    effective_bot = AsyncMock()
+    bot_wrapper = MagicMock(spec=["bot"])
+    bot_wrapper.bot = effective_bot
+    assert await deliver_text(bot_wrapper, chat_id=55, thread_id=77, text="   ") == []
+    effective_bot.send_message.assert_not_called()
+
+    # Total check: effective_bot send_message never invoked
+    assert bot.send_message.call_count == 0
+    assert effective_bot.send_message.call_count == 0
 
