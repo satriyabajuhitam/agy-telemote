@@ -259,6 +259,74 @@ async def test_telegram_progress_sink_unescaped_special_chars_edge_special_chars
 
 
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-STATUS-PAYLOAD-BOUNDS")
+async def test_telegram_progress_sink_payload_bounds_edge_status_payload_bounds() -> None:
+    """[EDGE-STATUS-PAYLOAD-BOUNDS] Extremely long status update is safely bounded to prevent Telegram payload rejection.
+
+    GIVEN a TelegramProgressSink instance with an active status bubble,
+    AND an incoming status text exceeding 4000 characters from voluminous tool execution output,
+    WHEN _edit_status_text(text) is invoked,
+    THEN the dispatched status text MUST be bounded within Telegram single-message limits (at most 4000 characters),
+    AND Telegram API MUST NOT reject the edit with BadRequest("Message is too long").
+    """
+    bot = AsyncMock()
+
+    async def mock_edit_message_text(*args: Any, **kwargs: Any) -> MagicMock:
+        sent_text = kwargs.get("text", "")
+        if len(sent_text) > MAX_STATUS_LENGTH:
+            raise BadRequest("Message is too long")
+        return MagicMock()
+
+    bot.edit_message_text.side_effect = mock_edit_message_text
+    sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20, status_msg_id=123)
+
+    voluminous_text = f"[Tool] execution output:\n{'X' * 5000}"
+    assert len(voluminous_text) > MAX_STATUS_LENGTH
+
+    res = await sink._edit_status_text(voluminous_text)
+
+    assert res is True
+    assert bot.edit_message_text.call_count == 1
+    call_kwargs = bot.edit_message_text.call_args.kwargs
+    assert len(call_kwargs["text"]) <= MAX_STATUS_LENGTH
+    assert len(call_kwargs["text"]) == MAX_STATUS_LENGTH
+    assert call_kwargs["text"] == voluminous_text[:MAX_STATUS_LENGTH]
+    assert call_kwargs["parse_mode"] is None
+
+    bot.edit_message_text.reset_mock()
+    sink._last_edit_time -= 2.0
+    another_voluminous_text = f"[Tool] another verbose output:\n{'Y' * 4500}"
+    await sink.on_status(another_voluminous_text)
+
+    assert bot.edit_message_text.call_count == 1
+    on_status_kwargs = bot.edit_message_text.call_args.kwargs
+    assert len(on_status_kwargs["text"]) <= MAX_STATUS_LENGTH
+    assert len(on_status_kwargs["text"]) == MAX_STATUS_LENGTH
+    assert on_status_kwargs["text"] == another_voluminous_text[:MAX_STATUS_LENGTH]
+    assert on_status_kwargs["parse_mode"] is None
+
+    init_bot = AsyncMock()
+
+    async def mock_send_message(*args: Any, **kwargs: Any) -> MagicMock:
+        sent_text = kwargs.get("text", "")
+        if len(sent_text) > MAX_STATUS_LENGTH:
+            raise BadRequest("Message is too long")
+        return MagicMock(message_id=456)
+
+    init_bot.send_message.side_effect = mock_send_message
+    fresh_sink = TelegramProgressSink(bot=init_bot, chat_id=10, thread_id=20)
+    await fresh_sink.on_status(voluminous_text)
+
+    assert init_bot.send_message.call_count == 1
+    init_kwargs = init_bot.send_message.call_args.kwargs
+    assert len(init_kwargs["text"]) <= MAX_STATUS_LENGTH
+    assert len(init_kwargs["text"]) == MAX_STATUS_LENGTH
+    assert init_kwargs["text"] == voluminous_text[:MAX_STATUS_LENGTH]
+    assert init_kwargs["parse_mode"] is None
+    assert fresh_sink.status_msg_id == 456
+
+
+@pytest.mark.asyncio
 async def test_telegram_progress_sink_status_debouncing():
     """Verify rapid status updates are debounced and only latest pending text is edited."""
     bot = AsyncMock()
