@@ -629,10 +629,11 @@ class TelegramProgressSink(ProgressSink):
             logger.warning("Gagal mengirim milestone Telegram: %s", e)
             return False
 
-    async def _safe_set_reaction(self, emoji: Optional[str] = "👍") -> None:
+    async def _safe_set_reaction(self, emoji: Optional[str] = "👍") -> bool:
         """Safely set or clear emoji reactions on the user's prompt message."""
         if self.user_message_id:
-            await set_reaction(self.bot, self.chat_id, self.user_message_id, emoji)
+            return await set_reaction(self.bot, self.chat_id, self.user_message_id, emoji)
+        return False
 
     async def _safe_cancel_debounce(self) -> None:
         """Cancel and await any running debounce task, clearing pending status text."""
@@ -814,12 +815,19 @@ class TelegramProgressSink(ProgressSink):
             return False
 
     async def on_complete(self, text: str, artifacts: list[str]) -> None:
-        """Clean up status bubble, set completion reaction, and deliver final response."""
+        """Clean up status bubble, deliver final response, and set completion reaction."""
         await self._safe_delete_status()
-        await self._safe_set_reaction("👍")
 
+        delivery_ok = False
         if text and text.strip():
-            await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
+            try:
+                sent = await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
+                if sent:
+                    delivery_ok = True
+                else:
+                    logger.error("Outbound delivery produced no delivered messages")
+            except Exception as e:
+                logger.error("Outbound delivery failed in on_complete: %s", e)
         elif not artifacts and not self._has_delivered_milestone:
             try:
                 effective_bot = (
@@ -833,8 +841,20 @@ class TelegramProgressSink(ProgressSink):
                         message_thread_id=self.send_thread_id,
                         text="✅ Done! All instructions completed successfully.",
                     )
+                    delivery_ok = True
+                else:
+                    logger.warning("Bot does not support send_message capability")
             except Exception as e:
                 logger.warning("Failed sending default completion message: %s", e)
+        else:
+            delivery_ok = True
+
+        if delivery_ok:
+            await self._safe_set_reaction("👍")
+        else:
+            ok = await self._safe_set_reaction("⚠️")
+            if not ok:
+                await self._safe_set_reaction(None)
 
     async def on_error(self, error: str) -> None:
         """Clean up status bubble, clear reaction, and deliver error notification."""

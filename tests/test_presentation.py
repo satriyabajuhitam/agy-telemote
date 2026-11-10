@@ -4,6 +4,7 @@ import ast
 from datetime import timedelta
 from pathlib import Path
 import time
+from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
@@ -679,6 +680,115 @@ async def test_safe_set_reaction_nested_bot_and_error_handling():
     # When set_message_reaction throws, error is absorbed
     nested_bot.bot.set_message_reaction.side_effect = RuntimeError("Reaction failed")
     await sink._safe_set_reaction("🔥")
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "FALLBACK-02")
+async def test_telegram_progress_sink_on_complete_sequences_delivery_before_reaction_fallback_02():
+    """[FALLBACK-02] TelegramProgressSink on_complete sets thumbs up reaction
+    only after confirmed successful delivery of the response text.
+    """
+    bot = AsyncMock()
+    call_order: list[str] = []
+
+    async def fake_delivery(
+        bot_arg: Any, chat_id_arg: int, thread_id_arg: Optional[int], text_arg: str
+    ) -> list[Any]:
+        call_order.append(f"delivery:{text_arg}")
+        mock_msg = MagicMock()
+        return [mock_msg]
+
+    async def fake_set_reaction(chat_id: int, message_id: int, reaction: list[Any]) -> bool:
+        emoji = reaction[0].emoji if reaction else ""
+        call_order.append(f"reaction:{emoji}:{message_id}")
+        return True
+
+    bot.set_message_reaction = AsyncMock(side_effect=fake_set_reaction)
+
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=12345,
+        thread_id=99,
+        user_message_id=501,
+        delivery_fn=fake_delivery,
+    )
+
+    turn_text = "Refactoring completed successfully"
+    await sink.on_complete(turn_text, artifacts=[])
+
+    assert call_order == [
+        "delivery:Refactoring completed successfully",
+        "reaction:👍:501",
+    ]
+    bot.set_message_reaction.assert_called_once()
+    kwargs = bot.set_message_reaction.call_args.kwargs
+    assert kwargs["message_id"] == 501
+    assert len(kwargs["reaction"]) == 1
+    assert kwargs["reaction"][0].emoji == "👍"
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-FALLBACK-01")
+async def test_telegram_progress_sink_on_complete_unrecoverable_delivery_sets_warning_err_fallback_01():
+    """[ERR-FALLBACK-01] Unrecoverable delivery failure (TelegramError) sets warning reaction
+    instead of thumbs up and prevents false-green indicator.
+    """
+    bot = AsyncMock()
+    mock_delivery = AsyncMock(side_effect=TelegramError("Network down / unreachable"))
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=12345,
+        thread_id=99,
+        user_message_id=501,
+        delivery_fn=mock_delivery,
+    )
+
+    await sink.on_complete("Refactoring completed successfully", artifacts=[])
+
+    # Ensure 👍 was NEVER called
+    for call in bot.set_message_reaction.call_args_list:
+        reactions = call.kwargs.get("reaction") or []
+        for r in reactions:
+            assert getattr(r, "emoji", None) != "👍"
+
+    # Ensure ⚠️ was called on message_id=501
+    bot.set_message_reaction.assert_called_once()
+    kwargs = bot.set_message_reaction.call_args.kwargs
+    assert kwargs["message_id"] == 501
+    assert len(kwargs["reaction"]) == 1
+    assert kwargs["reaction"][0].emoji == "⚠️"
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-FALLBACK-01")
+async def test_telegram_progress_sink_on_complete_zero_delivered_messages_sets_warning_err_fallback_01():
+    """[ERR-FALLBACK-01] Delivery returning empty message list sets warning reaction
+    instead of thumbs up.
+    """
+    bot = AsyncMock()
+    mock_delivery = AsyncMock(return_value=[])
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=12345,
+        thread_id=99,
+        user_message_id=501,
+        delivery_fn=mock_delivery,
+    )
+
+    await sink.on_complete("Refactoring completed successfully", artifacts=[])
+
+    # Ensure 👍 was NEVER called
+    for call in bot.set_message_reaction.call_args_list:
+        reactions = call.kwargs.get("reaction") or []
+        for r in reactions:
+            assert getattr(r, "emoji", None) != "👍"
+
+    # Ensure ⚠️ was called on message_id=501
+    bot.set_message_reaction.assert_called_once()
+    kwargs = bot.set_message_reaction.call_args.kwargs
+    assert kwargs["message_id"] == 501
+    assert len(kwargs["reaction"]) == 1
+    assert kwargs["reaction"][0].emoji == "⚠️"
 
 
 def test_get_retry_delay():
