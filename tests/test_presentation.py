@@ -2592,3 +2592,315 @@ async def test_deliver_text_empty_whitespace_payload_EDGE_DELIVERY_EMPTY_PAYLOAD
     assert bot.send_message.call_count == 0
     assert effective_bot.send_message.call_count == 0
 
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_status_network_resilience_ERR_STATUS_NETWORK(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[ERR-STATUS-NETWORK]: Resilient error handling when status edit encounters upstream network error.
+    GIVEN a TelegramProgressSink instance with an active status message,
+    AND safe_edit_message_text encounters a telegram.error.NetworkError or TimedOut during a status edit,
+    WHEN _edit_status_text(text) executes,
+    THEN the network exception MUST be safely caught and logged,
+    AND _edit_status_text MUST NOT raise an uncaught exception,
+    AND subsequent status updates MUST continue to be accepted.
+    """
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=123, status_msg_id=1001)
+
+    # 1. NetworkError during status edit
+    bot.edit_message_text.side_effect = NetworkError("Connection reset by peer")
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        res = await sink._edit_status_text("Processing step 1...")
+        assert res is False
+        assert sink.status_msg_id == 1001
+        warning_logs = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warning_logs) >= 1
+        assert any(
+            "network" in rec.message.lower() or "connection" in rec.message.lower()
+            for rec in warning_logs
+        )
+
+    # 2. TimedOut during status edit
+    bot.edit_message_text.reset_mock()
+    bot.edit_message_text.side_effect = TimedOut("Request timed out")
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        res = await sink._edit_status_text("Processing step 2...")
+        assert res is False
+        assert sink.status_msg_id == 1001
+        warning_logs = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warning_logs) >= 1
+        assert any(
+            "timeout" in rec.message.lower()
+            or "timed out" in rec.message.lower()
+            or "network" in rec.message.lower()
+            for rec in warning_logs
+        )
+
+    # 3. Direct safe_edit_message_text with NetworkError & TimedOut
+    bot.edit_message_text.reset_mock()
+    bot.edit_message_text.side_effect = NetworkError("Network unreachable")
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        safe_res = await safe_edit_message_text(
+            bot, chat_id=123, message_id=1001, text="Direct edit"
+        )
+        assert safe_res is False
+        warning_logs = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warning_logs) >= 1
+
+    bot.edit_message_text.reset_mock()
+    bot.edit_message_text.side_effect = TimedOut("Timed out waiting for response")
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        safe_res = await safe_edit_message_text(
+            bot, chat_id=123, message_id=1001, text="Direct edit 2"
+        )
+        assert safe_res is False
+        warning_logs = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warning_logs) >= 1
+
+    # 4. Subsequent status updates continue to be accepted
+    bot.edit_message_text.reset_mock()
+    bot.edit_message_text.side_effect = None
+    bot.edit_message_text.return_value = MagicMock(message_id=1001)
+
+    # Explicit _edit_status_text accepts update
+    recovered = await sink._edit_status_text("Processing step 3 - recovered")
+    assert recovered is True
+    bot.edit_message_text.assert_called_once()
+
+    # on_status with debounce elapsed accepts update
+    bot.edit_message_text.reset_mock()
+    sink._last_edit_time = 0.0  # Force debounce window to have elapsed
+    await sink.on_status("Processing step 4 - on_status")
+    bot.edit_message_text.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_status_bad_request_resilience_ERR_STATUS_BAD_REQUEST(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[ERR-STATUS-BAD_REQUEST]: Status edit handles Telegram BadRequest without raising.
+    GIVEN a TelegramProgressSink instance with status_msg_id = 456,
+    AND Telegram returns BadRequest("Message to edit not found") or BadRequest("Chat not found"),
+    WHEN _edit_status_text(text) executes,
+    THEN safe_edit_message_text MUST return False,
+    AND the error MUST be logged cleanly without crashing the progress sink or aborting turn execution.
+    """
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=123, status_msg_id=456)
+
+    # 1. BadRequest("Message to edit not found") via _edit_status_text
+    bot.edit_message_text.side_effect = BadRequest("Message to edit not found")
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        res = await sink._edit_status_text("Updated status text")
+        assert res is False
+        warning_logs = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warning_logs) >= 1
+        assert any(
+            "not found" in rec.message.lower() or "badrequest" in rec.message.lower()
+            for rec in warning_logs
+        )
+
+    # 2. BadRequest("Chat not found") via _edit_status_text
+    bot.edit_message_text.reset_mock()
+    bot.edit_message_text.side_effect = BadRequest("Chat not found")
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        res = await sink._edit_status_text("Updated status text")
+        assert res is False
+        warning_logs = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warning_logs) >= 1
+        assert any(
+            "chat" in rec.message.lower() or "not found" in rec.message.lower()
+            for rec in warning_logs
+        )
+
+    # 3. Direct safe_edit_message_text with parse_mode=ParseMode.HTML must NOT fallback to plain text on missing message/chat
+    bot.edit_message_text.reset_mock()
+    bot.edit_message_text.side_effect = BadRequest("Bad Request: message to edit not found")
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        res = await safe_edit_message_text(
+            bot,
+            chat_id=123,
+            message_id=456,
+            text="<b>Formatted text</b>",
+            parse_mode=ParseMode.HTML,
+        )
+        assert res is False
+        # Must only call edit_message_text once (no useless plain-text fallback retry for non-existent message)
+        assert bot.edit_message_text.call_count == 1
+        warning_logs = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warning_logs) >= 1
+
+    bot.edit_message_text.reset_mock()
+    bot.edit_message_text.side_effect = BadRequest("Bad Request: chat not found")
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        res = await safe_edit_message_text(
+            bot,
+            chat_id=123,
+            message_id=456,
+            text="<b>Formatted text</b>",
+            parse_mode=ParseMode.HTML,
+        )
+        assert res is False
+        # Must only call edit_message_text once (no useless plain-text fallback retry for non-existent chat)
+        assert bot.edit_message_text.call_count == 1
+        warning_logs = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warning_logs) >= 1
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-DELIVERY-FAIL")
+async def test_telegram_progress_sink_delivery_failure_preserves_typing_ERR_DELIVERY_FAIL() -> None:
+    """[ERR-DELIVERY-FAIL]: Outbound delivery failure in on_milestone preserves active typing state
+    without setting _typing_suppressed=True, keeping on_heartbeat() active.
+    """
+    bot = AsyncMock()
+    mock_delivery = AsyncMock(side_effect=RuntimeError("Delivery connection reset"))
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=100,
+        thread_id=200,
+        delivery_fn=mock_delivery,
+    )
+    assert sink._typing_suppressed is False
+
+    # 1. Delivery failure via unhandled exception returns False and does NOT suppress typing
+    res = await sink.on_milestone("### Milestone Step 1")
+    assert res is False
+    assert sink._typing_suppressed is False
+
+    # on_heartbeat() must remain active to signal background recovery
+    sink._last_typing_time = 0.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_called_once_with(
+        chat_id=100,
+        message_thread_id=200,
+        action=ChatAction.TYPING,
+    )
+
+    # 2. Delivery returning failure indication (empty list) also preserves active typing
+    bot.send_chat_action.reset_mock()
+    mock_delivery.side_effect = None
+    mock_delivery.return_value = []
+    res_empty = await sink.on_milestone("### Milestone Step 2")
+    assert res_empty is False
+    assert sink._typing_suppressed is False
+
+    sink._last_typing_time = 0.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_called_once_with(
+        chat_id=100,
+        message_thread_id=200,
+        action=ChatAction.TYPING,
+    )
+
+    # 3. Delivery returning False indication also preserves active typing
+    bot.send_chat_action.reset_mock()
+    mock_delivery.return_value = False
+    res_false = await sink.on_milestone("### Milestone Step 3")
+    assert res_false is False
+    assert sink._typing_suppressed is False
+
+    sink._last_typing_time = 0.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_called_once_with(
+        chat_id=100,
+        message_thread_id=200,
+        action=ChatAction.TYPING,
+    )
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-CONCURRENT-HEARTBEAT-RACE")
+async def test_telegram_progress_sink_concurrent_heartbeat_race_during_milestone_delivery_EDGE_CONCURRENT_HEARTBEAT_RACE() -> None:
+    """[EDGE-CONCURRENT-HEARTBEAT-RACE]: Concurrent heartbeat during in-flight milestone delivery
+    executes cleanly, and once delivery finishes, _typing_suppressed is True and subsequent heartbeats muted.
+    """
+    bot = AsyncMock()
+    delivery_started = asyncio.Event()
+    release_delivery = asyncio.Event()
+
+    async def in_flight_delivery(
+        _bot: Any, _chat_id: int, _thread_id: Optional[int], _text: str
+    ) -> list[Any]:
+        delivery_started.set()
+        await release_delivery.wait()
+        msg = MagicMock()
+        return [msg]
+
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=100,
+        thread_id=200,
+        delivery_fn=in_flight_delivery,
+    )
+    assert sink._typing_suppressed is False
+
+    # Start milestone delivery in background task (awaiting network I/O)
+    milestone_task = asyncio.create_task(sink.on_milestone("### Concurrent Milestone"))
+    await delivery_started.wait()
+
+    # While delivery is in flight, typing is not yet suppressed
+    assert sink._typing_suppressed is False
+
+    # Concurrent invocation of on_heartbeat() during in-flight delivery executes cleanly
+    sink._last_typing_time = 0.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_called_once_with(
+        chat_id=100,
+        message_thread_id=200,
+        action=ChatAction.TYPING,
+    )
+
+    # Release milestone delivery and await completion
+    release_delivery.set()
+    milestone_result = await milestone_task
+    assert milestone_result is True
+
+    # Once milestone delivery completes, _typing_suppressed must be True
+    assert sink._typing_suppressed is True
+
+    # Subsequent heartbeats must be muted
+    bot.send_chat_action.reset_mock()
+    sink._last_typing_time = 0.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_not_called()
+
+    # Heartbeat error during concurrent execution is safely handled without unhandled exception
+    bot.send_chat_action.reset_mock()
+    bot.send_chat_action.side_effect = NetworkError("Heartbeat socket dropped")
+    delivery_started_2 = asyncio.Event()
+    release_delivery_2 = asyncio.Event()
+
+    async def in_flight_delivery_2(
+        _bot: Any, _chat_id: int, _thread_id: Optional[int], _text: str
+    ) -> list[Any]:
+        delivery_started_2.set()
+        await release_delivery_2.wait()
+        return [MagicMock()]
+
+    sink2 = TelegramProgressSink(
+        bot=bot,
+        chat_id=100,
+        thread_id=200,
+        delivery_fn=in_flight_delivery_2,
+    )
+    sink2._last_typing_time = 0.0
+
+    m_task = asyncio.create_task(sink2.on_milestone("### Concurrent Milestone 2"))
+    await delivery_started_2.wait()
+
+    # on_heartbeat should catch NetworkError and not raise
+    await sink2.on_heartbeat()
+
+    release_delivery_2.set()
+    assert await m_task is True
+    assert sink2._typing_suppressed is True

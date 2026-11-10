@@ -521,6 +521,13 @@ async def safe_edit_message_text(
         err_msg = (getattr(e, "message", None) or str(e)).lower()
         if "message is not modified" in err_msg or "not modified" in err_msg:
             return True
+        if (
+            "message to edit not found" in err_msg
+            or "chat not found" in err_msg
+            or "message not found" in err_msg
+        ):
+            logger.warning("safe_edit_message_text target not found: %s", e)
+            return False
         if parse_mode is not None:
             clean_text = _strip_md(text) or text
             try:
@@ -540,14 +547,27 @@ async def safe_edit_message_text(
                 re_msg = (getattr(re_b, "message", None) or str(re_b)).lower()
                 if "message is not modified" in re_msg or "not modified" in re_msg:
                     return True
+                if (
+                    "message to edit not found" in re_msg
+                    or "chat not found" in re_msg
+                    or "message not found" in re_msg
+                ):
+                    logger.warning("safe_edit_message_text fallback target not found: %s", re_b)
+                    return False
                 logger.debug("safe_edit_message_text plain text fallback BadRequest: %s", re_b)
+                return False
+            except (TimedOut, NetworkError) as ne:
+                logger.warning("safe_edit_message_text plain text fallback network error: %s", ne)
                 return False
             except Exception as ex:
                 logger.debug("safe_edit_message_text plain text fallback error: %s", ex)
                 return False
         else:
-            logger.debug("safe_edit_message_text failed with BadRequest: %s", e)
+            logger.warning("safe_edit_message_text failed with BadRequest: %s", e)
             return False
+    except (TimedOut, NetworkError) as e:
+        logger.warning("safe_edit_message_text network error: %s", e)
+        return False
     except Exception as e:
         logger.debug("safe_edit_message_text unexpected error: %s", e)
         return False
@@ -630,12 +650,14 @@ class TelegramProgressSink(ProgressSink):
             sent = await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
             if sent == [] or sent is False:
                 logger.warning("Milestone delivery produced no delivered messages")
+                self._typing_suppressed = False
                 return False
             self._has_delivered_milestone = True
             self._typing_suppressed = True
             return True
         except Exception as e:
             logger.warning("Gagal mengirim milestone Telegram: %s", e)
+            self._typing_suppressed = False
             return False
 
     async def _safe_set_reaction(self, emoji: Optional[str] = "👍") -> bool:
@@ -690,11 +712,13 @@ class TelegramProgressSink(ProgressSink):
                 else getattr(self.bot, "bot", self.bot)
             )
             if hasattr(effective_bot, "send_chat_action"):
-                await effective_bot.send_chat_action(
+                res = effective_bot.send_chat_action(
                     chat_id=self.chat_id,
                     message_thread_id=self.send_thread_id,
                     action=ChatAction.TYPING,
                 )
+                if inspect.isawaitable(res):
+                    await res
         except Exception as e:
             logger.debug("Typing action failed: %s", e)
 
@@ -775,13 +799,26 @@ class TelegramProgressSink(ProgressSink):
         if not self.status_msg_id:
             return False
         bounded_text = text[:MAX_STATUS_LENGTH] if len(text) > MAX_STATUS_LENGTH else text
-        return await safe_edit_message_text(
-            self.bot,
-            self.chat_id,
-            self.status_msg_id,
-            bounded_text,
-            parse_mode=None,
-        )
+        try:
+            return await safe_edit_message_text(
+                self.bot,
+                self.chat_id,
+                self.status_msg_id,
+                bounded_text,
+                parse_mode=None,
+            )
+        except (NetworkError, TimedOut) as e:
+            logger.warning("Network error editing status message: %s", e)
+            return False
+        except BadRequest as e:
+            err_msg = (getattr(e, "message", None) or str(e)).lower()
+            if "message is not modified" in err_msg or "not modified" in err_msg:
+                return True
+            logger.warning("BadRequest editing status message: %s", e)
+            return False
+        except Exception as e:
+            logger.warning("Error editing status message: %s", e)
+            return False
 
     async def on_artifact(self, path: Path, mime_type: str) -> bool:
         """Upload an artifact document to the Telegram topic."""
