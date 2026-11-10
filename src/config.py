@@ -167,8 +167,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("agy-telemote")
 
-_TRUTHY_BOOLEAN_STRINGS = frozenset({"true", "1", "yes"})
-_FALSY_BOOLEAN_STRINGS = frozenset({"false", "0", "no"})
+_TRUTHY_BOOLEAN_STRINGS = frozenset({"true", "1", "yes", "on"})
+_FALSY_BOOLEAN_STRINGS = frozenset({"false", "0", "no", "off"})
 
 
 def _parse_bool_env(raw_value: Optional[object], default: bool = True, var_name: str = "") -> bool:
@@ -208,6 +208,12 @@ INJECT_REPLY_CONTEXT: bool = _parse_bool_env(
     os.getenv("INJECT_REPLY_CONTEXT"),
     default=True,
     var_name="INJECT_REPLY_CONTEXT",
+)
+
+ALLOW_DM_TOPICS: bool = _parse_bool_env(
+    os.getenv("ALLOW_DM_TOPICS"),
+    default=False,
+    var_name="ALLOW_DM_TOPICS",
 )
 
 

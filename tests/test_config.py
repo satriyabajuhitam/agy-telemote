@@ -471,4 +471,74 @@ def test_inject_origin_metadata_opt_out_cfg_02(opt_out_val, monkeypatch):
         importlib.reload(config)
 
 
+@pytest.mark.parametrize("_scenario", ["CONF-01"])
+def test_conf_01_default_allow_dm_topics_false(_scenario, monkeypatch):
+    """Scenario [CONF-01]: Default ALLOW_DM_TOPICS evaluates to False when unset."""
+    import importlib
+
+    monkeypatch.delenv("ALLOW_DM_TOPICS", raising=False)
+    importlib.reload(config)
+
+    assert config.ALLOW_DM_TOPICS is False
+
+
+@pytest.mark.parametrize(
+    ("env_val", "_scenario"),
+    [
+        ("true", "CONF-02"),
+        ("1", "CONF-02"),
+        ("yes", "CONF-02"),
+        ("on", "CONF-02"),
+        ("TRUE", "CONF-02"),
+    ],
+)
+def test_conf_02_explicit_allow_dm_topics_true(env_val, _scenario, monkeypatch):
+    """Scenario [CONF-02]: Explicit ALLOW_DM_TOPICS truthy values evaluate to True."""
+    import importlib
+
+    monkeypatch.setenv("ALLOW_DM_TOPICS", env_val)
+    try:
+        importlib.reload(config)
+        assert config.ALLOW_DM_TOPICS is True
+    finally:
+        monkeypatch.delenv("ALLOW_DM_TOPICS", raising=False)
+        importlib.reload(config)
+
+
+@pytest.mark.parametrize(
+    ("untruthy_val", "_scenario"),
+    [
+        ("disabled", "EDGE-CONF-01"),
+        ("0", "EDGE-CONF-01"),
+        ("  ", "EDGE-CONF-01"),
+        ("false", "EDGE-CONF-01"),
+        ("no", "EDGE-CONF-01"),
+        ("off", "EDGE-CONF-01"),
+    ],
+)
+def test_edge_conf_01_malformed_or_untruthy_allow_dm_topics_default_safely_false(untruthy_val, _scenario, monkeypatch):
+    """Scenario [EDGE-CONF-01]: Malformed or untruthy ALLOW_DM_TOPICS values default safely to False."""
+    import importlib
+
+    monkeypatch.setenv("ALLOW_DM_TOPICS", untruthy_val)
+    try:
+        importlib.reload(config)
+        assert config.ALLOW_DM_TOPICS is False
+    finally:
+        monkeypatch.delenv("ALLOW_DM_TOPICS", raising=False)
+        importlib.reload(config)
+
+
+@pytest.mark.parametrize("_scenario", ["ERR-CONF-01"])
+def test_err_conf_01_corrupted_or_non_string_env_value_logs_warning_and_defaults_false(_scenario, caplog):
+    """Scenario [ERR-CONF-01]: Corrupted or non-string environment value logs warning and safely defaults ALLOW_DM_TOPICS to False."""
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+        result = config._parse_bool_env(12345, default=False, var_name="ALLOW_DM_TOPICS")
+        assert result is False
+        assert any("ALLOW_DM_TOPICS" in r.message for r in caplog.records)
+
+
+
 
