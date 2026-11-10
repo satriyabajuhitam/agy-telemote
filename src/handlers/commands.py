@@ -219,7 +219,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
     except Exception:
         is_forum = False
-    is_threaded = has_topics_enabled or is_forum
+    is_threaded = is_threaded or has_topics_enabled or is_forum
 
     created_topic = False
     thread_id = origin_thread

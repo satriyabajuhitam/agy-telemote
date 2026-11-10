@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import httpx
+import logging
 from pathlib import Path
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8825,6 +8826,64 @@ async def test_new_handler_flat_dm_session_refresh_cmd_new_01(_scenario, tmp_db_
         assert "@botfather" not in reply_text.lower()
 
 
+@pytest.mark.parametrize("_scenario", ["CMD-NEW-02"])
+@pytest.mark.asyncio
+async def test_new_handler_supergroup_forum_cmd_new_02(
+    _scenario: str, tmp_db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario [CMD-NEW-02]: Command /new in Forum Supergroup creates forum topic tab and delivers welcome banner."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    origin_thread = 0
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=origin_thread,
+        text="/new Backend Microservice",
+        args=["Backend", "Microservice"],
+    )
+    update.effective_chat.type = "supergroup"
+    update.effective_chat.is_forum = True
+
+    new_thread_id = 888
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = new_thread_id
+    context.bot.create_forum_topic = AsyncMock(return_value=mock_topic)
+
+    with patch("src.handlers.commands.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        await commands.new_handler(update, context)
+
+        # 1. context.bot.create_forum_topic MUST be invoked with name="Backend Microservice"
+        context.bot.create_forum_topic.assert_awaited_once_with(
+            chat_id=chat_id, name="Backend Microservice"
+        )
+
+        # 2. db.save_topic MUST save new topic record with returned message_thread_id
+        topic = await db.get_topic(chat_id, new_thread_id, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Backend Microservice"
+        assert topic["conversation_id"] is None
+        assert topic["workspace_path"] == str(config.PROJECT_DIR)
+
+        # 3. deliver_text MUST deliver the welcome message into the new forum topic thread
+        mock_deliver.assert_awaited_once()
+        bot_arg, target_chat_id, target_thread_id, welcome_text = mock_deliver.call_args[0]
+        assert bot_arg == context.bot
+        assert target_chat_id == chat_id
+        assert target_thread_id == new_thread_id
+        assert "Backend Microservice" in welcome_text
+        assert "New Session Ready" in welcome_text
+
+        # 4. A confirmation reply MUST be sent to the user in the origin thread
+        update.message.reply_text.assert_called_once()
+        confirm_text = update.message.reply_text.call_args[0][0]
+        assert "Backend Microservice" in confirm_text
+        assert "adjacent tab" in confirm_text
+
+
 @pytest.mark.parametrize("_scenario", ["EDGE-CMD-NEW-01"])
 @pytest.mark.asyncio
 async def test_new_handler_flat_dm_bare_new_edge_cmd_new_01(_scenario, tmp_db_path, monkeypatch):
@@ -8871,10 +8930,21 @@ async def test_new_handler_flat_dm_bare_new_edge_cmd_new_01(_scenario, tmp_db_pa
 
 
 @pytest.mark.parametrize("_scenario", ["ERR-CMD-NEW-01"])
+@pytest.mark.parametrize(
+    "deletion_error",
+    [
+        RuntimeError("ConnectRPC 503 Service Unavailable"),
+        ConnectionError("Network connection reset by peer"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_new_handler_flat_dm_upstream_deletion_failure_err_cmd_new_01(
-    _scenario, tmp_db_path, monkeypatch
-):
+    _scenario: str,
+    deletion_error: Exception,
+    tmp_db_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Scenario [ERR-CMD-NEW-01]: Upstream deletion failure during Flat Session Refresh does not block session reset."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
@@ -8906,14 +8976,22 @@ async def test_new_handler_flat_dm_upstream_deletion_failure_err_cmd_new_01(
     with (
         patch(
             "src.agentapi.delete_conversation",
-            side_effect=RuntimeError("ConnectRPC 503 Service Unavailable"),
+            side_effect=deletion_error,
         ),
         patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+        caplog.at_level(logging.WARNING),
     ):
         await commands.new_handler(update, context)
 
         context.bot.create_forum_topic.assert_not_called()
         mock_drain.assert_awaited_once_with(0, chat_id=chat_id)
+
+        # Deletion failure MUST be caught and logged as warning
+        assert any(
+            "Failed to delete old conversation conv-failing-123 on flat reset" in record.message
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        )
 
         # Reset MUST proceed despite deletion failure
         topic = await db.get_topic(chat_id, 0, db_path=tmp_db_path)
