@@ -198,6 +198,19 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
   The dual-stage mitigation intercepting client-side default topic names (such as `"New Topic"` or `"Topik Baru"` emitted by Telegram Desktop), proactively synchronizing Telegram visual forum tabs via `edit_forum_topic`, and initiating interactive title prompt interception via `PendingActionTracker`.
   _Avoid_: Desktop title hack, auto-rename workaround, default topic ignorer.
 
+---
+
+### Presentation Resilience & Heartbeat Lifecycle Domain (ADR-0018)
+
+- **Delivery Typing Suppression**:
+  The operational state within `TelegramProgressSink` that mutes outbound Telegram typing signals (`sendChatAction(ChatAction.TYPING)`) immediately after content delivery (`on_milestone` or `on_complete`), decoupling user-visible typing indicators from the trailing Subprocess Runner process flushing.
+  _Avoid_: Typing mute, heartbeat killer, action blocker.
+
+- **Ephemeral Status Bubble**:
+  The transient, single-line Telegram progress message updated during turn execution that uses unparsed plain text (`parse_mode=None`) to guarantee delivery resilience and eliminate entity parsing exceptions.
+  _Avoid_: Status text, progress banner, temp message.
+
+
 
 
 
