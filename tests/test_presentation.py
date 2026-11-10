@@ -3024,3 +3024,262 @@ async def test_deliver_text_unclosed_tags_chunk_boundary_EDGE_UNCLOSED_TAGS_CHUN
     assert chunk1_html.startswith("<b><i>")
 
 
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_initial_status_creation_failure_resilience_ERR_STATUS_INIT_FAILURE(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[ERR-STATUS-INIT-FAILURE]: Network failure during initial status creation degrades gracefully.
+    GIVEN a TelegramProgressSink instance with status_msg_id = None,
+    AND effective_bot.send_message raises a NetworkError or TelegramError on initial status dispatch,
+    WHEN on_status(text) executes,
+    THEN the exception MUST be caught and logged cleanly,
+    AND sink.status_msg_id MUST remain None,
+    AND subsequent status updates MUST continue to attempt message creation without unhandled crashes.
+    """
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=123, thread_id=456)
+    assert sink.status_msg_id is None
+
+    # 1. NetworkError raised on initial status dispatch
+    bot.send_message.side_effect = NetworkError("Connection refused by Telegram server")
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        await sink.on_status("Initial status dispatch 1")
+        assert sink.status_msg_id is None
+        warning_logs = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warning_logs) >= 1
+        assert any(
+            "network" in rec.message.lower() or "initial status" in rec.message.lower()
+            for rec in warning_logs
+        )
+
+    # 2. TelegramError raised on initial status dispatch
+    bot_tg = AsyncMock()
+    sink_tg = TelegramProgressSink(bot=bot_tg, chat_id=123, thread_id=456)
+    bot_tg.send_message.side_effect = TelegramError("Internal Telegram server error")
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        await sink_tg.on_status("Initial status dispatch 2")
+        assert sink_tg.status_msg_id is None
+        warning_logs_tg = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warning_logs_tg) >= 1
+        assert any(
+            "telegram" in rec.message.lower() or "initial status" in rec.message.lower()
+            for rec in warning_logs_tg
+        )
+
+    # 3. Subsequent status updates continue attempting message creation gracefully
+    bot.send_message.reset_mock()
+    bot.send_message.side_effect = None
+    bot.send_message.return_value = MagicMock(message_id=888)
+
+    await sink.on_status("Subsequent status update after recovery")
+    bot.send_message.assert_called_once_with(
+        chat_id=123,
+        message_thread_id=456,
+        text="Subsequent status update after recovery",
+        parse_mode=None,
+    )
+    assert sink.status_msg_id == 888
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-HEARTBEAT-EXCEPTION")
+async def test_telegram_progress_sink_heartbeat_network_exception_resilience_ERR_HEARTBEAT_EXCEPTION(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[ERR-HEARTBEAT-EXCEPTION]: NetworkError or TimedOut during on_heartbeat()
+    is caught and logged at debug level without propagating or aborting background worker loop.
+    """
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=123, thread_id=456)
+    assert sink._typing_suppressed is False
+
+    # 1. NetworkError during heartbeat is caught and logged at debug level
+    bot.send_chat_action.side_effect = NetworkError("Connection reset by peer")
+    sink._last_typing_time = 0.0
+
+    with caplog.at_level(logging.DEBUG):
+        caplog.clear()
+        # Must not raise to caller
+        await sink.on_heartbeat()
+
+    debug_logs = [rec for rec in caplog.records if rec.levelno == logging.DEBUG]
+    warning_or_error_logs = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert len(warning_or_error_logs) == 0
+    assert any("Heartbeat typing action network error:" in rec.message for rec in debug_logs)
+
+    # 2. TimedOut during heartbeat is caught and logged at debug level
+    bot.send_chat_action.side_effect = TimedOut("Telegram API request timed out")
+    sink._last_typing_time = 0.0
+
+    with caplog.at_level(logging.DEBUG):
+        caplog.clear()
+        # Must not raise to caller
+        await sink.on_heartbeat()
+
+    debug_logs_timeout = [rec for rec in caplog.records if rec.levelno == logging.DEBUG]
+    warning_or_error_logs_timeout = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert len(warning_or_error_logs_timeout) == 0
+    assert any("Heartbeat typing action network error:" in rec.message for rec in debug_logs_timeout)
+
+    # 3. Background worker task does not abort when on_heartbeat encounters network exceptions
+    bot.send_chat_action.side_effect = [
+        NetworkError("Temporary DNS glitch"),
+        TimedOut("Gateway timeout"),
+        None,  # Recovery
+    ]
+
+    heartbeat_count = 0
+    stop_event = asyncio.Event()
+
+    async def _mock_heartbeat_worker() -> None:
+        nonlocal heartbeat_count
+        while not stop_event.is_set():
+            sink._last_typing_time = 0.0
+            await sink.on_heartbeat()
+            heartbeat_count += 1
+            if heartbeat_count >= 3:
+                stop_event.set()
+                break
+            await asyncio.sleep(0.005)
+
+    worker_task = asyncio.create_task(_mock_heartbeat_worker())
+    await asyncio.wait_for(worker_task, timeout=1.0)
+    assert heartbeat_count == 3
+    assert worker_task.done()
+    assert worker_task.exception() is None
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-HTML-BAD-REQUEST-FALLBACK")
+async def test_deliver_text_bad_request_html_fallback_ERR_HTML_BAD_REQUEST_FALLBACK() -> None:
+    """[ERR-HTML-BAD-REQUEST-FALLBACK]: GIVEN an outbound milestone or completion message where rendered HTML
+    triggers BadRequest("Can't parse entities"),
+    WHEN deliver_text encounters the BadRequest,
+    THEN deliver_text MUST fall back to stripped plain text with parse_mode=None,
+    AND the message content MUST be delivered successfully to the user without data loss.
+    """
+    # 1. Direct deliver_text with content containing characters that could cause parse errors or entity escaping
+    bot = AsyncMock()
+    fallback_msg = MagicMock(message_id=555)
+    bot.send_message.side_effect = [
+        BadRequest("Can't parse entities: can't find end tag"),
+        fallback_msg,
+    ]
+
+    outbound_content = (
+        "### Turn Progress\n"
+        "Execution step 1 finished with status: `x < 10 & y > 20`.\n"
+        "**Result**: Success & verified."
+    )
+    sent_msgs = await deliver_text(bot, chat_id=123, thread_id=456, text=outbound_content)
+
+    assert sent_msgs == [fallback_msg]
+    assert bot.send_message.call_count == 2
+
+    # Primary call attempted HTML
+    primary_call = bot.send_message.call_args_list[0]
+    assert primary_call.kwargs["parse_mode"] == ParseMode.HTML
+
+    # Fallback call explicitly uses parse_mode=None
+    fallback_call = bot.send_message.call_args_list[1]
+    assert "parse_mode" in fallback_call.kwargs
+    assert fallback_call.kwargs["parse_mode"] is None
+    # Verify no data loss: plain text preserves content without lingering HTML tags or escaped entities
+    fallback_text = fallback_call.kwargs["text"]
+    assert "x < 10 & y > 20" in fallback_text
+    assert "&lt;" not in fallback_text
+    assert "&amp;" not in fallback_text
+    assert "&gt;" not in fallback_text
+    assert "<pre>" not in fallback_text
+    assert "<b>" not in fallback_text
+    assert "Execution step 1 finished" in fallback_text
+    assert "Success & verified" in fallback_text
+
+    # 2. TelegramProgressSink on_milestone integration
+    bot_milestone = AsyncMock()
+    milestone_msg = MagicMock(message_id=556)
+    bot_milestone.send_message.side_effect = [
+        BadRequest("Can't parse entities: unsupported start tag"),
+        milestone_msg,
+    ]
+    sink = TelegramProgressSink(bot=bot_milestone, chat_id=123, thread_id=456)
+    milestone_content = "Milestone: `count < 50` threshold passed & verified."
+    res = await sink.on_milestone(milestone_content)
+    assert res is True
+    assert bot_milestone.send_message.call_count == 2
+    ms_fb = bot_milestone.send_message.call_args_list[1]
+    assert "parse_mode" in ms_fb.kwargs
+    assert ms_fb.kwargs["parse_mode"] is None
+    assert "count < 50" in ms_fb.kwargs["text"]
+    assert "&lt;" not in ms_fb.kwargs["text"]
+
+    # 3. TelegramProgressSink on_complete integration
+    bot_complete = AsyncMock()
+    complete_msg = MagicMock(message_id=557)
+    bot_complete.send_message.side_effect = [
+        BadRequest("Can't parse entities: byte offset 12"),
+        complete_msg,
+    ]
+    sink_complete = TelegramProgressSink(bot=bot_complete, chat_id=123, thread_id=456)
+    complete_content = "Completion: **All done!** Values `a & b < c` updated successfully."
+    await sink_complete.on_complete(complete_content, artifacts=[])
+    assert bot_complete.send_message.call_count == 2
+    cp_fb = bot_complete.send_message.call_args_list[1]
+    assert "parse_mode" in cp_fb.kwargs
+    assert cp_fb.kwargs["parse_mode"] is None
+    assert "a & b < c" in cp_fb.kwargs["text"]
+    assert "&amp;" not in cp_fb.kwargs["text"]
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-DELIVERY-RETRY-AFTER")
+async def test_deliver_text_flood_control_retry_after_ERR_DELIVERY_RETRY_AFTER() -> None:
+    """[ERR-DELIVERY-RETRY-AFTER]: GIVEN an outbound milestone or completion message,
+    AND Telegram returns a RetryAfter(retry_after=2.0) exception,
+    WHEN deliver_text executes,
+    THEN _execute_with_retry MUST wait for the specified backoff delay,
+    AND the message MUST be re-attempted and delivered upon backoff completion.
+    """
+    # 1. Direct deliver_text with RetryAfter(retry_after=2.0)
+    bot = AsyncMock()
+    sent_msg = MagicMock(message_id=777)
+    bot.send_message.side_effect = [
+        RetryAfter(retry_after=2.0),
+        sent_msg,
+    ]
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        msgs = await deliver_text(bot, chat_id=123, thread_id=456, text="Outbound progress update")
+        assert msgs == [sent_msg]
+        mock_sleep.assert_awaited_once_with(2.0)
+        assert bot.send_message.call_count == 2
+
+    # 2. TelegramProgressSink on_milestone with RetryAfter(retry_after=2.0)
+    bot_milestone = AsyncMock()
+    ms_sent_msg = MagicMock(message_id=778)
+    bot_milestone.send_message.side_effect = [
+        RetryAfter(retry_after=2.0),
+        ms_sent_msg,
+    ]
+    sink_ms = TelegramProgressSink(bot=bot_milestone, chat_id=123, thread_id=456)
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep_ms:
+        res = await sink_ms.on_milestone("Milestone reaching checkpoint 3")
+        assert res is True
+        mock_sleep_ms.assert_awaited_once_with(2.0)
+        assert bot_milestone.send_message.call_count == 2
+
+    # 3. TelegramProgressSink on_complete with RetryAfter(retry_after=2.0)
+    bot_complete = AsyncMock()
+    cp_sent_msg = MagicMock(message_id=779)
+    bot_complete.send_message.side_effect = [
+        RetryAfter(retry_after=2.0),
+        cp_sent_msg,
+    ]
+    sink_cp = TelegramProgressSink(bot=bot_complete, chat_id=123, thread_id=456)
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep_cp:
+        await sink_cp.on_complete("Turn completed successfully", artifacts=[])
+        mock_sleep_cp.assert_awaited_once_with(2.0)
+        assert bot_complete.send_message.call_count == 2
+

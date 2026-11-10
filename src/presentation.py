@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import inspect
 import logging
 import math
@@ -390,7 +391,7 @@ async def deliver_text(
                 logger.warning("HTML send failed (%s), falling back to plain text", e)
 
         if not html_sent:
-            clean_fallback = _strip_md(re.sub(r"<[^>]+>", "", sc_html)) or sc_html
+            clean_fallback = html.unescape(_strip_md(re.sub(r"<[^>]+>", "", sc_html))) or sc_html
             fallback_parts: list[str] = [
                 clean_fallback[i : i + 4000]
                 for i in range(0, len(clean_fallback), 4000)
@@ -404,6 +405,7 @@ async def deliver_text(
                         "chat_id": chat_id,
                         "message_thread_id": send_thread_id,
                         "text": part,
+                        "parse_mode": None,
                         "context_name": "deliver_text fallback",
                     }
                     if is_fb_last and reply_markup is not None:
@@ -711,6 +713,8 @@ class TelegramProgressSink(ProgressSink):
                 )
                 if inspect.isawaitable(res):
                     await res
+        except (NetworkError, TimedOut) as e:
+            logger.debug("Heartbeat typing action network error: %s", e)
         except Exception as e:
             logger.debug("Typing action failed: %s", e)
 
@@ -727,18 +731,27 @@ class TelegramProgressSink(ProgressSink):
                 if hasattr(self.bot, "send_message")
                 else getattr(self.bot, "bot", self.bot)
             )
+            if not effective_bot or not hasattr(effective_bot, "send_message"):
+                logger.warning("No effective bot available to send initial status message")
+                return
             try:
-                msg = await effective_bot.send_message(
+                res = effective_bot.send_message(
                     chat_id=self.chat_id,
                     message_thread_id=self.send_thread_id,
                     text=text[:MAX_STATUS_LENGTH],
                     parse_mode=None,
                 )
-                self.status_msg_id = msg.message_id
-                self._last_status_text = text
-                self._last_edit_time = time.time()
+                msg = await res if inspect.isawaitable(res) else res
+                if msg and hasattr(msg, "message_id"):
+                    self.status_msg_id = msg.message_id
+                    self._last_status_text = text
+                    self._last_edit_time = time.time()
+            except (TimedOut, NetworkError) as e:
+                logger.warning("Initial status creation failed due to network error: %s", e)
+            except TelegramError as e:
+                logger.warning("Initial status creation failed due to Telegram error: %s", e)
             except Exception as e:
-                logger.debug("Failed sending status message: %s", e)
+                logger.warning("Initial status creation failed: %s", e)
             return
 
         if text == self._pending_status_text or (
