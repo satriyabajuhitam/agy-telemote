@@ -24,6 +24,7 @@ from src.presentation import (
     MAX_STATUS_LENGTH,
     TelegramProgressSink,
     _execute_with_retry,
+    _is_entity_parse_error,
     deliver_text,
     get_retry_delay,
     safe_edit_message_text,
@@ -3282,4 +3283,227 @@ async def test_deliver_text_flood_control_retry_after_ERR_DELIVERY_RETRY_AFTER()
         await sink_cp.on_complete("Turn completed successfully", artifacts=[])
         mock_sleep_cp.assert_awaited_once_with(2.0)
         assert bot_complete.send_message.call_count == 2
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-HTML-BAD-REQUEST-FALLBACK")
+async def test_deliver_text_bad_request_case_variations_ERR_HTML_BAD_REQUEST_FALLBACK() -> None:
+    """[ERR-HTML-BAD-REQUEST-FALLBACK]: Entity parse error variations (case, apostrophes, format)
+    trigger plain-text fallback, while unrecoverable chat errors do not trigger futile retries.
+    """
+    variations = [
+        "can't parse entities: byte offset 20",
+        "CAN'T PARSE ENTITIES: UNCLOSED TAG",
+        "Can’t parse entities: unexpected end tag",
+        "Bad Request: can't parse entities",
+    ]
+    for err_text in variations:
+        exc = BadRequest(err_text)
+        assert _is_entity_parse_error(exc) is True
+        bot = AsyncMock()
+        fb_msg = MagicMock(message_id=901)
+        bot.send_message.side_effect = [
+            exc,
+            fb_msg,
+        ]
+        res = await deliver_text(bot, chat_id=123, thread_id=456, text="Hello **world**!")
+        assert res == [fb_msg]
+        assert bot.send_message.call_count == 2
+        assert bot.send_message.call_args_list[0].kwargs["parse_mode"] == ParseMode.HTML
+        assert bot.send_message.call_args_list[1].kwargs["parse_mode"] is None
+        assert "Hello world!" in bot.send_message.call_args_list[1].kwargs["text"]
+
+    # Verify unrecoverable target error does not perform plain-text retry
+    bot_unrec = AsyncMock()
+    chat_exc = BadRequest("Bad Request: chat not found")
+    assert _is_entity_parse_error(chat_exc) is False
+    bot_unrec.send_message.side_effect = chat_exc
+    res_unrec = await deliver_text(bot_unrec, chat_id=123, thread_id=None, text="Unreachable chat test")
+    assert res_unrec == []
+    assert bot_unrec.send_message.call_count == 1
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-HTML-BAD-REQUEST-FALLBACK")
+async def test_deliver_text_html_fallback_preserves_links_and_entities_ERR_HTML_BAD_REQUEST_FALLBACK() -> None:
+    """[ERR-HTML-BAD-REQUEST-FALLBACK]: Plain-text fallback preserves markdown links, URLs,
+    and unescapes all entities without content loss.
+    """
+    bot = AsyncMock()
+    fb_msg = MagicMock(message_id=902)
+    bot.send_message.side_effect = [
+        BadRequest("Can't parse entities: byte offset 10"),
+        fb_msg,
+    ]
+
+    raw_text = (
+        "Check [Release Notes](https://example.com/releases/v1) and [docs](https://example.com/docs).\n"
+        "Reference: <a href=\"https://api.example.com\">API Docs</a>\n"
+        "Autolink: [https://example.com/auto](https://example.com/auto)\n"
+        "Formula: `x < 10 & y > 20 & z != 0`\n"
+        "Special: \"hello\" & <test> 'world'"
+    )
+    res = await deliver_text(bot, chat_id=123, thread_id=None, text=raw_text)
+    assert res == [fb_msg]
+    fb_kwargs = bot.send_message.call_args_list[1].kwargs
+    assert fb_kwargs["parse_mode"] is None
+    delivered = fb_kwargs["text"]
+
+    # Verify link targets are preserved
+    assert "Release Notes (https://example.com/releases/v1)" in delivered
+    assert "docs (https://example.com/docs)" in delivered
+    assert "API Docs (https://api.example.com)" in delivered
+    assert "https://example.com/auto" in delivered
+    assert "https://example.com/auto (https://example.com/auto)" not in delivered
+
+    # Verify HTML entities are unescaped and preserved without loss
+    assert "x < 10 & y > 20 & z != 0" in delivered
+    assert '"hello"' in delivered
+    assert "<test>" in delivered
+    assert "'world'" in delivered
+    assert "&amp;" not in delivered
+    assert "&lt;" not in delivered
+    assert "&gt;" not in delivered
+    assert "&quot;" not in delivered
+    assert "&#39;" not in delivered
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-HTML-BAD-REQUEST-FALLBACK")
+async def test_deliver_text_html_fallback_chunking_long_message_ERR_HTML_BAD_REQUEST_FALLBACK() -> None:
+    """[ERR-HTML-BAD-REQUEST-FALLBACK]: Plain-text fallback divides long messages exceeding
+    single-message limits into parts <= 4000 characters with parse_mode=None and attaches reply_markup to last part.
+    """
+    # 1. Multi-chunk delivery where all chunks fail HTML entity parsing
+    bot = AsyncMock()
+    msg1 = MagicMock(message_id=910)
+    msg2 = MagicMock(message_id=911)
+    bot.send_message.side_effect = [
+        BadRequest("Can't parse entities: can't find end tag"),
+        msg1,
+        BadRequest("Can't parse entities: byte offset 30"),
+        msg2,
+    ]
+
+    markup = MagicMock()
+    # 5000+ char message that splits into 2 HTML chunks
+    long_content = "Chunk 1 line: " + ("DataA " * 300) + "\n\nChunk 2 line: " + ("DataB " * 300)
+    res = await deliver_text(bot, chat_id=123, thread_id=None, text=long_content, reply_markup=markup)
+
+    assert res == [msg1, msg2]
+    # Chunk 0: HTML try (failed) + Plain fallback (msg1)
+    # Chunk 1: HTML try (failed) + Plain fallback (msg2)
+    assert bot.send_message.call_count == 4
+    c0_html = bot.send_message.call_args_list[0].kwargs
+    c0_plain = bot.send_message.call_args_list[1].kwargs
+    c1_html = bot.send_message.call_args_list[2].kwargs
+    c1_plain = bot.send_message.call_args_list[3].kwargs
+
+    assert c0_html["parse_mode"] == ParseMode.HTML
+    assert c0_plain["parse_mode"] is None
+    assert "reply_markup" not in c0_plain
+
+    assert c1_html["parse_mode"] == ParseMode.HTML
+    assert c1_plain["parse_mode"] is None
+    assert c1_plain.get("reply_markup") == markup
+
+    # 2. Oversized single chunk exceeding 4096 chars fallback splitting
+    with patch("src.presentation.subdivide_html_chunks", return_value=["X" * 6000]):
+        bot_oversized = AsyncMock()
+        fb_part1 = MagicMock(message_id=912)
+        fb_part2 = MagicMock(message_id=913)
+        bot_oversized.send_message.side_effect = [fb_part1, fb_part2]
+
+        res_oversized = await deliver_text(
+            bot_oversized, chat_id=123, thread_id=None, text="Oversized content", reply_markup=markup
+        )
+        assert res_oversized == [fb_part1, fb_part2]
+        # Because len > 4096, try_html is False; dispatches directly to fallback_parts
+        assert bot_oversized.send_message.call_count == 2
+        p1 = bot_oversized.send_message.call_args_list[0].kwargs
+        p2 = bot_oversized.send_message.call_args_list[1].kwargs
+        assert p1["parse_mode"] is None
+        assert p2["parse_mode"] is None
+        assert len(p1["text"]) <= 4000
+        assert len(p2["text"]) <= 4000
+        assert "reply_markup" not in p1
+        assert p2.get("reply_markup") == markup
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-DELIVERY-RETRY-AFTER")
+async def test_get_retry_delay_comprehensive_edge_cases_ERR_DELIVERY_RETRY_AFTER() -> None:
+    """[ERR-DELIVERY-RETRY-AFTER]: get_retry_delay handles floats, ints, timedeltas, parameters.retry_after,
+    and safely falls back to 1.0 for non-positive or malformed values.
+    """
+    # Float
+    assert get_retry_delay(RetryAfter(retry_after=2.5)) == 2.5
+    # Int
+    assert get_retry_delay(RetryAfter(retry_after=5)) == 5.0
+    # Timedelta
+    assert get_retry_delay(RetryAfter(retry_after=timedelta(seconds=3.75))) == 3.75
+    # Parameters attribute fallback
+    mock_with_params = MagicMock(spec=Exception)
+    mock_with_params.retry_after = None
+    mock_with_params.parameters = MagicMock(retry_after=4.2)
+    assert get_retry_delay(mock_with_params) == 4.2
+
+    # Non-positive values clamp to 1.0
+    assert get_retry_delay(RetryAfter(retry_after=0)) == 1.0
+    assert get_retry_delay(RetryAfter(retry_after=-3.0)) == 1.0
+
+    # NaN / Inf clamp to 1.0
+    mock_nan = MagicMock(spec=Exception, retry_after=float("nan"))
+    mock_inf = MagicMock(spec=Exception, retry_after=float("inf"))
+    assert get_retry_delay(mock_nan) == 1.0
+    assert get_retry_delay(mock_inf) == 1.0
+
+    # Malformed strings or non-numeric types clamp to 1.0
+    mock_invalid = MagicMock(spec=Exception, retry_after="invalid")
+    assert get_retry_delay(mock_invalid) == 1.0
+
+    # Generic exception without attributes clamps to 1.0
+    assert get_retry_delay(Exception("Generic flood control")) == 1.0
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-DELIVERY-RETRY-AFTER")
+async def test_deliver_text_flood_control_retry_exhaustion_ERR_DELIVERY_RETRY_AFTER() -> None:
+    """[ERR-DELIVERY-RETRY-AFTER]: Persistent RetryAfter errors across MAX_RETRIES attempts
+    exhaust retries and deliver_text returns gracefully without crashing.
+    """
+    bot = AsyncMock()
+    bot.send_message.side_effect = RetryAfter(retry_after=1.0)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        res = await deliver_text(bot, chat_id=123, thread_id=None, text="Retried update")
+        assert res == []
+        # MAX_RETRIES is 3 -> 4 total attempts
+        assert bot.send_message.call_count == MAX_RETRIES + 1
+        assert mock_sleep.await_count == MAX_RETRIES
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-DELIVERY-RETRY-AFTER")
+async def test_deliver_text_plain_fallback_with_retry_after_ERR_DELIVERY_RETRY_AFTER() -> None:
+    """[ERR-DELIVERY-RETRY-AFTER]: Flood control during plain text fallback retries with backoff
+    and successfully delivers the fallback message.
+    """
+    bot = AsyncMock()
+    sent_fallback = MagicMock(message_id=920)
+    bot.send_message.side_effect = [
+        BadRequest("Can't parse entities: byte offset 5"),
+        RetryAfter(retry_after=1.5),
+        sent_fallback,
+    ]
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        res = await deliver_text(bot, chat_id=123, thread_id=None, text="Failed HTML `count < 5`")
+        assert res == [sent_fallback]
+        assert bot.send_message.call_count == 3
+        mock_sleep.assert_awaited_once_with(1.5)
+        # Check that final message was fallback with parse_mode=None
+        final_call = bot.send_message.call_args_list[2].kwargs
+        assert final_call["parse_mode"] is None
+        assert "Failed HTML count < 5" in final_call["text"]
 

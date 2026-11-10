@@ -71,6 +71,25 @@ def _is_thread_not_found_error(exc: Exception) -> bool:
     return "message thread not found" in msg or "thread not found" in msg
 
 
+def _is_entity_parse_error(exc: Exception) -> bool:
+    """Returns True if exception represents a Telegram parse_mode entity parsing error."""
+    if not isinstance(exc, BadRequest):
+        return False
+    msg = (getattr(exc, "message", None) or str(exc)).lower()
+    return any(
+        phrase in msg
+        for phrase in (
+            "parse entities",
+            "cant parse entities",
+            "can't parse entities",
+            "can’t parse entities",
+            "unsupported start tag",
+            "find end tag",
+            "unclosed tag",
+        )
+    )
+
+
 def truncate_topic_title(title: Optional[str], max_utf16_units: int = 128) -> str:
     """Truncates a forum topic title to at most max_utf16_units UTF-16 code units
     (where surrogate-pair astral emojis take 2 code units).
@@ -85,11 +104,17 @@ def truncate_topic_title(title: Optional[str], max_utf16_units: int = 128) -> st
     )
 
 
-def get_retry_delay(exc: RetryAfter) -> float:
-    """Extracts seconds from a Telegram RetryAfter exception, supporting both
-    numeric values and datetime.timedelta objects.
+def get_retry_delay(exc: Exception) -> float:
+    """Extracts seconds from a Telegram RetryAfter exception, supporting numeric values,
+    datetime.timedelta objects, and falling back to parameters.retry_after.
     """
-    ra = getattr(exc, "retry_after", 1.0)
+    ra = getattr(exc, "retry_after", None)
+    if ra is None:
+        params = getattr(exc, "parameters", None)
+        if params is not None:
+            ra = getattr(params, "retry_after", None)
+    if ra is None:
+        return 1.0
     if hasattr(ra, "total_seconds"):
         try:
             val = float(ra.total_seconds())
@@ -257,16 +282,19 @@ async def sync_topic_title(
 
 
 async def _execute_with_retry(
-    op: Callable[..., Awaitable[T]],
+    op: Callable[..., Any],
     *args: Any,
     context_name: str = "Telegram call",
     max_retries: int = MAX_RETRIES,
     **kwargs: Any,
-) -> T:
+) -> Any:
     """Executes an async Telegram Bot API operation with bounded RetryAfter backoff."""
     for attempt in range(max_retries + 1):
         try:
-            return await op(*args, **kwargs)
+            res = op(*args, **kwargs)
+            if inspect.isawaitable(res):
+                return await res
+            return res
         except RetryAfter as e:
             if attempt >= max_retries:
                 logger.warning(
@@ -291,6 +319,28 @@ def _subdivide_chunk(chunk: str) -> list[str]:
     """Subdivide chunk if raw text > 4000 or rendered HTML > 4000 with tag balancing."""
     html_text = markdown_to_telegram_html(chunk)
     return subdivide_html_chunks(html_text, max_chunk_size=4000)
+
+
+def _html_to_plain_text(html_text: str) -> str:
+    """Converts a Telegram HTML chunk to clean plain text without data loss,
+    preserving link targets and unescaping all HTML entities.
+    """
+    def _link_replace(m: re.Match[str]) -> str:
+        url = m.group(1).strip()
+        label = m.group(2).strip()
+        if not label or label == url:
+            return url
+        return f"{label} ({url})"
+
+    text_with_links = re.sub(
+        r'<a\s+(?:[^>]*?\s+)?href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+        _link_replace,
+        html_text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    no_tags = re.sub(r"<[^>]+>", "", text_with_links)
+    clean_md = _strip_md(no_tags)
+    return html.unescape(clean_md)
 
 
 async def deliver_text(
@@ -381,6 +431,14 @@ async def deliver_text(
             except BadRequest as e:
                 if send_thread_id is not None and _is_thread_not_found_error(e):
                     return await _emergency_root_fallback()
+                err_msg = (getattr(e, "message", None) or str(e)).lower()
+                if (
+                    "chat not found" in err_msg
+                    or "user not found" in err_msg
+                    or "bot was blocked" in err_msg
+                ):
+                    logger.error("deliver_text target not reachable: %s", e)
+                    return sent_messages
                 logger.warning(
                     "HTML send failed with BadRequest (%s), falling back to plain text", e
                 )
@@ -391,12 +449,16 @@ async def deliver_text(
                 logger.warning("HTML send failed (%s), falling back to plain text", e)
 
         if not html_sent:
-            clean_fallback = html.unescape(_strip_md(re.sub(r"<[^>]+>", "", sc_html))) or sc_html
+            clean_fallback = _html_to_plain_text(sc_html) or sc_html
+            if not clean_fallback.strip():
+                clean_fallback = sc_html
             fallback_parts: list[str] = [
                 clean_fallback[i : i + 4000]
                 for i in range(0, len(clean_fallback), 4000)
                 if clean_fallback[i : i + 4000].strip()
             ]
+            if not fallback_parts:
+                fallback_parts = [clean_fallback]
 
             for fb_idx, part in enumerate(fallback_parts):
                 is_fb_last = is_last and (fb_idx == len(fallback_parts) - 1)
