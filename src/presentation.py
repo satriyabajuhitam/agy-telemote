@@ -38,6 +38,7 @@ T = TypeVar("T")
 __all__ = [
     "EMERGENCY_ROOT_FALLBACK_PREFIX",
     "MAX_RETRIES",
+    "MAX_STATUS_LENGTH",
     "MAX_TELEGRAM_DOC_SIZE",
     "TelegramProgressSink",
     "TopicSyncResult",
@@ -52,6 +53,7 @@ __all__ = [
 ]
 
 MAX_RETRIES: int = 3
+MAX_STATUS_LENGTH: int = 4000
 MAX_TELEGRAM_DOC_SIZE: int = 50 * 1024 * 1024  # 50MB Telegram Bot API upload limit
 
 EMERGENCY_ROOT_FALLBACK_PREFIX: str = (
@@ -516,7 +518,8 @@ async def safe_edit_message_text(
     except RetryAfter:
         return False
     except BadRequest as e:
-        if "message is not modified" in str(e).lower():
+        err_msg = str(e).lower()
+        if "message is not modified" in err_msg or "not modified" in err_msg:
             return True
         if parse_mode is not None:
             clean_text = _strip_md(text) or text
@@ -534,7 +537,8 @@ async def safe_edit_message_text(
             except RetryAfter:
                 return False
             except BadRequest as re_b:
-                if "message is not modified" in str(re_b).lower():
+                re_msg = str(re_b).lower()
+                if "message is not modified" in re_msg or "not modified" in re_msg:
                     return True
                 logger.debug("safe_edit_message_text plain text fallback BadRequest: %s", re_b)
                 return False
@@ -651,6 +655,7 @@ class TelegramProgressSink(ProgressSink):
 
     async def _safe_delete_status(self) -> None:
         """Cancel any pending status debounce task and delete ephemeral status message."""
+        self._typing_suppressed = False
         await self._safe_cancel_debounce()
         if self.status_msg_id:
             try:
@@ -695,6 +700,8 @@ class TelegramProgressSink(ProgressSink):
         if not text:
             return
 
+        self._typing_suppressed = False
+
         if self.status_msg_id is None:
             effective_bot = (
                 self.bot
@@ -705,7 +712,7 @@ class TelegramProgressSink(ProgressSink):
                 msg = await effective_bot.send_message(
                     chat_id=self.chat_id,
                     message_thread_id=self.send_thread_id,
-                    text=text,
+                    text=text[:MAX_STATUS_LENGTH],
                     parse_mode=None,
                 )
                 self.status_msg_id = msg.message_id
@@ -758,15 +765,16 @@ class TelegramProgressSink(ProgressSink):
                     _do_debounce(max(0.01, self.debounce_interval - elapsed))
                 )
 
-    async def _edit_status_text(self, text: str) -> None:
+    async def _edit_status_text(self, text: str) -> bool:
         """Edit text of existing ephemeral status message with error/flood control handling."""
         if not self.status_msg_id:
-            return
-        await safe_edit_message_text(
+            return False
+        bounded_text = text[:MAX_STATUS_LENGTH] if len(text) > MAX_STATUS_LENGTH else text
+        return await safe_edit_message_text(
             self.bot,
             self.chat_id,
             self.status_msg_id,
-            text,
+            bounded_text,
             parse_mode=None,
         )
 
@@ -846,6 +854,7 @@ class TelegramProgressSink(ProgressSink):
             delivery_ok = True
 
         if delivery_ok:
+            self._typing_suppressed = True
             await self._safe_set_reaction("👍")
         else:
             ok = await self._safe_set_reaction("⚠️")
@@ -876,8 +885,11 @@ class TelegramProgressSink(ProgressSink):
                     )
             except Exception:
                 pass
+        finally:
+            self._typing_suppressed = True
 
     async def cancel(self) -> None:
         """Clean up status bubble and clear reaction upon turn cancellation."""
+        self._typing_suppressed = False
         await self._safe_delete_status()
         await self._safe_set_reaction(None)

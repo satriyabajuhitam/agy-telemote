@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 from datetime import timedelta
+import logging
 from pathlib import Path
 import time
 from typing import Any, Optional
@@ -18,6 +20,7 @@ from src.turn_runner import ProgressSink
 from tests.test_commands import make_mock_update
 from src.presentation import (
     MAX_RETRIES,
+    MAX_STATUS_LENGTH,
     TelegramProgressSink,
     _execute_with_retry,
     deliver_text,
@@ -70,6 +73,7 @@ def test_formatting_has_zero_telegram_imports():
 def test_presentation_exports():
     """Verify src/presentation.py exports required delivery and resilience primitives."""
     assert MAX_RETRIES == 3
+    assert MAX_STATUS_LENGTH == 4000
     assert callable(deliver_text)
     assert callable(safe_reply)
     assert callable(safe_edit_message_text)
@@ -1667,4 +1671,313 @@ async def test_telegram_progress_sink_heartbeat_noop_when_typing_suppressed_EDGE
         message_thread_id=20,
         action=ChatAction.TYPING,
     )
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_typing_suppressed_after_complete_TYP_SUPPR_02() -> None:
+    """[TYP-SUPPR-02]: Successful on_complete delivery sets _typing_suppressed and silences heartbeats."""
+    bot = AsyncMock()
+    mock_delivery = AsyncMock(return_value=[AsyncMock()])
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    assert sink._typing_suppressed is False
+
+    # 1. Successful on_complete with final text suppresses typing and silences heartbeats
+    await sink.on_complete("Turn completed successfully.", [])
+    assert sink._typing_suppressed is True
+
+    sink._last_typing_time -= 5.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_not_called()
+
+    # 2. Successful on_complete with artifacts suppresses typing
+    bot.send_chat_action.reset_mock()
+    sink_artifacts = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    assert sink_artifacts._typing_suppressed is False
+    await sink_artifacts.on_complete("", ["path/to/artifact.png"])
+    assert sink_artifacts._typing_suppressed is True
+
+    sink_artifacts._last_typing_time -= 5.0
+    await sink_artifacts.on_heartbeat()
+    bot.send_chat_action.assert_not_called()
+
+    # 3. Successful on_complete with default completion message suppresses typing
+    bot.send_chat_action.reset_mock()
+    sink_default = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    assert sink_default._typing_suppressed is False
+    await sink_default.on_complete("", [])
+    assert sink_default._typing_suppressed is True
+
+    sink_default._last_typing_time -= 5.0
+    await sink_default.on_heartbeat()
+    bot.send_chat_action.assert_not_called()
+
+    # 4. Failed outbound delivery via exception does NOT suppress typing
+    failed_mock = AsyncMock(side_effect=RuntimeError("Delivery failure"))
+    fail_sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=failed_mock,
+    )
+    await fail_sink.on_complete("Turn complete.", [])
+    assert fail_sink._typing_suppressed is False
+
+    # 5. Failed outbound delivery returning empty list does NOT suppress typing
+    empty_mock = AsyncMock(return_value=[])
+    empty_sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=empty_mock,
+    )
+    await empty_sink.on_complete("Turn complete.", [])
+    assert empty_sink._typing_suppressed is False
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_typing_suppressed_after_error_EDGE_ERROR_TERMINAL_SUPPRESSION() -> None:
+    """[EDGE-ERROR-TERMINAL-SUPPRESSION]: on_error suppresses typing and silences heartbeats during termination."""
+    bot = AsyncMock()
+    mock_delivery = AsyncMock(return_value=[AsyncMock()])
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    assert sink._typing_suppressed is False
+
+    # 1. Successful error notification delivery suppresses typing
+    await sink.on_error("Subprocess runner crashed")
+    assert sink._typing_suppressed is True
+
+    sink._last_typing_time -= 5.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_not_called()
+
+    # 2. Even when error notification delivery raises, terminal error suppresses typing
+    bot.send_chat_action.reset_mock()
+    err_fail_mock = AsyncMock(side_effect=RuntimeError("Network error"))
+    fail_sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=err_fail_mock,
+    )
+    assert fail_sink._typing_suppressed is False
+    await fail_sink.on_error("Fatal execution failure")
+    assert fail_sink._typing_suppressed is True
+
+    fail_sink._last_typing_time -= 5.0
+    await fail_sink.on_heartbeat()
+    bot.send_chat_action.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_typing_reactivation_on_status_TYP_RESUME_01() -> None:
+    """[TYP-RESUME-01]: on_status resets typing suppression and resumes heartbeats."""
+    bot = AsyncMock()
+    mock_delivery = AsyncMock(return_value=[AsyncMock()])
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+
+    # 1. Milestone delivery suppresses typing
+    delivered = await sink.on_milestone("### Milestone 1\nStep finished.")
+    assert delivered is True
+    assert sink._typing_suppressed is True
+
+    # Silenced heartbeat during milestone display
+    sink._last_typing_time -= 5.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_not_called()
+
+    # 2. Subsequent active execution step invokes on_status(text)
+    await sink.on_status("Executing tool: grep ...")
+
+    # 3. _typing_suppressed reset to False
+    assert sink._typing_suppressed is False
+
+    # 4. Subsequent heartbeat resumes sending ChatAction.TYPING
+    sink._last_typing_time -= 5.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_called_once_with(
+        chat_id=10,
+        message_thread_id=20,
+        action=ChatAction.TYPING,
+    )
+
+    # 5. Subsequent on_status call with debounced or existing status also resets or maintains False
+    sink._typing_suppressed = True
+    await sink.on_status("Executing next command...")
+    assert sink._typing_suppressed is False
+
+    # 6. Empty status text does not reset suppression
+    sink._typing_suppressed = True
+    await sink.on_status("")
+    assert sink._typing_suppressed is True
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_cancel_and_safe_delete_reset_EDGE_CANCEL_RESET() -> None:
+    """[EDGE-CANCEL-RESET]: cancel() and _safe_delete_status() delete status and reset typing suppression."""
+    bot = AsyncMock()
+
+    # Case 1: cancel() resets _typing_suppressed to False and deletes status message
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        status_msg_id=123,
+        debounce_interval=0.8,
+    )
+    sink._typing_suppressed = True
+    sink._pending_status_text = "Pending status update"
+    task = asyncio.create_task(asyncio.sleep(10.0))
+    sink._debounce_task = task
+
+    await sink.cancel()
+
+    assert sink._typing_suppressed is False
+    assert sink.status_msg_id is None
+    assert sink._debounce_task is None
+    assert sink._pending_status_text is None
+    assert task.cancelled()
+    bot.delete_message.assert_called_once_with(chat_id=10, message_id=123)
+
+    # Case 2: _safe_delete_status() directly resets _typing_suppressed to False
+    bot.reset_mock()
+    sink2 = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        status_msg_id=456,
+    )
+    sink2._typing_suppressed = True
+    await sink2._safe_delete_status()
+
+    assert sink2._typing_suppressed is False
+    assert sink2.status_msg_id is None
+    bot.delete_message.assert_called_once_with(chat_id=10, message_id=456)
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_milestone_preempts_debounce_EDGE_MILESTONE_PREEMPTS_DEBOUNCE() -> None:
+    """[EDGE-MILESTONE-PREEMPTS-DEBOUNCE]: Active pending debounce is cancelled/awaited,
+    status deleted before milestone, and no delayed status edits resurrect the bubble."""
+    bot = AsyncMock()
+    call_events: list[str] = []
+
+    async def mock_delete_message(chat_id: int, message_id: int) -> bool:
+        call_events.append(f"delete_message:{message_id}")
+        return True
+
+    bot.delete_message.side_effect = mock_delete_message
+
+    async def mock_delivery_fn(b: Any, cid: int, tid: Optional[int], txt: str) -> list[Any]:
+        call_events.append(f"deliver_milestone:{txt}")
+        return [AsyncMock()]
+
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        status_msg_id=789,
+        delivery_fn=mock_delivery_fn,
+        debounce_interval=0.1,
+    )
+    sink._last_edit_time = time.time()
+
+    # Trigger a pending debounce edit that sleeps for debounce_interval
+    await sink.on_status("Step 1: processing data...")
+    assert sink._debounce_task is not None
+    assert not sink._debounce_task.done()
+    active_debounce = sink._debounce_task
+
+    # on_milestone is invoked while debounce task is actively sleeping
+    milestone_text = "### Interim Result\nTask completed successfully."
+    res = await sink.on_milestone(milestone_text)
+
+    # 1. on_milestone returned True
+    assert res is True
+    assert sink._has_delivered_milestone is True
+
+    # 2. Debounce task is cancelled and awaited without unhandled CancelledError
+    assert active_debounce.done()
+    assert active_debounce.cancelled()
+    assert sink._debounce_task is None
+
+    # 3. Status bubble deleted before milestone delivery
+    assert sink.status_msg_id is None
+    assert call_events == [
+        "delete_message:789",
+        f"deliver_milestone:{milestone_text}",
+    ]
+
+    # 4. Wait beyond debounce interval to ensure no delayed status edits execute or resurrect bubble
+    await asyncio.sleep(0.15)
+    assert bot.edit_message_text.call_count == 0
+    assert bot.send_message.call_count == 0
+    assert sink.status_msg_id is None
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_status_message_not_modified_EDGE_STATUS_MESSAGE_NOT_MODIFIED(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[EDGE-STATUS-MESSAGE-NOT-MODIFIED]: BadRequest('Message is not modified') is suppressed,
+    returns True, and emits no error/warning logs."""
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=10, status_msg_id=1001)
+
+    # 1. Test direct _edit_status_text with BadRequest("Message is not modified")
+    bot.edit_message_text.side_effect = BadRequest("Message is not modified")
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        res = await sink._edit_status_text("Identical text")
+        assert res is True
+        warning_or_error_logs = [
+            rec for rec in caplog.records if rec.levelno >= logging.WARNING
+        ]
+        assert len(warning_or_error_logs) == 0
+
+    # 2. Test safe_edit_message_text directly with canonical Telegram error message
+    bot.edit_message_text.reset_mock()
+    bot.edit_message_text.side_effect = BadRequest(
+        "Bad Request: message is not modified: specified new message content and reply markup are exactly the same"
+    )
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        safe_res = await safe_edit_message_text(
+            bot,
+            chat_id=10,
+            message_id=1001,
+            text="Identical text",
+            parse_mode=None,
+        )
+        assert safe_res is True
+        warning_or_error_logs = [
+            rec for rec in caplog.records if rec.levelno >= logging.WARNING
+        ]
+        assert len(warning_or_error_logs) == 0
+
+
 
