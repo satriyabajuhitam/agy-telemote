@@ -77,7 +77,7 @@ def is_threaded_mode(bot: object | None = None, chat: object | None = None) -> b
             chat_type = getattr(chat, "type", None)
 
         allow_dm_topics = getattr(config, "ALLOW_DM_TOPICS", False) is True
-        if chat_type == "private" and not allow_dm_topics:
+        if chat_type != "private" or not allow_dm_topics:
             return False
 
         if bot is None:
@@ -153,7 +153,10 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     msg = update.message
     if msg.forum_topic_created or msg.forum_topic_edited or msg.forum_topic_closed:
         return
-    chat_id = update.effective_chat.id
+    try:
+        chat_id = update.effective_chat.id
+    except Exception:
+        chat_id = getattr(msg.chat, "id", 0) if msg.chat else 0
     raw_thread_id = getattr(msg, "message_thread_id", None)
     if raw_thread_id is None:
         thread_id = 0
@@ -169,12 +172,17 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         except Exception:
             bot = None
 
-    chat_type = getattr(update.effective_chat, "type", None)
-    if chat_type == "private" and not is_threaded_mode(bot, update.effective_chat):
+    try:
+        is_threaded = is_threaded_mode(bot, update.effective_chat)
+    except Exception as exc:
+        config.logger.warning("Failed to introspect threaded mode capabilities: %s", exc)
+        is_threaded = False
+
+    if not is_threaded:
         thread_id = 0
         raw_thread_id = None
 
-    if is_threaded_mode(bot, update.effective_chat) and thread_id == 0:
+    if is_threaded and thread_id == 0:
         if raw_thread_id is not None or getattr(msg, "media_group_id", None):
             return
         sender_chat = getattr(msg, "sender_chat", None)
