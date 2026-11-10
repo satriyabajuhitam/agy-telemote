@@ -619,11 +619,14 @@ class TelegramProgressSink(ProgressSink):
 
     async def on_milestone(self, text: str) -> bool:
         """Deliver intermediate milestone content to Telegram."""
-        if not text:
+        if not text or not text.strip():
             return False
         await self._safe_delete_status()
         try:
-            await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
+            sent = await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
+            if sent == [] or sent is False:
+                logger.warning("Milestone delivery produced no delivered messages")
+                return False
             self._has_delivered_milestone = True
             self._typing_suppressed = True
             return True

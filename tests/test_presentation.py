@@ -1590,6 +1590,7 @@ async def test_telegram_progress_sink_typing_suppressed_after_milestone_TYP_SUPP
     )
     assert sink._typing_suppressed is False
 
+    # 1. Successful milestone delivery suppresses typing and silences heartbeats
     delivered = await sink.on_milestone("### Milestone 1\nStep finished.")
     assert delivered is True
     assert sink._typing_suppressed is True
@@ -1597,6 +1598,52 @@ async def test_telegram_progress_sink_typing_suppressed_after_milestone_TYP_SUPP
     sink._last_typing_time -= 5.0
     await sink.on_heartbeat()
     bot.send_chat_action.assert_not_called()
+
+    # 2. Failed milestone delivery via exception does NOT suppress typing
+    failed_sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    mock_delivery.side_effect = RuntimeError("Network error")
+    fail_res = await failed_sink.on_milestone("### Milestone 2\nAttempt failed.")
+    assert fail_res is False
+    assert failed_sink._typing_suppressed is False
+
+    # Heartbeat remains active when typing suppression is False
+    failed_sink._last_typing_time -= 5.0
+    await failed_sink.on_heartbeat()
+    bot.send_chat_action.assert_called_once_with(
+        chat_id=10,
+        message_thread_id=20,
+        action=ChatAction.TYPING,
+    )
+
+    # 3. Failed delivery returning empty list does NOT suppress typing
+    bot.send_chat_action.reset_mock()
+    mock_delivery.side_effect = None
+    mock_delivery.return_value = []
+    empty_sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    res_empty_list = await empty_sink.on_milestone("### Milestone 3\nNo messages sent.")
+    assert res_empty_list is False
+    assert empty_sink._typing_suppressed is False
+
+    # 4. Whitespace or empty text does NOT suppress typing
+    ws_sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    res_ws = await ws_sink.on_milestone("    \n  ")
+    assert res_ws is False
+    assert ws_sink._typing_suppressed is False
 
 
 @pytest.mark.asyncio
@@ -1610,4 +1657,14 @@ async def test_telegram_progress_sink_heartbeat_noop_when_typing_suppressed_EDGE
     await sink.on_heartbeat()
     bot.send_chat_action.assert_not_called()
     assert bot.method_calls == []
+
+    # Conversely, when typing is NOT suppressed and time has elapsed, heartbeat dispatches
+    active_sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20)
+    active_sink._last_typing_time -= 5.0
+    await active_sink.on_heartbeat()
+    bot.send_chat_action.assert_called_once_with(
+        chat_id=10,
+        message_thread_id=20,
+        action=ChatAction.TYPING,
+    )
 
