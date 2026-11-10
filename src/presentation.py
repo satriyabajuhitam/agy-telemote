@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import inspect
 import logging
 import math
 from pathlib import Path
+import re
 import time
 from typing import Any, Awaitable, Callable, NamedTuple, Optional, TypeVar
 
@@ -27,7 +29,7 @@ from . import config, db
 from .formatting import (
     _strip_md,
     markdown_to_telegram_html,
-    split_markdown_chunks,
+    subdivide_html_chunks,
 )
 from .turn_runner import ProgressSink
 
@@ -38,6 +40,7 @@ T = TypeVar("T")
 __all__ = [
     "EMERGENCY_ROOT_FALLBACK_PREFIX",
     "MAX_RETRIES",
+    "MAX_STATUS_LENGTH",
     "MAX_TELEGRAM_DOC_SIZE",
     "TelegramProgressSink",
     "TopicSyncResult",
@@ -52,6 +55,7 @@ __all__ = [
 ]
 
 MAX_RETRIES: int = 3
+MAX_STATUS_LENGTH: int = 4000
 MAX_TELEGRAM_DOC_SIZE: int = 50 * 1024 * 1024  # 50MB Telegram Bot API upload limit
 
 EMERGENCY_ROOT_FALLBACK_PREFIX: str = (
@@ -63,8 +67,28 @@ def _is_thread_not_found_error(exc: Exception) -> bool:
     """Returns True if exception represents a missing/deleted Telegram forum topic thread."""
     if not isinstance(exc, BadRequest):
         return False
-    msg = str(exc).lower()
+    msg = (getattr(exc, "message", None) or str(exc)).lower()
     return "message thread not found" in msg or "thread not found" in msg
+
+
+
+def _is_entity_parse_error(exc: Exception) -> bool:
+    """Returns True if exception represents a Telegram parse_mode entity parsing error."""
+    if not isinstance(exc, BadRequest):
+        return False
+    msg = (getattr(exc, "message", None) or str(exc)).lower()
+    return any(
+        phrase in msg
+        for phrase in (
+            "parse entities",
+            "cant parse entities",
+            "can't parse entities",
+            "can’t parse entities",
+            "unsupported start tag",
+            "find end tag",
+            "unclosed tag",
+        )
+    )
 
 
 def truncate_topic_title(title: Optional[str], max_utf16_units: int = 128) -> str:
@@ -81,11 +105,17 @@ def truncate_topic_title(title: Optional[str], max_utf16_units: int = 128) -> st
     )
 
 
-def get_retry_delay(exc: RetryAfter) -> float:
-    """Extracts seconds from a Telegram RetryAfter exception, supporting both
-    numeric values and datetime.timedelta objects.
+def get_retry_delay(exc: Exception) -> float:
+    """Extracts seconds from a Telegram RetryAfter exception, supporting numeric values,
+    datetime.timedelta objects, and falling back to parameters.retry_after.
     """
-    ra = getattr(exc, "retry_after", 1.0)
+    ra = getattr(exc, "retry_after", None)
+    if ra is None:
+        params = getattr(exc, "parameters", None)
+        if params is not None:
+            ra = getattr(params, "retry_after", None)
+    if ra is None:
+        return 1.0
     if hasattr(ra, "total_seconds"):
         try:
             val = float(ra.total_seconds())
@@ -253,7 +283,7 @@ async def sync_topic_title(
 
 
 async def _execute_with_retry(
-    op: Callable[..., Awaitable[T]],
+    op: Callable[..., Awaitable[T] | T],
     *args: Any,
     context_name: str = "Telegram call",
     max_retries: int = MAX_RETRIES,
@@ -262,7 +292,10 @@ async def _execute_with_retry(
     """Executes an async Telegram Bot API operation with bounded RetryAfter backoff."""
     for attempt in range(max_retries + 1):
         try:
-            return await op(*args, **kwargs)
+            res = op(*args, **kwargs)
+            if inspect.isawaitable(res):
+                return await res  # type: ignore[no-any-return]
+            return res  # type: ignore[return-value]
         except RetryAfter as e:
             if attempt >= max_retries:
                 logger.warning(
@@ -284,15 +317,71 @@ async def _execute_with_retry(
 
 
 def _subdivide_chunk(chunk: str) -> list[str]:
-    """Recursively subdivide chunk if raw markdown > 4000 or rendered HTML > 4000."""
-    if len(chunk) <= 4000:
-        rendered = markdown_to_telegram_html(chunk)
-        if len(rendered) <= 4000:
-            return [chunk]
-    if len(chunk) <= 500:
-        return [chunk]
-    half = len(chunk) // 2
-    return _subdivide_chunk(chunk[:half]) + _subdivide_chunk(chunk[half:])
+    """Subdivide chunk if raw text > 4000 or rendered HTML > 4000 with tag balancing."""
+    html_text = markdown_to_telegram_html(chunk)
+    return subdivide_html_chunks(html_text, max_chunk_size=4000)
+
+
+def _html_to_plain_text(html_text: str) -> str:
+    """Converts a Telegram HTML chunk to clean plain text without data loss,
+    preserving link targets and unescaping all HTML entities.
+    """
+    def _link_replace(m: re.Match[str]) -> str:
+        url = m.group(1).strip()
+        label = m.group(2).strip()
+        if not label or label == url:
+            return url
+        return f"{label} ({url})"
+
+    text_with_links = re.sub(
+        r'<a\s+(?:[^>]*?\s+)?href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+        _link_replace,
+        html_text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    no_tags = re.sub(r"<[^>]+>", "", text_with_links)
+    clean_md = _strip_md(no_tags)
+    return html.unescape(clean_md)
+
+
+async def _emergency_root_fallback(
+    bot_or_context: Any,
+    chat_id: int,
+    send_thread_id: Optional[int],
+    text: str,
+    sent_messages: Optional[list[Any]] = None,
+    chunk_size: int = 2800,
+    reply_markup: ReplyMarkup | None = None,
+) -> list[Any]:
+    """Activates emergency fallback delivery to the root chat when a forum topic thread is missing/deleted."""
+    prior_sent = list(sent_messages) if sent_messages else []
+    logger.warning(
+        "Thread %s not found in chat %s; activating emergency root fallback",
+        send_thread_id,
+        chat_id,
+    )
+    fallback_text = (
+        text
+        if text.startswith(EMERGENCY_ROOT_FALLBACK_PREFIX)
+        else f"{EMERGENCY_ROOT_FALLBACK_PREFIX}{text}"
+    )
+    try:
+        root_msgs = await deliver_text(
+            bot_or_context=bot_or_context,
+            chat_id=chat_id,
+            thread_id=None,
+            text=fallback_text,
+            chunk_size=chunk_size,
+            reply_markup=reply_markup,
+        )
+        return prior_sent + root_msgs
+    except Exception as fallback_err:
+        logger.error(
+            "Emergency root fallback delivery failed in chat %s: %s",
+            chat_id,
+            fallback_err,
+        )
+        return prior_sent
 
 
 async def deliver_text(
@@ -321,46 +410,32 @@ async def deliver_text(
 
     send_thread_id = thread_id if thread_id and thread_id > 0 else None
 
-    chunks = split_markdown_chunks(text, chunk_size=chunk_size)
-    all_sub_chunks: list[str] = []
-    for chunk in chunks:
-        if not chunk.strip():
-            continue
-        for sc in _subdivide_chunk(chunk):
-            if sc.strip():
-                all_sub_chunks.append(sc)
+    html_text = markdown_to_telegram_html(text)
+    if not html_text or not html_text.strip():
+        return []
+
+    effective_chunk_size = min(chunk_size, 4000) if chunk_size > 0 else 4000
+    all_sub_chunks = subdivide_html_chunks(html_text, max_chunk_size=effective_chunk_size)
 
     sent_messages: list[Any] = []
 
-    async def _emergency_root_fallback() -> list[Any]:
-        logger.warning(
-            "Thread %s not found in chat %s; activating emergency root fallback",
-            send_thread_id,
-            chat_id,
+    async def _handle_emergency_fallback() -> list[Any]:
+        remaining_text = (
+            text if not sent_messages else _html_to_plain_text("\n\n".join(all_sub_chunks[idx:]))
         )
-        remaining_text = text if not sent_messages else "\n\n".join(all_sub_chunks[idx:])
-        fallback_text = f"{EMERGENCY_ROOT_FALLBACK_PREFIX}{remaining_text}"
-        try:
-            root_msgs = await deliver_text(
-                bot_or_context=bot,
-                chat_id=chat_id,
-                thread_id=None,
-                text=fallback_text,
-                chunk_size=chunk_size,
-                reply_markup=reply_markup,
-            )
-            return sent_messages + root_msgs
-        except Exception as fallback_err:
-            logger.error(
-                "Emergency root fallback delivery failed in chat %s: %s",
-                chat_id,
-                fallback_err,
-            )
-            return sent_messages
+        return await _emergency_root_fallback(
+            bot_or_context=bot,
+            chat_id=chat_id,
+            send_thread_id=send_thread_id,
+            text=remaining_text,
+            sent_messages=sent_messages,
+            chunk_size=chunk_size,
+            reply_markup=reply_markup,
+        )
 
-    for idx, sc in enumerate(all_sub_chunks):
+
+    for idx, sc_html in enumerate(all_sub_chunks):
         is_last = idx == len(all_sub_chunks) - 1
-        sc_html = markdown_to_telegram_html(sc)
         try_html = len(sc_html) <= 4096
         html_sent = False
 
@@ -385,7 +460,15 @@ async def deliver_text(
                 return sent_messages
             except BadRequest as e:
                 if send_thread_id is not None and _is_thread_not_found_error(e):
-                    return await _emergency_root_fallback()
+                    return await _handle_emergency_fallback()
+                err_msg = (getattr(e, "message", None) or str(e)).lower()
+                if (
+                    "chat not found" in err_msg
+                    or "user not found" in err_msg
+                    or "bot was blocked" in err_msg
+                ):
+                    logger.error("deliver_text target not reachable: %s", e)
+                    return sent_messages
                 logger.warning(
                     "HTML send failed with BadRequest (%s), falling back to plain text", e
                 )
@@ -396,12 +479,16 @@ async def deliver_text(
                 logger.warning("HTML send failed (%s), falling back to plain text", e)
 
         if not html_sent:
-            clean_fallback = _strip_md(sc) or sc
+            clean_fallback = _html_to_plain_text(sc_html) or sc_html
+            if not clean_fallback.strip():
+                clean_fallback = sc_html
             fallback_parts: list[str] = [
                 clean_fallback[i : i + 4000]
                 for i in range(0, len(clean_fallback), 4000)
                 if clean_fallback[i : i + 4000].strip()
             ]
+            if not fallback_parts:
+                fallback_parts = [clean_fallback]
 
             for fb_idx, part in enumerate(fallback_parts):
                 is_fb_last = is_last and (fb_idx == len(fallback_parts) - 1)
@@ -410,6 +497,7 @@ async def deliver_text(
                         "chat_id": chat_id,
                         "message_thread_id": send_thread_id,
                         "text": part,
+                        "parse_mode": None,
                         "context_name": "deliver_text fallback",
                     }
                     if is_fb_last and reply_markup is not None:
@@ -423,7 +511,7 @@ async def deliver_text(
                     return sent_messages
                 except BadRequest as e:
                     if send_thread_id is not None and _is_thread_not_found_error(e):
-                        return await _emergency_root_fallback()
+                        return await _handle_emergency_fallback()
                     logger.error("deliver_text plain fallback send failed: %s", e)
                     return sent_messages
                 except (TimedOut, NetworkError) as e:
@@ -516,8 +604,16 @@ async def safe_edit_message_text(
     except RetryAfter:
         return False
     except BadRequest as e:
-        if "message is not modified" in str(e).lower():
+        err_msg = (getattr(e, "message", None) or str(e)).lower()
+        if "message is not modified" in err_msg or "not modified" in err_msg:
             return True
+        if (
+            "message to edit not found" in err_msg
+            or "chat not found" in err_msg
+            or "message not found" in err_msg
+        ):
+            logger.warning("safe_edit_message_text target not found: %s", e)
+            return False
         if parse_mode is not None:
             clean_text = _strip_md(text) or text
             try:
@@ -534,16 +630,30 @@ async def safe_edit_message_text(
             except RetryAfter:
                 return False
             except BadRequest as re_b:
-                if "message is not modified" in str(re_b).lower():
+                re_msg = (getattr(re_b, "message", None) or str(re_b)).lower()
+                if "message is not modified" in re_msg or "not modified" in re_msg:
                     return True
+                if (
+                    "message to edit not found" in re_msg
+                    or "chat not found" in re_msg
+                    or "message not found" in re_msg
+                ):
+                    logger.warning("safe_edit_message_text fallback target not found: %s", re_b)
+                    return False
                 logger.debug("safe_edit_message_text plain text fallback BadRequest: %s", re_b)
+                return False
+            except (TimedOut, NetworkError) as ne:
+                logger.warning("safe_edit_message_text plain text fallback network error: %s", ne)
                 return False
             except Exception as ex:
                 logger.debug("safe_edit_message_text plain text fallback error: %s", ex)
                 return False
         else:
-            logger.debug("safe_edit_message_text failed with BadRequest: %s", e)
+            logger.warning("safe_edit_message_text failed with BadRequest: %s", e)
             return False
+    except (TimedOut, NetworkError) as e:
+        logger.warning("safe_edit_message_text network error: %s", e)
+        return False
     except Exception as e:
         logger.debug("safe_edit_message_text unexpected error: %s", e)
         return False
@@ -610,6 +720,7 @@ class TelegramProgressSink(ProgressSink):
         self._pending_status_text: Optional[str] = None
         self._debounce_task: Optional[asyncio.Task[None]] = None
         self._has_delivered_milestone: bool = False
+        self._typing_suppressed: bool = False
 
     @property
     def delivery_fn(self) -> Any:
@@ -618,15 +729,21 @@ class TelegramProgressSink(ProgressSink):
 
     async def on_milestone(self, text: str) -> bool:
         """Deliver intermediate milestone content to Telegram."""
-        if not text:
+        if not text or not text.strip():
             return False
         await self._safe_delete_status()
         try:
-            await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
+            sent = await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
+            if sent == [] or sent is False:
+                logger.warning("Milestone delivery produced no delivered messages")
+                self._typing_suppressed = False
+                return False
             self._has_delivered_milestone = True
+            self._typing_suppressed = True
             return True
         except Exception as e:
             logger.warning("Gagal mengirim milestone Telegram: %s", e)
+            self._typing_suppressed = False
             return False
 
     async def _safe_set_reaction(self, emoji: Optional[str] = "👍") -> bool:
@@ -646,8 +763,11 @@ class TelegramProgressSink(ProgressSink):
 
     async def _safe_delete_status(self) -> None:
         """Cancel any pending status debounce task and delete ephemeral status message."""
+        self._typing_suppressed = False
         await self._safe_cancel_debounce()
-        if self.status_msg_id:
+        msg_id = self.status_msg_id
+        self.status_msg_id = None
+        if msg_id:
             try:
                 effective_bot = (
                     self.bot
@@ -655,15 +775,18 @@ class TelegramProgressSink(ProgressSink):
                     else getattr(self.bot, "bot", self.bot)
                 )
                 if hasattr(effective_bot, "delete_message"):
-                    await effective_bot.delete_message(
-                        chat_id=self.chat_id, message_id=self.status_msg_id
+                    res = effective_bot.delete_message(
+                        chat_id=self.chat_id, message_id=msg_id
                     )
-            except Exception:
-                pass
-            self.status_msg_id = None
+                    if inspect.isawaitable(res):
+                        await res
+            except Exception as e:
+                logger.debug("Failed deleting ephemeral status message %s: %s", msg_id, e)
 
     async def on_heartbeat(self) -> None:
         """Send typing action if at least 4 seconds have elapsed since last signal."""
+        if self._typing_suppressed:
+            return
         now = time.time()
         if now - self._last_typing_time < 4.0:
             return
@@ -675,18 +798,24 @@ class TelegramProgressSink(ProgressSink):
                 else getattr(self.bot, "bot", self.bot)
             )
             if hasattr(effective_bot, "send_chat_action"):
-                await effective_bot.send_chat_action(
+                res = effective_bot.send_chat_action(
                     chat_id=self.chat_id,
                     message_thread_id=self.send_thread_id,
                     action=ChatAction.TYPING,
                 )
+                if inspect.isawaitable(res):
+                    await res
+        except (NetworkError, TimedOut) as e:
+            logger.debug("Heartbeat typing action network error: %s", e)
         except Exception as e:
             logger.debug("Typing action failed: %s", e)
 
-    async def on_status(self, text: str) -> None:
+    async def on_status(self, text: Optional[str]) -> None:
         """Update ephemeral status message, debouncing frequent rapid edits."""
-        if not text:
+        if not text or not text.strip():
             return
+
+        self._typing_suppressed = False
 
         if self.status_msg_id is None:
             effective_bot = (
@@ -694,30 +823,27 @@ class TelegramProgressSink(ProgressSink):
                 if hasattr(self.bot, "send_message")
                 else getattr(self.bot, "bot", self.bot)
             )
+            if not effective_bot or not hasattr(effective_bot, "send_message"):
+                logger.warning("No effective bot available to send initial status message")
+                return
             try:
-                msg = await effective_bot.send_message(
+                res = effective_bot.send_message(
                     chat_id=self.chat_id,
                     message_thread_id=self.send_thread_id,
-                    text=text,
-                    parse_mode=ParseMode.MARKDOWN,
+                    text=text[:MAX_STATUS_LENGTH],
+                    parse_mode=None,
                 )
-                self.status_msg_id = msg.message_id
-                self._last_status_text = text
-                self._last_edit_time = time.time()
-            except Exception:
-                try:
-                    clean_text = _strip_md(text) or text
-                    msg = await effective_bot.send_message(
-                        chat_id=self.chat_id,
-                        message_thread_id=self.send_thread_id,
-                        text=clean_text,
-                        parse_mode=None,
-                    )
+                msg = await res if inspect.isawaitable(res) else res
+                if msg and hasattr(msg, "message_id"):
                     self.status_msg_id = msg.message_id
                     self._last_status_text = text
                     self._last_edit_time = time.time()
-                except Exception as e:
-                    logger.debug("Failed sending status message: %s", e)
+            except (TimedOut, NetworkError) as e:
+                logger.warning("Initial status creation failed due to network error: %s", e)
+            except TelegramError as e:
+                logger.warning("Initial status creation failed due to Telegram error: %s", e)
+            except Exception as e:
+                logger.warning("Initial status creation failed: %s", e)
             return
 
         if text == self._pending_status_text or (
@@ -756,6 +882,8 @@ class TelegramProgressSink(ProgressSink):
                                 await asyncio.sleep(self.debounce_interval)
                     except asyncio.CancelledError:
                         pass
+                    except Exception as e:
+                        logger.debug("Debounce status update failed: %s", e)
                     finally:
                         self._debounce_task = None
 
@@ -763,17 +891,25 @@ class TelegramProgressSink(ProgressSink):
                     _do_debounce(max(0.01, self.debounce_interval - elapsed))
                 )
 
-    async def _edit_status_text(self, text: str) -> None:
+    async def _edit_status_text(self, text: str) -> bool:
         """Edit text of existing ephemeral status message with error/flood control handling."""
         if not self.status_msg_id:
-            return
-        await safe_edit_message_text(
-            self.bot,
-            self.chat_id,
-            self.status_msg_id,
-            text,
-            parse_mode=ParseMode.MARKDOWN,
-        )
+            return False
+        bounded_text = text[:MAX_STATUS_LENGTH] if len(text) > MAX_STATUS_LENGTH else text
+        try:
+            return await safe_edit_message_text(
+                self.bot,
+                self.chat_id,
+                self.status_msg_id,
+                bounded_text,
+                parse_mode=None,
+            )
+        except (NetworkError, TimedOut) as e:
+            logger.warning("Network error editing status message: %s", e)
+            return False
+        except Exception as e:
+            logger.warning("Error editing status message: %s", e)
+            return False
 
     async def on_artifact(self, path: Path, mime_type: str) -> bool:
         """Upload an artifact document to the Telegram topic."""
@@ -851,6 +987,7 @@ class TelegramProgressSink(ProgressSink):
             delivery_ok = True
 
         if delivery_ok:
+            self._typing_suppressed = True
             await self._safe_set_reaction("👍")
         else:
             ok = await self._safe_set_reaction("⚠️")
@@ -881,8 +1018,11 @@ class TelegramProgressSink(ProgressSink):
                     )
             except Exception:
                 pass
+        finally:
+            self._typing_suppressed = True
 
     async def cancel(self) -> None:
         """Clean up status bubble and clear reaction upon turn cancellation."""
+        self._typing_suppressed = False
         await self._safe_delete_status()
         await self._safe_set_reaction(None)
