@@ -44,6 +44,7 @@ __all__ = [
     "MAX_TELEGRAM_DOC_SIZE",
     "TelegramProgressSink",
     "TopicSyncResult",
+    "_emergency_root_fallback",
     "deliver_markdown_message",
     "deliver_text",
     "get_retry_delay",
@@ -67,8 +68,9 @@ def _is_thread_not_found_error(exc: Exception) -> bool:
     """Returns True if exception represents a missing/deleted Telegram forum topic thread."""
     if not isinstance(exc, BadRequest):
         return False
-    msg = str(exc).lower()
+    msg = (getattr(exc, "message", None) or str(exc)).lower()
     return "message thread not found" in msg or "thread not found" in msg
+
 
 
 def _is_entity_parse_error(exc: Exception) -> bool:
@@ -343,6 +345,46 @@ def _html_to_plain_text(html_text: str) -> str:
     return html.unescape(clean_md)
 
 
+async def _emergency_root_fallback(
+    bot_or_context: Any,
+    chat_id: int,
+    send_thread_id: Optional[int],
+    text: str,
+    sent_messages: Optional[list[Any]] = None,
+    chunk_size: int = 2800,
+    reply_markup: ReplyMarkup | None = None,
+) -> list[Any]:
+    """Activates emergency fallback delivery to the root chat when a forum topic thread is missing/deleted."""
+    prior_sent = list(sent_messages) if sent_messages else []
+    logger.warning(
+        "Thread %s not found in chat %s; activating emergency root fallback",
+        send_thread_id,
+        chat_id,
+    )
+    fallback_text = (
+        text
+        if text.startswith(EMERGENCY_ROOT_FALLBACK_PREFIX)
+        else f"{EMERGENCY_ROOT_FALLBACK_PREFIX}{text}"
+    )
+    try:
+        root_msgs = await deliver_text(
+            bot_or_context=bot_or_context,
+            chat_id=chat_id,
+            thread_id=None,
+            text=fallback_text,
+            chunk_size=chunk_size,
+            reply_markup=reply_markup,
+        )
+        return prior_sent + root_msgs
+    except Exception as fallback_err:
+        logger.error(
+            "Emergency root fallback delivery failed in chat %s: %s",
+            chat_id,
+            fallback_err,
+        )
+        return prior_sent
+
+
 async def deliver_text(
     bot_or_context: Any,
     chat_id: int,
@@ -378,31 +420,20 @@ async def deliver_text(
 
     sent_messages: list[Any] = []
 
-    async def _emergency_root_fallback() -> list[Any]:
-        logger.warning(
-            "Thread %s not found in chat %s; activating emergency root fallback",
-            send_thread_id,
-            chat_id,
+    async def _handle_emergency_fallback() -> list[Any]:
+        remaining_text = (
+            text if not sent_messages else _html_to_plain_text("\n\n".join(all_sub_chunks[idx:]))
         )
-        remaining_text = text if not sent_messages else "\n\n".join(all_sub_chunks[idx:])
-        fallback_text = f"{EMERGENCY_ROOT_FALLBACK_PREFIX}{remaining_text}"
-        try:
-            root_msgs = await deliver_text(
-                bot_or_context=bot,
-                chat_id=chat_id,
-                thread_id=None,
-                text=fallback_text,
-                chunk_size=chunk_size,
-                reply_markup=reply_markup,
-            )
-            return sent_messages + root_msgs
-        except Exception as fallback_err:
-            logger.error(
-                "Emergency root fallback delivery failed in chat %s: %s",
-                chat_id,
-                fallback_err,
-            )
-            return sent_messages
+        return await _emergency_root_fallback(
+            bot_or_context=bot,
+            chat_id=chat_id,
+            send_thread_id=send_thread_id,
+            text=remaining_text,
+            sent_messages=sent_messages,
+            chunk_size=chunk_size,
+            reply_markup=reply_markup,
+        )
+
 
     for idx, sc_html in enumerate(all_sub_chunks):
         is_last = idx == len(all_sub_chunks) - 1
@@ -430,7 +461,7 @@ async def deliver_text(
                 return sent_messages
             except BadRequest as e:
                 if send_thread_id is not None and _is_thread_not_found_error(e):
-                    return await _emergency_root_fallback()
+                    return await _handle_emergency_fallback()
                 err_msg = (getattr(e, "message", None) or str(e)).lower()
                 if (
                     "chat not found" in err_msg
@@ -481,7 +512,7 @@ async def deliver_text(
                     return sent_messages
                 except BadRequest as e:
                     if send_thread_id is not None and _is_thread_not_found_error(e):
-                        return await _emergency_root_fallback()
+                        return await _handle_emergency_fallback()
                     logger.error("deliver_text plain fallback send failed: %s", e)
                     return sent_messages
                 except (TimedOut, NetworkError) as e:

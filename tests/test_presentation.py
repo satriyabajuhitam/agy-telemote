@@ -20,9 +20,11 @@ from src.handlers import commands
 from src.turn_runner import ProgressSink
 from tests.test_commands import make_mock_update
 from src.presentation import (
+    EMERGENCY_ROOT_FALLBACK_PREFIX,
     MAX_RETRIES,
     MAX_STATUS_LENGTH,
     TelegramProgressSink,
+    _emergency_root_fallback,
     _execute_with_retry,
     _is_entity_parse_error,
     deliver_text,
@@ -32,6 +34,7 @@ from src.presentation import (
     set_reaction,
     truncate_topic_title,
 )
+
 
 
 def test_turn_runner_has_zero_telegram_imports():
@@ -3506,4 +3509,212 @@ async def test_deliver_text_plain_fallback_with_retry_after_ERR_DELIVERY_RETRY_A
         final_call = bot.send_message.call_args_list[2].kwargs
         assert final_call["parse_mode"] is None
         assert "Failed HTML count < 5" in final_call["text"]
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-THREAD-NOT-FOUND-EMERGENCY-FALLBACK")
+async def test_deliver_text_topic_deleted_emergency_root_fallback_ERR_THREAD_NOT_FOUND_EMERGENCY_FALLBACK() -> None:
+    """[ERR-THREAD-NOT-FOUND-EMERGENCY-FALLBACK]: When Telegram returns BadRequest('message thread not found')
+    for a message directed to a forum topic, deliver_text MUST invoke _emergency_root_fallback, prepend
+    EMERGENCY_ROOT_FALLBACK_PREFIX, and deliver to root chat (message_thread_id=None).
+    """
+    bot = AsyncMock()
+    fallback_msg = MagicMock(message_id=555)
+    bot.send_message.side_effect = [
+        BadRequest("message thread not found"),
+        fallback_msg,
+    ]
+
+    with patch("src.presentation._emergency_root_fallback", wraps=_emergency_root_fallback) as spy_fallback:
+        res = await deliver_text(bot, chat_id=123, thread_id=789, text="Milestone update payload")
+
+        assert res == [fallback_msg]
+        spy_fallback.assert_awaited_once()
+
+        assert bot.send_message.call_count == 2
+        # Attempt 1: sent to topic 789
+        call_topic = bot.send_message.call_args_list[0].kwargs
+        assert call_topic["message_thread_id"] == 789
+        assert call_topic["chat_id"] == 123
+
+        # Attempt 2: fallback to root chat
+        call_root = bot.send_message.call_args_list[1].kwargs
+        assert call_root["message_thread_id"] is None
+        assert call_root["chat_id"] == 123
+        assert call_root["text"].startswith(EMERGENCY_ROOT_FALLBACK_PREFIX)
+        assert "Milestone update payload" in call_root["text"]
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-THREAD-NOT-FOUND-EMERGENCY-FALLBACK")
+async def test_telegram_progress_sink_on_milestone_topic_deleted_emergency_root_fallback_ERR_THREAD_NOT_FOUND_EMERGENCY_FALLBACK() -> None:
+    """[ERR-THREAD-NOT-FOUND-EMERGENCY-FALLBACK]: Outbound milestone message directed to a deleted
+    forum topic (send_thread_id=789) executes emergency root fallback to message_thread_id=None
+    and reports success.
+    """
+    bot = AsyncMock()
+    fallback_msg = MagicMock(message_id=777)
+    bot.send_message.side_effect = [
+        BadRequest("message thread not found"),
+        fallback_msg,
+    ]
+
+    sink = TelegramProgressSink(bot=bot, chat_id=456, thread_id=789)
+    ok = await sink.on_milestone("Analysis completed successfully")
+
+    assert ok is True
+    assert sink._has_delivered_milestone is True
+    assert bot.send_message.call_count == 2
+    root_call = bot.send_message.call_args_list[1].kwargs
+    assert root_call["message_thread_id"] is None
+    assert root_call["text"].startswith(EMERGENCY_ROOT_FALLBACK_PREFIX)
+    assert "Analysis completed successfully" in root_call["text"]
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-THREAD-NOT-FOUND-EMERGENCY-FALLBACK")
+async def test_telegram_progress_sink_on_complete_topic_deleted_emergency_root_fallback_ERR_THREAD_NOT_FOUND_EMERGENCY_FALLBACK() -> None:
+    """[ERR-THREAD-NOT-FOUND-EMERGENCY-FALLBACK]: Outbound completion message directed to a deleted
+    forum topic executes emergency root fallback and applies thumbs-up reaction.
+    """
+    bot = AsyncMock()
+    fallback_msg = MagicMock(message_id=888)
+    bot.send_message.side_effect = [
+        BadRequest("message thread not found"),
+        fallback_msg,
+    ]
+
+    sink = TelegramProgressSink(bot=bot, chat_id=456, thread_id=789, user_message_id=10)
+    await sink.on_complete("All tasks finished successfully", artifacts=[])
+
+    assert bot.send_message.call_count == 2
+    root_call = bot.send_message.call_args_list[1].kwargs
+    assert root_call["message_thread_id"] is None
+    assert root_call["text"].startswith(EMERGENCY_ROOT_FALLBACK_PREFIX)
+    assert "All tasks finished successfully" in root_call["text"]
+    bot.set_message_reaction.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-DELIVERY-PERSISTENT-NETWORK-ERROR")
+async def test_deliver_text_persistent_network_error_ERR_DELIVERY_PERSISTENT_NETWORK_ERROR(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[ERR-DELIVERY-PERSISTENT-NETWORK-ERROR]: When bot.send_message raises NetworkError persistently,
+    the error MUST be logged at error level and deliver_text MUST return [] without unhandled exception.
+    """
+    bot = AsyncMock()
+    bot.send_message.side_effect = NetworkError("Connection reset by peer")
+
+    with caplog.at_level(logging.ERROR, logger="agy_telemote.presentation"):
+        res = await deliver_text(bot, chat_id=123, thread_id=789, text="Milestone progress")
+
+    assert res == []
+    assert any(
+        record.levelno == logging.ERROR
+        and "deliver_text send failed with network error" in record.message
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-DELIVERY-PERSISTENT-NETWORK-ERROR")
+async def test_deliver_text_persistent_timed_out_ERR_DELIVERY_PERSISTENT_NETWORK_ERROR(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[ERR-DELIVERY-PERSISTENT-NETWORK-ERROR]: When bot.send_message raises TimedOut persistently,
+    the error MUST be logged at error level and deliver_text MUST return [] without unhandled exception.
+    """
+    bot = AsyncMock()
+    bot.send_message.side_effect = TimedOut("Telegram API request timed out")
+
+    with caplog.at_level(logging.ERROR, logger="agy_telemote.presentation"):
+        res = await deliver_text(bot, chat_id=123, thread_id=None, text="Completion message")
+
+    assert res == []
+    assert any(
+        record.levelno == logging.ERROR
+        and "deliver_text send failed with network error" in record.message
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-DELIVERY-PERSISTENT-NETWORK-ERROR")
+async def test_deliver_text_multi_chunk_partial_delivery_on_network_error_ERR_DELIVERY_PERSISTENT_NETWORK_ERROR(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[ERR-DELIVERY-PERSISTENT-NETWORK-ERROR]: In a multi-chunk delivery, if an earlier chunk succeeds
+    and a subsequent chunk encounters a persistent NetworkError, deliver_text MUST return the messages
+    successfully sent prior to the failure and log the error at error level.
+    """
+    bot = AsyncMock()
+    msg1 = MagicMock(message_id=901)
+    bot.send_message.side_effect = [
+        msg1,
+        NetworkError("Connection lost during chunk 2"),
+    ]
+
+    long_text = "Chunk 1: " + ("alpha " * 300) + "\n\nChunk 2: " + ("beta " * 300)
+
+    with caplog.at_level(logging.ERROR, logger="agy_telemote.presentation"):
+        res = await deliver_text(bot, chat_id=123, thread_id=789, text=long_text)
+
+    assert res == [msg1]
+    assert bot.send_message.call_count == 2
+    assert any(
+        record.levelno == logging.ERROR
+        and "deliver_text send failed with network error" in record.message
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-DELIVERY-PERSISTENT-NETWORK-ERROR")
+async def test_telegram_progress_sink_on_milestone_persistent_network_error_ERR_DELIVERY_PERSISTENT_NETWORK_ERROR(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[ERR-DELIVERY-PERSISTENT-NETWORK-ERROR]: When on_milestone encounters a persistent NetworkError,
+    it returns False without raising an unhandled exception, logs appropriately, and keeps typing unsuppressed.
+    """
+    bot = AsyncMock()
+    bot.send_message.side_effect = NetworkError("Network is down")
+
+    sink = TelegramProgressSink(bot=bot, chat_id=123, thread_id=789)
+    with caplog.at_level(logging.ERROR, logger="agy_telemote.presentation"):
+        ok = await sink.on_milestone("Progress report")
+
+    assert ok is False
+    assert sink._has_delivered_milestone is False
+    assert sink._typing_suppressed is False
+    assert any(
+        record.levelno == logging.ERROR
+        and "deliver_text send failed with network error" in record.message
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-DELIVERY-PERSISTENT-NETWORK-ERROR")
+async def test_telegram_progress_sink_on_complete_persistent_network_error_ERR_DELIVERY_PERSISTENT_NETWORK_ERROR(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[ERR-DELIVERY-PERSISTENT-NETWORK-ERROR]: When on_complete encounters a persistent TimedOut error,
+    it safely attempts fallback warning reaction, logs at error level, and does not propagate an unhandled exception.
+    """
+    bot = AsyncMock()
+    bot.send_message.side_effect = TimedOut("Operation timed out")
+
+    sink = TelegramProgressSink(bot=bot, chat_id=123, thread_id=789, user_message_id=99)
+    with caplog.at_level(logging.ERROR, logger="agy_telemote.presentation"):
+        await sink.on_complete("Final answer payload", [])
+
+    assert any(
+        record.levelno == logging.ERROR
+        and "deliver_text send failed with network error" in record.message
+        for record in caplog.records
+    )
+    bot.set_message_reaction.assert_awaited_once()
+    assert bot.set_message_reaction.call_args.kwargs["reaction"][0].emoji == "⚠️"
+
 
