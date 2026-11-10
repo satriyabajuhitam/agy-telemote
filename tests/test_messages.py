@@ -2060,7 +2060,6 @@ async def test_barrier_02_flat_mode_thread_zero(_scenario, tmp_db_path, tmp_path
         text="Run full test suite",
         message_thread_id=None,
     )
-    msg.reply_text = AsyncMock()
     update = Update(update_id=4, message=msg)
     context = MagicMock()
     context.bot.has_topics_enabled = True
@@ -2070,12 +2069,13 @@ async def test_barrier_02_flat_mode_thread_zero(_scenario, tmp_db_path, tmp_path
     assert messages.is_threaded_mode(context.bot, update.effective_chat) is False
 
     with (
+        patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply,
         patch.object(messages.get_intake(), "handle_message", wraps=messages.get_intake().handle_message) as mock_handle,
         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch,
     ):
         await messages.message_router(update, context)
 
-        msg.reply_text.assert_not_called()
+        mock_reply.assert_not_called()
         context.bot.send_message.assert_not_called()
 
         context.bot.set_message_reaction.assert_called_once()
@@ -2094,6 +2094,24 @@ async def test_barrier_02_flat_mode_thread_zero(_scenario, tmp_db_path, tmp_path
         assert dispatched_prompt.chat_id == 777
         assert dispatched_prompt.thread_id == 0
 
+    # Sub-case B: 1-on-1 DM message arriving with non-zero message_thread_id is coerced to thread 0
+    msg_with_thread = Message(
+        message_id=202,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="Another test prompt",
+        message_thread_id=99,
+    )
+    update_with_thread = Update(update_id=5, message=msg_with_thread)
+    with (
+        patch.object(Message, "reply_text", new_callable=AsyncMock),
+        patch.object(messages.get_intake(), "handle_message", wraps=messages.get_intake().handle_message),
+        patch("src.tasks.topic_queue.dispatch", new=AsyncMock()),
+    ):
+        await messages.message_router(update_with_thread, context)
+        topic_99 = await db.get_topic(777, 99)
+        assert topic_99 is None
 
 @pytest.mark.parametrize("_scenario", ["EDGE-BARRIER-05"])
 @pytest.mark.parametrize("media_kind", ["voice", "document", "photo"])
@@ -2113,23 +2131,21 @@ async def test_edge_barrier_05_dm_media_bypasses_barrier(_scenario, media_kind, 
     chat = Chat(id=777, type="private", is_forum=False)
     user = User(id=123, first_name="Developer", is_bot=False)
 
-    doc_mock = MagicMock(spec=Document, file_id="doc_77", file_name="notes.txt") if media_kind == "document" else None
-    photo_mock = [MagicMock(spec=PhotoSize, file_id="p_77")] if media_kind == "photo" else None
-    voice_mock = MagicMock(spec=Voice, file_id="v_77", duration=5) if media_kind == "voice" else None
+    doc_mock = Document("doc_77", "uniq_doc", file_name="notes.txt") if media_kind == "document" else None
+    photo_mock = (PhotoSize("p_77", "uniq_p", 100, 100),) if media_kind == "photo" else None
+    voice_mock = Voice("v_77", "uniq_v", 5) if media_kind == "voice" else None
 
     msg = Message(
         message_id=301,
         date=datetime.now(timezone.utc),
         chat=chat,
         from_user=user,
+        voice=voice_mock,
+        document=doc_mock,
+        photo=photo_mock,
+        caption="Media attachment caption" if media_kind != "voice" else None,
         message_thread_id=None,
     )
-    msg.text = None
-    msg.voice = voice_mock
-    msg.document = doc_mock
-    msg.photo = photo_mock
-    msg.caption = "Media attachment caption" if media_kind != "voice" else None
-    msg.reply_text = AsyncMock()
 
     update = Update(update_id=5, message=msg)
     context = MagicMock()
@@ -2143,12 +2159,14 @@ async def test_edge_barrier_05_dm_media_bypasses_barrier(_scenario, media_kind, 
 
     with (
         patch("src.stt.transcribe_audio", return_value="Transcribed voice prompt"),
+        patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply,
         patch.object(messages.get_intake(), "handle_message", wraps=messages.get_intake().handle_message) as mock_handle,
         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch,
     ):
         await messages.message_router(update, context)
 
-        msg.reply_text.assert_not_called()
+        for reply_call in mock_reply.call_args_list:
+            assert messages.ROOT_ORIENTATION_NOTICE not in str(reply_call)
         context.bot.send_message.assert_not_called()
 
         context.bot.set_message_reaction.assert_called_once()

@@ -169,6 +169,11 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         except Exception:
             bot = None
 
+    chat_type = getattr(update.effective_chat, "type", None)
+    if chat_type == "private" and not is_threaded_mode(bot, update.effective_chat):
+        thread_id = 0
+        raw_thread_id = None
+
     if is_threaded_mode(bot, update.effective_chat) and thread_id == 0:
         if raw_thread_id is not None or getattr(msg, "media_group_id", None):
             return
