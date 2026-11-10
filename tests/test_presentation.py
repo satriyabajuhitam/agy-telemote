@@ -5,6 +5,7 @@ import asyncio
 from datetime import timedelta
 import logging
 from pathlib import Path
+import re
 import time
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2904,3 +2905,122 @@ async def test_telegram_progress_sink_concurrent_heartbeat_race_during_milestone
     release_delivery_2.set()
     assert await m_task is True
     assert sink2._typing_suppressed is True
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-CHUNK-SUBDIVISION")
+async def test_deliver_text_subdivides_chunks_under_4000_chars_EDGE_CHUNK_SUBDIVISION() -> None:
+    """[EDGE-CHUNK-SUBDIVISION]: GIVEN formatted agent response text exceeding 4000 characters,
+    WHEN deliver_text processes the message,
+    THEN the content MUST be subdivided into chunks of at most 4000 characters,
+    AND HTML tags across subdivision boundaries MUST be repaired cleanly without syntax leaks.
+    """
+    bot = AsyncMock()
+    paragraphs = [
+        f"### Section {i}\n**Overview {i}**: "
+        + ("Detailed explanation of step outcome. " * 5)
+        + "\n* Bullet point alpha\n* Bullet point beta"
+        for i in range(25)
+    ]
+    long_formatted_text = "\n\n".join(paragraphs)
+    assert len(long_formatted_text) > 4000
+
+    sent_msgs = await deliver_text(bot, chat_id=12345, thread_id=678, text=long_formatted_text)
+
+    assert len(sent_msgs) > 1
+    assert bot.send_message.call_count == len(sent_msgs)
+
+    for idx, call in enumerate(bot.send_message.call_args_list):
+        text_payload = call.kwargs["text"]
+        assert len(text_payload) <= 4000, f"Chunk {idx} exceeds 4000 characters: {len(text_payload)}"
+        assert call.kwargs["parse_mode"] == ParseMode.HTML
+
+        # Check for clean HTML syntax: no unescaped or broken tags
+        assert not re.search(r"<[^>]*$", text_payload), f"Chunk {idx} has unclosed tag opening"
+        assert not re.search(r"^[^<]*>", text_payload), f"Chunk {idx} has dangling tag closing"
+
+        # Check that all formatting tags in the chunk are strictly balanced
+        for tag in ("b", "i", "code", "pre", "blockquote"):
+            open_count = len(re.findall(rf"<{tag}(?:[\s>])", text_payload))
+            close_count = len(re.findall(rf"</{tag}>", text_payload))
+            assert open_count == close_count, (
+                f"Chunk {idx} has unbalanced <{tag}>: {open_count} open vs {close_count} close"
+            )
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-UNCLOSED-TAGS-CHUNK-BOUNDARY")
+async def test_deliver_text_unclosed_tags_chunk_boundary_EDGE_UNCLOSED_TAGS_CHUNK_BOUNDARY() -> None:
+    """[EDGE-UNCLOSED-TAGS-CHUNK-BOUNDARY]: GIVEN a long markdown response with an open code block
+    or nested formatting that spans across a 4000-character chunk boundary,
+    WHEN deliver_text splits and transforms the text via markdown_to_telegram_html,
+    THEN any unclosed HTML formatting tags in earlier chunks MUST be closed before transmission,
+    AND matching opening tags MUST be prepended to the subsequent chunk so that every Telegram message
+    has valid balanced tags.
+    """
+    # Case 1: Markdown response with an open code block spanning across 4000-character boundary
+    bot1 = AsyncMock()
+    code_lines = [f"    item_{i} = calculate_value({i}, factor=1.25)" for i in range(120)]
+    open_code_markdown = "```python\n" + "\n".join(code_lines)
+    assert len(open_code_markdown) > 4000
+
+    msgs1 = await deliver_text(bot1, chat_id=101, thread_id=202, text=open_code_markdown)
+    assert len(msgs1) >= 2
+    assert bot1.send_message.call_count == len(msgs1)
+
+    for idx, call in enumerate(bot1.send_message.call_args_list):
+        chunk_text = call.kwargs["text"]
+        assert len(chunk_text) <= 4000, f"Chunk {idx} exceeds 4000 chars: {len(chunk_text)}"
+        assert call.kwargs["parse_mode"] == ParseMode.HTML
+        assert chunk_text.count("<pre>") == chunk_text.count("</pre>")
+        assert chunk_text.count("<code>") == chunk_text.count("</code>")
+        assert chunk_text.count("<pre>") >= 1
+
+    chunk0 = bot1.send_message.call_args_list[0].kwargs["text"]
+    assert chunk0.endswith("</code></pre>")
+    chunk1 = bot1.send_message.call_args_list[1].kwargs["text"]
+    assert chunk1.startswith("<pre><code>")
+
+    # Case 2: Nested formatting spanning across 4000-character boundary
+    bot2 = AsyncMock()
+    nested_markdown = "**" + ("important critical advisory notice " * 150) + "**"
+    assert len(nested_markdown) > 4000
+
+    msgs2 = await deliver_text(bot2, chat_id=303, thread_id=404, text=nested_markdown)
+    assert len(msgs2) >= 2
+
+    for idx, call in enumerate(bot2.send_message.call_args_list):
+        chunk_text = call.kwargs["text"]
+        assert len(chunk_text) <= 4000
+        assert call.kwargs["parse_mode"] == ParseMode.HTML
+        assert chunk_text.count("<b>") == chunk_text.count("</b>")
+        assert chunk_text.count("<b>") >= 1
+
+    chunk0_nested = bot2.send_message.call_args_list[0].kwargs["text"]
+    assert chunk0_nested.endswith("</b>")
+    chunk1_nested = bot2.send_message.call_args_list[1].kwargs["text"]
+    assert chunk1_nested.startswith("<b>")
+
+    # Case 3: HTML formatting tags (<b>, <i>) spanning across 4000-character boundary
+    bot3 = AsyncMock()
+    html_input = "<b><i>" + ("deeply nested telemetry entry " * 150) + "</i></b>"
+    assert len(html_input) > 4000
+
+    msgs3 = await deliver_text(bot3, chat_id=505, thread_id=606, text=html_input)
+    assert len(msgs3) >= 2
+
+    for idx, call in enumerate(bot3.send_message.call_args_list):
+        chunk_text = call.kwargs["text"]
+        assert len(chunk_text) <= 4000
+        assert call.kwargs["parse_mode"] == ParseMode.HTML
+        assert chunk_text.count("<b>") == chunk_text.count("</b>")
+        assert chunk_text.count("<i>") == chunk_text.count("</i>")
+        assert chunk_text.count("<b>") >= 1
+        assert chunk_text.count("<i>") >= 1
+
+    chunk0_html = bot3.send_message.call_args_list[0].kwargs["text"]
+    assert chunk0_html.endswith("</i></b>")
+    chunk1_html = bot3.send_message.call_args_list[1].kwargs["text"]
+    assert chunk1_html.startswith("<b><i>")
+
+

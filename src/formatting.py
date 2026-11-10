@@ -14,6 +14,7 @@ __all__ = [
     "render_markdown_table_box",
     "repair_telegram_html",
     "split_markdown_chunks",
+    "subdivide_html_chunks",
     "_strip_md",
 ]
 
@@ -28,7 +29,7 @@ RE_STRIP_STAR_ITALIC = re.compile(r"(?<!\*)\*(?!\s)([^\*\n]+?)(?<!\s)\*(?!\*)")
 RE_SEPARATOR_CELL = re.compile(r"^:?-+:?$")
 RE_TABLE_LINE = re.compile(r"^\s*\|.*\|\s*$")
 RE_EXPANDABLE_MARKER = re.compile(r"^\[!EXPANDABLE\](?::\s*|\s*)", re.IGNORECASE)
-RE_FENCED_CODE = re.compile(r"```(?:[a-zA-Z0-9_\-\+\.]+)?\n?([\s\S]*?)```")
+RE_FENCED_CODE = re.compile(r"```(?:[a-zA-Z0-9_\-\+\.]+)?\n?([\s\S]*?)(?:```|$)")
 RE_FENCED_CODE_BLOCK = re.compile(r"(?P<fence>`{3,}+|~{3,}+)[^\n]*\n?[\s\S]*?(?P=fence)")
 RE_INLINE_CODE = re.compile(r"`([^`\n]+)`")
 RE_BLOCKQUOTE = re.compile(r"(?:^&gt;[^\n]*(?:\n|$))+", flags=re.MULTILINE)
@@ -443,8 +444,25 @@ def markdown_to_telegram_html(text: str) -> str:
 
     text = RE_INLINE_CODE.sub(save_inline_code, text)
 
-    # 4. Escape HTML entities in general text
+    # 4. Protect allowed Telegram HTML tags before escaping general text
+    allowed_html_tags: list[str] = []
+
+    def mask_allowed_html_tag(m: re.Match[str]) -> str:
+        raw_tag = m.group(1)
+        tag_name = m.group(2).lower()
+        if tag_name in ALLOWED_TELEGRAM_HTML_TAGS:
+            idx = len(allowed_html_tags)
+            allowed_html_tags.append(raw_tag)
+            return f"\x00HT_{nonce}_{idx}\x00"
+        return raw_tag
+
+    text = RE_HTML_TAG.sub(mask_allowed_html_tag, text)
+
+    # 5. Escape HTML entities in general text
     text = html.escape(text)
+
+    for idx, raw_tag in enumerate(allowed_html_tags):
+        text = text.replace(f"\x00HT_{nonce}_{idx}\x00", raw_tag)
 
     # 5. Native blockquotes: > line -> <blockquote>line</blockquote> or <blockquote expandable>
     def repl_quote(m: re.Match[str]) -> str:
@@ -659,4 +677,119 @@ def split_markdown_chunks(text: str, chunk_size: int = 2800) -> list[str]:
         chunks.append(current_chunk)
 
     return chunks
+
+
+def subdivide_html_chunks(html_text: str, max_chunk_size: int = 4000) -> list[str]:
+    """Subdivides HTML text into chunks of at most max_chunk_size characters (capped at 4000).
+
+    Unclosed HTML formatting tags (such as <code>, <pre>, <b>, <i>, <blockquote>) across
+    chunk boundaries are closed at chunk end and reopened at chunk start so every chunk
+    has valid, strictly balanced tags.
+    """
+    if not html_text or not html_text.strip():
+        return []
+
+    max_limit = min(max(max_chunk_size, 100), 4000)
+    repaired_html = repair_telegram_html(html_text)
+    if len(repaired_html) <= max_limit:
+        return [repaired_html]
+
+    chunks: list[str] = []
+    current_open_stack: list[tuple[str, str]] = []
+    remaining = repaired_html
+    re_entity = re.compile(r"&[a-zA-Z0-9#]+;")
+
+    while remaining:
+        prefix = "".join(open_tag for _, open_tag in current_open_stack)
+
+        tags: list[tuple[int, int, str, str, bool]] = []
+        for m in RE_HTML_TAG.finditer(remaining):
+            name = m.group(2).lower()
+            if name in ALLOWED_TELEGRAM_HTML_TAGS:
+                tags.append((m.start(), m.end(), m.group(1), name, m.group(1).startswith("</")))
+
+        end_stack = list(current_open_stack)
+        for _, _, raw, name, is_closing in tags:
+            if not is_closing:
+                end_stack.append((name, raw))
+            else:
+                indices = [i for i, (t, _) in enumerate(end_stack) if t == name]
+                if indices:
+                    end_stack = end_stack[:indices[-1]]
+
+        close_suffix_at_end = "".join(f"</{t}>" for t, _ in reversed(end_stack))
+        if len(prefix) + len(remaining) + len(close_suffix_at_end) <= max_limit:
+            chunks.append(f"{prefix}{remaining}{close_suffix_at_end}")
+            break
+
+        entity_spans = [m.span() for m in re_entity.finditer(remaining)]
+
+        tag_idx = 0
+        ent_idx = 0
+        sim_stack = list(current_open_stack)
+        candidates_p1: list[tuple[int, list[tuple[str, str]]]] = []
+        candidates_p2: list[tuple[int, list[tuple[str, str]]]] = []
+        candidates_p3: list[tuple[int, list[tuple[str, str]]]] = []
+        candidates_p4: list[tuple[int, list[tuple[str, str]]]] = []
+
+        pos = 0
+        while pos < len(remaining):
+            advanced = False
+            while tag_idx < len(tags) and tags[tag_idx][0] == pos:
+                _, t_end, t_raw, t_name, t_is_closing = tags[tag_idx]
+                if not t_is_closing:
+                    sim_stack.append((t_name, t_raw))
+                else:
+                    indices = [i for i, (t, _) in enumerate(sim_stack) if t == t_name]
+                    if indices:
+                        sim_stack = sim_stack[:indices[-1]]
+                pos = t_end
+                tag_idx += 1
+                advanced = True
+
+            while ent_idx < len(entity_spans) and entity_spans[ent_idx][0] == pos:
+                pos = entity_spans[ent_idx][1]
+                ent_idx += 1
+                advanced = True
+
+            if advanced and pos >= len(remaining):
+                break
+
+            if pos > 0:
+                close_suffix = "".join(f"</{t}>" for t, _ in reversed(sim_stack))
+                total_len = len(prefix) + pos + len(close_suffix)
+                if total_len <= max_limit:
+                    if remaining[:pos].endswith("\n\n"):
+                        candidates_p1.append((pos, list(sim_stack)))
+                    elif remaining[:pos].endswith("\n"):
+                        candidates_p2.append((pos, list(sim_stack)))
+                    elif remaining[:pos].endswith(" "):
+                        candidates_p3.append((pos, list(sim_stack)))
+                    else:
+                        candidates_p4.append((pos, list(sim_stack)))
+                else:
+                    break
+            pos += 1
+
+        chosen_cut: Optional[int] = None
+        chosen_stack: list[tuple[str, str]] = list(current_open_stack)
+        for pool in (candidates_p1, candidates_p2, candidates_p3, candidates_p4):
+            if pool:
+                chosen_cut, chosen_stack = pool[-1]
+                break
+
+        if chosen_cut is None or chosen_cut == 0:
+            chosen_cut = max_limit - len(prefix) - len(close_suffix_at_end)
+            chosen_cut = max(1, min(chosen_cut, len(remaining)))
+            chosen_stack = list(current_open_stack)
+
+        close_suffix = "".join(f"</{t}>" for t, _ in reversed(chosen_stack))
+        chunk_body = remaining[:chosen_cut]
+        chunks.append(f"{prefix}{chunk_body}{close_suffix}")
+
+        current_open_stack = chosen_stack
+        remaining = remaining[chosen_cut:]
+
+    return chunks
+
 

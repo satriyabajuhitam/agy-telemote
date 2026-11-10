@@ -13,6 +13,7 @@ import inspect
 import logging
 import math
 from pathlib import Path
+import re
 import time
 from typing import Any, Awaitable, Callable, NamedTuple, Optional, TypeVar
 
@@ -27,7 +28,7 @@ from . import config, db
 from .formatting import (
     _strip_md,
     markdown_to_telegram_html,
-    split_markdown_chunks,
+    subdivide_html_chunks,
 )
 from .turn_runner import ProgressSink
 
@@ -286,15 +287,9 @@ async def _execute_with_retry(
 
 
 def _subdivide_chunk(chunk: str) -> list[str]:
-    """Recursively subdivide chunk if raw markdown > 4000 or rendered HTML > 4000."""
-    if len(chunk) <= 4000:
-        rendered = markdown_to_telegram_html(chunk)
-        if len(rendered) <= 4000:
-            return [chunk]
-    if len(chunk) <= 500:
-        return [chunk]
-    half = len(chunk) // 2
-    return _subdivide_chunk(chunk[:half]) + _subdivide_chunk(chunk[half:])
+    """Subdivide chunk if raw text > 4000 or rendered HTML > 4000 with tag balancing."""
+    html_text = markdown_to_telegram_html(chunk)
+    return subdivide_html_chunks(html_text, max_chunk_size=4000)
 
 
 async def deliver_text(
@@ -323,14 +318,12 @@ async def deliver_text(
 
     send_thread_id = thread_id if thread_id and thread_id > 0 else None
 
-    chunks = split_markdown_chunks(text, chunk_size=chunk_size)
-    all_sub_chunks: list[str] = []
-    for chunk in chunks:
-        if not chunk.strip():
-            continue
-        for sc in _subdivide_chunk(chunk):
-            if sc.strip():
-                all_sub_chunks.append(sc)
+    html_text = markdown_to_telegram_html(text)
+    if not html_text or not html_text.strip():
+        return []
+
+    effective_chunk_size = min(chunk_size, 4000) if chunk_size > 0 else 4000
+    all_sub_chunks = subdivide_html_chunks(html_text, max_chunk_size=effective_chunk_size)
 
     sent_messages: list[Any] = []
 
@@ -360,9 +353,8 @@ async def deliver_text(
             )
             return sent_messages
 
-    for idx, sc in enumerate(all_sub_chunks):
+    for idx, sc_html in enumerate(all_sub_chunks):
         is_last = idx == len(all_sub_chunks) - 1
-        sc_html = markdown_to_telegram_html(sc)
         try_html = len(sc_html) <= 4096
         html_sent = False
 
@@ -398,7 +390,7 @@ async def deliver_text(
                 logger.warning("HTML send failed (%s), falling back to plain text", e)
 
         if not html_sent:
-            clean_fallback = _strip_md(sc) or sc
+            clean_fallback = _strip_md(re.sub(r"<[^>]+>", "", sc_html)) or sc_html
             fallback_parts: list[str] = [
                 clean_fallback[i : i + 4000]
                 for i in range(0, len(clean_fallback), 4000)
