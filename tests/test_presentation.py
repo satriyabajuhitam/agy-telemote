@@ -826,6 +826,126 @@ async def test_deliver_text_fallback_on_bad_request():
 
 
 @pytest.mark.asyncio
+@getattr(pytest.mark, "FALLBACK-01")
+async def test_deliver_text_fallback_on_thread_not_found_fallback_01():
+    """[FALLBACK-01] Outbound deliver_text encountering message thread not found
+    delivers payload to root chat with warning banner.
+    """
+    bot = AsyncMock()
+    root_msg = MagicMock(message_id=999)
+    bot.send_message.side_effect = [
+        BadRequest("message thread not found"),
+        root_msg,
+    ]
+
+    prefix = (
+        "⚠️ [Pesan dialihkan ke obrolan utama karena topik tidak ditemukan di server Telegram]\n\n"
+    )
+    text = "Here is your requested code refactor"
+    msgs = await deliver_text(bot, chat_id=12345, thread_id=99, text=text)
+
+    assert msgs == [root_msg]
+    assert bot.send_message.call_count == 2
+
+    call_1 = bot.send_message.call_args_list[0]
+    assert call_1.kwargs["chat_id"] == 12345
+    assert call_1.kwargs["message_thread_id"] == 99
+
+    call_2 = bot.send_message.call_args_list[1]
+    assert call_2.kwargs["chat_id"] == 12345
+    assert call_2.kwargs["message_thread_id"] is None
+    assert prefix in call_2.kwargs["text"]
+    assert "Here is your requested code refactor" in call_2.kwargs["text"]
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-FALLBACK-01")
+async def test_deliver_text_root_bad_request_plain_fallback_edge_fallback_01():
+    """[EDGE-FALLBACK-01] Delivery already in root chat encountering BadRequest
+    falls back to plain-text delivery without triggering emergency root fallback.
+    """
+    bot = AsyncMock()
+    fallback_msg = MagicMock(message_id=777)
+    bot.send_message.side_effect = [
+        BadRequest("Can't parse entities: can't find end tag"),
+        fallback_msg,
+    ]
+
+    prefix = "⚠️ [Pesan dialihkan ke obrolan utama karena topik tidak ditemukan di server Telegram]"
+    text = "Status update with *broken* markdown"
+    msgs = await deliver_text(bot, chat_id=12345, thread_id=None, text=text)
+
+    assert msgs == [fallback_msg]
+    assert bot.send_message.call_count == 2
+
+    call_1 = bot.send_message.call_args_list[0]
+    assert call_1.kwargs["chat_id"] == 12345
+    assert call_1.kwargs["message_thread_id"] is None
+    assert call_1.kwargs["parse_mode"] == ParseMode.HTML
+
+    call_2 = bot.send_message.call_args_list[1]
+    assert call_2.kwargs["chat_id"] == 12345
+    assert call_2.kwargs["message_thread_id"] is None
+    assert call_2.kwargs.get("parse_mode") is None
+    assert prefix not in call_2.kwargs["text"]
+    assert "Status update" in call_2.kwargs["text"]
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-FALLBACK-02")
+async def test_deliver_text_fallback_network_error_err_fallback_02():
+    """[ERR-FALLBACK-02] Network failure during emergency root fallback
+    logs error and returns partial sent messages without raising uncaught exception.
+    """
+    bot = AsyncMock()
+    bot.send_message.side_effect = [
+        BadRequest("message thread not found"),
+        NetworkError("Connection timed out"),
+    ]
+
+    text = "Critical diagnostic report"
+    msgs = await deliver_text(bot, chat_id=12345, thread_id=99, text=text)
+
+    assert msgs == []
+    assert bot.send_message.call_count >= 2
+    assert bot.send_message.call_args_list[0].kwargs["message_thread_id"] == 99
+    assert bot.send_message.call_args_list[1].kwargs["message_thread_id"] is None
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-FALLBACK-03")
+async def test_deliver_text_multi_chunk_prefix_once_edge_fallback_03():
+    """[EDGE-FALLBACK-03] Fallback warning prefix is prepended exactly once
+    across multi-chunk responses.
+    """
+    bot = AsyncMock()
+    msg1 = MagicMock(message_id=101)
+    msg2 = MagicMock(message_id=102)
+    bot.send_message.side_effect = [
+        BadRequest("message thread not found"),
+        msg1,
+        msg2,
+    ]
+
+    prefix = (
+        "⚠️ [Pesan dialihkan ke obrolan utama karena topik tidak ditemukan di server Telegram]\n\n"
+    )
+    long_text = "Section A: " + ("x" * 2500) + "\n\nSection B: " + ("y" * 2500)
+    msgs = await deliver_text(bot, chat_id=12345, thread_id=99, text=long_text)
+
+    assert msgs == [msg1, msg2]
+    assert bot.send_message.call_args_list[0].kwargs["message_thread_id"] == 99
+
+    call_root_1 = bot.send_message.call_args_list[1]
+    assert call_root_1.kwargs["message_thread_id"] is None
+    assert prefix in call_root_1.kwargs["text"]
+
+    call_root_2 = bot.send_message.call_args_list[2]
+    assert call_root_2.kwargs["message_thread_id"] is None
+    assert prefix not in call_root_2.kwargs["text"]
+
+
+@pytest.mark.asyncio
 async def test_deliver_text_chunks_markdown_over_4000_chars():
     bot = AsyncMock()
     msg = MagicMock(message_id=1)

@@ -36,6 +36,7 @@ logger = logging.getLogger("agy_telemote.presentation")
 T = TypeVar("T")
 
 __all__ = [
+    "EMERGENCY_ROOT_FALLBACK_PREFIX",
     "MAX_RETRIES",
     "MAX_TELEGRAM_DOC_SIZE",
     "TelegramProgressSink",
@@ -53,6 +54,18 @@ __all__ = [
 MAX_RETRIES: int = 3
 MAX_TELEGRAM_DOC_SIZE: int = 50 * 1024 * 1024  # 50MB Telegram Bot API upload limit
 
+EMERGENCY_ROOT_FALLBACK_PREFIX: str = (
+    "⚠️ [Pesan dialihkan ke obrolan utama karena topik tidak ditemukan di server Telegram]\n\n"
+)
+
+
+def _is_thread_not_found_error(exc: Exception) -> bool:
+    """Returns True if exception represents a missing/deleted Telegram forum topic thread."""
+    if not isinstance(exc, BadRequest):
+        return False
+    msg = str(exc).lower()
+    return "message thread not found" in msg or "thread not found" in msg
+
 
 def truncate_topic_title(title: Optional[str], max_utf16_units: int = 128) -> str:
     """Truncates a forum topic title to at most max_utf16_units UTF-16 code units
@@ -63,9 +76,8 @@ def truncate_topic_title(title: Optional[str], max_utf16_units: int = 128) -> st
     stripped = title.strip()
     if not stripped:
         return ""
-    return (
-        stripped.encode("utf-16-le", errors="surrogatepass")[: int(max_utf16_units) * 2]
-        .decode("utf-16-le", errors="ignore")
+    return stripped.encode("utf-16-le", errors="surrogatepass")[: int(max_utf16_units) * 2].decode(
+        "utf-16-le", errors="ignore"
     )
 
 
@@ -320,6 +332,32 @@ async def deliver_text(
 
     sent_messages: list[Any] = []
 
+    async def _emergency_root_fallback() -> list[Any]:
+        logger.warning(
+            "Thread %s not found in chat %s; activating emergency root fallback",
+            send_thread_id,
+            chat_id,
+        )
+        remaining_text = text if not sent_messages else "\n\n".join(all_sub_chunks[idx:])
+        fallback_text = f"{EMERGENCY_ROOT_FALLBACK_PREFIX}{remaining_text}"
+        try:
+            root_msgs = await deliver_text(
+                bot_or_context=bot,
+                chat_id=chat_id,
+                thread_id=None,
+                text=fallback_text,
+                chunk_size=chunk_size,
+                reply_markup=reply_markup,
+            )
+            return sent_messages + root_msgs
+        except Exception as fallback_err:
+            logger.error(
+                "Emergency root fallback delivery failed in chat %s: %s",
+                chat_id,
+                fallback_err,
+            )
+            return sent_messages
+
     for idx, sc in enumerate(all_sub_chunks):
         is_last = idx == len(all_sub_chunks) - 1
         sc_html = markdown_to_telegram_html(sc)
@@ -346,9 +384,14 @@ async def deliver_text(
             except RetryAfter:
                 return sent_messages
             except BadRequest as e:
+                if send_thread_id is not None and _is_thread_not_found_error(e):
+                    return await _emergency_root_fallback()
                 logger.warning(
                     "HTML send failed with BadRequest (%s), falling back to plain text", e
                 )
+            except (TimedOut, NetworkError) as e:
+                logger.error("deliver_text send failed with network error: %s", e)
+                return sent_messages
             except Exception as e:
                 logger.warning("HTML send failed (%s), falling back to plain text", e)
 
@@ -377,6 +420,14 @@ async def deliver_text(
                     )
                     sent_messages.append(msg)
                 except RetryAfter:
+                    return sent_messages
+                except BadRequest as e:
+                    if send_thread_id is not None and _is_thread_not_found_error(e):
+                        return await _emergency_root_fallback()
+                    logger.error("deliver_text plain fallback send failed: %s", e)
+                    return sent_messages
+                except (TimedOut, NetworkError) as e:
+                    logger.error("deliver_text fallback send failed with network error: %s", e)
                     return sent_messages
                 except Exception as e:
                     logger.error("deliver_text plain fallback send failed: %s", e)
