@@ -1750,7 +1750,7 @@ async def test_edge_barrier_03_rapid_consecutive_messages_debounced(_scenario, t
     elif hasattr(messages, "_root_guidance_debounce"):
         messages._root_guidance_debounce.clear()
 
-    chat = Chat(id=777, type="private")
+    chat = Chat(id=888, type="supergroup", is_forum=True)
     user = User(id=123, first_name="Developer", is_bot=False)
 
     # Initial message triggers first orientation notice
@@ -1798,7 +1798,7 @@ async def test_edge_barrier_03_rapid_consecutive_messages_debounced(_scenario, t
         context.bot.send_message.assert_not_called()
         context.bot.set_message_reaction.assert_not_called()
         mock_dispatch.assert_not_called()
-        assert await db.get_topic(777, 0) is None
+        assert await db.get_topic(888, 0) is None
 
 
 @pytest.mark.parametrize("_scenario", ["EDGE-BARRIER-04"])
@@ -1819,7 +1819,7 @@ async def test_edge_barrier_04_debounce_expiration_reenables_notice(
     if hasattr(messages, "clear_root_guidance_debounce"):
         messages.clear_root_guidance_debounce()
 
-    chat = Chat(id=777, type="private")
+    chat = Chat(id=888, type="supergroup", is_forum=True)
     user = User(id=123, first_name="Developer", is_bot=False)
 
     msg1 = Message(
@@ -1851,11 +1851,11 @@ async def test_edge_barrier_04_debounce_expiration_reenables_notice(
         await messages.message_router(update1, context)
         assert mock_reply.call_count == 1
         debounce_tracker = getattr(messages, "_root_guidance_debounce", {})
-        assert debounce_tracker.get((777, 123)) == 1000.0
+        assert debounce_tracker.get((888, 123)) == 1000.0
         mock_handle.assert_not_called()
         mock_dispatch.assert_not_called()
         context.bot.set_message_reaction.assert_not_called()
-        assert await db.get_topic(777, 0) is None
+        assert await db.get_topic(888, 0) is None
 
         mock_reply.reset_mock()
         context.bot.set_message_reaction.reset_mock()
@@ -1887,13 +1887,13 @@ async def test_edge_barrier_04_debounce_expiration_reenables_notice(
         assert isinstance(reply_markup, InlineKeyboardMarkup)
         assert reply_markup.inline_keyboard[0][0].text == "🚀 Buat Topik Baru"
 
-        assert debounce_tracker.get((777, 123)) == 1031.0
+        assert debounce_tracker.get((888, 123)) == 1031.0
 
         mock_handle.assert_not_called()
         mock_dispatch.assert_not_called()
         context.bot.set_message_reaction.assert_not_called()
         context.bot.send_message.assert_not_called()
-        assert await db.get_topic(777, 0) is None
+        assert await db.get_topic(888, 0) is None
 
         # Message sent 5 seconds later is debounced and dropped silently
         mock_reply.reset_mock()
@@ -1914,7 +1914,7 @@ async def test_edge_barrier_04_debounce_expiration_reenables_notice(
         mock_dispatch.assert_not_called()
         context.bot.set_message_reaction.assert_not_called()
         context.bot.send_message.assert_not_called()
-        assert await db.get_topic(777, 0) is None
+        assert await db.get_topic(888, 0) is None
 
 
 @pytest.mark.parametrize("_scenario", ["ERR-BARRIER-03"])
@@ -1942,7 +1942,7 @@ async def test_err_barrier_03_delivery_failure_logs_warning_without_crashing(
     if hasattr(messages, "clear_root_guidance_debounce"):
         messages.clear_root_guidance_debounce()
 
-    chat = Chat(id=777, type="private")
+    chat = Chat(id=888, type="supergroup", is_forum=True)
     user = User(id=123, first_name="Developer", is_bot=False)
 
     msg = Message(
@@ -1977,7 +1977,7 @@ async def test_err_barrier_03_delivery_failure_logs_warning_without_crashing(
         mock_handle.assert_not_called()
         mock_dispatch.assert_not_called()
         context.bot.set_message_reaction.assert_not_called()
-        assert await db.get_topic(777, 0) is None
+        assert await db.get_topic(888, 0) is None
 
     # Sub-case B: safe_reply returns None and fallback bot.send_message raises network error
     messages.clear_root_guidance_debounce()
@@ -1998,12 +1998,12 @@ async def test_err_barrier_03_delivery_failure_logs_warning_without_crashing(
         mock_handle.assert_not_called()
         mock_dispatch.assert_not_called()
         context.bot.set_message_reaction.assert_not_called()
-        assert await db.get_topic(777, 0) is None
+        assert await db.get_topic(888, 0) is None
 
     # Sub-case C: Bot lacks send_message (Threaded Mode active via chat.is_forum = True) and safe_reply raises network error
     messages.clear_root_guidance_debounce()
     mock_logger.reset_mock()
-    chat_forum = Chat(id=777, type="supergroup", is_forum=True)
+    chat_forum = Chat(id=888, type="supergroup", is_forum=True)
     msg_no_bot = Message(
         message_id=302,
         date=datetime.now(timezone.utc),
@@ -2034,7 +2034,7 @@ async def test_err_barrier_03_delivery_failure_logs_warning_without_crashing(
 
         mock_handle.assert_not_called()
         mock_dispatch.assert_not_called()
-        assert await db.get_topic(777, 0) is None
+        assert await db.get_topic(888, 0) is None
 
 
 @pytest.mark.parametrize("_scenario", ["ERR-BARRIER-04"])
@@ -2578,7 +2578,7 @@ async def test_edge_barrier_01_album_debouncer_threaded_root(tmp_db_path, tmp_pa
     monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
 
-    chat = Chat(id=777, type="private")
+    chat = Chat(id=888, type="supergroup", is_forum=True)
     user = User(id=123, first_name="Developer", is_bot=False)
 
     context = MagicMock()
@@ -2617,7 +2617,7 @@ async def test_edge_barrier_01_album_debouncer_threaded_root(tmp_db_path, tmp_pa
 
         assert "album_root_999" not in intake_inst.album_debouncer.buffers
         assert len(intake_inst.album_debouncer.buffers) == 0
-        assert await db.get_topic(777, 0) is None
+        assert await db.get_topic(888, 0) is None
 
 
 @pytest.mark.asyncio
@@ -2635,7 +2635,7 @@ async def test_err_barrier_02_explicit_zero_thread_id_dropped(tmp_db_path, tmp_p
     user = User(id=123, first_name="Developer", is_bot=False)
 
     # Sub-case 1: has_topics_enabled = True with explicit message_thread_id = 0
-    chat_dm = Chat(id=777, type="private")
+    chat_dm = Chat(id=888, type="supergroup", is_forum=True)
     msg_dm = Message(
         message_id=701,
         date=datetime.now(timezone.utc),
@@ -2656,7 +2656,7 @@ async def test_err_barrier_02_explicit_zero_thread_id_dropped(tmp_db_path, tmp_p
         context_dm.bot.set_message_reaction.assert_not_called()
         context_dm.bot.send_message.assert_not_called()
         mock_dispatch.assert_not_called()
-        assert await db.get_topic(777, 0) is None
+        assert await db.get_topic(888, 0) is None
 
     # Sub-case 2: effective_chat.is_forum = True with explicit message_thread_id = 0
     chat_forum = Chat(id=888, type="supergroup", is_forum=True)

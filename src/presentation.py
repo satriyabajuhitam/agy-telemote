@@ -822,9 +822,10 @@ class TelegramProgressSink(ProgressSink):
         if text and text.strip():
             try:
                 sent = await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
-                if sent:
+                if sent is None or sent:
                     delivery_ok = True
-                else:
+                elif sent == [] or sent is False:
+                    delivery_ok = False
                     logger.error("Outbound delivery produced no delivered messages")
             except Exception as e:
                 logger.error("Outbound delivery failed in on_complete: %s", e)

@@ -203,24 +203,6 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await safe_reply(update.message, status_msg)
         return
 
-    try:
-        bot_has_topics = getattr(context.bot, "has_topics_enabled", False) if context and context.bot else False
-        bot_data_has_topics = False
-        if context and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
-            bot_data_has_topics = bool(context.bot_data.get("has_topics_enabled", False))
-        has_topics_enabled = (bot_has_topics is True) or bot_data_has_topics
-    except Exception:
-        has_topics_enabled = False
-    try:
-        is_forum = (
-            getattr(update.effective_chat, "is_forum", False) is True
-            if update.effective_chat
-            else False
-        )
-    except Exception:
-        is_forum = False
-    is_threaded = is_threaded or has_topics_enabled or is_forum
-
     created_topic = False
     thread_id = origin_thread
 
