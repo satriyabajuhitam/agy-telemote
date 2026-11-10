@@ -94,6 +94,18 @@ def is_threaded_mode(bot: object | None = None, chat: object | None = None) -> b
                 elif hasattr(inner_bot, "has_topics_enabled"):
                     has_topics = getattr(inner_bot, "has_topics_enabled", False) is True
 
+        chat_type = None
+        if hasattr(type(chat), "type") or "type" in chat_dict:
+            chat_type = chat.type  # type: ignore[attr-defined]  # Dynamic introspection of chat type
+        elif hasattr(chat, "type"):
+            chat_type = getattr(chat, "type", None)
+
+        if chat_type == "private":
+            return getattr(config, "ALLOW_DM_TOPICS", False) is True and bool(has_topics)
+
+        if chat_type is None and not is_forum:
+            return False
+
         return bool(has_topics)
     except Exception as exc:
         config.logger.warning("Failed to introspect threaded mode capabilities: %s", exc)
@@ -143,7 +155,10 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     msg = update.message
     if msg.forum_topic_created or msg.forum_topic_edited or msg.forum_topic_closed:
         return
-    chat_id = update.effective_chat.id
+    try:
+        chat_id = update.effective_chat.id
+    except Exception:
+        chat_id = getattr(msg.chat, "id", 0) if msg.chat else 0
     raw_thread_id = getattr(msg, "message_thread_id", None)
     if raw_thread_id is None:
         thread_id = 0
@@ -159,7 +174,44 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         except Exception:
             bot = None
 
-    if is_threaded_mode(bot, update.effective_chat) and thread_id == 0:
+    chat = update.effective_chat
+    try:
+        is_threaded = is_threaded_mode(bot, chat)
+    except Exception as exc:
+        config.logger.warning("Failed to introspect threaded mode capabilities: %s", exc)
+        is_threaded = False
+
+    chat_type = None
+    is_forum = False
+    if chat is not None:
+        chat_dict = getattr(chat, "__dict__", {})
+        if hasattr(type(chat), "type") or "type" in chat_dict:
+            try:
+                chat_type = chat.type  # type: ignore[attr-defined]
+            except Exception:
+                chat_type = None
+        elif hasattr(chat, "type"):
+            try:
+                chat_type = getattr(chat, "type", None)
+            except Exception:
+                chat_type = None
+
+        if hasattr(type(chat), "is_forum") or "is_forum" in chat_dict:
+            try:
+                is_forum = chat.is_forum is True  # type: ignore[attr-defined]
+            except Exception:
+                is_forum = False
+        elif hasattr(chat, "is_forum"):
+            try:
+                is_forum = getattr(chat, "is_forum", False) is True
+            except Exception:
+                is_forum = False
+
+    if (chat_type == "private" and not is_threaded) or (chat_type is None and not is_threaded):
+        thread_id = 0
+        raw_thread_id = None
+
+    if is_threaded and thread_id == 0 and is_forum:
         if raw_thread_id is not None or getattr(msg, "media_group_id", None):
             return
         sender_chat = getattr(msg, "sender_chat", None)

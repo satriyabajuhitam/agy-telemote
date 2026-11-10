@@ -36,6 +36,7 @@ logger = logging.getLogger("agy_telemote.presentation")
 T = TypeVar("T")
 
 __all__ = [
+    "EMERGENCY_ROOT_FALLBACK_PREFIX",
     "MAX_RETRIES",
     "MAX_TELEGRAM_DOC_SIZE",
     "TelegramProgressSink",
@@ -53,6 +54,18 @@ __all__ = [
 MAX_RETRIES: int = 3
 MAX_TELEGRAM_DOC_SIZE: int = 50 * 1024 * 1024  # 50MB Telegram Bot API upload limit
 
+EMERGENCY_ROOT_FALLBACK_PREFIX: str = (
+    "⚠️ [Pesan dialihkan ke obrolan utama karena topik tidak ditemukan di server Telegram]\n\n"
+)
+
+
+def _is_thread_not_found_error(exc: Exception) -> bool:
+    """Returns True if exception represents a missing/deleted Telegram forum topic thread."""
+    if not isinstance(exc, BadRequest):
+        return False
+    msg = str(exc).lower()
+    return "message thread not found" in msg or "thread not found" in msg
+
 
 def truncate_topic_title(title: Optional[str], max_utf16_units: int = 128) -> str:
     """Truncates a forum topic title to at most max_utf16_units UTF-16 code units
@@ -63,9 +76,8 @@ def truncate_topic_title(title: Optional[str], max_utf16_units: int = 128) -> st
     stripped = title.strip()
     if not stripped:
         return ""
-    return (
-        stripped.encode("utf-16-le", errors="surrogatepass")[: int(max_utf16_units) * 2]
-        .decode("utf-16-le", errors="ignore")
+    return stripped.encode("utf-16-le", errors="surrogatepass")[: int(max_utf16_units) * 2].decode(
+        "utf-16-le", errors="ignore"
     )
 
 
@@ -320,6 +332,32 @@ async def deliver_text(
 
     sent_messages: list[Any] = []
 
+    async def _emergency_root_fallback() -> list[Any]:
+        logger.warning(
+            "Thread %s not found in chat %s; activating emergency root fallback",
+            send_thread_id,
+            chat_id,
+        )
+        remaining_text = text if not sent_messages else "\n\n".join(all_sub_chunks[idx:])
+        fallback_text = f"{EMERGENCY_ROOT_FALLBACK_PREFIX}{remaining_text}"
+        try:
+            root_msgs = await deliver_text(
+                bot_or_context=bot,
+                chat_id=chat_id,
+                thread_id=None,
+                text=fallback_text,
+                chunk_size=chunk_size,
+                reply_markup=reply_markup,
+            )
+            return sent_messages + root_msgs
+        except Exception as fallback_err:
+            logger.error(
+                "Emergency root fallback delivery failed in chat %s: %s",
+                chat_id,
+                fallback_err,
+            )
+            return sent_messages
+
     for idx, sc in enumerate(all_sub_chunks):
         is_last = idx == len(all_sub_chunks) - 1
         sc_html = markdown_to_telegram_html(sc)
@@ -346,9 +384,14 @@ async def deliver_text(
             except RetryAfter:
                 return sent_messages
             except BadRequest as e:
+                if send_thread_id is not None and _is_thread_not_found_error(e):
+                    return await _emergency_root_fallback()
                 logger.warning(
                     "HTML send failed with BadRequest (%s), falling back to plain text", e
                 )
+            except (TimedOut, NetworkError) as e:
+                logger.error("deliver_text send failed with network error: %s", e)
+                return sent_messages
             except Exception as e:
                 logger.warning("HTML send failed (%s), falling back to plain text", e)
 
@@ -377,6 +420,14 @@ async def deliver_text(
                     )
                     sent_messages.append(msg)
                 except RetryAfter:
+                    return sent_messages
+                except BadRequest as e:
+                    if send_thread_id is not None and _is_thread_not_found_error(e):
+                        return await _emergency_root_fallback()
+                    logger.error("deliver_text plain fallback send failed: %s", e)
+                    return sent_messages
+                except (TimedOut, NetworkError) as e:
+                    logger.error("deliver_text fallback send failed with network error: %s", e)
                     return sent_messages
                 except Exception as e:
                     logger.error("deliver_text plain fallback send failed: %s", e)
@@ -578,10 +629,11 @@ class TelegramProgressSink(ProgressSink):
             logger.warning("Gagal mengirim milestone Telegram: %s", e)
             return False
 
-    async def _safe_set_reaction(self, emoji: Optional[str] = "👍") -> None:
+    async def _safe_set_reaction(self, emoji: Optional[str] = "👍") -> bool:
         """Safely set or clear emoji reactions on the user's prompt message."""
         if self.user_message_id:
-            await set_reaction(self.bot, self.chat_id, self.user_message_id, emoji)
+            return await set_reaction(self.bot, self.chat_id, self.user_message_id, emoji)
+        return False
 
     async def _safe_cancel_debounce(self) -> None:
         """Cancel and await any running debounce task, clearing pending status text."""
@@ -763,12 +815,20 @@ class TelegramProgressSink(ProgressSink):
             return False
 
     async def on_complete(self, text: str, artifacts: list[str]) -> None:
-        """Clean up status bubble, set completion reaction, and deliver final response."""
+        """Clean up status bubble, deliver final response, and set completion reaction."""
         await self._safe_delete_status()
-        await self._safe_set_reaction("👍")
 
+        delivery_ok = False
         if text and text.strip():
-            await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
+            try:
+                sent = await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
+                if sent is None or sent:
+                    delivery_ok = True
+                elif sent == [] or sent is False:
+                    delivery_ok = False
+                    logger.error("Outbound delivery produced no delivered messages")
+            except Exception as e:
+                logger.error("Outbound delivery failed in on_complete: %s", e)
         elif not artifacts and not self._has_delivered_milestone:
             try:
                 effective_bot = (
@@ -782,8 +842,20 @@ class TelegramProgressSink(ProgressSink):
                         message_thread_id=self.send_thread_id,
                         text="✅ Done! All instructions completed successfully.",
                     )
+                    delivery_ok = True
+                else:
+                    logger.warning("Bot does not support send_message capability")
             except Exception as e:
                 logger.warning("Failed sending default completion message: %s", e)
+        else:
+            delivery_ok = True
+
+        if delivery_ok:
+            await self._safe_set_reaction("👍")
+        else:
+            ok = await self._safe_set_reaction("⚠️")
+            if not ok:
+                await self._safe_set_reaction(None)
 
     async def on_error(self, error: str) -> None:
         """Clean up status bubble, clear reaction, and deliver error notification."""

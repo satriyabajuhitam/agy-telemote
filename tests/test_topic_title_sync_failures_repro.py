@@ -1,7 +1,6 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock
-from pathlib import Path
-from telegram import Chat, Message, Update, User
+from telegram import User
 
 from src import config, db
 from src.handlers import commands

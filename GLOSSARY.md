@@ -156,19 +156,31 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
 
 ---
 
-### Threaded Mode & Routing Domain (ADR-0015)
+### Threaded Mode & Routing Domain (ADR-0015 & ADR-0017)
 
 - **Threaded Root**:
-  The topic-less container stream (`thread_id = 0` / `message_thread_id = None`) within a Forum Supergroup or Threaded 1-on-1 DM, strictly reserved for gateway status inspection and administrative navigation commands, and barred from Subprocess Runner Turn execution.
+  The topic-less container stream (`thread_id = 0` / `message_thread_id = None`) within a Forum Supergroup, strictly reserved for gateway status inspection and administrative navigation commands, and barred from Subprocess Runner Turn execution. (In 1-on-1 Flat DMs, `thread_id = 0` represents the primary turn execution stream).
   _Avoid_: General topic, root chat, main room, default channel.
 
 - **Topic Ingestion Barrier**:
-  The guard clause within `message_router` intercepting incoming non-command messages when Threaded Mode is active and rejecting execution if the message originates from the Threaded Root, preventing stray turns, status bubbles, and agent responses in the overview stream.
+  The guard clause within `message_router` intercepting incoming non-command messages when Threaded Mode is active in a Forum Supergroup and rejecting execution if the message originates from the Threaded Root, preventing stray turns, status bubbles, and agent responses in the overview stream.
   _Avoid_: Root filter, message drop check, intake firewall.
 
 - **Topic Greeting Filter**:
   The evaluation rule within the forum topic creation handler suppressing automated template greetings for topics created with names matching Telegram slash commands (e.g. `/stop`, `/new`, `/clear`).
   _Avoid_: Title validator, greeting blocker, command ignorer.
+
+- **Strict Dual-Context Architecture**:
+  The topological design pattern dedicating 1-on-1 Direct Messages (DMs) strictly to single-stream Flat Mode (`thread_id = 0`) and Forum Supergroups exclusively to multi-topic task management (`thread_id > 0`), deprecating client/DM-level topic creation in favor of native Telegram supergroup forums.
+  _Avoid_: Hybrid DM topics, bot-threaded DM, DM forum.
+
+- **Emergency Root Fallback**:
+  The delivery fault-tolerance mechanism within the Presentation pipeline that detects `message thread not found` exceptions during topic delivery, strips the invalid `message_thread_id`, and safely delivers the agent's turn response to the root chat stream with a contextual warning banner, enforcing the Zero-Response-Loss invariant.
+  _Avoid_: Delivery retry, topic drop, silent error fallback.
+
+- **Flat Session Refresh**:
+  The in-place session reset semantics for `/new` when executed within a 1-on-1 Flat DM, clearing active `conversation_id` state on `(chat_id, 0)` and assigning a new human-readable session label without invoking Telegram forum topic creation APIs.
+  _Avoid_: DM topic create, fake topic, root thread spawn.
 
 ---
 

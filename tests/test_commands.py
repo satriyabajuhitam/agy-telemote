@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import httpx
+import logging
 from pathlib import Path
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -7718,6 +7719,7 @@ async def test_new_handler_threaded_root_private_dm_cmd_02(tmp_db_path, tmp_path
     )
     app.bot._bot_user = mock_bot_user
     monkeypatch.setattr(type(app.bot), "has_topics_enabled", True, raising=False)
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", True)
 
     chat = Chat(id=123, type="private")
     user = User(id=123, first_name="Owner", is_bot=False)
@@ -8758,3 +8760,331 @@ setattr(
     "EDGE-TYPO-02",
     True,
 )
+
+
+@pytest.mark.parametrize("_scenario", ["CMD-NEW-01"])
+@pytest.mark.asyncio
+async def test_new_handler_flat_dm_session_refresh_cmd_new_01(_scenario, tmp_db_path, monkeypatch):
+    """Scenario [CMD-NEW-01]: Command /new in Flat 1-on-1 DM executes Flat Session Refresh without calling create_forum_topic."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", False)
+    await db.init_db(tmp_db_path)
+
+    chat_id = 123
+    # Seed prior topic record at (chat_id, 0) with active conversation_id
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=0,
+        topic_name="Old Session Name",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-old-123",
+        model="pro",
+        last_synced_step_index=5,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=0,
+        text="/new Fast Prototyping Slice",
+        args=["Fast", "Prototyping", "Slice"],
+    )
+    update.effective_chat.type = "private"
+    update.effective_chat.is_forum = False
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(update, context)
+
+        # 1. create_forum_topic MUST NOT be called
+        context.bot.create_forum_topic.assert_not_called()
+
+        # 2. Previous turns drained on origin thread
+        mock_drain.assert_awaited_once_with(0, chat_id=chat_id)
+
+        # 3. Previous session state cleaned up via agentapi.delete_conversation
+        mock_delete.assert_awaited_once_with("conv-old-123")
+
+        # 4. db.save_topic state reset at (chat_id, 0)
+        topic = await db.get_topic(chat_id, 0, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Fast Prototyping Slice"
+        assert topic["conversation_id"] is None
+        assert topic["model"] == "pro"
+        assert topic["last_synced_step_index"] == 0
+
+        # 5. safe_reply confirmation delivered without advising adjacent tabs
+        update.message.reply_text.assert_called_once()
+        reply_text = update.message.reply_text.call_args[0][0]
+        assert "Fast Prototyping Slice" in reply_text
+        assert "Sesi baru dimulai" in reply_text
+        assert "adjacent tab" not in reply_text.lower()
+        assert "@botfather" not in reply_text.lower()
+
+
+@pytest.mark.parametrize("_scenario", ["CMD-NEW-02"])
+@pytest.mark.asyncio
+async def test_new_handler_supergroup_forum_cmd_new_02(
+    _scenario: str, tmp_db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario [CMD-NEW-02]: Command /new in Forum Supergroup creates forum topic tab and delivers welcome banner."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    origin_thread = 0
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=origin_thread,
+        text="/new Backend Microservice",
+        args=["Backend", "Microservice"],
+    )
+    update.effective_chat.type = "supergroup"
+    update.effective_chat.is_forum = True
+
+    new_thread_id = 888
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = new_thread_id
+    context.bot.create_forum_topic = AsyncMock(return_value=mock_topic)
+
+    with patch("src.handlers.commands.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        await commands.new_handler(update, context)
+
+        # 1. context.bot.create_forum_topic MUST be invoked with name="Backend Microservice"
+        context.bot.create_forum_topic.assert_awaited_once_with(
+            chat_id=chat_id, name="Backend Microservice"
+        )
+
+        # 2. db.save_topic MUST save new topic record with returned message_thread_id
+        topic = await db.get_topic(chat_id, new_thread_id, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Backend Microservice"
+        assert topic["conversation_id"] is None
+        assert topic["workspace_path"] == str(config.PROJECT_DIR)
+
+        # 3. deliver_text MUST deliver the welcome message into the new forum topic thread
+        mock_deliver.assert_awaited_once()
+        bot_arg, target_chat_id, target_thread_id, welcome_text = mock_deliver.call_args[0]
+        assert bot_arg == context.bot
+        assert target_chat_id == chat_id
+        assert target_thread_id == new_thread_id
+        assert "Backend Microservice" in welcome_text
+        assert "New Session Ready" in welcome_text
+
+        # 4. A confirmation reply MUST be sent to the user in the origin thread
+        update.message.reply_text.assert_called_once()
+        confirm_text = update.message.reply_text.call_args[0][0]
+        assert "Backend Microservice" in confirm_text
+        assert "adjacent tab" in confirm_text
+
+
+@pytest.mark.parametrize("_scenario", ["EDGE-CMD-NEW-01"])
+@pytest.mark.asyncio
+async def test_new_handler_flat_dm_bare_new_edge_cmd_new_01(_scenario, tmp_db_path, monkeypatch):
+    """Scenario [EDGE-CMD-NEW-01]: Bare /new command in Flat DM assigns default session name and refreshes state."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", False)
+    await db.init_db(tmp_db_path)
+
+    chat_id = 123
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=0,
+        text="/new",
+        args=[],
+    )
+    update.effective_chat.type = "private"
+    update.effective_chat.is_forum = False
+
+    expected_default_title = f"{config.PROJECT_DIR.name} (New Session)"
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(update, context)
+
+        context.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_awaited_once_with(0, chat_id=chat_id)
+        mock_delete.assert_not_called()
+
+        topic = await db.get_topic(chat_id, 0, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == expected_default_title
+        assert topic["conversation_id"] is None
+
+        update.message.reply_text.assert_called_once()
+        reply_text = update.message.reply_text.call_args[0][0]
+        assert expected_default_title in reply_text
+        assert "Sesi baru dimulai" in reply_text
+        assert "adjacent tab" not in reply_text.lower()
+        assert "@botfather" not in reply_text.lower()
+
+
+@pytest.mark.parametrize("_scenario", ["ERR-CMD-NEW-01"])
+@pytest.mark.parametrize(
+    "deletion_error",
+    [
+        RuntimeError("ConnectRPC 503 Service Unavailable"),
+        ConnectionError("Network connection reset by peer"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_new_handler_flat_dm_upstream_deletion_failure_err_cmd_new_01(
+    _scenario: str,
+    deletion_error: Exception,
+    tmp_db_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Scenario [ERR-CMD-NEW-01]: Upstream deletion failure during Flat Session Refresh does not block session reset."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", False)
+    await db.init_db(tmp_db_path)
+
+    chat_id = 123
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=0,
+        topic_name="Previous Session",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-failing-123",
+        model=config.DEFAULT_MODEL,
+        last_synced_step_index=1,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=0,
+        text="/new Fresh Start",
+        args=["Fresh", "Start"],
+    )
+    update.effective_chat.type = "private"
+    update.effective_chat.is_forum = False
+
+    with (
+        patch(
+            "src.agentapi.delete_conversation",
+            side_effect=deletion_error,
+        ),
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+        caplog.at_level(logging.WARNING),
+    ):
+        await commands.new_handler(update, context)
+
+        context.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_awaited_once_with(0, chat_id=chat_id)
+
+        # Deletion failure MUST be caught and logged as warning
+        assert any(
+            "Failed to delete old conversation conv-failing-123 on flat reset" in record.message
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        )
+
+        # Reset MUST proceed despite deletion failure
+        topic = await db.get_topic(chat_id, 0, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Fresh Start"
+        assert topic["conversation_id"] is None
+
+        # Confirmation MUST be delivered successfully
+        update.message.reply_text.assert_called_once()
+        reply_text = update.message.reply_text.call_args[0][0]
+        assert "Fresh Start" in reply_text
+        assert "Sesi baru dimulai" in reply_text
+
+
+@pytest.mark.parametrize("_scenario", ["EDGE-CMD-NEW-02"])
+@pytest.mark.asyncio
+async def test_new_handler_flat_dm_control_chars_edge_cmd_new_02(
+    _scenario, tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-CMD-NEW-02]: Title with control characters or excessive length in Flat DM is sanitized and truncated."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", False)
+    await db.init_db(tmp_db_path)
+
+    chat_id = 123
+    dirty_title = "Dirty\x00Title\x1fWith\nNewlines " + ("X" * 150)
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=0,
+        text=f"/new {dirty_title}",
+        args=[dirty_title],
+    )
+    update.effective_chat.type = "private"
+    update.effective_chat.is_forum = False
+
+    with patch("src.tasks.topic_queue.drain", new_callable=AsyncMock):
+        await commands.new_handler(update, context)
+
+        topic = await db.get_topic(chat_id, 0, db_path=tmp_db_path)
+        assert topic is not None
+        assert "\x00" not in topic["topic_name"]
+        assert "\x1f" not in topic["topic_name"]
+        assert "\n" not in topic["topic_name"]
+        assert len(topic["topic_name"]) <= 128
+        assert topic["conversation_id"] is None
+
+
+@pytest.mark.parametrize("_scenario", ["EDGE-CMD-NEW-03"])
+@pytest.mark.asyncio
+async def test_new_handler_flat_dm_drains_running_turn_edge_cmd_new_03(
+    _scenario, tmp_db_path, monkeypatch
+):
+    """Scenario [EDGE-CMD-NEW-03]: Concurrent running turn in Flat DM is drained before resetting conversation state."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", False)
+    await db.init_db(tmp_db_path)
+
+    chat_id = 123
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=0,
+        topic_name="Active Working Topic",
+        workspace_path=str(config.PROJECT_DIR),
+        conversation_id="conv-active-789",
+        model=config.DEFAULT_MODEL,
+        last_synced_step_index=2,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=0,
+        text="/new Fresh Task",
+        args=["Fresh", "Task"],
+    )
+    update.effective_chat.type = "private"
+    update.effective_chat.is_forum = False
+
+    with (
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+    ):
+        await commands.new_handler(update, context)
+
+        mock_drain.assert_awaited_once_with(0, chat_id=chat_id)
+        mock_delete.assert_awaited_once_with("conv-active-789")
+
+        topic = await db.get_topic(chat_id, 0, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Fresh Task"
+        assert topic["conversation_id"] is None
+

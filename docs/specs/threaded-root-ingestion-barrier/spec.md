@@ -20,46 +20,31 @@ To permanently resolve these defects, this specification formalizes the architec
 
 ## Requirements
 ### Requirement: Topic Ingestion Barrier in Threaded Root
-The `message_router` handler in `src/handlers/messages.py` MUST intercept non-command incoming messages whenever Threaded Mode is active on the gateway or chat (`is_threaded_mode(bot, chat) == True`) and the message originates from the Threaded Root (`message_thread_id is None` or `thread_id == 0`). Instead of dropping every message silently, the router MUST transition to the **Active Guidance Barrier**:
-1. The gateway MUST maintain an in-memory sliding debounce tracker keyed by `(chat_id, user_id)` with a 30-second duration window.
-2. If a non-command message arrives from Threaded Root outside the debounce window:
-   - The gateway MUST deliver a friendly orientation notice informing the user that they are in the Overview / All (Root) tab and instructing them to navigate to an existing topic or start a new topic with `/new [title]`.
-   - The orientation notice MUST include an inline keyboard button `[🚀 Buat Topik Baru]` triggering a callback or navigation to topic creation.
-   - The gateway MUST record the current timestamp for `(chat_id, user_id)` in the debounce tracker.
-3. If subsequent non-command messages arrive from the same `(chat_id, user_id)` within the 30-second debounce window, they MUST be dropped silently without delivering duplicate notices.
-4. After the 30-second debounce window has elapsed for `(chat_id, user_id)`, the next non-command message in Threaded Root MUST deliver a fresh guidance notice and refresh the debounce timestamp.
-5. In all circumstances for Threaded Root non-command messages (`thread_id == 0`):
-   - The gateway MUST NOT call `set_reaction(bot, chat_id, msg.message_id, "⚡")`.
-   - The gateway MUST NOT deliver `"🤔 Thinking..."` or any queued status bubbles.
-   - The gateway MUST NOT auto-register `thread_id = 0` in SQLite `db.save_topic`.
-   - The gateway MUST NOT dispatch the message to `MessageIntake.handle_message` or `topic_queue` (Turn execution is strictly barred).
-6. Backward Compatibility (Flat 1-on-1 DM Mode):
-   - If Threaded Mode is NOT active (`is_threaded_mode(bot, chat) == False`), incoming messages without `message_thread_id` MUST continue to be routed to `thread_id = 0` as a continuous single session.
-7. Dedicated Topic Dispatch:
-   - Incoming messages with `message_thread_id > 0` MUST ALWAYS be processed normally, setting the `⚡` reaction, registering the topic in `db.save_topic` if not yet existing, and forwarding to `MessageIntake.handle_message`.
-8. Delivery Resilience:
-   - Any network error or Telegram API failure (`NetworkError`, `TimedOut`, `TelegramError`) encountered when delivering the active guidance notice MUST be caught and logged as a warning without crashing `message_router` or initiating agent turns.
+The `message_router` handler in `src/handlers/messages.py` MUST intercept non-command incoming messages ONLY when Threaded Mode is active in a Forum Supergroup (`is_threaded_mode(bot, chat) == True` where `chat.is_forum == True`) and the message originates from the Threaded Root (`message_thread_id is None` or `thread_id == 0`). In 1-on-1 Direct Messages (`chat.type == "private"` or `not chat.is_forum`), the Topic Ingestion Barrier and Active Guidance Barrier MUST be completely deactivated (`is_threaded_mode` evaluates to `False`). All incoming messages in 1-on-1 DMs without `message_thread_id` (or with `thread_id == 0`) MUST be processed immediately in Flat Mode without interception, without active guidance orientation notices, without dead-end inline buttons, and without status bubble suppression.
 
-#### Scenario: [BARRIER-01] Non-command message in Threaded Root outside debounce window triggers active guidance notice and inline button without turn execution
-- GIVEN a gateway instance with Threaded Mode active (`is_threaded_mode(bot, chat) == True`)
-- AND an incoming non-command text message `"Refactor the database migrations"` from an authorized user in Threaded Root (`message_thread_id = None`)
+#### Scenario: [BARRIER-01] Non-command message in Forum Supergroup Threaded Root triggers active guidance notice and inline button without turn execution
+- GIVEN a gateway instance connected to a Telegram Forum Supergroup (`chat.is_forum = True`, `is_threaded_mode(bot, chat) == True`)
+- AND an incoming non-command text message `"Refactor the database migrations"` from an authorized user in the Supergroup Threaded Root overview stream (`message_thread_id = None` or `thread_id == 0`)
 - AND no orientation notice has been delivered to `(chat_id, user_id)` within the last 30 seconds
 - WHEN `message_router(update, context)` executes
-- THEN an orientation notice explaining the Threaded Root container and guiding the user to topics or `/new` MUST be delivered to the user
-- AND the delivered message MUST include an inline keyboard button `[🚀 Buat Topik Baru]` for topic creation
+- THEN an orientation notice explaining the Threaded Root container and guiding the user to topics or `/new` MUST be delivered to the supergroup overview stream
+- AND the delivered message MUST include an inline keyboard button `[🚀 Buat Topik Baru]` for topic navigation
 - AND the debounce tracker MUST record the timestamp for `(chat_id, user_id)`
 - AND `set_reaction` MUST NOT be called with `"⚡"` for this message
 - AND status bubbles (`"🤔 Thinking..."`) MUST NOT be delivered
 - AND `db.save_topic` MUST NOT be invoked for `thread_id = 0`
 - AND `MessageIntake.handle_message` MUST NOT be invoked (no agent turn executed).
 
-#### Scenario: [BARRIER-02] Flat mode fallback: Non-command message in non-threaded chat is routed to thread 0
-- GIVEN a gateway instance where Threaded Mode is disabled (`has_topics_enabled = False` on `context.bot` and `is_forum = False` on `effective_chat`)
-- AND an incoming text message `"Run unit tests"` from an authorized user with `message_thread_id = None`
+#### Scenario: [BARRIER-02] Flat 1-on-1 DM mode directly routes non-command message to thread 0 without barrier or guidance interception
+- GIVEN a gateway instance interacting in a 1-on-1 Direct Message (`chat.type == "private"`, `is_forum = False`)
+- AND the bot instance has `has_topics_enabled = True` configured in Telegram BotFather metadata
+- AND an incoming non-command prompt `"Run full test suite"` from an authorized user with `message_thread_id = None`
 - WHEN `message_router(update, context)` executes
-- THEN `set_reaction` MUST be called with emoji `"⚡"` on `msg.message_id`
+- THEN `is_threaded_mode(bot, update.effective_chat)` MUST evaluate to `False`
+- AND the Active Guidance Barrier MUST NOT intercept the message or deliver orientation notices
+- AND `set_reaction` MUST be called with emoji `"⚡"` on `msg.message_id`
 - AND `db.get_topic` / `db.save_topic` MUST be invoked with `thread_id = 0` (name `"General"`) if not yet registered
-- AND `MessageIntake.handle_message` MUST be invoked to process and dispatch the turn to `topic_queue`.
+- AND `MessageIntake.handle_message` MUST be invoked immediately to process and dispatch the turn to `topic_queue`.
 
 #### Scenario: [BARRIER-03] Dedicated topic dispatch: Non-command message with message_thread_id > 0 is routed to its topic queue
 - GIVEN a gateway instance with Threaded Mode active (`has_topics_enabled = True`)
@@ -128,6 +113,22 @@ The `message_router` handler in `src/handlers/messages.py` MUST intercept non-co
 - THEN the gateway MUST deliver a fresh active guidance notice with inline button
 - AND the debounce tracker MUST update the timestamp for `(chat_id, user_id)`
 - AND agent turn execution MUST remain strictly barred.
+
+#### Scenario: [EDGE-BARRIER-05] 1-on-1 DM incoming voice note, photo, or document bypasses barrier and executes immediately
+- GIVEN a 1-on-1 private Direct Message chat (`chat.type == "private"`, `is_forum = False`)
+- AND an authorized user sends an audio voice note or document attachment without `message_thread_id`
+- WHEN `message_router(update, context)` processes the update
+- THEN the update MUST NOT be intercepted by the Topic Ingestion Barrier
+- AND `set_reaction` MUST be called with emoji `"⚡"`
+- AND the media attachment MUST be forwarded to `MessageIntake.handle_message` for transcription and turn dispatch.
+
+#### Scenario: [ERR-BARRIER-04] Corrupted chat object in message router defaults safely to Flat Mode processing
+- GIVEN an update where `update.effective_chat` raises an unexpected exception or lacks standard attributes during chat type inspection
+- AND the message contains valid user prompt text
+- WHEN `message_router(update, context)` executes
+- THEN the barrier guard MUST fail safe to non-threaded mode (`is_threaded_mode == False`)
+- AND the router MUST NOT raise an uncaught exception
+- AND the message MUST be processed under `thread_id = 0` without dropping.
 
 ### Requirement: Root Command Availability
 The gateway MUST preserve full administrative command execution when commands are invoked from the Threaded Root (`thread_id == 0` or `message_thread_id = None`).
@@ -466,22 +467,15 @@ The gateway MUST normalize common command typos for topic renaming and reject re
 - AND `safe_reply` MUST re-send the `ForceReply` prompt without creating duplicate database records.
 
 ### Requirement: Resilient Runtime Capability Introspection
-The gateway MUST standardize Threaded Mode capability introspection across `src/handlers/messages.py`, `src/handlers/commands.py`, `src/handlers/topics.py`, and `src/bot.py` using a resilient helper (`is_threaded_mode(bot, chat)`):
-1. The helper MUST inspect `getattr(bot, "has_topics_enabled", False)`.
-2. If `False` and `hasattr(bot, "bot")`, the helper MUST inspect `getattr(bot.bot, "has_topics_enabled", False)` on the underlying `telegram.User` instance returned by `get_me()`.
-3. The helper MUST inspect `getattr(chat, "is_forum", False)` on the effective chat.
-4. The helper MUST return `True` if any of these attributes evaluates to `True`, correctly identifying Threaded Mode even when `ExtBot` does not mirror `has_topics_enabled`.
-5. If `bot` or `chat` is `None`, the helper MUST return `False` safely without raising exceptions.
-6. Any exception (`AttributeError`, `RuntimeError`, etc.) encountered while accessing attributes on `bot`, `bot.bot`, or `chat` MUST be caught defensively, logged as a warning, and safe fallback to `False` (Flat Mode) returned.
-7. The helper MUST fall back safely to `False` (Flat Mode) when neither attribute is present or `True`.
+The `is_threaded_mode(bot, chat)` helper in `src/handlers/messages.py` MUST standardize capability detection across `src/handlers/messages.py`, `src/handlers/commands.py`, `src/handlers/topics.py`, and `src/bot.py`. The helper MUST inspect `getattr(chat, "is_forum", False)` on `chat` and return `True` ONLY if `chat` is present and `chat.is_forum is True`. If `chat.is_forum` is `False` or not present (including all 1-on-1 private chats where `chat.type == "private"`), the helper MUST strictly ignore `bot.has_topics_enabled` and `bot.bot.has_topics_enabled`, returning `False` (Flat Mode) unless `config.ALLOW_DM_TOPICS is True`. If `bot` or `chat` is `None`, the helper MUST return `False` safely without raising exceptions. Any exception encountered during attribute access MUST be caught defensively, logged with `logger.warning`, and `False` returned.
 
-#### Scenario: [INTRO-01] Bot instance with has_topics_enabled present only on bot.bot correctly detects Threaded Mode
-- GIVEN a gateway context where `context.bot` does not have `has_topics_enabled` (or has it set to `False`)
-- AND `context.bot.bot` (the `telegram.User` instance) has `has_topics_enabled = True`
-- AND `effective_chat.is_forum = False`
+#### Scenario: [INTRO-01] Bot instance with has_topics_enabled = True in private DM chat evaluates to Flat Mode
+- GIVEN a gateway context where `context.bot` or `context.bot.bot` has `has_topics_enabled = True`
+- AND `effective_chat` is a 1-on-1 private chat (`chat.type == "private"`, `is_forum = False`)
+- AND `config.ALLOW_DM_TOPICS` is `False` (default)
 - WHEN `is_threaded_mode(context.bot, effective_chat)` is evaluated
-- THEN the function MUST return `True`
-- AND Threaded Mode logic MUST be activated across message routing and commands.
+- THEN the helper MUST return `False`
+- AND the gateway MUST treat the session as Flat Mode.
 
 #### Scenario: [INTRO-02] Bot instance where neither bot nor bot.bot has has_topics_enabled and chat is not forum detects Flat Mode
 - GIVEN a gateway context where `context.bot` and `context.bot.bot` both lack `has_topics_enabled = True`
@@ -490,13 +484,12 @@ The gateway MUST standardize Threaded Mode capability introspection across `src/
 - THEN the function MUST return `False`
 - AND Flat Mode fallback logic MUST be preserved for 1-on-1 chats.
 
-#### Scenario: [ERR-INTRO-01] Exception or malformed attributes during bot capability inspection safely falls back to False
-- GIVEN a gateway context where accessing `getattr(bot, "bot", None)` or `has_topics_enabled` raises an unexpected `AttributeError` or `RuntimeError`
-- AND `chat` lacks `is_forum` attribute
+#### Scenario: [ERR-INTRO-01] Malformed or throwing chat object safely falls back to Flat Mode
+- GIVEN a gateway context where accessing attributes on `chat` or `bot` raises an unexpected `AttributeError`, `TypeError`, or `RuntimeError`
 - WHEN `is_threaded_mode(bot, chat)` executes
 - THEN the helper MUST catch all exceptions defensively
-- AND the helper MUST log a warning describing the inspection failure
-- AND the helper MUST return `False` without bubbling any uncaught exception.
+- AND a warning log MUST be recorded with failure details
+- AND the helper MUST return `False` without bubbling unhandled exceptions.
 
 #### Scenario: [EDGE-INTRO-01] None bot or None chat parameter in is_threaded_mode resolves safely to False
 - GIVEN a call to `is_threaded_mode(bot=None, chat=None)` (or where `effective_chat` is `None`)
@@ -510,3 +503,172 @@ The gateway MUST standardize Threaded Mode capability introspection across `src/
 - WHEN `is_threaded_mode(context.bot, effective_chat)` is evaluated
 - THEN the helper MUST return `True`
 - AND forum supergroup topic lifecycle logic MUST be active.
+
+#### Scenario: [INTRO-03] Bot instance with has_topics_enabled in private DM when ALLOW_DM_TOPICS is True evaluates to Threaded Mode
+- GIVEN a gateway context where `context.bot` has `has_topics_enabled = True`
+- AND `effective_chat` is a 1-on-1 private chat (`chat.type == "private"`, `is_forum = False`)
+- AND `config.ALLOW_DM_TOPICS` is explicitly configured to `True`
+- WHEN `is_threaded_mode(context.bot, effective_chat)` is evaluated
+- THEN the helper MUST return `True`.
+
+#### Scenario: [EDGE-INTRO-03] Non-forum group or supergroup chat with is_forum = False evaluates to Flat Mode
+- GIVEN a non-forum group or supergroup chat (`chat.type == "supergroup"`, `is_forum = False`)
+- AND `bot.has_topics_enabled = True`
+- WHEN `is_threaded_mode(bot, chat)` evaluates
+- THEN it MUST return `False` (Threaded Mode requires `chat.is_forum == True` or private DM with `ALLOW_DM_TOPICS=True`).
+
+### Requirement: Safe Configuration for DM Topics Guard
+The configuration module `src/config.py` MUST expose a boolean configuration parameter `ALLOW_DM_TOPICS: bool = False` (defaulting to `False`). The parameter MUST be parsed from the environment variable `ALLOW_DM_TOPICS`, accepting truthy values (`"1"`, `"true"`, `"yes"`, `"on"`, case-insensitive). All other values, unset environment variable, or empty strings MUST evaluate to `False`. When `ALLOW_DM_TOPICS is False`, the gateway strictly refuses to activate Threaded Mode for private 1-on-1 DMs (`chat.type == "private"`), even if `bot.has_topics_enabled` is reported as `True` by Telegram BotFather. When `ALLOW_DM_TOPICS is True`, the gateway permits DM threaded mode introspection if `bot.has_topics_enabled` is `True`.
+
+#### Scenario: [CONF-01] Default ALLOW_DM_TOPICS is False and disregards bot has_topics_enabled in DM
+- GIVEN the gateway configuration initialized without `ALLOW_DM_TOPICS` in the environment
+- WHEN `config.ALLOW_DM_TOPICS` is inspected
+- THEN `config.ALLOW_DM_TOPICS` MUST evaluate to `False`
+- AND `is_threaded_mode(bot, private_chat)` MUST return `False` even when `bot.has_topics_enabled = True`.
+
+#### Scenario: [CONF-02] Explicit ALLOW_DM_TOPICS=true activates opt-in DM topic capability
+- GIVEN an environment with `ALLOW_DM_TOPICS="true"` (or `"1"`)
+- WHEN `config.ALLOW_DM_TOPICS` is inspected
+- THEN `config.ALLOW_DM_TOPICS` MUST evaluate to `True`
+- AND `is_threaded_mode(bot, private_chat)` MUST return `True` when `bot.has_topics_enabled = True`.
+
+#### Scenario: [EDGE-CONF-01] Malformed or untruthy ALLOW_DM_TOPICS values default safely to False
+- GIVEN an environment variable `ALLOW_DM_TOPICS="disabled"` or `ALLOW_DM_TOPICS="0"` or `ALLOW_DM_TOPICS="  "`
+- WHEN configuration is loaded
+- THEN `config.ALLOW_DM_TOPICS` MUST evaluate to `False`
+- AND no exception MUST be raised during configuration loading.
+
+#### Scenario: [ERR-CONF-01] Corrupted or non-string environment value logs warning and safely defaults ALLOW_DM_TOPICS to False
+- GIVEN an environment configuration where `ALLOW_DM_TOPICS` contains a non-string object or invalid encoding
+- WHEN `_parse_bool_env` parses the value for `ALLOW_DM_TOPICS`
+- THEN a warning MUST be logged with `logger.warning`
+- AND `config.ALLOW_DM_TOPICS` MUST default safely to `False`.
+
+### Requirement: Adaptive New Command Semantics
+The `new_handler` command in `src/handlers/commands.py` MUST dynamically adapt its execution lifecycle based on the chat context. In a 1-on-1 Flat DM (`is_threaded_mode(bot, chat) == False` or `chat.type == "private"` when `ALLOW_DM_TOPICS == False`), the command MUST execute Flat Session Refresh: draining active/queued turns on `origin_thread` (`thread_id = 0`) via `topic_queue.drain(0, chat_id=chat_id)`, deleting any existing conversation state via `agentapi.delete_conversation(old_conv_id)`, resetting `conversation_id = None`, updating `topic_name` at `(chat_id, 0)` in `state.db` via `db.save_topic`, and delivering an in-place confirmation message (`🟢 Sesi baru dimulai: {topic_name}`) directly to the chat without calling `context.bot.create_forum_topic`. In a Forum Supergroup (`is_threaded_mode(bot, chat) == True` where `chat.is_forum == True`), the command MUST invoke `context.bot.create_forum_topic(chat_id=chat_id, name=topic_name)`, save the new topic record in `state.db`, deliver the welcome message into the new topic tab via `deliver_text`, and reply to the origin thread confirming topic creation in the adjacent tab.
+
+#### Scenario: [CMD-NEW-01] Command /new in Flat 1-on-1 DM executes Flat Session Refresh without calling create_forum_topic
+- GIVEN an authorized user in a 1-on-1 Flat DM (`chat.type == "private"`, `is_forum = False`)
+- AND an existing topic record exists at `(chat_id, 0)` with active `conversation_id = "conv-old-123"`
+- AND the user sends `/new Fast Prototyping Slice`
+- WHEN `commands.new_handler(update, context)` executes
+- THEN `context.bot.create_forum_topic` MUST NOT be called
+- AND `agentapi.delete_conversation("conv-old-123")` MUST be invoked to clean up previous session state
+- AND `db.save_topic` MUST be invoked with `chat_id=chat_id`, `thread_id=0`, `topic_name="Fast Prototyping Slice"`, and `conversation_id=None`
+- AND `safe_reply` MUST deliver confirmation indicating that a new session has started in this thread without advising the user to open adjacent tabs.
+
+#### Scenario: [CMD-NEW-02] Command /new in Forum Supergroup creates forum topic tab and delivers welcome banner
+- GIVEN an authorized user in a Telegram Forum Supergroup (`chat.is_forum = True`, `is_threaded_mode == True`)
+- AND the user sends `/new Backend Microservice`
+- WHEN `commands.new_handler(update, context)` executes
+- THEN `context.bot.create_forum_topic` MUST be invoked with `name="Backend Microservice"`
+- AND a new topic record with the returned `message_thread_id` MUST be saved in `db.save_topic`
+- AND `deliver_text` MUST deliver the welcome message into the new forum topic thread
+- AND a confirmation reply MUST be sent to the user in the origin thread.
+
+#### Scenario: [ERR-CMD-NEW-01] Upstream deletion failure during Flat Session Refresh does not block session reset
+- GIVEN an authorized user in a 1-on-1 Flat DM invoking `/new Fresh Start`
+- AND `agentapi.delete_conversation` raises a `RuntimeError` or network exception
+- WHEN `commands.new_handler(update, context)` executes
+- THEN the deletion failure MUST be caught and logged as a warning
+- AND `db.save_topic` MUST proceed to reset `(chat_id, 0)` with `conversation_id=None`
+- AND the confirmation reply MUST be delivered successfully to the user.
+
+#### Scenario: [EDGE-CMD-NEW-01] Bare /new command in Flat DM assigns default session name and refreshes state
+- GIVEN an authorized user in a 1-on-1 Flat DM sending bare `/new` without title arguments
+- WHEN `commands.new_handler(update, context)` executes
+- THEN `topic_name` MUST default to `f"{config.PROJECT_DIR.name} (New Session)"`
+- AND `db.save_topic` MUST update `(chat_id, 0)` with the default title and `conversation_id=None`
+- AND the session refresh confirmation MUST be delivered to the chat.
+
+#### Scenario: [ERR-CMD-NEW-02] Supergroup topic creation failure delivers actionable error reply without updating state
+- GIVEN an authorized user in a Telegram Forum Supergroup (`chat.is_forum = True`, `is_threaded_mode == True`)
+- AND `context.bot.create_forum_topic` raises `telegram.error.Forbidden("Not enough rights to create forum topic")`
+- WHEN `commands.new_handler(update, context)` executes
+- THEN the exception MUST be caught cleanly within `new_handler`
+- AND a warning log MUST be recorded
+- AND `safe_reply` MUST inform the user that the bot lacks permissions to create forum topics
+- AND `db.save_topic` MUST NOT register an invalid topic record.
+
+#### Scenario: [EDGE-CMD-NEW-02] Title with control characters or excessive length in Flat DM is sanitized and truncated
+- GIVEN an authorized user in a 1-on-1 Flat DM invoking `/new ` with title containing newlines, control characters `\x00\x1f`, and exceeding 128 characters
+- WHEN `commands.new_handler(update, context)` executes
+- THEN the title MUST be sanitized to strip control characters and normalize whitespace
+- AND the title MUST be truncated via `truncate_topic_title`
+- AND `db.save_topic` MUST update `(chat_id, 0)` with the clean, truncated title
+- AND `safe_reply` MUST deliver the session refresh confirmation with the sanitized title.
+
+#### Scenario: [EDGE-CMD-NEW-03] Concurrent running turn in Flat DM is drained before resetting conversation state
+- GIVEN an authorized user in a 1-on-1 Flat DM with an active Turn currently executing in `topic_queue`
+- AND the user issues `/new Fresh Task`
+- WHEN `commands.new_handler(update, context)` executes
+- THEN `topic_queue.drain(0, chat_id=chat_id)` MUST be awaited to cancel active execution and drain queued turns
+- AND prior conversation state MUST be cleaned up via `agentapi.delete_conversation`
+- AND `db.save_topic` MUST update `(chat_id, 0)` with `conversation_id=None` and `topic_name="Fresh Task"`
+- AND the new session confirmation MUST be delivered to the chat.
+
+### Requirement: Zero-Response-Loss Emergency Root Fallback
+The Presentation pipeline (`src/presentation.py:deliver_text` and `TelegramProgressSink`) MUST enforce the Zero-Response-Loss Invariant: agent responses, milestone contents, and deliverables MUST never be dropped silently when topic threads become invalid or deleted upstream. In `deliver_text`, if `bot.send_message` raises `telegram.error.BadRequest` containing `"message thread not found"` or `"thread not found"`, the function MUST catch the exception, strip `message_thread_id` (setting `send_thread_id = None`), prepend the emergency warning prefix `"⚠️ [Pesan dialihkan ke obrolan utama karena topik tidak ditemukan di server Telegram]\n\n"`, and re-dispatch the payload directly to the root chat stream (`chat_id=chat_id`, `message_thread_id=None`). In `TelegramProgressSink.on_complete`, the sink MUST deliver the final response text and artifacts via `self.delivery_fn` BEFORE setting the `👍` reaction. The `👍` reaction MUST be set on the user's prompt message ONLY after text delivery succeeds. If delivery fails completely or raises an unrecoverable exception, the sink MUST NOT set `👍` and MUST set reaction `"⚠️"` (or clear reactions) to indicate unfulfilled turn delivery. In `TelegramProgressSink.on_milestone` and `on_artifact`, if delivery encounters `message thread not found`, it MUST fall back to sending directly to `chat_id` with `message_thread_id=None`.
+
+#### Scenario: [FALLBACK-01] Outbound deliver_text encountering message thread not found delivers payload to root chat with warning banner
+- GIVEN a call to `deliver_text(bot, chat_id=12345, thread_id=99, text="Here is your requested code refactor")`
+- AND `bot.send_message` with `message_thread_id=99` raises `BadRequest("message thread not found")`
+- WHEN `deliver_text` catches the `BadRequest`
+- THEN `deliver_text` MUST identify the thread failure
+- AND `deliver_text` MUST re-dispatch the text to `chat_id=12345` with `message_thread_id=None`
+- AND the delivered text MUST include the prefix `"⚠️ [Pesan dialihkan ke obrolan utama karena topik tidak ditemukan di server Telegram]"`
+- AND the returned `sent_messages` list MUST contain the successfully delivered root message.
+
+#### Scenario: [FALLBACK-02] TelegramProgressSink on_complete sets thumbs up reaction only after confirmed successful delivery
+- GIVEN a `TelegramProgressSink` instance with `user_message_id = 501`
+- AND the turn completes with text `"Refactoring completed successfully"`
+- WHEN `sink.on_complete(text, artifacts=[])` executes
+- THEN `self.delivery_fn` MUST be invoked to deliver the text payload BEFORE setting the reaction
+- AND upon confirmed delivery, `_safe_set_reaction` MUST be called with `"👍"` on `message_id = 501`.
+
+#### Scenario: [ERR-FALLBACK-01] Unrecoverable delivery failure sets warning reaction instead of thumbs up
+- GIVEN a `TelegramProgressSink` instance with `user_message_id = 501`
+- AND `self.delivery_fn` raises a persistent `TelegramError` or fails to deliver any messages
+- WHEN `sink.on_complete(text, artifacts=[])` executes
+- THEN `_safe_set_reaction("👍")` MUST NOT be called
+- AND `_safe_set_reaction("⚠️")` (or clearing reactions) MUST be called on `message_id = 501`
+- AND the sink MUST NOT suppress the failure with a false green indication.
+
+#### Scenario: [EDGE-FALLBACK-01] Delivery already in root chat encountering BadRequest does not loop infinitely
+- GIVEN a call to `deliver_text(bot, chat_id=12345, thread_id=None, text="Status update")` (already at root)
+- AND `bot.send_message` raises a generic `BadRequest("Can't parse entities")`
+- WHEN `deliver_text` handles the error
+- THEN it MUST fall back to plain-text delivery
+- AND it MUST NOT trigger emergency root fallback recursively.
+
+#### Scenario: [ERR-FALLBACK-02] Network failure during emergency root fallback logs error and returns partial sent messages
+- GIVEN a call to `deliver_text(bot, chat_id=12345, thread_id=99, text="Critical diagnostic report")`
+- AND outbound delivery with `message_thread_id=99` raises `BadRequest("message thread not found")`
+- AND the subsequent emergency fallback attempt to root chat (`message_thread_id=None`) raises `telegram.error.NetworkError("Connection timed out")`
+- WHEN `deliver_text` handles the fallback failure
+- THEN the network failure MUST be caught and logged as an error
+- AND `deliver_text` MUST NOT raise an uncaught exception
+- AND it MUST return the list of messages successfully delivered prior to the failure.
+
+#### Scenario: [EDGE-FALLBACK-02] TelegramProgressSink on_milestone and on_artifact fallback to root when thread not found
+- GIVEN a `TelegramProgressSink` operating with `send_thread_id = 99`
+- AND an artifact file upload via `sink.on_artifact(path, "application/pdf")`
+- AND `bot.send_document` with `message_thread_id = 99` raises `BadRequest("message thread not found")`
+- WHEN `sink.on_artifact` handles the exception
+- THEN `sink.on_artifact` MUST re-try uploading the document to `chat_id` with `message_thread_id = None`
+- AND the artifact upload MUST succeed at root
+- AND similarly, `sink.on_milestone` encountering `message thread not found` MUST fall back to delivering milestone text at root.
+
+#### Scenario: [EDGE-FALLBACK-03] Fallback warning prefix is prepended exactly once across multi-chunk responses
+- GIVEN a multi-chunk agent response (> 4000 characters) delivered via `deliver_text` to an invalid thread `thread_id = 99`
+- AND the initial chunk triggers `BadRequest("message thread not found")` and activates emergency root fallback
+- WHEN subsequent chunks in the same `deliver_text` invocation are delivered to `chat_id`
+- THEN all remaining chunks MUST be sent directly to `message_thread_id = None`
+- AND the emergency warning prefix `"⚠️ [Pesan dialihkan ke obrolan utama karena topik tidak ditemukan di server Telegram]\n\n"` MUST be prepended ONLY to the first delivered chunk.
+
+#### Scenario: [EDGE-FALLBACK-04] Reaction failure does not crash on_complete or affect verified text delivery
+- GIVEN a `TelegramProgressSink` where `delivery_fn` successfully delivers the final turn text
+- AND `set_reaction` raises a `telegram.error.TelegramError("Not enough rights to set reactions")` or returns `False`
+- WHEN `sink.on_complete(text, artifacts=[])` executes
+- THEN the reaction error MUST be caught and suppressed via `_safe_set_reaction`
+- AND `on_complete` MUST terminate cleanly without raising exceptions.

@@ -4,6 +4,7 @@ import ast
 from datetime import timedelta
 from pathlib import Path
 import time
+from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
@@ -681,6 +682,115 @@ async def test_safe_set_reaction_nested_bot_and_error_handling():
     await sink._safe_set_reaction("🔥")
 
 
+@pytest.mark.asyncio
+@getattr(pytest.mark, "FALLBACK-02")
+async def test_telegram_progress_sink_on_complete_sequences_delivery_before_reaction_fallback_02():
+    """[FALLBACK-02] TelegramProgressSink on_complete sets thumbs up reaction
+    only after confirmed successful delivery of the response text.
+    """
+    bot = AsyncMock()
+    call_order: list[str] = []
+
+    async def fake_delivery(
+        bot_arg: Any, chat_id_arg: int, thread_id_arg: Optional[int], text_arg: str
+    ) -> list[Any]:
+        call_order.append(f"delivery:{text_arg}")
+        mock_msg = MagicMock()
+        return [mock_msg]
+
+    async def fake_set_reaction(chat_id: int, message_id: int, reaction: list[Any]) -> bool:
+        emoji = reaction[0].emoji if reaction else ""
+        call_order.append(f"reaction:{emoji}:{message_id}")
+        return True
+
+    bot.set_message_reaction = AsyncMock(side_effect=fake_set_reaction)
+
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=12345,
+        thread_id=99,
+        user_message_id=501,
+        delivery_fn=fake_delivery,
+    )
+
+    turn_text = "Refactoring completed successfully"
+    await sink.on_complete(turn_text, artifacts=[])
+
+    assert call_order == [
+        "delivery:Refactoring completed successfully",
+        "reaction:👍:501",
+    ]
+    bot.set_message_reaction.assert_called_once()
+    kwargs = bot.set_message_reaction.call_args.kwargs
+    assert kwargs["message_id"] == 501
+    assert len(kwargs["reaction"]) == 1
+    assert kwargs["reaction"][0].emoji == "👍"
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-FALLBACK-01")
+async def test_telegram_progress_sink_on_complete_unrecoverable_delivery_sets_warning_err_fallback_01():
+    """[ERR-FALLBACK-01] Unrecoverable delivery failure (TelegramError) sets warning reaction
+    instead of thumbs up and prevents false-green indicator.
+    """
+    bot = AsyncMock()
+    mock_delivery = AsyncMock(side_effect=TelegramError("Network down / unreachable"))
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=12345,
+        thread_id=99,
+        user_message_id=501,
+        delivery_fn=mock_delivery,
+    )
+
+    await sink.on_complete("Refactoring completed successfully", artifacts=[])
+
+    # Ensure 👍 was NEVER called
+    for call in bot.set_message_reaction.call_args_list:
+        reactions = call.kwargs.get("reaction") or []
+        for r in reactions:
+            assert getattr(r, "emoji", None) != "👍"
+
+    # Ensure ⚠️ was called on message_id=501
+    bot.set_message_reaction.assert_called_once()
+    kwargs = bot.set_message_reaction.call_args.kwargs
+    assert kwargs["message_id"] == 501
+    assert len(kwargs["reaction"]) == 1
+    assert kwargs["reaction"][0].emoji == "⚠️"
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-FALLBACK-01")
+async def test_telegram_progress_sink_on_complete_zero_delivered_messages_sets_warning_err_fallback_01():
+    """[ERR-FALLBACK-01] Delivery returning empty message list sets warning reaction
+    instead of thumbs up.
+    """
+    bot = AsyncMock()
+    mock_delivery = AsyncMock(return_value=[])
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=12345,
+        thread_id=99,
+        user_message_id=501,
+        delivery_fn=mock_delivery,
+    )
+
+    await sink.on_complete("Refactoring completed successfully", artifacts=[])
+
+    # Ensure 👍 was NEVER called
+    for call in bot.set_message_reaction.call_args_list:
+        reactions = call.kwargs.get("reaction") or []
+        for r in reactions:
+            assert getattr(r, "emoji", None) != "👍"
+
+    # Ensure ⚠️ was called on message_id=501
+    bot.set_message_reaction.assert_called_once()
+    kwargs = bot.set_message_reaction.call_args.kwargs
+    assert kwargs["message_id"] == 501
+    assert len(kwargs["reaction"]) == 1
+    assert kwargs["reaction"][0].emoji == "⚠️"
+
+
 def test_get_retry_delay():
     """Verify get_retry_delay parses numeric, timedelta, and fallback delays."""
     assert get_retry_delay(RetryAfter(5)) == 5.0
@@ -823,6 +933,126 @@ async def test_deliver_text_fallback_on_bad_request():
     fallback_kwargs = bot.send_message.call_args_list[1].kwargs
     assert fallback_kwargs.get("parse_mode") is None
     assert "Some text with broken structure." in fallback_kwargs["text"]
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "FALLBACK-01")
+async def test_deliver_text_fallback_on_thread_not_found_fallback_01():
+    """[FALLBACK-01] Outbound deliver_text encountering message thread not found
+    delivers payload to root chat with warning banner.
+    """
+    bot = AsyncMock()
+    root_msg = MagicMock(message_id=999)
+    bot.send_message.side_effect = [
+        BadRequest("message thread not found"),
+        root_msg,
+    ]
+
+    prefix = (
+        "⚠️ [Pesan dialihkan ke obrolan utama karena topik tidak ditemukan di server Telegram]\n\n"
+    )
+    text = "Here is your requested code refactor"
+    msgs = await deliver_text(bot, chat_id=12345, thread_id=99, text=text)
+
+    assert msgs == [root_msg]
+    assert bot.send_message.call_count == 2
+
+    call_1 = bot.send_message.call_args_list[0]
+    assert call_1.kwargs["chat_id"] == 12345
+    assert call_1.kwargs["message_thread_id"] == 99
+
+    call_2 = bot.send_message.call_args_list[1]
+    assert call_2.kwargs["chat_id"] == 12345
+    assert call_2.kwargs["message_thread_id"] is None
+    assert prefix in call_2.kwargs["text"]
+    assert "Here is your requested code refactor" in call_2.kwargs["text"]
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-FALLBACK-01")
+async def test_deliver_text_root_bad_request_plain_fallback_edge_fallback_01():
+    """[EDGE-FALLBACK-01] Delivery already in root chat encountering BadRequest
+    falls back to plain-text delivery without triggering emergency root fallback.
+    """
+    bot = AsyncMock()
+    fallback_msg = MagicMock(message_id=777)
+    bot.send_message.side_effect = [
+        BadRequest("Can't parse entities: can't find end tag"),
+        fallback_msg,
+    ]
+
+    prefix = "⚠️ [Pesan dialihkan ke obrolan utama karena topik tidak ditemukan di server Telegram]"
+    text = "Status update with *broken* markdown"
+    msgs = await deliver_text(bot, chat_id=12345, thread_id=None, text=text)
+
+    assert msgs == [fallback_msg]
+    assert bot.send_message.call_count == 2
+
+    call_1 = bot.send_message.call_args_list[0]
+    assert call_1.kwargs["chat_id"] == 12345
+    assert call_1.kwargs["message_thread_id"] is None
+    assert call_1.kwargs["parse_mode"] == ParseMode.HTML
+
+    call_2 = bot.send_message.call_args_list[1]
+    assert call_2.kwargs["chat_id"] == 12345
+    assert call_2.kwargs["message_thread_id"] is None
+    assert call_2.kwargs.get("parse_mode") is None
+    assert prefix not in call_2.kwargs["text"]
+    assert "Status update" in call_2.kwargs["text"]
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "ERR-FALLBACK-02")
+async def test_deliver_text_fallback_network_error_err_fallback_02():
+    """[ERR-FALLBACK-02] Network failure during emergency root fallback
+    logs error and returns partial sent messages without raising uncaught exception.
+    """
+    bot = AsyncMock()
+    bot.send_message.side_effect = [
+        BadRequest("message thread not found"),
+        NetworkError("Connection timed out"),
+    ]
+
+    text = "Critical diagnostic report"
+    msgs = await deliver_text(bot, chat_id=12345, thread_id=99, text=text)
+
+    assert msgs == []
+    assert bot.send_message.call_count >= 2
+    assert bot.send_message.call_args_list[0].kwargs["message_thread_id"] == 99
+    assert bot.send_message.call_args_list[1].kwargs["message_thread_id"] is None
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-FALLBACK-03")
+async def test_deliver_text_multi_chunk_prefix_once_edge_fallback_03():
+    """[EDGE-FALLBACK-03] Fallback warning prefix is prepended exactly once
+    across multi-chunk responses.
+    """
+    bot = AsyncMock()
+    msg1 = MagicMock(message_id=101)
+    msg2 = MagicMock(message_id=102)
+    bot.send_message.side_effect = [
+        BadRequest("message thread not found"),
+        msg1,
+        msg2,
+    ]
+
+    prefix = (
+        "⚠️ [Pesan dialihkan ke obrolan utama karena topik tidak ditemukan di server Telegram]\n\n"
+    )
+    long_text = "Section A: " + ("x" * 2500) + "\n\nSection B: " + ("y" * 2500)
+    msgs = await deliver_text(bot, chat_id=12345, thread_id=99, text=long_text)
+
+    assert msgs == [msg1, msg2]
+    assert bot.send_message.call_args_list[0].kwargs["message_thread_id"] == 99
+
+    call_root_1 = bot.send_message.call_args_list[1]
+    assert call_root_1.kwargs["message_thread_id"] is None
+    assert prefix in call_root_1.kwargs["text"]
+
+    call_root_2 = bot.send_message.call_args_list[2]
+    assert call_root_2.kwargs["message_thread_id"] is None
+    assert prefix not in call_root_2.kwargs["text"]
 
 
 @pytest.mark.asyncio

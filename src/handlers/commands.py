@@ -156,23 +156,52 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     topic_name = (truncate_topic_title(clean_title).strip() if clean_title else "") or default_name
     target_project_path = str(config.PROJECT_DIR)
 
-    try:
-        bot_has_topics = getattr(context.bot, "has_topics_enabled", False) if context and context.bot else False
-        bot_data_has_topics = False
-        if context and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
-            bot_data_has_topics = bool(context.bot_data.get("has_topics_enabled", False))
-        has_topics_enabled = (bot_has_topics is True) or bot_data_has_topics
-    except Exception:
-        has_topics_enabled = False
-    try:
-        is_forum = (
-            getattr(update.effective_chat, "is_forum", False) is True
-            if update.effective_chat
-            else False
+    chat = update.effective_chat
+    chat_type = getattr(chat, "type", None)
+    is_threaded = is_threaded_mode(context.bot if context else None, chat)
+    is_flat_dm = chat_type == "private" and not is_threaded
+
+    if is_flat_dm:
+        await topic_queue.drain(0, chat_id=chat_id)
+
+        topic_0 = (
+            current_topic
+            if origin_thread == 0 and current_topic
+            else await db.get_topic(chat_id, 0)
         )
-    except Exception:
-        is_forum = False
-    is_threaded = has_topics_enabled or is_forum
+        old_conv_id = topic_0.get("conversation_id") if topic_0 else None
+        if old_conv_id:
+            try:
+                await agentapi.delete_conversation(old_conv_id)
+            except Exception as e:
+                config.logger.warning(
+                    "Failed to delete old conversation %s on flat reset: %s", old_conv_id, e
+                )
+
+        if topic_0 and "model" in topic_0:
+            model = topic_0["model"]
+
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=0,
+            topic_name=topic_name,
+            workspace_path=target_project_path,
+            conversation_id=None,
+            model=model,
+            last_synced_step_index=0,
+        )
+
+        project_name, project_path = _get_project_display_info()
+        safe_topic_name = topic_name.replace("`", "")
+        status_msg = (
+            f"🟢 Sesi baru dimulai: `{safe_topic_name}`\n"
+            "────────────────────────\n"
+            f"• Target Project: `{project_name}`\n"
+            f"• Model: `{model}`\n\n"
+            "Send text instructions or voice notes to start coding!"
+        )
+        await safe_reply(update.message, status_msg)
+        return
 
     created_topic = False
     thread_id = origin_thread
