@@ -2495,8 +2495,8 @@ async def test_err_barrier_02_explicit_zero_thread_id_dropped(tmp_db_path, tmp_p
 
 @pytest.mark.parametrize("_scenario", ["INTRO-01"])
 @pytest.mark.asyncio
-async def test_intro_01_bot_bot_capability_activates_threaded_mode(_scenario, tmp_db_path, tmp_path, monkeypatch):
-    """Scenario [INTRO-01]: Bot instance with has_topics_enabled on bot.bot detects Threaded Mode."""
+async def test_intro_01_bot_capability_in_private_dm_evaluates_to_flat_mode(_scenario, tmp_db_path, tmp_path, monkeypatch):
+    """Scenario [INTRO-01]: Bot instance with has_topics_enabled in private DM chat evaluates to Flat Mode."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     mock_proj = tmp_path / "intro_proj"
@@ -2508,13 +2508,21 @@ async def test_intro_01_bot_bot_capability_activates_threaded_mode(_scenario, tm
 
     chat_dm = Chat(id=777, type="private", is_forum=False)
 
+    # Sub-case A: bot.bot has has_topics_enabled = True
     mock_bot = MagicMock()
     mock_bot.has_topics_enabled = False
     mock_user_bot = MagicMock()
     mock_user_bot.has_topics_enabled = True
     mock_bot.bot = mock_user_bot
 
-    assert messages.is_threaded_mode(mock_bot, chat_dm) is True
+    assert config.ALLOW_DM_TOPICS is False
+    assert messages.is_threaded_mode(mock_bot, chat_dm) is False
+
+    # Sub-case B: bot itself has has_topics_enabled = True
+    mock_bot_direct = MagicMock()
+    mock_bot_direct.has_topics_enabled = True
+    mock_bot_direct.bot = None
+    assert messages.is_threaded_mode(mock_bot_direct, chat_dm) is False
 
     user = User(id=123, first_name="Developer", is_bot=False)
     msg_dm = Message(
@@ -2531,12 +2539,13 @@ async def test_intro_01_bot_bot_capability_activates_threaded_mode(_scenario, tm
     context.bot.set_message_reaction = AsyncMock()
     context.bot.send_message = AsyncMock()
 
-    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch.object(messages.get_intake(), "handle_message", new=AsyncMock()) as mock_handle:
         await messages.message_router(update_dm, context)
 
-        context.bot.set_message_reaction.assert_not_called()
-        mock_dispatch.assert_not_called()
-        assert await db.get_topic(777, 0) is None
+        topic = await db.get_topic(777, 0)
+        assert topic is not None
+        assert topic["topic_name"] == "General"
+        mock_handle.assert_called_once_with(msg_dm, mock_bot)
 
 
 @pytest.mark.parametrize("_scenario", ["INTRO-02"])
@@ -2587,6 +2596,16 @@ async def test_intro_02_bot_lacks_capability_falls_back_to_flat_mode(_scenario, 
         assert topic is not None
         assert topic["topic_name"] == "General"
         mock_handle.assert_called_once_with(msg_dm, mock_bot)
+
+
+@pytest.mark.parametrize("_scenario", ["INTRO-03"])
+def test_intro_03_bot_capability_in_private_dm_with_allow_dm_topics_true(_scenario, monkeypatch):
+    """Scenario [INTRO-03]: Bot instance with has_topics_enabled in private DM when ALLOW_DM_TOPICS is True evaluates to Threaded Mode."""
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", True)
+    chat_dm = Chat(id=777, type="private", is_forum=False)
+    mock_bot = MagicMock()
+    mock_bot.has_topics_enabled = True
+    assert messages.is_threaded_mode(mock_bot, chat_dm) is True
 
 
 class ChatWithoutIsForum:
