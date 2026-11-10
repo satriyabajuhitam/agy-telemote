@@ -70,7 +70,12 @@ def is_threaded_mode(bot: object | None = None, chat: object | None = None) -> b
         if is_forum:
             return True
 
-        chat_type = getattr(chat, "type", None)
+        chat_type = None
+        if hasattr(type(chat), "type") or "type" in chat_dict:
+            chat_type = chat.type  # type: ignore[attr-defined]  # Dynamic introspection of chat type
+        elif hasattr(chat, "type"):
+            chat_type = getattr(chat, "type", None)
+
         allow_dm_topics = getattr(config, "ALLOW_DM_TOPICS", False) is True
         if chat_type == "private" and not allow_dm_topics:
             return False
