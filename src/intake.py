@@ -26,6 +26,8 @@ from typing import (
     TypeVar,
 )
 
+from telegram import ForceReply
+
 from . import config, db, stt
 from .presentation import sync_topic_title, truncate_topic_title
 
@@ -1504,6 +1506,7 @@ class MessageIntake:
                 await self._safe_reply_text(
                     message,
                     "Please provide a valid non-empty title for this topic:",
+                    reply_markup=ForceReply(selective=True),
                 )
                 return
 

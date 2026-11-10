@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable, NamedTuple, Optional, TypeVar
 import httpx
 from telegram import ReactionTypeEmoji
 from telegram import error as tg_error
+from telegram._utils.types import ReplyMarkup
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 
@@ -93,6 +94,35 @@ class TopicSyncResult(NamedTuple):
     message: str
 
 
+async def _persist_topic_title(
+    chat_id: int,
+    thread_id: int,
+    title: str,
+    db_path: Optional[Path] = None,
+) -> None:
+    topic = await db.get_topic(chat_id, thread_id, db_path=db_path)
+    if topic:
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=title,
+            workspace_path=topic.get("workspace_path"),
+            conversation_id=topic.get("conversation_id"),
+            model=topic.get("model", config.DEFAULT_MODEL),
+            last_synced_step_index=topic.get("last_synced_step_index"),
+            effort=topic.get("effort"),
+            db_path=db_path,
+        )
+    else:
+        await db.save_topic(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            topic_name=title,
+            model=config.DEFAULT_MODEL,
+            db_path=db_path,
+        )
+
+
 async def sync_topic_title(
     chat_id: int,
     thread_id: int,
@@ -103,28 +133,11 @@ async def sync_topic_title(
     """Synchronizes topic title across local SQLite database and Telegram forum topic tabs."""
     safe_title = title.replace("`", "")
 
+    old_topic = await db.get_topic(chat_id, thread_id, db_path=db_path)
+    old_title = old_topic.get("topic_name") if old_topic else None
+
     try:
-        topic = await db.get_topic(chat_id, thread_id, db_path=db_path)
-        if topic:
-            await db.save_topic(
-                chat_id=chat_id,
-                thread_id=thread_id,
-                topic_name=title,
-                workspace_path=topic.get("workspace_path"),
-                conversation_id=topic.get("conversation_id"),
-                model=topic.get("model", config.DEFAULT_MODEL),
-                last_synced_step_index=topic.get("last_synced_step_index"),
-                effort=topic.get("effort"),
-                db_path=db_path,
-            )
-        else:
-            await db.save_topic(
-                chat_id=chat_id,
-                thread_id=thread_id,
-                topic_name=title,
-                model=config.DEFAULT_MODEL,
-                db_path=db_path,
-            )
+        await _persist_topic_title(chat_id, thread_id, title, db_path)
     except Exception as e:
         config.logger.error(
             "Database error saving topic title for chat %s thread %s: %s", chat_id, thread_id, e
@@ -140,7 +153,27 @@ async def sync_topic_title(
             if callable(edit_fn):
                 res = edit_fn(chat_id, thread_id, name=title)
                 if inspect.isawaitable(res):
-                    await res
+                    res = await res
+                if res is False:
+                    config.logger.warning(
+                        "Failed to rename forum topic %d in chat %d: Telegram API returned False",
+                        thread_id,
+                        chat_id,
+                    )
+                    if old_title:
+                        try:
+                            await _persist_topic_title(chat_id, thread_id, old_title, db_path)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            await db.delete_topic(chat_id, thread_id, db_path=db_path)
+                        except Exception:
+                            pass
+                    return TopicSyncResult(
+                        False,
+                        "⚠️ Failed to update topic title in Telegram.",
+                    )
         except RetryAfter as exc:
             delay = max(1, int(math.ceil(get_retry_delay(exc))))
             config.logger.warning(
@@ -198,9 +231,12 @@ async def sync_topic_title(
                 f"⚠️ Local topic title updated to `{safe_title}`, but Telegram tab renaming failed.",
             )
 
+    hint = ""
+    if thread_id > 0:
+        hint = " (if your Telegram app still displays the old title, switch topics or reopen the chat to refresh Telegram's cache)"
     return TopicSyncResult(
         True,
-        f"🏷️ Topic title updated to {safe_title}",
+        f"🏷️ Topic title updated to {safe_title}{hint}",
     )
 
 
@@ -253,6 +289,7 @@ async def deliver_text(
     thread_id: Optional[int],
     text: str,
     chunk_size: int = 2800,
+    reply_markup: ReplyMarkup | None = None,
 ) -> list[Any]:
     """Splits markdown text into clean Telegram HTML chunks, repairs tags,
     and delivers them sequentially with 3-attempt RetryAfter backoff and
@@ -273,63 +310,77 @@ async def deliver_text(
     send_thread_id = thread_id if thread_id and thread_id > 0 else None
 
     chunks = split_markdown_chunks(text, chunk_size=chunk_size)
-    sent_messages: list[Any] = []
-
+    all_sub_chunks: list[str] = []
     for chunk in chunks:
         if not chunk.strip():
             continue
+        for sc in _subdivide_chunk(chunk):
+            if sc.strip():
+                all_sub_chunks.append(sc)
 
-        sub_chunks = _subdivide_chunk(chunk)
+    sent_messages: list[Any] = []
 
-        for sc in sub_chunks:
-            if not sc.strip():
-                continue
-            sc_html = markdown_to_telegram_html(sc)
-            try_html = len(sc_html) <= 4096
-            html_sent = False
+    for idx, sc in enumerate(all_sub_chunks):
+        is_last = idx == len(all_sub_chunks) - 1
+        sc_html = markdown_to_telegram_html(sc)
+        try_html = len(sc_html) <= 4096
+        html_sent = False
 
-            if try_html:
+        if try_html:
+            try:
+                kwargs: dict[str, Any] = {
+                    "chat_id": chat_id,
+                    "message_thread_id": send_thread_id,
+                    "text": sc_html,
+                    "parse_mode": ParseMode.HTML,
+                    "context_name": "deliver_text",
+                }
+                if is_last and reply_markup is not None:
+                    kwargs["reply_markup"] = reply_markup
+                msg = await _execute_with_retry(
+                    bot.send_message,
+                    **kwargs,
+                )
+                sent_messages.append(msg)
+                html_sent = True
+            except RetryAfter:
+                return sent_messages
+            except BadRequest as e:
+                logger.warning(
+                    "HTML send failed with BadRequest (%s), falling back to plain text", e
+                )
+            except Exception as e:
+                logger.warning("HTML send failed (%s), falling back to plain text", e)
+
+        if not html_sent:
+            clean_fallback = _strip_md(sc) or sc
+            fallback_parts: list[str] = [
+                clean_fallback[i : i + 4000]
+                for i in range(0, len(clean_fallback), 4000)
+                if clean_fallback[i : i + 4000].strip()
+            ]
+
+            for fb_idx, part in enumerate(fallback_parts):
+                is_fb_last = is_last and (fb_idx == len(fallback_parts) - 1)
                 try:
+                    fb_kwargs: dict[str, Any] = {
+                        "chat_id": chat_id,
+                        "message_thread_id": send_thread_id,
+                        "text": part,
+                        "context_name": "deliver_text fallback",
+                    }
+                    if is_fb_last and reply_markup is not None:
+                        fb_kwargs["reply_markup"] = reply_markup
                     msg = await _execute_with_retry(
                         bot.send_message,
-                        chat_id=chat_id,
-                        message_thread_id=send_thread_id,
-                        text=sc_html,
-                        parse_mode=ParseMode.HTML,
-                        context_name="deliver_text",
+                        **fb_kwargs,
                     )
                     sent_messages.append(msg)
-                    html_sent = True
                 except RetryAfter:
                     return sent_messages
-                except BadRequest as e:
-                    logger.warning(
-                        "HTML send failed with BadRequest (%s), falling back to plain text", e
-                    )
                 except Exception as e:
-                    logger.warning("HTML send failed (%s), falling back to plain text", e)
-
-            if not html_sent:
-                clean_fallback = _strip_md(sc) or sc
-
-                for i in range(0, len(clean_fallback), 4000):
-                    part = clean_fallback[i : i + 4000]
-                    if not part.strip():
-                        continue
-                    try:
-                        msg = await _execute_with_retry(
-                            bot.send_message,
-                            chat_id=chat_id,
-                            message_thread_id=send_thread_id,
-                            text=part,
-                            context_name="deliver_text fallback",
-                        )
-                        sent_messages.append(msg)
-                    except RetryAfter:
-                        return sent_messages
-                    except Exception as e:
-                        logger.error("deliver_text plain fallback send failed: %s", e)
-                        return sent_messages
+                    logger.error("deliver_text plain fallback send failed: %s", e)
+                    return sent_messages
 
     return sent_messages
 

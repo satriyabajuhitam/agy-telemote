@@ -6871,4 +6871,687 @@ setattr(test_message_intake_concurrent_duplicate_reply_both_see_pending_edge_tit
 setattr(test_message_intake_title_reply_permission_forbidden_err_04, "ERR-04", True)
 
 
+@pytest.mark.asyncio
+async def test_message_intake_DESKTOP_02_reply_updates_sqlite_and_telegram(tmp_path: Path, monkeypatch):
+    """[DESKTOP-02] User reply to ForceReply updates both SQLite and Telegram visual topic tab via sync_topic_title."""
+    from src import config, db
+
+    tmp_db = tmp_path / "state.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+
+    chat_id = -1001234567890
+    thread_id = 55
+
+    # GIVEN an active topic with thread_id = 55 having PENDING_TITLE_RENAME registered in action_tracker
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=f"{config.PROJECT_DIR.name} (New Session)",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db,
+    )
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=chat_id,
+        message_thread_id=thread_id,
+        message_id=901,
+        text="API Refactoring Sprint",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    # WHEN MessageIntake.handle_message(msg, bot) executes
+    await intake.handle_message(msg, bot=bot)
+
+    # THEN action_tracker.consume_pending(chat_id, 55) MUST consume the pending rename state
+    assert tracker.get_pending(chat_id, thread_id) is None
+
+    # AND the topic name in SQLite MUST be updated to "API Refactoring Sprint"
+    updated_topic = await db.get_topic(chat_id, thread_id, db_path=tmp_db)
+    assert updated_topic is not None
+    assert updated_topic["topic_name"] == "API Refactoring Sprint"
+
+    # AND bot.edit_forum_topic MUST update the Telegram visual forum tab
+    bot.edit_forum_topic.assert_awaited_once_with(chat_id, thread_id, name="API Refactoring Sprint")
+
+    # AND a confirmation message MUST be sent to the user
+    msg.reply_text.assert_awaited_once()
+    reply_args = msg.reply_text.call_args[0]
+    assert "🏷️ Topic title updated to API Refactoring Sprint" in reply_args[0]
+
+    # AND no Subprocess Runner Turn or LLM inference MUST be triggered
+    on_ingested.assert_not_called()
+
+
+setattr(test_message_intake_DESKTOP_02_reply_updates_sqlite_and_telegram, "DESKTOP-02", True)
+
+
+@pytest.mark.asyncio
+async def test_message_intake_DESKTOP_02_empty_or_whitespace_reply_prompts_user_without_consuming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[DESKTOP-02] Empty or whitespace reply prompts user for valid title without consuming state or triggering turn."""
+    from src import config, db
+
+    tmp_db = tmp_path / "state.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+
+    chat_id = -1001234567890
+    thread_id = 55
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=f"{config.PROJECT_DIR.name} (New Session)",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db,
+    )
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=chat_id,
+        message_thread_id=thread_id,
+        message_id=902,
+        text="   \n\t  ",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(chat_id, thread_id) == PENDING_TITLE_RENAME
+
+    topic = await db.get_topic(chat_id, thread_id, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == f"{config.PROJECT_DIR.name} (New Session)"
+
+    bot.edit_forum_topic.assert_not_called()
+    msg.reply_text.assert_awaited_once()
+    assert "non-empty title" in msg.reply_text.call_args[0][0].lower()
+    on_ingested.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_DESKTOP_02_retry_after_rate_limit_updates_sqlite_and_notifies_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[DESKTOP-02] Telegram API rate limit (RetryAfter) during ForceReply rename updates SQLite and notifies user."""
+    from telegram.error import RetryAfter
+    from src import config, db
+
+    tmp_db = tmp_path / "state.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+
+    chat_id = -1001234567890
+    thread_id = 55
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=f"{config.PROJECT_DIR.name} (New Session)",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db,
+    )
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=chat_id,
+        message_thread_id=thread_id,
+        message_id=903,
+        text="Rate Limited Topic",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock(side_effect=RetryAfter(10))
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(chat_id, thread_id) is None
+
+    updated_topic = await db.get_topic(chat_id, thread_id, db_path=tmp_db)
+    assert updated_topic is not None
+    assert updated_topic["topic_name"] == "Rate Limited Topic"
+
+    bot.edit_forum_topic.assert_awaited_once_with(chat_id, thread_id, name="Rate Limited Topic")
+    msg.reply_text.assert_awaited_once()
+    reply_text = msg.reply_text.call_args[0][0]
+    assert "rate limit reached" in reply_text.lower()
+    assert "10s" in reply_text
+    on_ingested.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_DESKTOP_02_network_error_updates_sqlite_and_notifies_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[DESKTOP-02] Telegram API NetworkError during ForceReply rename updates SQLite and notifies user without crashing."""
+    from telegram.error import NetworkError
+    from src import config, db
+
+    tmp_db = tmp_path / "state.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+
+    chat_id = -1001234567890
+    thread_id = 55
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=f"{config.PROJECT_DIR.name} (New Session)",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db,
+    )
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=chat_id,
+        message_thread_id=thread_id,
+        message_id=904,
+        text="Network Flaky Topic",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock(side_effect=NetworkError("Connection timed out"))
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(chat_id, thread_id) is None
+
+    updated_topic = await db.get_topic(chat_id, thread_id, db_path=tmp_db)
+    assert updated_topic is not None
+    assert updated_topic["topic_name"] == "Network Flaky Topic"
+
+    bot.edit_forum_topic.assert_awaited_once_with(chat_id, thread_id, name="Network Flaky Topic")
+    msg.reply_text.assert_awaited_once()
+    reply_text = msg.reply_text.call_args[0][0]
+    assert "timed out" in reply_text.lower()
+    on_ingested.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_DESKTOP_02_expired_ttl_falls_through_to_standard_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[DESKTOP-02] Expired 5-minute TTL falls through to standard prompt processing."""
+    from src import config, db
+
+    tmp_db = tmp_path / "state.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+
+    chat_id = -1001234567890
+    thread_id = 55
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=f"{config.PROJECT_DIR.name} (New Session)",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db,
+    )
+
+    current_time = 1000.0
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+        clock_fn=lambda: current_time,
+    )
+
+    current_time = 1301.0
+
+    msg = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=chat_id,
+        message_thread_id=thread_id,
+        message_id=905,
+        text="Explain architecture overview",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(chat_id, thread_id) is None
+    bot.edit_forum_topic.assert_not_called()
+
+    topic = await db.get_topic(chat_id, thread_id, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == f"{config.PROJECT_DIR.name} (New Session)"
+
+    on_ingested.assert_awaited_once()
+    ingested_prompt = on_ingested.call_args[0][0]
+    assert "Explain architecture overview" in ingested_prompt.prompt
+
+
+setattr(test_message_intake_DESKTOP_02_empty_or_whitespace_reply_prompts_user_without_consuming, "DESKTOP-02", True)
+setattr(test_message_intake_DESKTOP_02_retry_after_rate_limit_updates_sqlite_and_notifies_user, "DESKTOP-02", True)
+setattr(test_message_intake_DESKTOP_02_network_error_updates_sqlite_and_notifies_user, "DESKTOP-02", True)
+setattr(test_message_intake_DESKTOP_02_expired_ttl_falls_through_to_standard_prompt, "DESKTOP-02", True)
+
+
+@pytest.mark.asyncio
+async def test_message_intake_ERR_DESKTOP_02_retry_after_rate_limit_updates_sqlite_and_notifies_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ERR-DESKTOP-02] Telegram API rate limit (RetryAfter(retry_after=12)) during ForceReply rename updates SQLite and notifies user."""
+    from telegram.error import RetryAfter
+    from src import config, db
+
+    tmp_db = tmp_path / "state.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+
+    chat_id = -1001234567890
+    thread_id = 55
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=f"{config.PROJECT_DIR.name} (New Session)",
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db,
+    )
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=chat_id,
+        message_thread_id=thread_id,
+        message_id=903,
+        text="Performance Profiling Sprint",
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock(side_effect=RetryAfter(retry_after=12))
+
+    await intake.handle_message(msg, bot=bot)
+
+    assert tracker.get_pending(chat_id, thread_id) is None
+
+    updated_topic = await db.get_topic(chat_id, thread_id, db_path=tmp_db)
+    assert updated_topic is not None
+    assert updated_topic["topic_name"] == "Performance Profiling Sprint"
+
+    bot.edit_forum_topic.assert_awaited_once_with(chat_id, thread_id, name="Performance Profiling Sprint")
+    msg.reply_text.assert_awaited_once()
+    reply_text = msg.reply_text.call_args[0][0]
+    assert "rate limit reached" in reply_text.lower()
+    assert "12s" in reply_text
+    on_ingested.assert_not_called()
+
+
+setattr(
+    test_message_intake_ERR_DESKTOP_02_retry_after_rate_limit_updates_sqlite_and_notifies_user,
+    "ERR-DESKTOP-02",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_message_intake_EDGE_DESKTOP_03_expired_pending_rename_falls_through_to_topic_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-DESKTOP-03] Expired PENDING_TITLE_RENAME falls through to standard message intake and topic_queue dispatch."""
+    from src import config, db
+    from src.tasks import topic_queue
+
+    tmp_db = tmp_path / "state.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+
+    chat_id = -1001234567890
+    thread_id = 55
+    initial_title = f"{config.PROJECT_DIR.name} (New Session)"
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=initial_title,
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db,
+    )
+
+    current_time = 1000.0
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker(ttl=300.0, clock_fn=lambda: current_time)
+    tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+    assert tracker.get_pending(chat_id, thread_id) == PENDING_TITLE_RENAME
+
+    current_time = 1301.0
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    with patch.object(topic_queue, "dispatch", new=AsyncMock(return_value=0)) as mock_dispatch:
+        intake = MessageIntake(
+            uploads_dir=uploads_dir,
+            on_ingested=mock_dispatch,
+            action_tracker=tracker,
+            clock_fn=lambda: current_time,
+        )
+
+        msg = MagicMock(
+            from_user=MagicMock(id=123),
+            chat_id=chat_id,
+            message_thread_id=thread_id,
+            message_id=905,
+            text="Can we run the benchmarks now?",
+            caption=None,
+            document=None,
+            photo=None,
+            voice=None,
+            media_group_id=None,
+            reply_text=AsyncMock(),
+        )
+
+        bot = MagicMock()
+        bot.edit_forum_topic = AsyncMock()
+
+        await intake.handle_message(msg, bot=bot)
+
+        assert tracker.get_pending(chat_id, thread_id) is None
+
+        mock_dispatch.assert_awaited_once()
+        ingested_prompt: IngestedPrompt = mock_dispatch.call_args[0][0]
+        assert "Can we run the benchmarks now?" in ingested_prompt.prompt
+        assert ingested_prompt.chat_id == chat_id
+        assert ingested_prompt.thread_id == thread_id
+        assert ingested_prompt.user_message_id == 905
+        assert ingested_prompt.files == ()
+
+        bot.edit_forum_topic.assert_not_called()
+        topic = await db.get_topic(chat_id, thread_id, db_path=tmp_db)
+        assert topic is not None
+        assert topic["topic_name"] == initial_title
+        msg.reply_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_EDGE_DESKTOP_03_default_singleton_action_tracker_expiration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-DESKTOP-03] Expired PENDING_TITLE_RENAME on default singleton action_tracker falls through to topic_queue."""
+    from src import config, db
+    from src.tasks import topic_queue
+
+    tmp_db = tmp_path / "state.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+
+    chat_id = -1001234567890
+    thread_id = 55
+    initial_title = "Active Development Topic"
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=initial_title,
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db,
+    )
+
+    current_time = 1000.0
+    PendingActionTracker.reset_default()
+    try:
+        default_tracker = PendingActionTracker.get_default()
+        default_tracker.clock_fn = lambda: current_time
+        default_tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+        assert default_tracker.get_pending(chat_id, thread_id) == PENDING_TITLE_RENAME
+
+        current_time = 1301.0
+
+        uploads_dir = tmp_path / ".gateway" / "uploads"
+        with patch.object(topic_queue, "dispatch", new=AsyncMock(return_value=0)) as mock_dispatch:
+            intake = MessageIntake(
+                uploads_dir=uploads_dir,
+                on_ingested=mock_dispatch,
+                clock_fn=lambda: current_time,
+            )
+
+            msg = MagicMock(
+                from_user=MagicMock(id=123),
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+                message_id=906,
+                text="Can we run the benchmarks now?",
+                caption=None,
+                document=None,
+                photo=None,
+                voice=None,
+                media_group_id=None,
+                reply_text=AsyncMock(),
+            )
+
+            bot = MagicMock()
+            bot.edit_forum_topic = AsyncMock()
+
+            await intake.handle_message(msg, bot=bot)
+
+            assert PendingActionTracker.get_pending(chat_id, thread_id) is None
+
+            mock_dispatch.assert_awaited_once()
+            ingested_prompt: IngestedPrompt = mock_dispatch.call_args[0][0]
+            assert "Can we run the benchmarks now?" in ingested_prompt.prompt
+
+            bot.edit_forum_topic.assert_not_called()
+            topic = await db.get_topic(chat_id, thread_id, db_path=tmp_db)
+            assert topic is not None
+            assert topic["topic_name"] == initial_title
+            msg.reply_text.assert_not_called()
+    finally:
+        PendingActionTracker.reset_default()
+
+
+setattr(
+    test_message_intake_EDGE_DESKTOP_03_expired_pending_rename_falls_through_to_topic_queue,
+    "EDGE-DESKTOP-03",
+    True,
+)
+setattr(
+    test_message_intake_EDGE_DESKTOP_03_default_singleton_action_tracker_expiration,
+    "EDGE-DESKTOP-03",
+    True,
+)
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "whitespace_reply",
+    ["   ", "  \n\t  ", "\n", "   \r\n   "],
+)
+async def test_message_intake_EDGE_DESKTOP_02_empty_or_whitespace_reply_reprompts_without_consuming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, whitespace_reply: str
+) -> None:
+    """[EDGE-DESKTOP-02] User reply to ForceReply with empty or whitespace title re-prompts without consuming pending rename."""
+    from telegram import ForceReply
+    from src import config, db
+
+    tmp_db = tmp_path / "state.db"
+    monkeypatch.setattr(config, "DB_PATH", tmp_db)
+    await db.init_db(tmp_db)
+
+    chat_id = -1001234567890
+    thread_id = 55
+    initial_title = f"{config.PROJECT_DIR.name} (New Session)"
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name=initial_title,
+        workspace_path=str(config.PROJECT_DIR),
+        db_path=tmp_db,
+    )
+
+    PendingActionTracker.reset_default()
+    tracker = PendingActionTracker()
+    tracker.set_pending(chat_id, thread_id, PENDING_TITLE_RENAME)
+
+    uploads_dir = tmp_path / ".gateway" / "uploads"
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=uploads_dir,
+        on_ingested=on_ingested,
+        action_tracker=tracker,
+    )
+
+    msg = MagicMock(
+        from_user=MagicMock(id=123),
+        chat_id=chat_id,
+        message_thread_id=thread_id,
+        message_id=902,
+        text=whitespace_reply,
+        caption=None,
+        document=None,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+
+    bot = MagicMock()
+    bot.edit_forum_topic = AsyncMock()
+
+    await intake.handle_message(msg, bot=bot)
+
+    # THEN action_tracker.consume_pending MUST NOT consume the pending rename state
+    assert tracker.get_pending(chat_id, thread_id) == PENDING_TITLE_RENAME
+
+    # AND a prompt asking for a valid non-empty title MUST be delivered to the thread with ForceReply
+    msg.reply_text.assert_awaited_once()
+    reply_args, reply_kwargs = msg.reply_text.call_args
+    assert "non-empty title" in reply_args[0].lower()
+    reply_markup = reply_kwargs.get("reply_markup")
+    assert isinstance(reply_markup, ForceReply)
+    assert reply_markup.selective is True
+
+    # AND sync_topic_title MUST NOT update the database or Telegram tab with an empty name
+    topic = await db.get_topic(chat_id, thread_id, db_path=tmp_db)
+    assert topic is not None
+    assert topic["topic_name"] == initial_title
+    bot.edit_forum_topic.assert_not_called()
+
+    # AND no LLM turn MUST be executed
+    on_ingested.assert_not_called()
+
+
+setattr(
+    test_message_intake_EDGE_DESKTOP_02_empty_or_whitespace_reply_reprompts_without_consuming,
+    "EDGE-DESKTOP-02",
+    True,
+)
+
+
+
+
+
+
 

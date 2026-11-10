@@ -1,10 +1,20 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
-from telegram import Chat, Document, Message, PhotoSize, ReactionTypeEmoji, Update, User
-from telegram.error import BadRequest, NetworkError, RetryAfter
+from telegram import (
+    Chat,
+    Document,
+    InlineKeyboardMarkup,
+    Message,
+    PhotoSize,
+    ReactionTypeEmoji,
+    Update,
+    User,
+)
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 
 from src import bot, config, db, presentation
 from src.handlers import messages
@@ -17,8 +27,10 @@ from src.turn_runner import TurnResult, TurnRunner
 @pytest.fixture(autouse=True)
 def clean_media_groups():
     messages.intake.album_debouncer.buffers.clear()
+    messages.clear_root_guidance_debounce()
     yield
     messages.intake.album_debouncer.buffers.clear()
+    messages.clear_root_guidance_debounce()
 
 
 def _create_mock_update(
@@ -1543,9 +1555,10 @@ async def test_message_router_real_telegram_message_forum_topic(tmp_db_path, tmp
         assert dispatched_prompt.thread_id == 55
 
 
+@pytest.mark.parametrize("_scenario", ["BARRIER-01"])
 @pytest.mark.asyncio
-async def test_barrier_01_threaded_root_silent_drop(tmp_db_path, tmp_path, monkeypatch):
-    """[BARRIER-01] Message in Threaded Root is dropped silently when Threaded Mode is active."""
+async def test_barrier_01_active_guidance_notice_delivered(_scenario, tmp_db_path, tmp_path, monkeypatch):
+    """[BARRIER-01] Non-command message in Threaded Root outside debounce window triggers active guidance notice and inline button without turn execution."""
     monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
     mock_proj = tmp_path / "barrier_01_proj"
@@ -1554,6 +1567,11 @@ async def test_barrier_01_threaded_root_silent_drop(tmp_db_path, tmp_path, monke
     monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
     monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
     await db.init_db(tmp_db_path)
+
+    if hasattr(messages, "clear_root_guidance_debounce"):
+        messages.clear_root_guidance_debounce()
+    elif hasattr(messages, "_root_guidance_debounce"):
+        messages._root_guidance_debounce.clear()
 
     # Sub-case 1: Bot DM with has_topics_enabled = True, chat is not a forum
     chat_dm = Chat(id=777, type="private")
@@ -1572,15 +1590,43 @@ async def test_barrier_01_threaded_root_silent_drop(tmp_db_path, tmp_path, monke
     context_dm.bot.set_message_reaction = AsyncMock()
     context_dm.bot.send_message = AsyncMock()
 
-    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply, \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(update_dm, context_dm)
 
+        # 1. Orientation notice delivered with inline button [🚀 Buat Topik Baru]
+        mock_reply.assert_called_once()
+        call_args = mock_reply.call_args
+        delivered_text = call_args[0][0] if call_args[0] else call_args[1].get("text", "")
+        reply_markup = call_args[1].get("reply_markup") or (call_args[0][1] if len(call_args[0]) > 1 else None)
+        assert "Overview / All (Root)" in delivered_text
+        assert "/new" in delivered_text
+        assert isinstance(reply_markup, InlineKeyboardMarkup)
+        button = reply_markup.inline_keyboard[0][0]
+        assert button.text == "🚀 Buat Topik Baru"
+
+        # 2. Debounce tracker recorded timestamp for (777, 123)
+        debounce_tracker = getattr(messages, "_root_guidance_debounce", {})
+        assert (777, 123) in debounce_tracker
+
+        # 3. set_reaction MUST NOT be called with "⚡"
         context_dm.bot.set_message_reaction.assert_not_called()
+
+        # 4. Status bubbles must not be delivered & Turn execution barred
         context_dm.bot.send_message.assert_not_called()
         mock_dispatch.assert_not_called()
+        mock_handle.assert_not_called()
+
+        # 5. db.save_topic MUST NOT be invoked for thread_id = 0
         assert await db.get_topic(777, 0) is None
 
     # Sub-case 2: Telegram Forum Supergroup (is_forum = True), bot has_topics_enabled = False
+    if hasattr(messages, "clear_root_guidance_debounce"):
+        messages.clear_root_guidance_debounce()
+    elif hasattr(messages, "_root_guidance_debounce"):
+        messages._root_guidance_debounce.clear()
+
     chat_forum = Chat(id=888, type="supergroup", is_forum=True)
     msg_forum = Message(
         message_id=102,
@@ -1596,30 +1642,398 @@ async def test_barrier_01_threaded_root_silent_drop(tmp_db_path, tmp_path, monke
     context_forum.bot.set_message_reaction = AsyncMock()
     context_forum.bot.send_message = AsyncMock()
 
-    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply_forum, \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle_forum, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
         await messages.message_router(update_forum, context_forum)
 
+        mock_reply_forum.assert_called_once()
         context_forum.bot.set_message_reaction.assert_not_called()
         context_forum.bot.send_message.assert_not_called()
         mock_dispatch.assert_not_called()
+        mock_handle_forum.assert_not_called()
         assert await db.get_topic(888, 0) is None
 
-    # Sub-case 3: Threaded Mode active and message_thread_id is explicitly 0
-    msg_zero = Message(
+    # Sub-case 3: msg.reply_text fails / returns None -> fallback to bot.send_message
+    if hasattr(messages, "clear_root_guidance_debounce"):
+        messages.clear_root_guidance_debounce()
+    elif hasattr(messages, "_root_guidance_debounce"):
+        messages._root_guidance_debounce.clear()
+
+    msg_fallback = Message(
         message_id=103,
+        date=datetime.now(timezone.utc),
+        chat=chat_dm,
+        from_user=user,
+        text="Fallback delivery test in root",
+        message_thread_id=None,
+    )
+    update_fallback = Update(update_id=3, message=msg_fallback)
+    context_fallback = MagicMock()
+    context_fallback.bot.has_topics_enabled = True
+    context_fallback.bot.send_message = AsyncMock()
+    context_fallback.bot.set_message_reaction = AsyncMock()
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply_fail, \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle_fallback, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        # Simulate safe_reply returning None (e.g. reply_text raises an error caught by safe_reply)
+        mock_reply_fail.side_effect = RuntimeError("Reply not supported")
+
+        await messages.message_router(update_fallback, context_fallback)
+
+        # Fallback to bot.send_message succeeds
+        context_fallback.bot.send_message.assert_called_once()
+        fb_call = context_fallback.bot.send_message.call_args
+        assert fb_call[1]["chat_id"] == 777
+        assert "Overview / All (Root)" in fb_call[1]["text"]
+        assert isinstance(fb_call[1]["reply_markup"], InlineKeyboardMarkup)
+        mock_dispatch.assert_not_called()
+        mock_handle_fallback.assert_not_called()
+
+    # Sub-case 4: Anonymous admin / channel post via sender_chat
+    if hasattr(messages, "clear_root_guidance_debounce"):
+        messages.clear_root_guidance_debounce()
+    elif hasattr(messages, "_root_guidance_debounce"):
+        messages._root_guidance_debounce.clear()
+
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123, 999})
+    sender_channel = Chat(id=999, type="channel")
+    msg_channel = Message(
+        message_id=104,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        sender_chat=sender_channel,
+        text="Anonymous channel instruction in root",
+        message_thread_id=None,
+    )
+    # Effective user absent for channel posts
+    update_channel = MagicMock(spec=Update)
+    update_channel.message = msg_channel
+    update_channel.effective_chat = chat_forum
+    update_channel.effective_user = None
+
+    context_channel = MagicMock()
+    context_channel.bot.has_topics_enabled = False
+    context_channel.bot.send_message = AsyncMock()
+    context_channel.bot.set_message_reaction = AsyncMock()
+
+    with patch("src.handlers.messages.check_auth", return_value=True), \
+         patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply_channel, \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle_channel, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_channel, context_channel)
+
+        mock_reply_channel.assert_called_once()
+        debounce_tracker = getattr(messages, "_root_guidance_debounce", {})
+        assert (888, 999) in debounce_tracker
+        mock_dispatch.assert_not_called()
+        mock_handle_channel.assert_not_called()
+
+
+@pytest.mark.parametrize("_scenario", ["EDGE-BARRIER-03"])
+@pytest.mark.asyncio
+async def test_edge_barrier_03_rapid_consecutive_messages_debounced(_scenario, tmp_db_path, tmp_path, monkeypatch):
+    """[EDGE-BARRIER-03] Rapid consecutive messages in Threaded Root within 30s debounce window are silently dropped."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "barrier_03_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    if hasattr(messages, "clear_root_guidance_debounce"):
+        messages.clear_root_guidance_debounce()
+    elif hasattr(messages, "_root_guidance_debounce"):
+        messages._root_guidance_debounce.clear()
+
+    chat = Chat(id=777, type="private")
+    user = User(id=123, first_name="Developer", is_bot=False)
+
+    # Initial message triggers first orientation notice
+    msg1 = Message(
+        message_id=201,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="Refactor the database migrations",
+        message_thread_id=None,
+    )
+    update1 = Update(update_id=201, message=msg1)
+    context = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.set_message_reaction = AsyncMock()
+    context.bot.send_message = AsyncMock()
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply, \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update1, context)
+        assert mock_reply.call_count == 1
+        mock_handle.assert_not_called()
+        mock_reply.reset_mock()
+        context.bot.set_message_reaction.reset_mock()
+        context.bot.send_message.reset_mock()
+        mock_dispatch.reset_mock()
+
+        # Second non-command message arrives within 30 seconds
+        msg2 = Message(
+            message_id=202,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            text="Another quick instruction",
+            message_thread_id=None,
+        )
+        update2 = Update(update_id=202, message=msg2)
+
+        await messages.message_router(update2, context)
+
+        # Message MUST be dropped silently without delivering a second guidance notice
+        mock_reply.assert_not_called()
+        mock_handle.assert_not_called()
+        context.bot.send_message.assert_not_called()
+        context.bot.set_message_reaction.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(777, 0) is None
+
+
+@pytest.mark.parametrize("_scenario", ["EDGE-BARRIER-04"])
+@pytest.mark.asyncio
+async def test_edge_barrier_04_debounce_expiration_reenables_notice(
+    _scenario, tmp_db_path, tmp_path, monkeypatch
+):
+    """[EDGE-BARRIER-04] Debounce window expiration after 30s re-enables active guidance notice."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "barrier_04_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    if hasattr(messages, "clear_root_guidance_debounce"):
+        messages.clear_root_guidance_debounce()
+
+    chat = Chat(id=777, type="private")
+    user = User(id=123, first_name="Developer", is_bot=False)
+
+    msg1 = Message(
+        message_id=201,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="First root message",
+        message_thread_id=None,
+    )
+    update1 = Update(update_id=201, message=msg1)
+    context = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.set_message_reaction = AsyncMock()
+    context.bot.send_message = AsyncMock()
+
+    base_time = 1000.0
+    current_time = base_time
+
+    def mock_monotonic() -> float:
+        return current_time
+
+    monkeypatch.setattr(time, "monotonic", mock_monotonic)
+
+    with patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply, \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+
+        await messages.message_router(update1, context)
+        assert mock_reply.call_count == 1
+        debounce_tracker = getattr(messages, "_root_guidance_debounce", {})
+        assert debounce_tracker.get((777, 123)) == 1000.0
+        mock_handle.assert_not_called()
+        mock_dispatch.assert_not_called()
+        context.bot.set_message_reaction.assert_not_called()
+        assert await db.get_topic(777, 0) is None
+
+        mock_reply.reset_mock()
+        context.bot.set_message_reaction.reset_mock()
+        context.bot.send_message.reset_mock()
+
+        # Advance time by 31.0 seconds (outside the 30-second window)
+        current_time = base_time + 31.0
+
+        msg2 = Message(
+            message_id=202,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            text="Second message after 31s",
+            message_thread_id=None,
+        )
+        update2 = Update(update_id=202, message=msg2)
+
+        await messages.message_router(update2, context)
+
+        assert mock_reply.call_count == 1
+        call_args = mock_reply.call_args
+        delivered_text = call_args[0][0] if call_args[0] else call_args[1].get("text", "")
+        reply_markup = call_args[1].get("reply_markup") or (
+            call_args[0][1] if len(call_args[0]) > 1 else None
+        )
+        assert "Overview / All (Root)" in delivered_text
+        assert "/new" in delivered_text
+        assert isinstance(reply_markup, InlineKeyboardMarkup)
+        assert reply_markup.inline_keyboard[0][0].text == "🚀 Buat Topik Baru"
+
+        assert debounce_tracker.get((777, 123)) == 1031.0
+
+        mock_handle.assert_not_called()
+        mock_dispatch.assert_not_called()
+        context.bot.set_message_reaction.assert_not_called()
+        context.bot.send_message.assert_not_called()
+        assert await db.get_topic(777, 0) is None
+
+        # Message sent 5 seconds later is debounced and dropped silently
+        mock_reply.reset_mock()
+        current_time = base_time + 36.0
+        msg3 = Message(
+            message_id=203,
+            date=datetime.now(timezone.utc),
+            chat=chat,
+            from_user=user,
+            text="Third message within 5s of second notice",
+            message_thread_id=None,
+        )
+        update3 = Update(update_id=203, message=msg3)
+        await messages.message_router(update3, context)
+
+        mock_reply.assert_not_called()
+        mock_handle.assert_not_called()
+        mock_dispatch.assert_not_called()
+        context.bot.set_message_reaction.assert_not_called()
+        context.bot.send_message.assert_not_called()
+        assert await db.get_topic(777, 0) is None
+
+
+@pytest.mark.parametrize("_scenario", ["ERR-BARRIER-03"])
+@pytest.mark.parametrize(
+    "network_error",
+    [
+        NetworkError("Connection reset"),
+        TimedOut("Request timed out"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_err_barrier_03_delivery_failure_logs_warning_without_crashing(
+    _scenario, network_error, tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-BARRIER-03] Delivery failure of active guidance notice logs warning without crashing message_router."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "err_barrier_03_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    if hasattr(messages, "clear_root_guidance_debounce"):
+        messages.clear_root_guidance_debounce()
+
+    chat = Chat(id=777, type="private")
+    user = User(id=123, first_name="Developer", is_bot=False)
+
+    msg = Message(
+        message_id=301,
+        date=datetime.now(timezone.utc),
+        chat=chat,
+        from_user=user,
+        text="Test network failure during guidance delivery",
+        message_thread_id=None,
+    )
+    update = Update(update_id=301, message=msg)
+    context = MagicMock()
+    context.bot.has_topics_enabled = True
+    context.bot.set_message_reaction = AsyncMock()
+    context.bot.send_message = AsyncMock(side_effect=network_error)
+
+    mock_logger = MagicMock()
+
+    # Sub-case A: safe_reply raises network error directly
+    with patch.object(config, "logger", mock_logger), \
+         patch("src.handlers.messages.safe_reply", new_callable=AsyncMock, side_effect=network_error), \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+
+        await messages.message_router(update, context)
+
+        assert mock_logger.warning.called
+        warning_args = mock_logger.warning.call_args[0]
+        assert "Failed to deliver active guidance orientation notice" in warning_args[0]
+        assert str(network_error) in str(warning_args)
+
+        mock_handle.assert_not_called()
+        mock_dispatch.assert_not_called()
+        context.bot.set_message_reaction.assert_not_called()
+        assert await db.get_topic(777, 0) is None
+
+    # Sub-case B: safe_reply returns None and fallback bot.send_message raises network error
+    messages.clear_root_guidance_debounce()
+    mock_logger.reset_mock()
+
+    with patch.object(config, "logger", mock_logger), \
+         patch.object(Message, "reply_text", new_callable=AsyncMock, side_effect=RuntimeError("reply failed")), \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+
+        await messages.message_router(update, context)
+
+        assert mock_logger.warning.called
+        warning_args = mock_logger.warning.call_args[0]
+        assert "Failed to deliver active guidance orientation notice" in warning_args[0]
+        assert str(network_error) in str(warning_args)
+
+        mock_handle.assert_not_called()
+        mock_dispatch.assert_not_called()
+        context.bot.set_message_reaction.assert_not_called()
+        assert await db.get_topic(777, 0) is None
+
+    # Sub-case C: Bot lacks send_message (Threaded Mode active via chat.is_forum = True) and safe_reply raises network error
+    messages.clear_root_guidance_debounce()
+    mock_logger.reset_mock()
+    chat_forum = Chat(id=777, type="supergroup", is_forum=True)
+    msg_no_bot = Message(
+        message_id=302,
         date=datetime.now(timezone.utc),
         chat=chat_forum,
         from_user=user,
-        text="Explicit thread 0 message",
-        message_thread_id=0,
+        text="Test network failure without bot send_message",
+        message_thread_id=None,
     )
-    update_zero = Update(update_id=3, message=msg_zero)
-    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
-        await messages.message_router(update_zero, context_forum)
+    update_no_bot = Update(update_id=302, message=msg_no_bot)
 
-        context_forum.bot.set_message_reaction.assert_not_called()
+    class MinimalBot:
+        pass
+
+    context_minimal = MagicMock()
+    context_minimal.bot = MinimalBot()
+
+    with patch.object(config, "logger", mock_logger), \
+         patch("src.handlers.messages.safe_reply", new_callable=AsyncMock, side_effect=network_error), \
+         patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle, \
+         patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+
+        await messages.message_router(update_no_bot, context_minimal)
+
+        assert mock_logger.warning.called
+        warning_args = mock_logger.warning.call_args[0]
+        assert "Failed to deliver active guidance orientation notice" in warning_args[0]
+        assert str(network_error) in str(warning_args)
+
+        mock_handle.assert_not_called()
         mock_dispatch.assert_not_called()
-        assert await db.get_topic(888, 0) is None
+        assert await db.get_topic(777, 0) is None
 
 
 @pytest.mark.asyncio
@@ -2077,4 +2491,339 @@ async def test_err_barrier_02_explicit_zero_thread_id_dropped(tmp_db_path, tmp_p
         context_forum.bot.set_message_reaction.assert_not_called()
         mock_dispatch.assert_not_called()
         assert await db.get_topic(888, 0) is None
+
+
+@pytest.mark.parametrize("_scenario", ["INTRO-01"])
+@pytest.mark.asyncio
+async def test_intro_01_bot_bot_capability_activates_threaded_mode(_scenario, tmp_db_path, tmp_path, monkeypatch):
+    """Scenario [INTRO-01]: Bot instance with has_topics_enabled on bot.bot detects Threaded Mode."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "intro_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat_dm = Chat(id=777, type="private", is_forum=False)
+
+    mock_bot = MagicMock()
+    mock_bot.has_topics_enabled = False
+    mock_user_bot = MagicMock()
+    mock_user_bot.has_topics_enabled = True
+    mock_bot.bot = mock_user_bot
+
+    assert messages.is_threaded_mode(mock_bot, chat_dm) is True
+
+    user = User(id=123, first_name="Developer", is_bot=False)
+    msg_dm = Message(
+        message_id=801,
+        date=datetime.now(timezone.utc),
+        chat=chat_dm,
+        from_user=user,
+        text="Hello world",
+        message_thread_id=0,
+    )
+    update_dm = Update(update_id=801, message=msg_dm)
+    context = MagicMock()
+    context.bot = mock_bot
+    context.bot.set_message_reaction = AsyncMock()
+    context.bot.send_message = AsyncMock()
+
+    with patch("src.tasks.topic_queue.dispatch", new=AsyncMock()) as mock_dispatch:
+        await messages.message_router(update_dm, context)
+
+        context.bot.set_message_reaction.assert_not_called()
+        mock_dispatch.assert_not_called()
+        assert await db.get_topic(777, 0) is None
+
+
+@pytest.mark.parametrize("_scenario", ["INTRO-02"])
+@pytest.mark.asyncio
+async def test_intro_02_bot_lacks_capability_falls_back_to_flat_mode(_scenario, tmp_db_path, tmp_path, monkeypatch):
+    """Scenario [INTRO-02]: Bot lacking has_topics_enabled detects Flat Mode and routes root message."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "intro_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat_dm = Chat(id=777, type="private", is_forum=False)
+
+    mock_bot = MagicMock()
+    mock_bot.has_topics_enabled = False
+    mock_user_bot = MagicMock()
+    mock_user_bot.has_topics_enabled = False
+    mock_bot.bot = mock_user_bot
+
+    assert messages.is_threaded_mode(mock_bot, chat_dm) is False
+    assert messages.is_threaded_mode(None, None) is False
+    assert messages.is_threaded_mode(mock_bot, None) is False
+    assert messages.is_threaded_mode(None, chat_dm) is False
+
+    user = User(id=123, first_name="Developer", is_bot=False)
+    msg_dm = Message(
+        message_id=802,
+        date=datetime.now(timezone.utc),
+        chat=chat_dm,
+        from_user=user,
+        text="Hello flat mode",
+        message_thread_id=0,
+    )
+    update_dm = Update(update_id=802, message=msg_dm)
+    context = MagicMock()
+    context.bot = mock_bot
+    context.bot.set_message_reaction = AsyncMock()
+    context.bot.send_message = AsyncMock()
+
+    with patch.object(messages.get_intake(), "handle_message", new=AsyncMock()) as mock_handle:
+        await messages.message_router(update_dm, context)
+
+        topic = await db.get_topic(777, 0)
+        assert topic is not None
+        assert topic["topic_name"] == "General"
+        mock_handle.assert_called_once_with(msg_dm, mock_bot)
+
+
+class ChatWithoutIsForum:
+    """A chat object that lacks the is_forum attribute."""
+
+    def __init__(self, chat_id: int = 777) -> None:
+        self.id = chat_id
+
+
+@pytest.mark.parametrize(
+    "error_type,error_factory",
+    [
+        ("RuntimeError", lambda: RuntimeError("bot property inspection failed")),
+        ("AttributeError", lambda: AttributeError("dynamic descriptor error on bot")),
+    ],
+)
+@getattr(pytest.mark, "ERR-INTRO-01")
+def test_err_intro_01_bot_bot_exception_resilience(error_type, error_factory):
+    """[ERR-INTRO-01] bot.bot inspection failure with chat lacking is_forum logs warning and returns False."""
+    chat = ChatWithoutIsForum()
+
+    class BrokenBotBot:
+        @property
+        def bot(self):
+            raise error_factory()
+
+    mock_logger = MagicMock()
+    with patch.object(config, "logger", mock_logger):
+        result = messages.is_threaded_mode(BrokenBotBot(), chat)
+        assert result is False
+        assert mock_logger.warning.called
+        assert "Failed to introspect threaded mode capabilities" in mock_logger.warning.call_args[0][0]
+
+
+@pytest.mark.parametrize(
+    "error_type,error_factory",
+    [
+        ("RuntimeError", lambda: RuntimeError("topics property inspection failed")),
+        ("AttributeError", lambda: AttributeError("dynamic descriptor error on has_topics_enabled")),
+    ],
+)
+@getattr(pytest.mark, "ERR-INTRO-01")
+def test_err_intro_01_has_topics_exception_resilience(error_type, error_factory):
+    """[ERR-INTRO-01] has_topics_enabled inspection failure with chat lacking is_forum logs warning and returns False."""
+    chat = ChatWithoutIsForum()
+
+    class BrokenTopicsBot:
+        @property
+        def has_topics_enabled(self):
+            raise error_factory()
+
+    mock_logger = MagicMock()
+    with patch.object(config, "logger", mock_logger):
+        result = messages.is_threaded_mode(BrokenTopicsBot(), chat)
+        assert result is False
+        assert mock_logger.warning.called
+        assert "Failed to introspect threaded mode capabilities" in mock_logger.warning.call_args[0][0]
+
+
+@pytest.mark.parametrize(
+    "error_type,error_factory",
+    [
+        ("RuntimeError", lambda: RuntimeError("chat is_forum inspection failed")),
+        ("AttributeError", lambda: AttributeError("dynamic descriptor error on is_forum")),
+    ],
+)
+@getattr(pytest.mark, "ERR-INTRO-01")
+def test_err_intro_01_chat_is_forum_exception_resilience(error_type, error_factory):
+    """[ERR-INTRO-01] chat.is_forum property raising exception logs warning and returns False."""
+    bot = MagicMock()
+    bot.has_topics_enabled = False
+    bot.bot = None
+
+    class BrokenChat:
+        @property
+        def is_forum(self):
+            raise error_factory()
+
+    mock_logger = MagicMock()
+    with patch.object(config, "logger", mock_logger):
+        result = messages.is_threaded_mode(bot, BrokenChat())
+        assert result is False
+        assert mock_logger.warning.called
+        assert "Failed to introspect threaded mode capabilities" in mock_logger.warning.call_args[0][0]
+
+
+@getattr(pytest.mark, "EDGE-INTRO-01")
+def test_edge_intro_01_none_parameters_resilience():
+    """[EDGE-INTRO-01] None parameters safely return False without raising AttributeError/TypeError or logging warnings."""
+    mock_logger = MagicMock()
+    with patch.object(config, "logger", mock_logger):
+        assert messages.is_threaded_mode(None, None) is False
+        assert messages.is_threaded_mode(MagicMock(), None) is False
+        assert messages.is_threaded_mode(None, Chat(id=777, type="private")) is False
+        assert messages.is_threaded_mode(None, ChatWithoutIsForum()) is False
+        mock_logger.warning.assert_not_called()
+
+
+@getattr(pytest.mark, "EDGE-INTRO-01")
+@pytest.mark.asyncio
+async def test_edge_intro_01_message_router_none_effective_chat_safely_ignored():
+    """[EDGE-INTRO-01] Message update where effective_chat is None does not raise exception."""
+    update = MagicMock(spec=Update)
+    update.effective_chat = None
+    update.message = MagicMock()
+    context = MagicMock()
+    context.bot = None
+
+    # message_router returns early without throwing AttributeError or TypeError
+    await messages.message_router(update, context)
+
+
+setattr(test_err_intro_01_bot_bot_exception_resilience, "ERR-INTRO-01", True)
+setattr(test_err_intro_01_has_topics_exception_resilience, "ERR-INTRO-01", True)
+setattr(test_err_intro_01_chat_is_forum_exception_resilience, "ERR-INTRO-01", True)
+setattr(test_edge_intro_01_none_parameters_resilience, "EDGE-INTRO-01", True)
+setattr(test_edge_intro_01_message_router_none_effective_chat_safely_ignored, "EDGE-INTRO-01", True)
+
+
+@getattr(pytest.mark, "EDGE-INTRO-02")
+def test_edge_intro_02_forum_supergroup_introspects_threaded_mode():
+    """[EDGE-INTRO-02] Effective chat with is_forum = True detects Threaded Mode even when bot lacks has_topics_enabled."""
+    chat_forum = Chat(id=-1001234567890, type="supergroup", is_forum=True)
+
+    # Sub-case 1: bot has has_topics_enabled = False and bot.bot has has_topics_enabled = False
+    mock_bot = MagicMock()
+    mock_bot.has_topics_enabled = False
+    mock_user_bot = MagicMock()
+    mock_user_bot.has_topics_enabled = False
+    mock_bot.bot = mock_user_bot
+    assert messages.is_threaded_mode(mock_bot, chat_forum) is True
+
+    # Sub-case 2: bot has has_topics_enabled = False and bot.bot is None
+    mock_bot_no_inner = MagicMock()
+    mock_bot_no_inner.has_topics_enabled = False
+    mock_bot_no_inner.bot = None
+    assert messages.is_threaded_mode(mock_bot_no_inner, chat_forum) is True
+
+    # Sub-case 3: bot lacks has_topics_enabled attribute entirely
+    class BareBot:
+        pass
+
+    assert messages.is_threaded_mode(BareBot(), chat_forum) is True
+
+    # Sub-case 4: bot introspection raises exception, but chat is a forum supergroup
+    class BrokenBot:
+        @property
+        def has_topics_enabled(self):
+            raise RuntimeError("Corrupted bot instance")
+
+    assert messages.is_threaded_mode(BrokenBot(), chat_forum) is True
+
+    # Contrast: non-forum chat returns False when bot lacks capability
+    chat_dm = Chat(id=777, type="private", is_forum=False)
+    assert messages.is_threaded_mode(mock_bot, chat_dm) is False
+
+
+@getattr(pytest.mark, "EDGE-INTRO-02")
+@pytest.mark.asyncio
+async def test_edge_intro_02_forum_supergroup_topic_lifecycle_active(tmp_db_path, tmp_path, monkeypatch):
+    """[EDGE-INTRO-02] Forum supergroup topic lifecycle logic is active for root and topic messages."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    mock_proj = tmp_path / "forum_proj"
+    mock_proj.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", mock_proj)
+    monkeypatch.setattr(config, "GATEWAY_DIR", mock_proj / ".gateway")
+    monkeypatch.setattr(config, "UPLOADS_DIR", mock_proj / ".gateway" / "uploads")
+    await db.init_db(tmp_db_path)
+
+    chat_forum = Chat(id=-1001234567890, type="supergroup", is_forum=True)
+    user = User(id=123, first_name="Developer", is_bot=False)
+
+    mock_bot = MagicMock()
+    mock_bot.has_topics_enabled = False
+    mock_user_bot = MagicMock()
+    mock_user_bot.has_topics_enabled = False
+    mock_bot.bot = mock_user_bot
+    mock_bot.set_message_reaction = AsyncMock()
+    mock_bot.send_message = AsyncMock()
+
+    context = MagicMock()
+    context.bot = mock_bot
+
+    # Sub-case A: Root message in Forum Supergroup (message_thread_id is None) activates guidance barrier
+    msg_root = Message(
+        message_id=901,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        from_user=user,
+        text="Root prompt in forum",
+        message_thread_id=None,
+    )
+    update_root = Update(update_id=901, message=msg_root)
+
+    with (
+        patch.object(Message, "reply_text", new_callable=AsyncMock) as mock_reply,
+        patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle,
+    ):
+        await messages.message_router(update_root, context)
+
+        mock_reply.assert_called_once()
+        assert messages.ROOT_ORIENTATION_NOTICE in mock_reply.call_args[0][0]
+        mock_bot.set_message_reaction.assert_not_called()
+        mock_handle.assert_not_called()
+        assert await db.get_topic(chat_forum.id, 0) is None
+
+    # Sub-case B: Topic message in Forum Supergroup (thread_id == 42) processes turn and registers topic
+    msg_topic = Message(
+        message_id=902,
+        date=datetime.now(timezone.utc),
+        chat=chat_forum,
+        from_user=user,
+        text="Topic prompt in forum",
+        message_thread_id=42,
+    )
+    update_topic = Update(update_id=902, message=msg_topic)
+
+    with (
+        patch.object(messages.get_intake(), "handle_message", new_callable=AsyncMock) as mock_handle,
+    ):
+        await messages.message_router(update_topic, context)
+
+        mock_bot.set_message_reaction.assert_called_once()
+        mock_handle.assert_called_once_with(msg_topic, mock_bot)
+        topic = await db.get_topic(chat_forum.id, 42)
+        assert topic is not None
+        assert topic["topic_name"] == "Topic-42"
+
+
+setattr(test_edge_intro_02_forum_supergroup_introspects_threaded_mode, "EDGE-INTRO-02", True)
+setattr(test_edge_intro_02_forum_supergroup_topic_lifecycle_active, "EDGE-INTRO-02", True)
+setattr(test_edge_barrier_04_debounce_expiration_reenables_notice, "EDGE-BARRIER-04", True)
+setattr(test_err_barrier_03_delivery_failure_logs_warning_without_crashing, "ERR-BARRIER-03", True)
+
+
+
+
+
 
