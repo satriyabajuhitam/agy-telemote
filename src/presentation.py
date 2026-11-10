@@ -44,7 +44,6 @@ __all__ = [
     "MAX_TELEGRAM_DOC_SIZE",
     "TelegramProgressSink",
     "TopicSyncResult",
-    "_emergency_root_fallback",
     "deliver_markdown_message",
     "deliver_text",
     "get_retry_delay",
@@ -284,19 +283,19 @@ async def sync_topic_title(
 
 
 async def _execute_with_retry(
-    op: Callable[..., Any],
+    op: Callable[..., Awaitable[T] | T],
     *args: Any,
     context_name: str = "Telegram call",
     max_retries: int = MAX_RETRIES,
     **kwargs: Any,
-) -> Any:
+) -> T:
     """Executes an async Telegram Bot API operation with bounded RetryAfter backoff."""
     for attempt in range(max_retries + 1):
         try:
             res = op(*args, **kwargs)
             if inspect.isawaitable(res):
-                return await res
-            return res
+                return await res  # type: ignore[no-any-return]
+            return res  # type: ignore[return-value]
         except RetryAfter as e:
             if attempt >= max_retries:
                 logger.warning(
@@ -907,12 +906,6 @@ class TelegramProgressSink(ProgressSink):
             )
         except (NetworkError, TimedOut) as e:
             logger.warning("Network error editing status message: %s", e)
-            return False
-        except BadRequest as e:
-            err_msg = (getattr(e, "message", None) or str(e)).lower()
-            if "message is not modified" in err_msg or "not modified" in err_msg:
-                return True
-            logger.warning("BadRequest editing status message: %s", e)
             return False
         except Exception as e:
             logger.warning("Error editing status message: %s", e)

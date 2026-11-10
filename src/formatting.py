@@ -3,7 +3,7 @@ import logging
 import re
 import unicodedata
 import uuid
-from typing import Optional
+from typing import NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -458,7 +458,6 @@ def markdown_to_telegram_html(text: str) -> str:
 
     text = RE_HTML_TAG.sub(mask_allowed_html_tag, text)
 
-    # 5. Escape HTML entities in general text
     text = html.escape(text)
 
     for idx, raw_tag in enumerate(allowed_html_tags):
@@ -679,6 +678,14 @@ def split_markdown_chunks(text: str, chunk_size: int = 2800) -> list[str]:
     return chunks
 
 
+class TagSpan(NamedTuple):
+    start: int
+    end: int
+    raw: str
+    name: str
+    is_closing: bool
+
+
 def subdivide_html_chunks(html_text: str, max_chunk_size: int = 4000) -> list[str]:
     """Subdivides HTML text into chunks of at most max_chunk_size characters (capped at 4000).
 
@@ -702,18 +709,26 @@ def subdivide_html_chunks(html_text: str, max_chunk_size: int = 4000) -> list[st
     while remaining:
         prefix = "".join(open_tag for _, open_tag in current_open_stack)
 
-        tags: list[tuple[int, int, str, str, bool]] = []
+        tags: list[TagSpan] = []
         for m in RE_HTML_TAG.finditer(remaining):
             name = m.group(2).lower()
             if name in ALLOWED_TELEGRAM_HTML_TAGS:
-                tags.append((m.start(), m.end(), m.group(1), name, m.group(1).startswith("</")))
+                tags.append(
+                    TagSpan(
+                        start=m.start(),
+                        end=m.end(),
+                        raw=m.group(1),
+                        name=name,
+                        is_closing=m.group(1).startswith("</"),
+                    )
+                )
 
         end_stack = list(current_open_stack)
-        for _, _, raw, name, is_closing in tags:
-            if not is_closing:
-                end_stack.append((name, raw))
+        for tag in tags:
+            if not tag.is_closing:
+                end_stack.append((tag.name, tag.raw))
             else:
-                indices = [i for i, (t, _) in enumerate(end_stack) if t == name]
+                indices = [i for i, (t, _) in enumerate(end_stack) if t == tag.name]
                 if indices:
                     end_stack = end_stack[:indices[-1]]
 
@@ -727,23 +742,23 @@ def subdivide_html_chunks(html_text: str, max_chunk_size: int = 4000) -> list[st
         tag_idx = 0
         ent_idx = 0
         sim_stack = list(current_open_stack)
-        candidates_p1: list[tuple[int, list[tuple[str, str]]]] = []
-        candidates_p2: list[tuple[int, list[tuple[str, str]]]] = []
-        candidates_p3: list[tuple[int, list[tuple[str, str]]]] = []
-        candidates_p4: list[tuple[int, list[tuple[str, str]]]] = []
+        paragraph_candidates: list[tuple[int, list[tuple[str, str]]]] = []
+        line_candidates: list[tuple[int, list[tuple[str, str]]]] = []
+        space_candidates: list[tuple[int, list[tuple[str, str]]]] = []
+        fallback_candidates: list[tuple[int, list[tuple[str, str]]]] = []
 
         pos = 0
         while pos < len(remaining):
             advanced = False
-            while tag_idx < len(tags) and tags[tag_idx][0] == pos:
-                _, t_end, t_raw, t_name, t_is_closing = tags[tag_idx]
-                if not t_is_closing:
-                    sim_stack.append((t_name, t_raw))
+            while tag_idx < len(tags) and tags[tag_idx].start == pos:
+                current_tag = tags[tag_idx]
+                if not current_tag.is_closing:
+                    sim_stack.append((current_tag.name, current_tag.raw))
                 else:
-                    indices = [i for i, (t, _) in enumerate(sim_stack) if t == t_name]
+                    indices = [i for i, (t, _) in enumerate(sim_stack) if t == current_tag.name]
                     if indices:
                         sim_stack = sim_stack[:indices[-1]]
-                pos = t_end
+                pos = current_tag.end
                 tag_idx += 1
                 advanced = True
 
@@ -760,20 +775,20 @@ def subdivide_html_chunks(html_text: str, max_chunk_size: int = 4000) -> list[st
                 total_len = len(prefix) + pos + len(close_suffix)
                 if total_len <= max_limit:
                     if remaining[:pos].endswith("\n\n"):
-                        candidates_p1.append((pos, list(sim_stack)))
+                        paragraph_candidates.append((pos, list(sim_stack)))
                     elif remaining[:pos].endswith("\n"):
-                        candidates_p2.append((pos, list(sim_stack)))
+                        line_candidates.append((pos, list(sim_stack)))
                     elif remaining[:pos].endswith(" "):
-                        candidates_p3.append((pos, list(sim_stack)))
+                        space_candidates.append((pos, list(sim_stack)))
                     else:
-                        candidates_p4.append((pos, list(sim_stack)))
+                        fallback_candidates.append((pos, list(sim_stack)))
                 else:
                     break
             pos += 1
 
         chosen_cut: Optional[int] = None
         chosen_stack: list[tuple[str, str]] = list(current_open_stack)
-        for pool in (candidates_p1, candidates_p2, candidates_p3, candidates_p4):
+        for pool in (paragraph_candidates, line_candidates, space_candidates, fallback_candidates):
             if pool:
                 chosen_cut, chosen_stack = pool[-1]
                 break
