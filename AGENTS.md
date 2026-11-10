@@ -16,7 +16,11 @@ Single-context layout (`CONTEXT.md` and `docs/adr/` at repo root). See `docs/age
 
 ### Command execution and test discipline
 
-Run tests and linters via `.venv/bin/pytest` and `.venv/bin/ruff`. For tests taking <60s, prefer synchronous execution or verify background tasks immediately to prevent silent stalls. See `docs/agents/command-execution.md`.
+Run tests and linters via `.venv/bin/pytest` and `.venv/bin/ruff`. For tests taking <60s, prefer synchronous execution or verify background tasks immediately to prevent silent stalls. When inspecting SQLite databases, use `.venv/bin/python -c "import sqlite3..."` as the `sqlite3` CLI binary is not installed on this host. See `docs/agents/command-execution.md`.
+
+### Gateway service and journal logs
+
+The active gateway daemon runs as user systemd service `agy-telemote.service`. Check status with `systemctl --user status agy-telemote.service` and inspect journal logs with `journalctl --user -u agy-telemote.service -n 50 --no-pager`. The active SQLite database location is defined by `DB_PATH` in `.env` (typically `.gateway/state.db` within the target project).
 
 ### Matt Pocock engineering skills
 
