@@ -133,25 +133,125 @@ async def test_telegram_progress_sink_typing_heartbeat_thread_zero():
 
 
 @pytest.mark.asyncio
-async def test_telegram_progress_sink_status_initial_send_and_markdown_fallback():
-    """Verify initial status message sending with markdown fallback on parsing error."""
+@getattr(pytest.mark, "STATUS-PLAIN-01")
+async def test_telegram_progress_sink_initial_send_plain_text_status_plain_01():
+    """[STATUS-PLAIN-01] Ephemeral status message creation uses plain text (parse_mode=None).
+
+    GIVEN a TelegramProgressSink instance with no existing status message (status_msg_id = None),
+    AND an incoming status update string containing arbitrary characters,
+    WHEN on_status(text) is invoked,
+    THEN effective_bot.send_message MUST be invoked with parse_mode=None,
+    AND legacy ParseMode.MARKDOWN MUST NOT be used for status message dispatch,
+    AND status_msg_id MUST be recorded from the sent message.
+    """
     bot = AsyncMock()
     status_msg = MagicMock(message_id=505)
-
-    # First attempt fails markdown parsing, fallback succeeds
-    bot.send_message.side_effect = [BadRequest("Can't parse markdown"), status_msg]
+    bot.send_message.return_value = status_msg
 
     sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20)
-    await sink.on_status("`Processing *bold* item_1`")
+    assert sink.status_msg_id is None
 
-    assert bot.send_message.call_count == 2
-    # First attempt used markdown
-    assert bot.send_message.call_args_list[0].kwargs["parse_mode"] == ParseMode.MARKDOWN
-    # Fallback stripped markdown chars
-    fallback_kwargs = bot.send_message.call_args_list[1].kwargs
-    assert fallback_kwargs["parse_mode"] is None
-    assert fallback_kwargs["text"] == "Processing bold item_1"
+    complex_status = "[Tool] execute_bash(cmd='ls -la *.* | grep _foo') & unclosed *bold"
+    await sink.on_status(complex_status)
+
+    assert bot.send_message.call_count == 1
+    call_kwargs = bot.send_message.call_args.kwargs
+    assert call_kwargs["chat_id"] == 10
+    assert call_kwargs["message_thread_id"] == 20
+    assert call_kwargs["text"] == complex_status
+    assert call_kwargs["parse_mode"] is None
+    assert call_kwargs["parse_mode"] != ParseMode.MARKDOWN
     assert sink.status_msg_id == 505
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "STATUS-PLAIN-02")
+async def test_telegram_progress_sink_edit_status_plain_text_status_plain_02():
+    """[STATUS-PLAIN-02] Ephemeral status edits use plain text (parse_mode=None).
+
+    GIVEN a TelegramProgressSink instance with an active status bubble (status_msg_id = 123),
+    AND an updated status text string,
+    WHEN _edit_status_text(text) executes (directly or after debounce resolution),
+    THEN safe_edit_message_text MUST be invoked with parse_mode=None,
+    AND legacy ParseMode.MARKDOWN MUST NOT be passed as the edit parse_mode.
+    """
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20, status_msg_id=123)
+
+    # 1. Direct _edit_status_text execution
+    with patch("src.presentation.safe_edit_message_text", new_callable=AsyncMock) as mock_safe_edit:
+        mock_safe_edit.return_value = True
+        await sink._edit_status_text("Updated status text with _raw_ markdown `chars`")
+
+        mock_safe_edit.assert_awaited_once_with(
+            bot,
+            10,
+            123,
+            "Updated status text with _raw_ markdown `chars`",
+            parse_mode=None,
+        )
+        assert mock_safe_edit.call_args.kwargs.get("parse_mode") is None
+        assert mock_safe_edit.call_args.kwargs.get("parse_mode") != ParseMode.MARKDOWN
+
+    # 2. Debounce resolution path
+    sink_debounced = TelegramProgressSink(
+        bot=bot, chat_id=10, thread_id=20, status_msg_id=123, debounce_interval=0.8
+    )
+    sink_debounced._last_edit_time = time.time()
+    with patch("src.presentation.safe_edit_message_text", new_callable=AsyncMock) as mock_safe_edit:
+        mock_safe_edit.return_value = True
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            await sink_debounced.on_status("Debounced status *unclosed")
+            assert sink_debounced._debounce_task is not None
+            await sink_debounced._debounce_task
+
+        mock_safe_edit.assert_awaited_once_with(
+            bot,
+            10,
+            123,
+            "Debounced status *unclosed",
+            parse_mode=None,
+        )
+        assert mock_safe_edit.call_args.kwargs.get("parse_mode") is None
+        assert mock_safe_edit.call_args.kwargs.get("parse_mode") != ParseMode.MARKDOWN
+        mock_sleep.assert_awaited()
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-SPECIAL-CHARS")
+async def test_telegram_progress_sink_unescaped_special_chars_edge_special_chars():
+    """[EDGE-SPECIAL-CHARS] Complex reasoning with unescaped markdown characters renders cleanly without API rejection.
+
+    GIVEN a TelegramProgressSink instance,
+    AND a dynamic status text containing unescaped special characters such as
+    "[Tool] execute_bash(cmd='ls -la *.* | grep _foo')" and unclosed markdown brackets,
+    WHEN on_status(text) is invoked to send or edit the status bubble,
+    THEN the message MUST be dispatched to Telegram with parse_mode=None,
+    AND no fallback retry requests MUST be triggered.
+    """
+    bot = AsyncMock()
+    status_msg = MagicMock(message_id=999)
+    bot.send_message.return_value = status_msg
+
+    sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20)
+    raw_tool_call = "[Tool] execute_bash(cmd='ls -la *.* | grep _foo') *bold [unclosed"
+
+    # Send initial status
+    await sink.on_status(raw_tool_call)
+    assert bot.send_message.call_count == 1
+    assert bot.send_message.call_args.kwargs["parse_mode"] is None
+    assert bot.send_message.call_args.kwargs["text"] == raw_tool_call
+    assert sink.status_msg_id == 999
+
+    # Edit status directly (advancing time beyond debounce window)
+    sink._last_edit_time -= 2.0
+    bot.edit_message_text.return_value = MagicMock()
+    updated_raw_tool_call = "[Tool] read_file(path='/tmp/a_b_c*.*') `unclosed code"
+    await sink.on_status(updated_raw_tool_call)
+
+    assert bot.edit_message_text.call_count == 1
+    assert bot.edit_message_text.call_args.kwargs["parse_mode"] is None
+    assert bot.edit_message_text.call_args.kwargs["text"] == updated_raw_tool_call
 
 
 @pytest.mark.asyncio
@@ -207,13 +307,14 @@ async def test_telegram_progress_sink_edit_status_error_handling():
     await sink._edit_status_text("Same text")
     assert bot.edit_message_text.call_count == 1
 
-    # 3. BadRequest: markdown formatting error falls back to stripped plain text
+    # 3. Plain text dispatch: parse_mode is None directly without entities error fallback
     bot.edit_message_text.reset_mock()
-    bot.edit_message_text.side_effect = [BadRequest("Entities error"), MagicMock()]
+    bot.edit_message_text.side_effect = None
+    bot.edit_message_text.return_value = MagicMock()
     await sink._edit_status_text("*bad* `code`")
-    assert bot.edit_message_text.call_count == 2
-    assert bot.edit_message_text.call_args_list[1].kwargs["parse_mode"] is None
-    assert bot.edit_message_text.call_args_list[1].kwargs["text"] == "bad code"
+    assert bot.edit_message_text.call_count == 1
+    assert bot.edit_message_text.call_args.kwargs["parse_mode"] is None
+    assert bot.edit_message_text.call_args.kwargs["text"] == "*bad* `code`"
 
 
 @pytest.mark.asyncio
@@ -1474,3 +1575,39 @@ async def test_title_handler_edge_05_general_thread_zero_fallback(tmp_db_path, m
     update.message.reply_text.assert_called_once()
     reply_text = update.message.reply_text.call_args[0][0]
     assert "Main Project Hub" in reply_text
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_typing_suppressed_after_milestone_TYP_SUPPR_01() -> None:
+    """[TYP-SUPPR-01]: Milestone delivery sets _typing_suppressed and silences subsequent heartbeats."""
+    bot = AsyncMock()
+    mock_delivery = AsyncMock()
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        delivery_fn=mock_delivery,
+    )
+    assert sink._typing_suppressed is False
+
+    delivered = await sink.on_milestone("### Milestone 1\nStep finished.")
+    assert delivered is True
+    assert sink._typing_suppressed is True
+
+    sink._last_typing_time -= 5.0
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_heartbeat_noop_when_typing_suppressed_EDGE_HEARTBEAT_NOOP() -> None:
+    """[EDGE-HEARTBEAT-NOOP]: Heartbeat returns immediately without API calls when typing is suppressed."""
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=10, thread_id=20)
+    sink._typing_suppressed = True
+    sink._last_typing_time -= 5.0
+
+    await sink.on_heartbeat()
+    bot.send_chat_action.assert_not_called()
+    assert bot.method_calls == []
+

@@ -610,6 +610,7 @@ class TelegramProgressSink(ProgressSink):
         self._pending_status_text: Optional[str] = None
         self._debounce_task: Optional[asyncio.Task[None]] = None
         self._has_delivered_milestone: bool = False
+        self._typing_suppressed: bool = False
 
     @property
     def delivery_fn(self) -> Any:
@@ -624,6 +625,7 @@ class TelegramProgressSink(ProgressSink):
         try:
             await self.delivery_fn(self.bot, self.chat_id, self.send_thread_id, text)
             self._has_delivered_milestone = True
+            self._typing_suppressed = True
             return True
         except Exception as e:
             logger.warning("Gagal mengirim milestone Telegram: %s", e)
@@ -664,6 +666,8 @@ class TelegramProgressSink(ProgressSink):
 
     async def on_heartbeat(self) -> None:
         """Send typing action if at least 4 seconds have elapsed since last signal."""
+        if self._typing_suppressed:
+            return
         now = time.time()
         if now - self._last_typing_time < 4.0:
             return
@@ -699,25 +703,13 @@ class TelegramProgressSink(ProgressSink):
                     chat_id=self.chat_id,
                     message_thread_id=self.send_thread_id,
                     text=text,
-                    parse_mode=ParseMode.MARKDOWN,
+                    parse_mode=None,
                 )
                 self.status_msg_id = msg.message_id
                 self._last_status_text = text
                 self._last_edit_time = time.time()
-            except Exception:
-                try:
-                    clean_text = _strip_md(text) or text
-                    msg = await effective_bot.send_message(
-                        chat_id=self.chat_id,
-                        message_thread_id=self.send_thread_id,
-                        text=clean_text,
-                        parse_mode=None,
-                    )
-                    self.status_msg_id = msg.message_id
-                    self._last_status_text = text
-                    self._last_edit_time = time.time()
-                except Exception as e:
-                    logger.debug("Failed sending status message: %s", e)
+            except Exception as e:
+                logger.debug("Failed sending status message: %s", e)
             return
 
         if text == self._pending_status_text or (
@@ -772,7 +764,7 @@ class TelegramProgressSink(ProgressSink):
             self.chat_id,
             self.status_msg_id,
             text,
-            parse_mode=ParseMode.MARKDOWN,
+            parse_mode=None,
         )
 
     async def on_artifact(self, path: Path, mime_type: str) -> bool:
