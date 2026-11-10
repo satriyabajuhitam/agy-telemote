@@ -518,7 +518,7 @@ async def safe_edit_message_text(
     except RetryAfter:
         return False
     except BadRequest as e:
-        err_msg = str(e).lower()
+        err_msg = (getattr(e, "message", None) or str(e)).lower()
         if "message is not modified" in err_msg or "not modified" in err_msg:
             return True
         if parse_mode is not None:
@@ -537,7 +537,7 @@ async def safe_edit_message_text(
             except RetryAfter:
                 return False
             except BadRequest as re_b:
-                re_msg = str(re_b).lower()
+                re_msg = (getattr(re_b, "message", None) or str(re_b)).lower()
                 if "message is not modified" in re_msg or "not modified" in re_msg:
                     return True
                 logger.debug("safe_edit_message_text plain text fallback BadRequest: %s", re_b)
@@ -657,7 +657,9 @@ class TelegramProgressSink(ProgressSink):
         """Cancel any pending status debounce task and delete ephemeral status message."""
         self._typing_suppressed = False
         await self._safe_cancel_debounce()
-        if self.status_msg_id:
+        msg_id = self.status_msg_id
+        self.status_msg_id = None
+        if msg_id:
             try:
                 effective_bot = (
                     self.bot
@@ -665,12 +667,13 @@ class TelegramProgressSink(ProgressSink):
                     else getattr(self.bot, "bot", self.bot)
                 )
                 if hasattr(effective_bot, "delete_message"):
-                    await effective_bot.delete_message(
-                        chat_id=self.chat_id, message_id=self.status_msg_id
+                    res = effective_bot.delete_message(
+                        chat_id=self.chat_id, message_id=msg_id
                     )
-            except Exception:
-                pass
-            self.status_msg_id = None
+                    if inspect.isawaitable(res):
+                        await res
+            except Exception as e:
+                logger.debug("Failed deleting ephemeral status message %s: %s", msg_id, e)
 
     async def on_heartbeat(self) -> None:
         """Send typing action if at least 4 seconds have elapsed since last signal."""
@@ -758,6 +761,8 @@ class TelegramProgressSink(ProgressSink):
                                 await asyncio.sleep(self.debounce_interval)
                     except asyncio.CancelledError:
                         pass
+                    except Exception as e:
+                        logger.debug("Debounce status update failed: %s", e)
                     finally:
                         self._debounce_task = None
 

@@ -1948,6 +1948,7 @@ async def test_telegram_progress_sink_cancel_and_safe_delete_reset_EDGE_CANCEL_R
 
 
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-MILESTONE-PREEMPTS-DEBOUNCE")
 async def test_telegram_progress_sink_milestone_preempts_debounce_EDGE_MILESTONE_PREEMPTS_DEBOUNCE() -> None:
     """[EDGE-MILESTONE-PREEMPTS-DEBOUNCE]: Active pending debounce is cancelled/awaited,
     status deleted before milestone, and no delayed status edits resurrect the bubble."""
@@ -2008,6 +2009,125 @@ async def test_telegram_progress_sink_milestone_preempts_debounce_EDGE_MILESTONE
 
 
 @pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-MILESTONE-PREEMPTS-DEBOUNCE")
+async def test_telegram_progress_sink_milestone_preempts_debounce_during_active_flight_EDGE_MILESTONE_PREEMPTS_DEBOUNCE() -> None:
+    """[EDGE-MILESTONE-PREEMPTS-DEBOUNCE]: Race condition test where on_milestone is invoked
+    while _edit_status_text is in-flight awaiting Telegram API response."""
+    bot = AsyncMock()
+    call_events: list[str] = []
+    edit_started = asyncio.Event()
+    edit_proceed = asyncio.Event()
+
+    async def slow_edit_message_text(*args: Any, **kwargs: Any) -> MagicMock:
+        call_events.append(f"edit_start:{kwargs.get('text')}")
+        edit_started.set()
+        await edit_proceed.wait()
+        call_events.append(f"edit_done:{kwargs.get('text')}")
+        return MagicMock()
+
+    bot.edit_message_text.side_effect = slow_edit_message_text
+
+    async def mock_delete_message(chat_id: int, message_id: int) -> bool:
+        call_events.append(f"delete_message:{message_id}")
+        return True
+
+    bot.delete_message.side_effect = mock_delete_message
+
+    async def mock_delivery_fn(b: Any, cid: int, tid: Optional[int], txt: str) -> list[Any]:
+        call_events.append(f"deliver_milestone:{txt}")
+        return [AsyncMock()]
+
+    sink = TelegramProgressSink(
+        bot=bot,
+        chat_id=10,
+        thread_id=20,
+        status_msg_id=789,
+        delivery_fn=mock_delivery_fn,
+        debounce_interval=0.02,
+    )
+    sink._last_edit_time = time.time()
+
+    # Trigger a debounce edit that will wake up and start slow_edit_message_text
+    await sink.on_status("In-flight task")
+    assert sink._debounce_task is not None
+
+    # Wait until slow_edit_message_text is actively waiting
+    await edit_started.wait()
+
+    # Now invoke on_milestone while the edit task is actively awaiting
+    milestone_task = asyncio.create_task(sink.on_milestone("### In-flight Milestone"))
+
+    # Give an event loop turn to let cancel propagate
+    await asyncio.sleep(0.01)
+    # Resume the edit event (it will receive CancelledError)
+    edit_proceed.set()
+
+    res = await milestone_task
+    assert res is True
+    assert sink.status_msg_id is None
+    assert sink._debounce_task is None
+
+    # Ensure status bubble was deleted and milestone was delivered
+    assert "delete_message:789" in call_events
+    assert "deliver_milestone:### In-flight Milestone" in call_events
+
+    # Verify no subsequent resurrection after debounce interval
+    await asyncio.sleep(0.05)
+    assert sink.status_msg_id is None
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_safe_delete_status_resilient_to_cancellation_and_error() -> None:
+    """Verify _safe_delete_status ensures status_msg_id is cleared even when cancelled or failing."""
+    bot = AsyncMock()
+
+    # Case 1: delete_message is cancelled
+    async def cancelling_delete_message(chat_id: int, message_id: int) -> bool:
+        raise asyncio.CancelledError()
+
+    bot.delete_message.side_effect = cancelling_delete_message
+    sink = TelegramProgressSink(bot=bot, chat_id=10, status_msg_id=111)
+
+    with pytest.raises(asyncio.CancelledError):
+        await sink._safe_delete_status()
+
+    # Even after CancelledError, status_msg_id MUST NOT remain dangling
+    assert sink.status_msg_id is None
+
+    # Case 2: delete_message raises TelegramError
+    bot.reset_mock()
+    bot.delete_message.side_effect = TelegramError("Network down")
+    sink2 = TelegramProgressSink(bot=bot, chat_id=10, status_msg_id=222)
+
+    await sink2._safe_delete_status()
+    assert sink2.status_msg_id is None
+
+
+@pytest.mark.asyncio
+async def test_telegram_progress_sink_debounce_task_catches_background_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify _do_debounce catches unexpected exceptions without unhandled background task errors."""
+    bot = AsyncMock()
+    sink = TelegramProgressSink(bot=bot, chat_id=10, status_msg_id=333, debounce_interval=0.01)
+    sink._last_edit_time = time.time()
+
+    sink._edit_status_text = AsyncMock(side_effect=RuntimeError("Fatal gateway anomaly"))  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.DEBUG):
+        await sink.on_status("Trigger error")
+        assert sink._debounce_task is not None
+        # Await completion of the background task
+        await asyncio.sleep(0.03)
+
+    assert sink._debounce_task is None
+    # Debug log recorded
+    debug_records = [rec for rec in caplog.records if "Debounce status update failed" in rec.message]
+    assert len(debug_records) >= 1
+
+
+@pytest.mark.asyncio
+@getattr(pytest.mark, "EDGE-STATUS-MESSAGE-NOT-MODIFIED")
 async def test_telegram_progress_sink_status_message_not_modified_EDGE_STATUS_MESSAGE_NOT_MODIFIED(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -2046,6 +2166,44 @@ async def test_telegram_progress_sink_status_message_not_modified_EDGE_STATUS_ME
             rec for rec in caplog.records if rec.levelno >= logging.WARNING
         ]
         assert len(warning_or_error_logs) == 0
+
+    # 3. Test variations in casing and wording
+    for error_str in [
+        "MESSAGE IS NOT MODIFIED",
+        "Bad Request: Not Modified",
+        "Specified new message content and reply markup are exactly the same (not modified)",
+    ]:
+        bot.edit_message_text.reset_mock()
+        bot.edit_message_text.side_effect = BadRequest(error_str)
+        with caplog.at_level(logging.WARNING):
+            caplog.clear()
+            variant_res = await safe_edit_message_text(
+                bot,
+                chat_id=10,
+                message_id=1001,
+                text="Identical text",
+                parse_mode=None,
+            )
+            assert variant_res is True
+            assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 0
+
+    # 4. Test Markdown fallback when plain text edit returns message is not modified
+    bot.edit_message_text.reset_mock()
+    bot.edit_message_text.side_effect = [
+        BadRequest("Can't parse entities: unclosed tag"),
+        BadRequest("Bad Request: message is not modified"),
+    ]
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        fallback_res = await safe_edit_message_text(
+            bot,
+            chat_id=10,
+            message_id=1001,
+            text="*unclosed bold text",
+            parse_mode="Markdown",
+        )
+        assert fallback_res is True
+        assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 0
 
 
 
