@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timezone, timedelta
 import math
+import os
 from pathlib import Path
 import re
 import shlex
@@ -26,9 +27,10 @@ from .. import agentapi
 from .. import projects
 from .. import stt
 from ..workspace import (
+    PendingBindTracker,
+    WorkspaceContainmentError,
     get_allowed_containment_roots,
     resolve_workspace_target,
-    WorkspaceContainmentError,
 )
 from ..auth import check_auth
 from ..identity import parse_agent_profile
@@ -401,12 +403,13 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     chat_id = chat.id if chat else 0
     thread_id = update.message.message_thread_id or 0
     bot = context.bot if context else None
+    chat_type = getattr(chat, "type", None) if chat else None
 
     bot_data_has_topics = False
     if context and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
         bot_data_has_topics = bool(context.bot_data.get("has_topics_enabled", False))
 
-    if (is_threaded_mode(bot, chat) or bot_data_has_topics) and thread_id == 0:
+    if chat_type != "private" and (is_threaded_mode(bot, chat) or bot_data_has_topics) and thread_id == 0:
         await safe_reply(update.message, ROOT_BIND_REJECTION_NOTICE)
         return
 
@@ -426,6 +429,9 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     parts = raw_text.strip().split(maxsplit=1)
     arg_text = parts[1].strip() if len(parts) > 1 else ""
     if not arg_text and context and context.args:
+        if any(a.strip() == "" for a in context.args):
+            await safe_reply(update.message, SYNTAX_BIND_GUIDANCE)
+            return
         arg_text = " ".join(context.args).strip()
 
     if not arg_text:
@@ -510,7 +516,13 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     raw_current_path = topic.get("workspace_path") if topic else None
     current_path_str = str(raw_current_path) if raw_current_path else str(config.PROJECT_DIR)
     try:
-        current_path_resolved = Path(current_path_str).expanduser().resolve()
+        user_home = Path(getattr(config, "USER_HOME_DIR", Path.home())).resolve()
+        if current_path_str == "~":
+            current_path_resolved = user_home
+        elif current_path_str.startswith("~/"):
+            current_path_resolved = (user_home / current_path_str[2:]).resolve()
+        else:
+            current_path_resolved = Path(current_path_str).expanduser().resolve()
     except Exception:
         current_path_resolved = Path(current_path_str)
 
@@ -530,11 +542,34 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 await safe_reply(update.message, f"❌ Failed to create directory `{resolved_ws.path}`: {e}")
                 return
         else:
-            await safe_reply(
-                update.message,
-                f"❌ Target directory does not exist: `{resolved_ws.path}`.\n"
-                f"Use `/bind {raw_target} --create` to create it."
+            user_id = update.effective_user.id if update.effective_user else 0
+            pending_req = PendingBindTracker.register(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                user_id=user_id,
+                target_path=resolved_ws.path,
             )
+            keyboard = [
+                [
+                    InlineKeyboardButton(
+                        "📁 Buat Folder & Bind",
+                        callback_data=f"bind_confirm:{pending_req.token}",
+                    ),
+                    InlineKeyboardButton(
+                        "❌ Batal",
+                        callback_data=f"bind_cancel:{pending_req.token}",
+                    ),
+                ]
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            gate_msg = (
+                "📁 *Target Directory Not Found*\n"
+                "────────────────────────\n"
+                f"Target project directory does not exist on disk:\n"
+                f"📁 `{resolved_ws.path}`\n\n"
+                "Do you want to create this directory and bind it to this Topic?"
+            )
+            await safe_reply(update.message, gate_msg, reply_markup=reply_markup)
             return
 
     await db.bind_topic_workspace(
@@ -552,6 +587,173 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "• Session trajectory has been reset."
     )
     await safe_reply(update.message, confirm_msg)
+
+
+async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    data = query.data
+    if not (data.startswith("bind_confirm:") or data.startswith("bind_cancel:")):
+        return
+
+    if not check_auth(update):
+        try:
+            await query.answer("Akses ditolak: Anda tidak memiliki izin.", show_alert=True)
+        except Exception as e:
+            config.logger.warning("Failed to answer unauthorized callback query: %s", e)
+        return
+
+    action, _, token = data.partition(":")
+    if not token:
+        try:
+            await query.answer("Token tidak valid.", show_alert=True)
+        except Exception as e:
+            config.logger.warning("Failed to answer invalid token callback: %s", e)
+        return
+
+    pending_req = PendingBindTracker.get(token)
+    if not pending_req:
+        try:
+            await query.answer(
+                "Permintaan konfirmasi tidak ditemukan atau telah kedaluwarsa. Silakan jalankan /bind kembali.",
+                show_alert=True,
+            )
+        except Exception as e:
+            config.logger.warning("Failed to answer expired callback: %s", e)
+        return
+
+    effective_user = update.effective_user
+    user_id = effective_user.id if effective_user else 0
+    effective_chat = update.effective_chat
+    chat_id = effective_chat.id if effective_chat else 0
+    thread_id = (query.message.message_thread_id or 0) if query.message else 0
+
+    if user_id != pending_req.user_id:
+        try:
+            await query.answer(
+                "Akses ditolak: Hanya inisiator perintah yang dapat mengonfirmasi.",
+                show_alert=True,
+            )
+        except Exception as e:
+            config.logger.warning("Failed to answer user mismatch callback: %s", e)
+        return
+
+    if chat_id != pending_req.chat_id or thread_id != pending_req.thread_id:
+        try:
+            await query.answer(
+                "Akses ditolak: Permintaan tidak sesuai dengan topik ini.",
+                show_alert=True,
+            )
+        except Exception as e:
+            config.logger.warning("Failed to answer topic mismatch callback: %s", e)
+        return
+
+    if action == "bind_cancel":
+        PendingBindTracker.consume(token)
+        try:
+            await query.answer("Pembuatan direktori dibatalkan.")
+        except Exception as e:
+            config.logger.warning("Failed to answer cancel callback query: %s", e)
+        if query.message:
+            try:
+                await query.edit_message_text("❌ Pembuatan direktori dan binding dibatalkan.")
+            except Exception as e:
+                config.logger.warning("Failed to edit cancel message: %s", e)
+        return
+
+    # Atomic single-use token consumption
+    consumed_req = PendingBindTracker.consume(token)
+    if not consumed_req:
+        try:
+            await query.answer(
+                "Permintaan sudah diproses atau kedaluwarsa.",
+                show_alert=True,
+            )
+        except Exception as e:
+            config.logger.warning("Failed to answer already processed callback: %s", e)
+        return
+
+    if bool(getattr(config, "LOCK_SINGLE_PROJECT", False)):
+        try:
+            await query.answer("Single-Project Mode aktif. /bind dinonaktifkan.", show_alert=True)
+        except Exception as e:
+            config.logger.warning("Failed to answer locked callback query: %s", e)
+        if query.message:
+            try:
+                project_name, project_path = _get_project_display_info()
+                msg = (
+                    "ℹ️ *Single-Project Mode Active*\n"
+                    "────────────────────────\n"
+                    "All Sessions are automatically bound to Target Project:\n"
+                    f"📁 `{project_name}` (`{project_path}`)\n\n"
+                    "`/bind` is disabled."
+                )
+                await query.edit_message_text(msg)
+            except Exception as e:
+                config.logger.warning("Failed to edit locked message: %s", e)
+        return
+
+    if topic_queue.is_active(consumed_req.thread_id, chat_id=consumed_req.chat_id) or topic_queue.queue_size(
+        consumed_req.thread_id, chat_id=consumed_req.chat_id
+    ) > 0:
+        try:
+            await query.answer(
+                "⚠️ Cannot switch target project while a turn is actively running or queued in this topic.",
+                show_alert=True,
+            )
+        except Exception as e:
+            config.logger.warning("Failed to answer active turn callback: %s", e)
+        return
+
+    try:
+        resolved_ws = resolve_workspace_target(consumed_req.target_path)
+    except WorkspaceContainmentError as e:
+        try:
+            await query.answer(f"❌ Workspace binding rejected: {e}", show_alert=True)
+        except Exception as ans_err:
+            config.logger.warning("Failed to answer containment rejection: %s", ans_err)
+        return
+
+    try:
+        os.makedirs(resolved_ws.path, mode=0o755, exist_ok=True)
+        try:
+            os.chmod(resolved_ws.path, 0o755)
+        except OSError:
+            pass
+    except OSError as e:
+        config.logger.warning("Failed to create directory %s: %s", resolved_ws.path, e)
+        try:
+            await query.answer(f"❌ Failed to create directory: {e}", show_alert=True)
+        except Exception as ans_err:
+            config.logger.warning("Failed to answer mkdir failure: %s", ans_err)
+        return
+
+    await db.bind_topic_workspace(
+        chat_id=consumed_req.chat_id,
+        thread_id=consumed_req.thread_id,
+        workspace_path=str(resolved_ws.path),
+    )
+    PendingDirectiveTracker.clear_pending(consumed_req.chat_id, consumed_req.thread_id)
+
+    project_name = resolved_ws.path.name.replace("`", "")
+    project_path = str(resolved_ws.path).replace("`", "")
+    confirm_msg = (
+        f"✅ Bound Topic to Target Project `{project_name}`!\n"
+        f"• Path: `{project_path}`\n"
+        "• Session trajectory has been reset."
+    )
+    if query.message:
+        try:
+            await query.edit_message_text(confirm_msg, parse_mode=ParseMode.MARKDOWN)
+        except Exception as edit_exc:
+            config.logger.warning("Failed to edit confirmation message: %s", edit_exc)
+
+    try:
+        await query.answer("✅ Direktori dibuat & di-bind!")
+    except Exception as ans_exc:
+        config.logger.debug("Failed to answer callback query: %s", ans_exc)
 
 
 async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
