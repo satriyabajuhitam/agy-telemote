@@ -24,7 +24,7 @@ The active gateway daemon runs as user systemd service `agy-telemote.service`. C
 
 ### Matt Pocock engineering skills
 
-25 engineering workflow skills packaged as a plugin at `.agents/plugins/matt-pocock/`. Entry point: `ask-matt` skill — use it to navigate to the right flow.
+25 engineering workflow skills packaged as a plugin at `.agents/plugins/agy-matt/`. Entry point: `ask-matt` skill — use it to navigate to the right flow.
 
 ### Shared topic title synchronization
 
