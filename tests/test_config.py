@@ -170,6 +170,191 @@ def test_path_02_explicit_env_overrides_support_custom_srv_and_tilde_paths(monke
         importlib.reload(config)
 
 
+def test_edge_path_02_project_dir_precedence_over_workspace_root(tmp_path, monkeypatch):
+    """Scenario [EDGE-PATH-02]: Explicit PROJECT_DIR in active .env takes precedence over WORKSPACE_ROOT / 'default'."""
+    import importlib
+
+    custom_env = tmp_path / "custom.env"
+    custom_env.write_text("PROJECT_DIR=~/custom-alpha\n")
+
+    monkeypatch.setenv("WORKSPACE_ROOT", "/srv/agy-workspaces")
+    monkeypatch.delenv("PROJECT_DIR", raising=False)
+    monkeypatch.setenv("AGY_ENV_FILE", str(custom_env))
+
+    importlib.reload(config)
+    try:
+        expected_proj = (config.USER_HOME_DIR / "custom-alpha").resolve()
+        assert config.WORKSPACE_ROOT == Path("/srv/agy-workspaces").resolve()
+        assert config.PROJECT_DIR == expected_proj
+        assert config.PROJECT_DIR != (Path("/srv/agy-workspaces") / "default").resolve()
+    finally:
+        monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+        monkeypatch.delenv("AGY_ENV_FILE", raising=False)
+        monkeypatch.delenv("PROJECT_DIR", raising=False)
+        importlib.reload(config)
+
+
+def test_err_path_01_missing_env_and_whitespace_paths_fallback(tmp_path, monkeypatch):
+    """Scenario [ERR-PATH-01]: Missing .env and whitespace paths fall back deterministically."""
+    import importlib
+
+    non_existent = tmp_path / "no_such_file.env"
+    monkeypatch.setenv("AGY_ENV_FILE", str(non_existent))
+    monkeypatch.setenv("WORKSPACE_ROOT", "   ")
+    monkeypatch.setenv("PROJECT_DIR", "\t\n")
+
+    expected_ws = (config.USER_HOME_DIR / "agy-workspaces").resolve()
+    expected_proj = (config.USER_HOME_DIR / "agy-workspaces" / "default").resolve()
+
+    importlib.reload(config)
+    try:
+        assert config.WORKSPACE_ROOT == expected_ws
+        assert config.PROJECT_DIR == expected_proj
+    finally:
+        monkeypatch.delenv("AGY_ENV_FILE", raising=False)
+        monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+        monkeypatch.delenv("PROJECT_DIR", raising=False)
+        importlib.reload(config)
+
+
+def test_err_path_02_empty_or_unset_home(monkeypatch):
+    """Scenario [ERR-PATH-02]: Empty or unset HOME falls back to Path.home() without crashing."""
+    import importlib
+
+    # 1. Empty HOME
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("PROJECT_DIR", raising=False)
+    importlib.reload(config)
+    try:
+        assert config.USER_HOME_DIR == Path.home()
+        assert config.WORKSPACE_ROOT == (config.USER_HOME_DIR / "agy-workspaces").resolve()
+        assert config.PROJECT_DIR == (config.WORKSPACE_ROOT / "default").resolve()
+    finally:
+        monkeypatch.delenv("HOME", raising=False)
+        importlib.reload(config)
+
+    # 2. Unset HOME
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("PROJECT_DIR", raising=False)
+    importlib.reload(config)
+    try:
+        assert config.USER_HOME_DIR == Path.home()
+        assert config.WORKSPACE_ROOT == (config.USER_HOME_DIR / "agy-workspaces").resolve()
+        assert config.PROJECT_DIR == (config.WORKSPACE_ROOT / "default").resolve()
+    finally:
+        importlib.reload(config)
+
+
+@pytest.mark.parametrize(
+    ("env_var", "bad_val"),
+    [
+        ("WORKSPACE_ROOT", "~nonexistentuser/workspaces"),
+        ("WORKSPACE_ROOT", "/tmp/bad\x00path"),
+        ("PROJECT_DIR", "~nonexistentuser/workspaces"),
+        ("PROJECT_DIR", "/tmp/bad\x00path"),
+        ("WORKSPACE_ROOT", "~/bad\x00path"),
+        ("PROJECT_DIR", "~/bad\x00path"),
+    ],
+)
+def test_err_path_02_invalid_workspace_or_project_dir_logs_warning_and_falls_back(
+    env_var, bad_val, monkeypatch, caplog
+):
+    """Scenario [ERR-PATH-02]: Invalid path overrides log warning on agy-telemote and fall back deterministically."""
+    import importlib
+    import logging
+    import os
+
+    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("PROJECT_DIR", raising=False)
+
+    orig_getenv = os.getenv
+
+    def fake_getenv(key: str, default: object = None) -> object:
+        if key == env_var:
+            return bad_val
+        return orig_getenv(key, default)
+
+    if "\x00" in bad_val:
+        monkeypatch.setattr(os, "getenv", fake_getenv)
+    else:
+        monkeypatch.setenv(env_var, bad_val)
+
+    expected_ws_root = (config.USER_HOME_DIR / "agy-workspaces").resolve()
+    expected_project_dir = (expected_ws_root / "default").resolve()
+
+    with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+        importlib.reload(config)
+        try:
+            assert config.WORKSPACE_ROOT == expected_ws_root
+            assert config.PROJECT_DIR == expected_project_dir
+            assert any(env_var in r.message for r in caplog.records)
+        finally:
+            monkeypatch.delenv(env_var, raising=False)
+            importlib.reload(config)
+
+
+def test_err_path_02_both_invalid_overrides_log_warnings_and_fall_back(monkeypatch, caplog):
+    """Scenario [ERR-PATH-02]: Simultaneous invalid WORKSPACE_ROOT and PROJECT_DIR log warnings and fall back deterministically."""
+    import importlib
+    import logging
+    import os
+
+    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("PROJECT_DIR", raising=False)
+
+    orig_getenv = os.getenv
+
+    def fake_getenv(key: str, default: object = None) -> object:
+        if key == "WORKSPACE_ROOT":
+            return "/tmp/bad\x00workspace"
+        if key == "PROJECT_DIR":
+            return "~nonexistentuser/default"
+        return orig_getenv(key, default)
+
+    monkeypatch.setattr(os, "getenv", fake_getenv)
+
+    expected_ws_root = (config.USER_HOME_DIR / "agy-workspaces").resolve()
+    expected_project_dir = (expected_ws_root / "default").resolve()
+
+    with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+        importlib.reload(config)
+        try:
+            assert config.WORKSPACE_ROOT == expected_ws_root
+            assert config.PROJECT_DIR == expected_project_dir
+            messages = [r.message for r in caplog.records]
+            assert any("WORKSPACE_ROOT" in m for m in messages)
+            assert any("PROJECT_DIR" in m for m in messages)
+        finally:
+            importlib.reload(config)
+
+
+def test_err_path_02_invalid_home_with_null_byte_falls_back(monkeypatch):
+    """Scenario [ERR-PATH-02]: Null byte in HOME falls back to Path.home() without crashing."""
+    import importlib
+    import os
+
+    orig_getenv = os.getenv
+
+    def fake_getenv(key: str, default: object = None) -> object:
+        if key == "HOME":
+            return "/tmp/bad\x00home"
+        return orig_getenv(key, default)
+
+    monkeypatch.setattr(os, "getenv", fake_getenv)
+    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("PROJECT_DIR", raising=False)
+
+    try:
+        importlib.reload(config)
+        assert config.USER_HOME_DIR == Path.home()
+        assert config.WORKSPACE_ROOT == (config.USER_HOME_DIR / "agy-workspaces").resolve()
+        assert config.PROJECT_DIR == (config.WORKSPACE_ROOT / "default").resolve()
+    finally:
+        importlib.reload(config)
+
+
 def test_deprecated_shims():
     import pytest
     with pytest.deprecated_call():
@@ -623,6 +808,78 @@ def test_err_conf_01_corrupted_or_non_string_env_value_logs_warning_and_defaults
         result = config._parse_bool_env(12345, default=False, var_name="ALLOW_DM_TOPICS")
         assert result is False
         assert any("ALLOW_DM_TOPICS" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("_scenario", ["CONF-ROOT-01"])
+def test_conf_root_01_allowed_workspace_roots_parses_comma_separated_paths(_scenario, monkeypatch):
+    """Scenario [CONF-ROOT-01]: ALLOWED_WORKSPACE_ROOTS parses valid comma-separated roots cleanly."""
+    import importlib
+    import os
+
+    raw_env = "/var/www, ~/external-projects, /srv/agy-workspaces"
+    monkeypatch.setenv("ALLOWED_WORKSPACE_ROOTS", raw_env)
+    try:
+        importlib.reload(config)
+        assert hasattr(config, "ALLOWED_WORKSPACE_ROOTS")
+        assert isinstance(config.ALLOWED_WORKSPACE_ROOTS, tuple)
+        expected = (
+            Path("/var/www").resolve(),
+            Path(os.path.expanduser("~/external-projects")).resolve(),
+            Path("/srv/agy-workspaces").resolve(),
+        )
+        assert config.ALLOWED_WORKSPACE_ROOTS == expected
+        for p in config.ALLOWED_WORKSPACE_ROOTS:
+            assert isinstance(p, Path)
+    finally:
+        monkeypatch.delenv("ALLOWED_WORKSPACE_ROOTS", raising=False)
+        importlib.reload(config)
+
+    # When unset or empty, it defaults to empty tuple ()
+    monkeypatch.delenv("ALLOWED_WORKSPACE_ROOTS", raising=False)
+    importlib.reload(config)
+    assert config.ALLOWED_WORKSPACE_ROOTS == ()
+
+    monkeypatch.setenv("ALLOWED_WORKSPACE_ROOTS", "")
+    try:
+        importlib.reload(config)
+        assert config.ALLOWED_WORKSPACE_ROOTS == ()
+    finally:
+        monkeypatch.delenv("ALLOWED_WORKSPACE_ROOTS", raising=False)
+        importlib.reload(config)
+
+
+@pytest.mark.parametrize(
+    ("env_val", "expected", "_scenario"),
+    [
+        (None, False, "CONF-ROOT-02"),
+        ("true", True, "CONF-ROOT-02"),
+        ("1", True, "CONF-ROOT-02"),
+        ("yes", True, "CONF-ROOT-02"),
+        ("ON", True, "CONF-ROOT-02"),
+        ("false", False, "CONF-ROOT-02"),
+        ("0", False, "CONF-ROOT-02"),
+        ("no", False, "CONF-ROOT-02"),
+        ("off", False, "CONF-ROOT-02"),
+        ("invalid", False, "CONF-ROOT-02"),
+    ],
+)
+def test_conf_root_02_lock_single_project_boolean_evaluation(env_val, expected, _scenario, monkeypatch):
+    """Scenario [CONF-ROOT-02]: LOCK_SINGLE_PROJECT defaults to False and supports strict opt-out."""
+    import importlib
+
+    if env_val is None:
+        monkeypatch.delenv("LOCK_SINGLE_PROJECT", raising=False)
+    else:
+        monkeypatch.setenv("LOCK_SINGLE_PROJECT", env_val)
+
+    try:
+        importlib.reload(config)
+        assert hasattr(config, "LOCK_SINGLE_PROJECT")
+        assert config.LOCK_SINGLE_PROJECT is expected
+    finally:
+        monkeypatch.delenv("LOCK_SINGLE_PROJECT", raising=False)
+        importlib.reload(config)
+
 
 
 
