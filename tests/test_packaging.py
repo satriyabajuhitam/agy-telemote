@@ -1133,3 +1133,55 @@ def test_wiz_05_install_sh_tolerates_loginctl_unavailability_without_sudo():
     assert "sudo loginctl" not in install_content
 
 
+def test_edge_wiz_01_install_sh_preserves_existing_env_and_enforces_0600(tmp_path):
+    """[EDGE-WIZ-01] install.sh preserves pre-existing .env contents untouched and enforces 0600 permissions."""
+    install_script = REPO_ROOT / "install.sh"
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    (fake_repo / "requirements.txt").touch()
+    (fake_repo / ".env.example").write_text(
+        'WORKSPACE_ROOT="~/agy-workspaces"\nPROJECT_DIR="~/agy-workspaces/default"\nTELEGRAM_BOT_TOKEN="example_token"\n'
+    )
+
+    custom_env_content = (
+        "# Custom developer setup\n"
+        'WORKSPACE_ROOT="/srv/agy-workspaces/custom"\n'
+        'PROJECT_DIR="/srv/agy-workspaces/custom/tele-space"\n'
+        'TELEGRAM_BOT_TOKEN="secret_token_12345"\n'
+        'TELEGRAM_ALLOWED_USERS="987654321"\n'
+    )
+    env_file = fake_repo / ".env"
+    env_file.write_text(custom_env_content)
+    # Pre-condition: Set loose permissions
+    env_file.chmod(0o644)
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o644
+
+    run_cmd = f". {install_script} && setup_env {env_file} {fake_repo}/.env.example"
+    res = subprocess.run(
+        ["bash", "-c", run_cmd],
+        cwd=fake_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    assert "File " in res.stdout and "sudah ada" in res.stdout
+    # Must enforce 0600 permissions
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    # Must preserve exact pre-existing content untouched
+    assert env_file.read_text() == custom_env_content
+
+    # Also verify default invocation without positional args: setup_env
+    env_file.chmod(0o666)
+    run_cmd_default = f". {install_script} && setup_env"
+    res_default = subprocess.run(
+        ["bash", "-c", run_cmd_default],
+        cwd=fake_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert res_default.returncode == 0
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert env_file.read_text() == custom_env_content
+
+
+

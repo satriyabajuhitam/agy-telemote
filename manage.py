@@ -629,6 +629,8 @@ def cmd_new(args):
     env_dir = get_default_env_dir()
     target_env_file = env_dir / f"{slug}.env"
     existing_config = find_agent_config(slug)
+    if not existing_config and target_env_file.is_file():
+        existing_config = target_env_file
 
     overwrite = bool(getattr(args, "overwrite", False))
     if existing_config and not overwrite:
@@ -643,9 +645,14 @@ def cmd_new(args):
     if isinstance(token, str):
         token = token.strip() or None
 
-    project_dir = getattr(args, "project_dir", None)
-    if isinstance(project_dir, str):
-        project_dir = project_dir.strip() or None
+    raw_project_dir = getattr(args, "project_dir", None)
+    is_explicit_empty_project_dir = (
+        isinstance(raw_project_dir, str) and not raw_project_dir.strip()
+    )
+    if isinstance(raw_project_dir, str) and raw_project_dir.strip():
+        project_dir = raw_project_dir.strip()
+    else:
+        project_dir = None
 
     allowed_users = getattr(args, "allowed_users", None)
     if isinstance(allowed_users, str):
@@ -667,6 +674,9 @@ def cmd_new(args):
     if not is_interactive:
         if not token:
             print("Error: Missing required argument '--token'.")
+            sys.exit(1)
+        if is_explicit_empty_project_dir:
+            print("Error: Target Project directory cannot be empty or whitespace. Missing required argument '--project-dir'.")
             sys.exit(1)
         if not project_dir:
             if create_project_dir:
@@ -694,6 +704,9 @@ def cmd_new(args):
             print(err)
             sys.exit(1)
     else:
+        if is_explicit_empty_project_dir:
+            print("Error: Target Project directory cannot be empty or whitespace. Missing required argument '--project-dir'.")
+            sys.exit(1)
         try:
             if not token:
                 token = input("Telegram Bot Token: ").strip()
@@ -742,13 +755,21 @@ def cmd_new(args):
     if not agy_ok:
         print(f"Warning: {agy_msg}")
 
-    proj_path = Path(project_dir).expanduser().resolve()
-    if is_dangerous_system_path(proj_path):
+    proj_path = _expand_manage_path(project_dir)
+    raw_proj = Path(project_dir).expanduser() if project_dir else proj_path
+    if is_dangerous_system_path(raw_proj) or is_dangerous_system_path(proj_path):
         print(f"Error: Target Project directory '{proj_path}' is a protected system directory.")
         sys.exit(1)
 
     create_project_dir = _get_bool_arg(args, "create_project_dir", False)
     if not proj_path.exists():
+        cur = proj_path.parent
+        while not cur.exists() and cur != cur.parent:
+            cur = cur.parent
+        if cur.exists() and not os.access(cur, os.W_OK):
+            print(f"Error: Target Project directory parent '{cur}' is not writable (Permission denied).")
+            sys.exit(1)
+
         if create_project_dir:
             try:
                 proj_path.mkdir(parents=True, exist_ok=True)
@@ -855,7 +876,7 @@ def cmd_attach(args) -> int:
         print("Error: Missing required argument 'target_dir'.")
         sys.exit(1)
 
-    target_path = Path(raw_target_dir).expanduser().resolve()
+    target_path = _expand_manage_path(raw_target_dir)
     create_project_dir = _get_bool_arg(args, "create_project_dir", False)
 
     if is_dangerous_system_path(target_path):

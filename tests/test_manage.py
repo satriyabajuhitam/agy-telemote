@@ -4747,4 +4747,467 @@ def test_wiz_04_non_interactive_omitting_project_dir_with_create_flag(
     assert f"PROJECT_DIR={expected_proj}" in content
 
 
+# --- Ticket 11: Wizard Boundary Validation and Permission Error Safety ---
+
+@pytest.mark.parametrize("blank_dir", ["", "   ", "\t  \n "])
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="BlankBot"))
+def test_err_wiz_01_blank_whitespace_project_dir_rejected(
+    mock_token, mock_systemctl, blank_dir, tmp_path, monkeypatch, capsys
+):
+    """[ERR-WIZ-01] Explicit blank/whitespace project_dir rejected even with create_project_dir flag."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    args = MagicMock()
+    args.slug = "err-blank-agent"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "123456"
+    args.project_dir = blank_dir
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert (
+        "empty or whitespace" in captured.out
+        or "Missing required argument '--project-dir'" in captured.out
+    )
+    expected_default_dir = fake_home / "agy-workspaces" / "default"
+    assert not expected_default_dir.exists()
+    assert not (fake_home / "agy-workspaces").exists()
+    assert not (manage.get_default_env_dir() / "err-blank-agent.env").exists()
+    assert not any(call.args and call.args[0] in ("enable", "start") for call in mock_systemctl.call_args_list)
+
+
+@pytest.mark.parametrize("sys_path", ["/etc", "/"])
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="SysBot"))
+def test_err_wiz_01_protected_system_paths_rejected(
+    mock_token, mock_systemctl, sys_path, tmp_path, monkeypatch, capsys
+):
+    """[ERR-WIZ-01] Protected system paths (/etc, /) rejected without creating env or unit."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    args = MagicMock()
+    args.slug = "err-sys-agent"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "123456"
+    args.project_dir = sys_path
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "is a protected system directory" in captured.out
+    assert not (manage.get_default_env_dir() / "err-sys-agent.env").exists()
+    assert not any(call.args and call.args[0] in ("enable", "start") for call in mock_systemctl.call_args_list)
+
+
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="SymBot"))
+def test_err_wiz_01_symlink_resolving_to_protected_root_rejected(
+    mock_token, mock_systemctl, tmp_path, monkeypatch, capsys
+):
+    """[ERR-WIZ-01] Symlink resolving into a protected root (/etc) rejected without creating env or unit."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    symlink_dir = tmp_path / "symlink_to_etc"
+    os.symlink("/etc", str(symlink_dir))
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    args = MagicMock()
+    args.slug = "err-sym-agent"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "123456"
+    args.project_dir = str(symlink_dir)
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "is a protected system directory" in captured.out
+    assert not (manage.get_default_env_dir() / "err-sym-agent.env").exists()
+    assert not any(call.args and call.args[0] in ("enable", "start") for call in mock_systemctl.call_args_list)
+
+
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="PermBot"))
+def test_err_wiz_02_unwritable_default_home_fails_cleanly(
+    mock_token, mock_systemctl, tmp_path, monkeypatch, capsys
+):
+    """[ERR-WIZ-02] Unprivileged non-writable default parent directory ($HOME) aborts cleanly with code 1."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    orig_access = os.access
+
+    def mock_access(path, mode, **kwargs):
+        if Path(path).resolve() == fake_home.resolve() and (mode & os.W_OK):
+            return False
+        return orig_access(path, mode, **kwargs)
+
+    monkeypatch.setattr(os, "access", mock_access)
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    args = MagicMock()
+    args.slug = "err-perm-agent"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "123456"
+    args.project_dir = None
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert (
+        "not writable" in captured.out
+        or "Permission denied" in captured.out
+        or "permission error" in captured.out.lower()
+    )
+    assert not (manage.get_default_env_dir() / "err-perm-agent.env").exists()
+    assert not any(call.args and call.args[0] in ("enable", "start") for call in mock_systemctl.call_args_list)
+
+
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="PermBot"))
+def test_err_wiz_02_unwritable_target_project_dir_fails_cleanly(
+    mock_token, mock_systemctl, tmp_path, monkeypatch, capsys
+):
+    """[ERR-WIZ-02] Existing non-writable target directory aborts cleanly with code 1 without partial .env."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    readonly_proj = tmp_path / "readonly_proj"
+    readonly_proj.mkdir()
+
+    orig_access = os.access
+
+    def mock_access(path, mode, **kwargs):
+        if Path(path).resolve() == readonly_proj.resolve() and (mode & os.W_OK):
+            return False
+        return orig_access(path, mode, **kwargs)
+
+    monkeypatch.setattr(os, "access", mock_access)
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    args = MagicMock()
+    args.slug = "err-readonly-agent"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "123456"
+    args.project_dir = str(readonly_proj)
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = False
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert (
+        "not writable" in captured.out
+        or "Permission denied" in captured.out
+        or "permission error" in captured.out.lower()
+    )
+    assert not (manage.get_default_env_dir() / "err-readonly-agent.env").exists()
+    assert not any(call.args and call.args[0] in ("enable", "start") for call in mock_systemctl.call_args_list)
+
+
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="PermBot"))
+def test_err_wiz_02_eacces_mkdir_fails_cleanly(
+    mock_token, mock_systemctl, tmp_path, monkeypatch, capsys
+):
+    """[ERR-WIZ-02] EACCES on directory creation aborts cleanly with code 1 without partial .env."""
+    import errno
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    target_proj = tmp_path / "forbidden_parent" / "target_proj"
+
+    def mock_mkdir(self, *args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(Path, "mkdir", mock_mkdir)
+
+    args = MagicMock()
+    args.slug = "err-eacces-agent"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "123456"
+    args.project_dir = str(target_proj)
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    with pytest.raises(SystemExit) as exc:
+        manage.cmd_new(args)
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert (
+        "Permission denied" in captured.out
+        or "not writable" in captured.out
+        or "permission error" in captured.out.lower()
+    )
+    assert not (manage.get_default_env_dir() / "err-eacces-agent.env").exists()
+    assert not any(call.args and call.args[0] in ("enable", "start") for call in mock_systemctl.call_args_list)
+
+
+
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="EdgeBot"))
+def test_edge_wiz_02_explicit_project_dir_precedence_over_workspace_root(
+    mock_token, mock_systemctl, tmp_path, monkeypatch
+):
+    """[EDGE-WIZ-02] Explicit --project-dir takes precedence over WORKSPACE_ROOT / 'default'."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    ws_root = tmp_path / "custom_ws_root"
+    ws_root.mkdir()
+    default_ws_proj = ws_root / "default"
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setenv("WORKSPACE_ROOT", str(ws_root))
+
+    args = MagicMock()
+    args.slug = "precedence-agent"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "123456"
+    args.project_dir = "~/custom-proj"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+
+    expected_proj = (fake_home / "custom-proj").resolve()
+    assert expected_proj.is_dir()
+    # Confirm default project under WORKSPACE_ROOT was NOT created
+    assert not default_ws_proj.exists()
+
+    gw_dir = expected_proj / ".gateway"
+    assert gw_dir.is_dir()
+    assert stat.S_IMODE(gw_dir.stat().st_mode) == 0o700
+
+    env_file = manage.get_default_env_dir() / "precedence-agent.env"
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    content = env_file.read_text()
+    assert f"PROJECT_DIR={expected_proj}" in content
+    assert str(default_ws_proj) not in content
+
+
+def test_edge_wiz_02_rerun_existing_slug_without_overwrite_exits_1_and_preserves_env(
+    tmp_path, monkeypatch, capsys
+):
+    """[EDGE-WIZ-02] Re-running manage.py new <slug> when <slug>.env exists without --overwrite exits 1 and preserves existing .env."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+
+    env_dir = repo_dir / "environments"
+    env_dir.mkdir(parents=True)
+    existing_env = env_dir / "my-agent.env"
+    original_content = (
+        "TELEGRAM_BOT_TOKEN=original_token_secret\n"
+        f"PROJECT_DIR={fake_home / 'orig_proj'}\n"
+        "TELEGRAM_ALLOWED_USERS=111,222\n"
+        "DEFAULT_MODEL=pro\n"
+        "ENABLE_VOICE=true\n"
+        "LOG_LEVEL=DEBUG\n"
+    )
+    existing_env.write_text(original_content)
+    existing_env.chmod(0o600)
+
+    args = MagicMock()
+    args.slug = "my-agent"
+    args.token = "999999:NEW_DIFFERENT_TOKEN"
+    args.project_dir = str(fake_home / "different_proj")
+    args.allowed_users = "333,444"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    with pytest.raises(SystemExit) as exc_info:
+        manage.cmd_new(args)
+
+    assert exc_info.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Agent configuration for 'my-agent' already exists. Use --overwrite to replace." in captured.out
+
+    # Assert pre-existing configuration file remains completely intact and unmodified
+    assert existing_env.read_text() == original_content
+    # Assert different_proj was not created
+    assert not (fake_home / "different_proj").exists()
+
+
+def test_edge_wiz_02_rerun_existing_slug_in_user_config_dir_without_overwrite_preserves_env(
+    tmp_path, monkeypatch, capsys
+):
+    """[EDGE-WIZ-02] Re-running manage.py new <slug> when <slug>.env exists in user config dir without --overwrite exits 1 and preserves existing .env."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+
+    user_config_dir = fake_home / ".config" / "agy-telemote"
+    user_config_dir.mkdir(parents=True)
+    existing_env = user_config_dir / "user-agent.env"
+    original_content = (
+        "TELEGRAM_BOT_TOKEN=user_token_secret\n"
+        f"PROJECT_DIR={fake_home / 'user_proj'}\n"
+    )
+    existing_env.write_text(original_content)
+
+    args = MagicMock()
+    args.slug = "user-agent"
+    args.token = "123456:OTHER_TOKEN"
+    args.project_dir = str(fake_home / "other_proj")
+    args.allowed_users = "123456"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    with pytest.raises(SystemExit) as exc_info:
+        manage.cmd_new(args)
+
+    assert exc_info.value.code == 1
+    captured = capsys.readouterr()
+    assert "Error: Agent configuration for 'user-agent' already exists. Use --overwrite to replace." in captured.out
+    assert existing_env.read_text() == original_content
+
+
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="InteractiveBot"))
+def test_edge_wiz_02_interactive_explicit_project_dir_precedence(
+    mock_token, mock_systemctl, tmp_path, monkeypatch
+):
+    """[EDGE-WIZ-02] Interactive mode: explicit --project-dir skips prompt and takes precedence over WORKSPACE_ROOT / 'default'."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    ws_root = tmp_path / "interactive_ws"
+    ws_root.mkdir()
+    default_ws_proj = ws_root / "default"
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setenv("WORKSPACE_ROOT", str(ws_root))
+
+    args = MagicMock()
+    args.slug = "interactive-agent"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "123456"
+    args.project_dir = "~/interactive-custom-proj"
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+
+    expected_proj = (fake_home / "interactive-custom-proj").resolve()
+    assert expected_proj.is_dir()
+    assert not default_ws_proj.exists()
+
+    env_file = manage.get_default_env_dir() / "interactive-agent.env"
+    assert env_file.is_file()
+    assert f"PROJECT_DIR={expected_proj}" in env_file.read_text()
+
+
+
 
