@@ -4,11 +4,13 @@ Operational constraints, security boundaries, and lifecycle invariants for Antig
 
 ---
 
-## 1. Single-Project Mode Boundary
+## 1. Workspace Containment, Home Anchor & Single-Project Mode
 
-- **Target Project Containment**: The agent operates strictly within the designated target project directory anchored by `PROJECT_DIR`.
-- **Shared Host Engine Isolation**: Never modify, inspect, or tamper with the shared host engine codebase, parent directories, or adjacent project directories.
-- **Dedicated Gateway Workspace Assets**: Persistent gateway data (`.gateway/state.db`, `.gateway/uploads/`, and `.env`) is strictly scoped to this target project. Credentials and state databases must never be exported or leaked outside the project boundary.
+- **Home Anchor Architecture**: `PROJECT_DIR` serves as the primary Home Anchor hosting persistent gateway configuration and database state (`.gateway/state.db` and `.env`). Credentials and state databases remain anchored here and must never be exported or leaked outside the project boundary.
+- **Per-Topic Binding Override Containment**: Topics may override their active execution directory via Per-Topic Binding Overrides (`/bind`). All bound target project paths must resolve strictly within `WORKSPACE_ROOT` or an administrator-whitelisted path in `ALLOWED_WORKSPACE_ROOTS`. The agent operates within the bound target project for that topic and must never escape authorized workspace roots.
+- **Per-Project Upload Isolation**: Inbound attachments, photos, documents, and voice assets for a topic are isolated within `<Bound_Target_Project>/.gateway/uploads/` rather than polluting the Home Anchor.
+- **Optional Strict Single-Project Mode**: Single-Project Mode is an optional strict mode enabled via `LOCK_SINGLE_PROJECT=true`. When `LOCK_SINGLE_PROJECT=true` is set, Per-Topic Binding Overrides are rejected and all topics lock strictly and unconditionally to `PROJECT_DIR`. When unset or false, topics execute in their bound target project (defaulting to `PROJECT_DIR`).
+- **Shared Host Engine Isolation**: Never modify, inspect, or tamper with the shared host engine codebase, parent directories, or unauthorized system paths.
 
 ---
 

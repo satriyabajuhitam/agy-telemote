@@ -29,6 +29,7 @@ voice = [
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
+    "pytest-timeout>=2.3.0",
     "ruff>=0.4.0",
     "setuptools>=77.0.0",
     "tomli>=2.0.0; python_version < '3.11'",
@@ -53,6 +54,7 @@ src = ["../systemd/*.service"]
 [tool.pytest.ini_options]
 minversion = "7.0"
 asyncio_mode = "auto"
+timeout = 30
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 filterwarnings = [

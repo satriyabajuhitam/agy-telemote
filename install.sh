@@ -79,7 +79,25 @@ check_prerequisites() {
     return 0
 }
 
-# Sourcing guard: allow check_prerequisites to be imported without executing install steps
+setup_env() {
+    local env_file="${1:-.env}"
+    local example_file="${2:-.env.example}"
+
+    if [ ! -f "$env_file" ]; then
+        echo "📝 Menyalin template $example_file ke $env_file..."
+        cp "$example_file" "$env_file"
+        echo "⚠️ PENTING: Silakan buka file $env_file dan konfigurasi TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, serta PROJECT_DIR Anda sebelum menjalankan bot."
+    else
+        echo "✅ File $env_file sudah ada."
+        if ! grep -q "^PROJECT_DIR=" "$env_file"; then
+            echo "⚠️  Peringatan: Variabel PROJECT_DIR belum ditemukan di $env_file. Pastikan untuk menambahkannya (contoh: PROJECT_DIR=~/agy-workspaces/default)."
+        fi
+    fi
+
+    chmod 600 "$env_file"
+}
+
+# Sourcing guard: allow check_prerequisites and setup_env to be imported without executing install steps
 if [ -z "${BASH_SOURCE:-}" ] || [ "${BASH_SOURCE:-}" = "${0}" ]; then
     echo "🚀 Memulai Instalasi Antigravity Telemote..."
     check_prerequisites "$@" || exit 1
@@ -98,18 +116,7 @@ echo "📥 Mengunduh dependensi (termasuk faster-whisper)..."
 ./.venv/bin/pip install -r requirements.txt
 
 # 3. Setup .env file
-if [ ! -f ".env" ]; then
-    echo "📝 Menyalin template .env.example ke .env..."
-    cp .env.example .env
-    echo "⚠️ PENTING: Silakan buka file .env dan konfigurasi TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, serta PROJECT_DIR Anda sebelum menjalankan bot."
-else
-    echo "✅ File .env sudah ada."
-    if ! grep -q "^PROJECT_DIR=" .env; then
-        echo "⚠️  Peringatan: Variabel PROJECT_DIR belum ditemukan di .env. Pastikan untuk menambahkannya (contoh: PROJECT_DIR=/srv/agy-workspaces/tele-space)."
-    fi
-fi
-
-chmod 600 .env
+setup_env ".env" ".env.example"
 
 # 4. Generate Systemd Service File Dinamis
 echo "⚙️  Membuat template systemd service..."

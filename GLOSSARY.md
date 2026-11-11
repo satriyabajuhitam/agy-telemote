@@ -18,9 +18,17 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
   An active conversation context associated with a specific topic, maintaining its own trajectory history and CLI invocation state.
   _Avoid_: State, conversation, dialogue.
 
+- **Workspace Root**:
+  The designated parent directory housing managed projects and serving as the default filesystem containment boundary for Topic Bindings.
+  _Avoid_: Root folder, base directory, global folder.
+
 - **Target Project**:
-  The designated codebase directory anchored by `PROJECT_DIR` that the gateway interacts with.
-  _Avoid_: Workspace, repository, root folder.
+  The active project directory in which a Gateway or bound Topic executes agent turns, anchored by default to `PROJECT_DIR` unless overridden by a Topic Binding.
+  _Avoid_: Repository, root folder, directory path.
+
+- **Topic Binding**:
+  An explicit per-topic directory override routing a Supergroup Topic to a distinct Target Project within an allowed containment root instead of the Gateway's default Target Project.
+  _Avoid_: Folder link, symlink, workspace override, custom cwd.
 
 - **Subprocess Runner**:
   The isolated `agy` CLI process executing agent turns in `stream-json` mode under Linux process group containment.
@@ -71,7 +79,7 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
   _Avoid_: Persona, agent character, prompt preset.
 
 - **State Database**:
-  The SQLite database file (`.gateway/state.db`) colocated inside the Target Project storing Topics, Sessions, and sync milestones.
+  The SQLite database file (`.gateway/state.db`) colocated inside the Gateway's default Target Project (`PROJECT_DIR`) storing Topics, Topic Bindings, Sessions, and sync milestones.
   _Avoid_: Central database, global store.
 
 - **Presentation**:
@@ -139,7 +147,7 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
   _Avoid_: Waiting state, prompt buffer, temporary command.
 
 - **Confirmation Gate**:
-  An interactive verification barrier requiring explicit secondary approval via inline buttons before executing destructive actions (such as topic purge via `/delete`).
+  An interactive verification barrier requiring explicit secondary approval via inline buttons before executing destructive or filesystem-mutating actions (such as topic purge via `/delete` or creating missing project directories via `/bind`).
   _Avoid_: Delete guard, double check, prompt confirmation.
 
 - **Pending Action Tracker**:

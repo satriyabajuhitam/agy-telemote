@@ -25,6 +25,8 @@ A task only triggers Reactive Wakeup when the process terminates with an exit co
 1. **Prefer Synchronous Execution**: For full test runs (which take ~30–45s), set `WaitMsBeforeAsync` large enough (e.g., `45000` to `60000`) or use `-q` flag so the command completes synchronously within the turn whenever possible.
 2. **Immediate Health Check on Async Commands**: If a command is sent to the background, verify its log or process status before ending the turn. If the log is 0 bytes and progress shows `never`, the terminal may have stalled—cancel (`kill`) the task and retry immediately.
 3. **Use Explicit Shell Timeouts**: For long-running commands, guard with subshell timeouts (e.g., `timeout 90s .venv/bin/pytest -q`) so any unexpected hang terminates cleanly and triggers the wake-up mechanism.
+4. **Strictly Scoped Verification in Ticket Implementation**: Subagents and workers implementing single tickets MUST execute ONLY the targeted verification command specified in the ticket issue file. Running bare `.venv/bin/pytest` or arbitrary full repository test suites during ticket implementation is strictly prohibited to prevent context-window stalls, background task deadlocks, and cross-module test contamination.
+5. **Pytest Suite Timeout**: The test suite is configured with `pytest-timeout` (`timeout = 30` in `pyproject.toml`). Individual concurrency and async tests must wrap synchronization barriers with bounded failure timeouts (`asyncio.wait_for(event.wait(), timeout=...)`).
 
 ## Host Sandbox & Glob Constraints
 

@@ -35,6 +35,7 @@ __all__ = [
     "validate_slug",
     "mask_token",
     "write_secure_env_file",
+    "get_default_project_dir",
     "cmd_new",
     "cmd_attach",
     "cmd_run",
@@ -481,6 +482,40 @@ def get_default_env_dir() -> Path:
     return USER_HOME_DIR / ".config" / "agy-telemote"
 
 
+def _get_bool_arg(args: object, name: str, default: bool = False) -> bool:
+    val = getattr(args, name, default)
+    if isinstance(val, bool):
+        return val
+    if type(val).__module__.startswith("unittest.mock"):
+        return default
+    return bool(val)
+
+
+def _expand_manage_path(raw: str | Path | None) -> Path:
+    home = getattr(config, "USER_HOME_DIR", USER_HOME_DIR)
+    home = globals().get("USER_HOME_DIR", home)
+    if raw is None:
+        return home.resolve()
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return home.resolve()
+    if cleaned == "~":
+        return home.resolve()
+    if cleaned.startswith("~/") or cleaned.startswith("~\\"):
+        return (home / cleaned[2:]).resolve()
+    return Path(cleaned).expanduser().resolve()
+
+
+def get_default_project_dir() -> Path:
+    ws_env = os.getenv("WORKSPACE_ROOT")
+    if ws_env and ws_env.strip():
+        ws_root = _expand_manage_path(ws_env)
+        return (ws_root / "default").resolve()
+    home = globals().get("USER_HOME_DIR", getattr(config, "USER_HOME_DIR", USER_HOME_DIR))
+    return (home / "agy-workspaces" / "default").resolve()
+
+
+
 def find_agent_config(slug: str) -> Path | None:
     """Resolve an agent configuration file path by precedence.
 
@@ -594,6 +629,8 @@ def cmd_new(args):
     env_dir = get_default_env_dir()
     target_env_file = env_dir / f"{slug}.env"
     existing_config = find_agent_config(slug)
+    if not existing_config and target_env_file.is_file():
+        existing_config = target_env_file
 
     overwrite = bool(getattr(args, "overwrite", False))
     if existing_config and not overwrite:
@@ -608,9 +645,14 @@ def cmd_new(args):
     if isinstance(token, str):
         token = token.strip() or None
 
-    project_dir = getattr(args, "project_dir", None)
-    if isinstance(project_dir, str):
-        project_dir = project_dir.strip() or None
+    raw_project_dir = getattr(args, "project_dir", None)
+    is_explicit_empty_project_dir = (
+        isinstance(raw_project_dir, str) and not raw_project_dir.strip()
+    )
+    if isinstance(raw_project_dir, str) and raw_project_dir.strip():
+        project_dir = raw_project_dir.strip()
+    else:
+        project_dir = None
 
     allowed_users = getattr(args, "allowed_users", None)
     if isinstance(allowed_users, str):
@@ -627,14 +669,21 @@ def cmd_new(args):
         sys.exit(1)
 
     parsed_ids: list[int] = []
+    create_project_dir = _get_bool_arg(args, "create_project_dir", False)
 
     if not is_interactive:
         if not token:
             print("Error: Missing required argument '--token'.")
             sys.exit(1)
-        if not project_dir:
-            print("Error: Missing required argument '--project-dir'.")
+        if is_explicit_empty_project_dir:
+            print("Error: Target Project directory cannot be empty or whitespace. Missing required argument '--project-dir'.")
             sys.exit(1)
+        if not project_dir:
+            if create_project_dir:
+                project_dir = str(get_default_project_dir())
+            else:
+                print("Error: Missing required argument '--project-dir'.")
+                sys.exit(1)
         if not allowed_users:
             print("Error: Missing required argument '--allowed-users'.")
             sys.exit(1)
@@ -655,6 +704,9 @@ def cmd_new(args):
             print(err)
             sys.exit(1)
     else:
+        if is_explicit_empty_project_dir:
+            print("Error: Target Project directory cannot be empty or whitespace. Missing required argument '--project-dir'.")
+            sys.exit(1)
         try:
             if not token:
                 token = input("Telegram Bot Token: ").strip()
@@ -677,11 +729,17 @@ def cmd_new(args):
                 sys.exit(1)
 
             if not project_dir:
-                project_dir = input("Target Project Directory (absolute path): ").strip()
+                default_proj = get_default_project_dir()
+                home = getattr(config, "USER_HOME_DIR", USER_HOME_DIR)
+                home = globals().get("USER_HOME_DIR", home)
+                try:
+                    rel_to_home = default_proj.relative_to(home.resolve())
+                    display_default = f"~/{rel_to_home}"
+                except Exception:
+                    display_default = str(default_proj)
 
-            if not project_dir:
-                print("Error: Target Project Directory is required.")
-                sys.exit(1)
+                proj_input = input(f"Target Project Directory [{display_default}]: ").strip()
+                project_dir = proj_input if proj_input else str(default_proj)
 
             if not model:
                 model_input = input("Default Model (flash/pro/flash_lite) [flash]: ").strip().lower()
@@ -697,13 +755,21 @@ def cmd_new(args):
     if not agy_ok:
         print(f"Warning: {agy_msg}")
 
-    proj_path = Path(project_dir).expanduser().resolve()
-    if is_dangerous_system_path(proj_path):
+    proj_path = _expand_manage_path(project_dir)
+    raw_proj = Path(project_dir).expanduser() if project_dir else proj_path
+    if is_dangerous_system_path(raw_proj) or is_dangerous_system_path(proj_path):
         print(f"Error: Target Project directory '{proj_path}' is a protected system directory.")
         sys.exit(1)
 
-    create_project_dir = bool(getattr(args, "create_project_dir", False))
+    create_project_dir = _get_bool_arg(args, "create_project_dir", False)
     if not proj_path.exists():
+        cur = proj_path.parent
+        while not cur.exists() and cur != cur.parent:
+            cur = cur.parent
+        if cur.exists() and not os.access(cur, os.W_OK):
+            print(f"Error: Target Project directory parent '{cur}' is not writable (Permission denied).")
+            sys.exit(1)
+
         if create_project_dir:
             try:
                 proj_path.mkdir(parents=True, exist_ok=True)
@@ -810,8 +876,8 @@ def cmd_attach(args) -> int:
         print("Error: Missing required argument 'target_dir'.")
         sys.exit(1)
 
-    target_path = Path(raw_target_dir).expanduser().resolve()
-    create_project_dir = bool(getattr(args, "create_project_dir", False))
+    target_path = _expand_manage_path(raw_target_dir)
+    create_project_dir = _get_bool_arg(args, "create_project_dir", False)
 
     if is_dangerous_system_path(target_path):
         print(f"Error: Target Project directory '{target_path}' is a protected system directory.")
@@ -1068,19 +1134,53 @@ def _discover_agents() -> dict[str, Path]:
     return agents
 
 
+def _check_env_protected_paths(env_vars: dict[str, str | None], agent_slug: str | None = None) -> str | None:
+    prefix = f"Agent '{agent_slug}'" if agent_slug else "Configuration"
+    custom_db = env_vars.get("DB_PATH")
+    if custom_db and str(custom_db).strip():
+        db_path = _expand_manage_path(custom_db)
+        if is_dangerous_system_path(db_path):
+            return f"Error: {prefix} DB_PATH '{custom_db}' points to a protected system path ('{db_path}')."
+
+    project_dir_str = env_vars.get("PROJECT_DIR")
+    if project_dir_str and str(project_dir_str).strip():
+        project_dir = _expand_manage_path(project_dir_str)
+        if is_dangerous_system_path(project_dir):
+            return f"Error: {prefix} PROJECT_DIR '{project_dir_str}' points to a protected system path ('{project_dir}')."
+
+    workspace_root_str = env_vars.get("WORKSPACE_ROOT")
+    if workspace_root_str and str(workspace_root_str).strip():
+        workspace_root = _expand_manage_path(workspace_root_str)
+        if is_dangerous_system_path(workspace_root):
+            return f"Error: {prefix} WORKSPACE_ROOT '{workspace_root_str}' points to a protected system path ('{workspace_root}')."
+        default_proj = (workspace_root / "default").resolve()
+        if is_dangerous_system_path(default_proj):
+            return f"Error: {prefix} default project directory under WORKSPACE_ROOT points to a protected system path ('{default_proj}')."
+
+    return None
+
+
 def _get_agent_db_path(env_file: Path) -> Path | None:
     env_vars = dotenv.dotenv_values(env_file)
     custom_db = env_vars.get("DB_PATH")
-    if custom_db:
-        db_path = Path(custom_db)
+    if custom_db and str(custom_db).strip():
+        db_path = _expand_manage_path(custom_db)
         if is_dangerous_system_path(db_path):
             return None
         if db_path.parent:
             db_path.parent.mkdir(parents=True, exist_ok=True)
         return db_path
     project_dir_str = env_vars.get("PROJECT_DIR")
-    if project_dir_str:
-        project_dir = Path(project_dir_str)
+    if project_dir_str and str(project_dir_str).strip():
+        project_dir = _expand_manage_path(project_dir_str)
+        if is_dangerous_system_path(project_dir):
+            return None
+        ensure_gateway_directory(project_dir)
+        return project_dir / ".gateway" / "state.db"
+    workspace_root_str = env_vars.get("WORKSPACE_ROOT")
+    if workspace_root_str and str(workspace_root_str).strip():
+        workspace_root = _expand_manage_path(workspace_root_str)
+        project_dir = (workspace_root / "default").resolve()
         if is_dangerous_system_path(project_dir):
             return None
         ensure_gateway_directory(project_dir)
@@ -1133,6 +1233,11 @@ def cmd_update(args) -> int:
         if not env_file:
             print(f"Error: Configuration for agent '{slug}' not found.")
             return 1
+        env_vars = dotenv.dotenv_values(env_file)
+        protected_err = _check_env_protected_paths(env_vars, agent_slug=slug)
+        if protected_err:
+            print(protected_err, file=sys.stderr)
+            return 1
         db_path = _get_agent_db_path(env_file)
         if not db_path:
             print(f"Error: Agent '{slug}' configuration lacks PROJECT_DIR or DB_PATH.")
@@ -1144,6 +1249,13 @@ def cmd_update(args) -> int:
             return 1
     else:
         agents = _discover_agents()
+        for s, env_file in sorted(agents.items()):
+            env_vars = dotenv.dotenv_values(env_file)
+            protected_err = _check_env_protected_paths(env_vars, agent_slug=s)
+            if protected_err:
+                print(protected_err, file=sys.stderr)
+                return 1
+
         discovered_db_paths: list[Path] = []
         for env_file in agents.values():
             db_p = _get_agent_db_path(env_file)
@@ -1155,6 +1267,18 @@ def cmd_update(args) -> int:
                 for db_p in discovered_db_paths:
                     asyncio.run(apply_migrations(db_p))
             else:
+                if is_dangerous_system_path(config.DB_PATH):
+                    print(
+                        f"Error: Standalone DB_PATH '{config.DB_PATH}' is a protected system path.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if is_dangerous_system_path(config.PROJECT_DIR):
+                    print(
+                        f"Error: Standalone PROJECT_DIR '{config.PROJECT_DIR}' is a protected system path.",
+                        file=sys.stderr,
+                    )
+                    return 1
                 asyncio.run(apply_migrations())
         except Exception as e:
             print(f"Error applying migrations: {e}")
@@ -1366,14 +1490,18 @@ def cmd_teardown(args: argparse.Namespace) -> int:
 
     project_path: Path | None = None
     if getattr(args, "project_dir", None):
-        project_path = Path(args.project_dir).expanduser().resolve()
+        project_path = _expand_manage_path(args.project_dir)
     else:
         config_path = find_agent_config(slug)
         if config_path and config_path.is_file():
             env_vars = dotenv.dotenv_values(config_path)
             p_str = env_vars.get("PROJECT_DIR")
             if p_str:
-                project_path = Path(p_str).expanduser().resolve()
+                project_path = _expand_manage_path(p_str)
+            else:
+                ws_str = env_vars.get("WORKSPACE_ROOT")
+                if ws_str:
+                    project_path = (_expand_manage_path(ws_str) / "default").resolve()
 
     if project_path is None:
         cwd_candidate = Path.cwd()

@@ -46,7 +46,7 @@ Native Telegram Remote Gateway bridging Google Antigravity AI Agent to Telegram 
 
 1. **Zero External AI Keys (Native Subprocess Streaming)**
    - Operates directly through the system-native `agy` CLI using `stream-json` execution.
-   - 100% Single-Project Mode: Dedicated to a Target Project directory (`PROJECT_DIR`) with automatic Antigravity Project ID caching.
+   - Target Project Home Anchor: Dedicated to a primary directory (`PROJECT_DIR`) with automatic Antigravity Project ID caching, supporting per-topic workspace bindings or optional single-project locking (`LOCK_SINGLE_PROJECT=true`).
    - Complete process isolation with Linux `PR_SET_PDEATHSIG` process group tracking.
 
 2. **Dual-Interface Forum Topics (Threaded Project Sessions)**
@@ -151,12 +151,16 @@ The recommended first step for beginners. Runs the Gateway directly in your term
    cp .env.example .env
    nano .env
    ```
-   Configure the three core variables:
+   Configure the core variables:
    ```dotenv
    TELEGRAM_BOT_TOKEN="your_bot_token_here"
    TELEGRAM_ALLOWED_USERS="your_numeric_id_here"
-   PROJECT_DIR="/path/to/your/target/project"
+   WORKSPACE_ROOT="~/agy-workspaces"
+   PROJECT_DIR="~/agy-workspaces/default"
    ```
+
+   > [!NOTE]
+   > Workspaces default to user home (`WORKSPACE_ROOT=~/agy-workspaces`). Custom `/srv`-hosted deployments require explicit `WORKSPACE_ROOT` and `PROJECT_DIR` settings in `.env`.
 
 3. **Start the Gateway:**
    ```bash
@@ -212,7 +216,7 @@ Antigravity Telemote supports coordinating a fleet of multiple isolated agents o
    ```bash
    python3 manage.py new researcher \
      --token "123456789:ABCdefGHIjklMNOpqrsTUVwxyz" \
-     --project-dir "/srv/workspaces/deep-research" \
+     --project-dir "~/agy-workspaces/deep-research" \
      --allowed-users "123456789" \
      --model "pro"
    ```
@@ -224,6 +228,9 @@ Antigravity Telemote supports coordinating a fleet of multiple isolated agents o
    - Verifies write permissions on `PROJECT_DIR` before creating configuration files.
    - Initializes the `.gateway/` directory (`state.db`, `uploads/`, and `.gitignore`) inside the Target Project.
    - Generates and registers the systemd user service (`agy-telemote@researcher`).
+
+   > [!TIP]
+   > Target Project paths default under `~/agy-workspaces/`. Custom `/srv`-hosted deployments require explicit `WORKSPACE_ROOT` and `PROJECT_DIR` settings in `.env`.
 
 2. **Fleet Lifecycle Commands (`manage.py`):**
    - `./manage.py list` — List all provisioned agents and their service status.
@@ -269,6 +276,12 @@ Antigravity Telemote integrates natively with Google Antigravity by provisioning
 
 ### Architecture & Data Flow
 
+Antigravity Telemote operates on a **Home Anchor + Per-Topic Binding Override** model:
+- **Home Anchor (`PROJECT_DIR`):** The primary Target Project directory (defaulting to `~/agy-workspaces/default`) that hosts the agent's encapsulated `.gateway/state.db` SQLite database and default session context.
+- **Per-Topic Binding Override:** In multi-topic environments, individual Telegram topics can bind to different workspace projects located within `WORKSPACE_ROOT` (default `~/agy-workspaces`), while persisting topic state in `.gateway/state.db` at the Home Anchor.
+- **Single-Project Locking:** When `LOCK_SINGLE_PROJECT=true` is set, per-topic workspace binding overrides are disallowed, locking all topics and turns strictly to `PROJECT_DIR`.
+- **Custom Deployments:** User environments default to `~/agy-workspaces`. Custom `/srv`-hosted deployments require explicit `WORKSPACE_ROOT` and `PROJECT_DIR` settings in `.env`.
+
 ```text
 +-------------------------------------------------------------+
 |                      Host VPS Environment                   |
@@ -290,7 +303,7 @@ Antigravity Telemote integrates natively with Google Antigravity by provisioning
                                               |
        Directly mounted to Target Project     v
 +-------------------------------------------------------------+
-| TARGET PROJECT DIRECTORY (`PROJECT_DIR`)                    |
+| TARGET PROJECT DIRECTORY (`PROJECT_DIR` - Home Anchor)      |
 |                                                             |
 |  ├── .agents/plugins/agy-telemote/                          |
 |  │   ├── plugin.json       <-- Auto-discovered by agent     |
@@ -323,7 +336,7 @@ The plugin bundle contains:
 To connect an existing workspace directory to the host gateway engine and provision the workspace plugin, use the `attach` command:
 
 ```bash
-python3 manage.py attach /srv/workspaces/my-app \
+python3 manage.py attach ~/agy-workspaces/my-app \
   --slug my-agent \
   --token "123456789:ABCdefGHIjklMNOpqrsTUVwxyz" \
   --allowed-users "123456789"
@@ -334,6 +347,9 @@ The `attach` command:
 2. Copies the workspace plugin template into `.agents/plugins/agy-telemote/` without overwriting existing customizations (use `--overwrite` to force refresh).
 3. Initializes the encapsulated `.gateway/` directory with SQLite state database and upload storage.
 4. Generates an environment configuration file and registers the systemd unit (`agy-telemote@my-agent`).
+
+> [!NOTE]
+> Custom `/srv`-hosted deployments require explicit `WORKSPACE_ROOT` and `PROJECT_DIR` settings in `.env`.
 
 ---
 
@@ -362,7 +378,7 @@ With **Telegram Bot API 9.3 & 9.4**, Telegram introduced native forum topic tabs
   3. Navigate to **Threaded Mode** and select **Enabled**.
   4. Navigate to **Allow users to create topics** and toggle it to **Enabled** (required for the client "New Topic" button).
 - **Topic Lifecycle:** Tap Telegram's native **"New Topic"** button or send `/new <title>` to spawn an isolated Topic session.
-- **Independent Task Threads:** Each Topic maintains isolated Session trajectory, model configuration, and turn queues while operating on the shared `PROJECT_DIR`.
+- **Independent Task Threads:** Each Topic maintains isolated Session trajectory, model configuration, and turn queues while operating on `PROJECT_DIR` (or its bound topic workspace).
 - **Topic Deletion:** Use `/delete` inside any topic to delete the thread from Telegram and permanently purge its session state from SQLite.
 
 #### 2. Flat 1-on-1 DM (Single Continuous Session Fallback)
@@ -378,18 +394,19 @@ For collaborative teams or shared group environments:
 - Enable **Topics** in Group Settings (*Group Info → Edit → Topics → Toggle On*).
 - Add your bot to the Supergroup and promote it to **Administrator** with "Manage Topics" permission.
 - Create new Topics directly using Telegram's native **"New Topic"** button or via `/new <title>`.
-- Each Topic functions as an independent task thread with its own isolated Session trajectory, model tier, and queue, while sharing access to the underlying `PROJECT_DIR`.
+- Each Topic functions as an independent task thread with its own isolated Session trajectory, model tier, and queue, while operating on `PROJECT_DIR` (or a bound topic workspace under `WORKSPACE_ROOT`).
 - To authorize group interactions, include both your numeric user ID and the Supergroup ID (negative number, e.g. `-1001234567890`) in `TELEGRAM_ALLOWED_USERS`.
 
 ---
 
 ### How Forum Topics Function in Single-Project Mode
 
-Under 100% Single-Project Mode, the Gateway anchors entirely to `PROJECT_DIR`. Telegram forum topics provide thread-level separation for tasks and discussions within that single codebase:
-- **Zero Configuration per Topic:** Every topic created (via `/new [title]` or Telegram's native "New Topic" button in Threaded DMs or Supergroups) is immediately bound to `PROJECT_DIR`.
+When strict Single-Project Mode is enabled via `LOCK_SINGLE_PROJECT=true` (or when operating on a dedicated single repository), the Gateway anchors entirely to `PROJECT_DIR`. Telegram forum topics provide thread-level separation for tasks and discussions within that single codebase:
+- **Zero Configuration per Topic:** Every topic created (via `/new [title]` or Telegram's native "New Topic" button in Threaded DMs or Supergroups) is bound to `PROJECT_DIR`.
 - **Isolated Session History:** Each Topic maintains its own Antigravity turn trajectory, Session context, and model settings.
-- **Unified Target Project Files:** All Topics operate on the exact same Target Project directory, ensuring changes made in one session are directly visible to other threads.
+- **Unified Target Project Files:** In Single-Project Mode, all Topics operate on the exact same Target Project directory, ensuring changes made in one session are directly visible to other threads.
 - **Centralized Uploads:** Documents and photos sent in any Topic are placed in `PROJECT_DIR/.gateway/uploads/`, safely shielded by an auto-generated `.gitignore`.
+- **Home Anchor & Per-Topic Binding Default:** By default (when `LOCK_SINGLE_PROJECT=false` or unset), the Gateway operates on the **Home Anchor + Per-Topic Binding Override** model: `PROJECT_DIR` acts as the Home Anchor hosting `.gateway/state.db`, while forum topics can bind to other workspaces located under `WORKSPACE_ROOT`. When `LOCK_SINGLE_PROJECT=true` is set, per-topic workspace bindings are disallowed and all topics remain locked to `PROJECT_DIR`. Custom `/srv`-hosted deployments require explicit `WORKSPACE_ROOT` and `PROJECT_DIR` settings in `.env`.
 
 ---
 
@@ -560,7 +577,10 @@ To completely remove `agy-telemote` and all associated system artifacts from you
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | *Required* | Telegram Bot API token from `@BotFather`. |
 | `TELEGRAM_ALLOWED_USERS` | *Required* | Comma-separated allowed numeric Telegram user IDs and negative Supergroup IDs (fail-closed security). |
-| `PROJECT_DIR` | `~/agy-workspaces/default` | Target Project directory locked for all agent tasks and sessions. |
+| `WORKSPACE_ROOT` | `~/agy-workspaces` | Deterministic root directory hosting target projects and per-topic workspace bindings. |
+| `PROJECT_DIR` | `~/agy-workspaces/default` | Default Target Project and Home Anchor hosting `.gateway/state.db` (locked strictly only when `LOCK_SINGLE_PROJECT=true`). |
+| `ALLOWED_WORKSPACE_ROOTS` | *Empty* | Comma-separated allowed workspace root directories outside `WORKSPACE_ROOT`. |
+| `LOCK_SINGLE_PROJECT` | `false` | When `true`, locks the agent strictly to `PROJECT_DIR` and disallows per-topic workspace binding overrides. |
 | `DEFAULT_MODEL` | `flash` | Default model tier (`flash_lite`, `flash`, `pro`). |
 | `MAX_CONCURRENT_AGENTS` | `2` | Maximum concurrent agent execution turns across all topics. |
 | `AGY_AGENT` | *None* | Active agent instance slug/name used in multi-agent fleet deployments and systemd service names (`agy-telemote@<slug>`). |

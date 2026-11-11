@@ -14,8 +14,13 @@ def test_docker_compose_configuration():
     assert "DEFAULT_WORKSPACE_ROOT" not in raw_text, (
         "docker-compose.yml should not contain legacy DEFAULT_WORKSPACE_ROOT"
     )
-    assert "${PROJECT_DIR:-/srv/agy-workspaces/default}:${PROJECT_DIR:-/srv/agy-workspaces/default}" in raw_text, (
+    expected_proj_mount = "${PROJECT_DIR:-${HOME}/agy-workspaces/default}:${PROJECT_DIR:-/home/agyuser/agy-workspaces/default}"
+    expected_ws_mount = "${WORKSPACE_ROOT:-${HOME}/agy-workspaces}:${WORKSPACE_ROOT:-/home/agyuser/agy-workspaces}"
+    assert expected_proj_mount in raw_text, (
         "docker-compose.yml must map PROJECT_DIR volume mount"
+    )
+    assert expected_ws_mount in raw_text, (
+        "docker-compose.yml must map WORKSPACE_ROOT volume mount"
     )
 
     data = yaml.safe_load(raw_text)
@@ -26,8 +31,8 @@ def test_docker_compose_configuration():
     assert "volumes" in service
     volumes = service["volumes"]
 
-    expected_mount = "${PROJECT_DIR:-/srv/agy-workspaces/default}:${PROJECT_DIR:-/srv/agy-workspaces/default}"
-    assert expected_mount in volumes
+    assert expected_proj_mount in volumes
+    assert expected_ws_mount in volumes
 
 
 def test_install_script_syntax_and_prompts():
@@ -429,6 +434,334 @@ def test_dead_code_pruned_in_tasks_and_topics_tests():
 
     test_topics_source = (ROOT_DIR / "tests" / "test_topics.py").read_text(encoding="utf-8")
     assert "def test_truncate_topic_title_utf16_units" not in test_topics_source
+
+
+def test_path_03_templates_and_docker_compose_home_alignment():
+    """Scenario [PATH-03]: Public templates and Docker Compose align on home-based defaults."""
+    # 1. .env.example
+    env_example = ROOT_DIR / ".env.example"
+    assert env_example.is_file(), ".env.example must exist"
+    env_content = env_example.read_text(encoding="utf-8")
+
+    assert "/srv/agy-workspaces" not in env_content, (
+        ".env.example must not assign /srv/agy-workspaces as active or commented default"
+    )
+    assert "/srv does not exist" not in env_content, (
+        ".env.example must not claim /srv fallback probing"
+    )
+    assert 'WORKSPACE_ROOT="~/agy-workspaces"' in env_content, (
+        '.env.example must expose WORKSPACE_ROOT="~/agy-workspaces"'
+    )
+    assert 'PROJECT_DIR="~/agy-workspaces/default"' in env_content, (
+        '.env.example must expose PROJECT_DIR="~/agy-workspaces/default"'
+    )
+    assert "ALLOWED_WORKSPACE_ROOTS" in env_content, (
+        ".env.example must expose ALLOWED_WORKSPACE_ROOTS"
+    )
+    assert 'LOCK_SINGLE_PROJECT="false"' in env_content, (
+        '.env.example must expose LOCK_SINGLE_PROJECT="false"'
+    )
+
+    # 2. environments/example.env
+    example_env = ROOT_DIR / "environments" / "example.env"
+    assert example_env.is_file(), "environments/example.env must exist"
+    agent_env_content = example_env.read_text(encoding="utf-8")
+
+    assert "/srv/agy-workspaces" not in agent_env_content, (
+        "environments/example.env must not assign /srv/agy-workspaces as active or commented default"
+    )
+    assert 'PROJECT_DIR="~/agy-workspaces/my-agent-workspace"' in agent_env_content or (
+        'PROJECT_DIR="~/agy-workspaces/' in agent_env_content
+    ), "environments/example.env must use home-based default for PROJECT_DIR"
+    assert "DB_PATH=" in agent_env_content and "~/agy-workspaces/" in agent_env_content, (
+        "environments/example.env must use home-based default for DB_PATH example"
+    )
+    assert "WORKSPACE_ROOT" in agent_env_content, (
+        "environments/example.env must expose WORKSPACE_ROOT"
+    )
+    assert "ALLOWED_WORKSPACE_ROOTS" in agent_env_content, (
+        "environments/example.env must expose ALLOWED_WORKSPACE_ROOTS"
+    )
+    assert "LOCK_SINGLE_PROJECT" in agent_env_content, (
+        "environments/example.env must expose LOCK_SINGLE_PROJECT"
+    )
+
+    # 3. docker-compose.yml
+    dc_file = ROOT_DIR / "docker-compose.yml"
+    assert dc_file.is_file(), "docker-compose.yml must exist"
+    dc_content = dc_file.read_text(encoding="utf-8")
+
+    assert "/srv/agy-workspaces" not in dc_content, (
+        "docker-compose.yml must not contain /srv/agy-workspaces mounts"
+    )
+
+    expected_ws_mount = (
+        "${WORKSPACE_ROOT:-${HOME}/agy-workspaces}:${WORKSPACE_ROOT:-/home/agyuser/agy-workspaces}"
+    )
+    expected_proj_mount = (
+        "${PROJECT_DIR:-${HOME}/agy-workspaces/default}:${PROJECT_DIR:-/home/agyuser/agy-workspaces/default}"
+    )
+
+    assert expected_ws_mount in dc_content, (
+        f"docker-compose.yml must contain WORKSPACE_ROOT mount: {expected_ws_mount}"
+    )
+    assert expected_proj_mount in dc_content, (
+        f"docker-compose.yml must contain PROJECT_DIR mount: {expected_proj_mount}"
+    )
+
+    dc_data = yaml.safe_load(dc_content)
+    service_volumes = dc_data["services"]["agy-telemote"]["volumes"]
+    assert expected_ws_mount in service_volumes
+    assert expected_proj_mount in service_volumes
+
+
+def test_edge_path_01_home_anchor_encapsulation_and_manage_py_tilde_expansion(monkeypatch, tmp_path):
+    """Scenario [EDGE-PATH-01]: Home Anchor encapsulation and manage.py tilde expansion remain intact."""
+    import importlib
+    import warnings
+    from unittest.mock import patch, AsyncMock
+    from src import config
+    import manage
+
+    # Setup isolated home directory
+    fake_home = (tmp_path / "fake_home").resolve()
+    fake_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+
+    # 1. Test src/config.py Home Anchor encapsulation when PROJECT_DIR has tilde and DB_PATH is unset
+    monkeypatch.setenv("PROJECT_DIR", "~/agy-workspaces/default")
+    monkeypatch.delenv("DB_PATH", raising=False)
+    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+    importlib.reload(config)
+
+    assert config.PROJECT_DIR == (fake_home / "agy-workspaces" / "default").resolve()
+    assert config.GATEWAY_DIR == config.PROJECT_DIR / ".gateway"
+    assert config.DB_PATH == config.GATEWAY_DIR / "state.db"
+    assert config.UPLOADS_DIR == config.GATEWAY_DIR / "uploads"
+
+    # Deprecated config.DEFAULT_WORKSPACE_ROOT must emit DeprecationWarning and return PROJECT_DIR.parent
+    with warnings.catch_warnings(record=True) as recorded_warnings:
+        warnings.simplefilter("always")
+        legacy_ws = config.DEFAULT_WORKSPACE_ROOT
+        assert legacy_ws == config.PROJECT_DIR.parent
+        assert any(
+            issubclass(w.category, DeprecationWarning)
+            and "DEFAULT_WORKSPACE_ROOT is deprecated" in str(w.message)
+            for w in recorded_warnings
+        )
+
+    # 2. Test src/config.py when DB_PATH is explicitly set with tilde
+    monkeypatch.setenv("DB_PATH", "~/agy-workspaces/default/.gateway/state.db")
+    importlib.reload(config)
+    assert config.DB_PATH == (fake_home / "agy-workspaces" / "default" / ".gateway" / "state.db").resolve()
+    assert "~" not in str(config.DB_PATH)
+
+    # 3. Test manage.py _get_agent_db_path tilde expansion with explicit DB_PATH
+    env_dir = fake_home / ".config" / "agy-telemote"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    agent_env_file = env_dir / "test-agent.env"
+    agent_env_file.write_text(
+        'AGY_AGENT="test-agent"\n'
+        'DB_PATH="~/custom-agent/.gateway/state.db"\n',
+        encoding="utf-8",
+    )
+
+    db_path = manage._get_agent_db_path(agent_env_file)
+    expected_db = (fake_home / "custom-agent" / ".gateway" / "state.db").resolve()
+    assert db_path == expected_db, f"Expected {expected_db}, got {db_path}"
+
+    # 4. Test manage.py _get_agent_db_path tilde expansion with PROJECT_DIR
+    agent_env_file.write_text(
+        'AGY_AGENT="test-agent"\n'
+        'PROJECT_DIR="~/custom-agent"\n',
+        encoding="utf-8",
+    )
+    db_path_proj = manage._get_agent_db_path(agent_env_file)
+    assert db_path_proj == expected_db, f"Expected {expected_db}, got {db_path_proj}"
+
+    # 5. Test manage.py _get_agent_db_path when PROJECT_DIR is omitted but WORKSPACE_ROOT is configured
+    agent_env_file.write_text(
+        'AGY_AGENT="test-agent"\n'
+        'WORKSPACE_ROOT="~/custom-root"\n',
+        encoding="utf-8",
+    )
+    db_path_ws = manage._get_agent_db_path(agent_env_file)
+    expected_ws_db = (fake_home / "custom-root" / "default" / ".gateway" / "state.db").resolve()
+    assert db_path_ws == expected_ws_db, f"Expected {expected_ws_db}, got {db_path_ws}"
+
+    # 6. Test manage.py cmd_update resolves (WORKSPACE_ROOT / "default") when PROJECT_DIR is omitted
+    import argparse
+    update_args = argparse.Namespace(slug="test-agent")
+    with patch("manage.apply_migrations", new_callable=AsyncMock) as mock_migrate, \
+         patch("manage.run_systemctl") as mock_systemctl, \
+         patch("manage.subprocess.run") as mock_subproc:
+        mock_systemctl.return_value.returncode = 0
+        mock_subproc.return_value.returncode = 0
+        res = manage.cmd_update(update_args)
+        assert res == 0
+        mock_migrate.assert_awaited_once_with(expected_ws_db)
+
+    # 7. Test manage.py cmd_teardown expands ~/ against user home directory
+    teardown_args = argparse.Namespace(
+        slug="test-agent",
+        project_dir=None,
+        purge_data=False,
+    )
+    with patch("manage.is_systemd_available", return_value=False), \
+         patch("manage.verify_no_runner_processes", return_value=True):
+        res_td = manage.cmd_teardown(teardown_args)
+        assert res_td == 0
+
+
+def test_readme_configuration_reference_doc_03():
+    """Scenario [DOC-03]: Configuration Reference Coverage in README.md."""
+    readme_file = ROOT_DIR / "README.md"
+    assert readme_file.exists(), "README.md must exist"
+    content = readme_file.read_text(encoding="utf-8")
+
+    # Locate Configuration Reference section
+    assert "### Configuration Reference (`.env`)" in content
+    config_section = content.split("### Configuration Reference (`.env`)")[1].split("\n---\n")[0]
+
+    import re
+
+    # Parse table rows: | `VAR` | default | description |
+    rows = re.findall(r"\|\s*`([A-Z0-9_]+)`\s*\|\s*([^|]+)\|\s*([^|]+)\|", config_section)
+    table_vars = {var: (default.strip(), desc.strip()) for var, default, desc in rows}
+
+    baseline_and_new_vars = [
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_USERS",
+        "WORKSPACE_ROOT",
+        "PROJECT_DIR",
+        "ALLOWED_WORKSPACE_ROOTS",
+        "LOCK_SINGLE_PROJECT",
+        "DEFAULT_MODEL",
+        "MAX_CONCURRENT_AGENTS",
+        "STT_IDLE_TTL",
+        "AGY_AGENT",
+        "AGY_ENV_FILE",
+        "AGY_BIN",
+        "BRAIN_DIR",
+        "ANTIGRAVITY_LS_ADDRESS",
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "WHISPER_MODEL",
+        "WHISPER_DEVICE",
+        "WHISPER_COMPUTE_TYPE",
+        "ENABLE_VOICE",
+        "DB_PATH",
+        "LOG_LEVEL",
+    ]
+
+    for var in baseline_and_new_vars:
+        assert var in table_vars, f"Variable `{var}` must be documented in Configuration Reference table"
+
+    # WORKSPACE_ROOT default ~/agy-workspaces
+    ws_default, ws_desc = table_vars["WORKSPACE_ROOT"]
+    assert "~/agy-workspaces" in ws_default
+
+    # ALLOWED_WORKSPACE_ROOTS default empty
+    allowed_default, allowed_desc = table_vars["ALLOWED_WORKSPACE_ROOTS"]
+    assert any(token in allowed_default.lower() for token in ["empty", "none", "*empty*", "*none*"])
+
+    # LOCK_SINGLE_PROJECT default false
+    lock_default, lock_desc = table_vars["LOCK_SINGLE_PROJECT"]
+    assert "false" in lock_default.lower()
+
+    # PROJECT_DIR description: default Target Project and Home Anchor hosting .gateway/state.db (locked strictly only when LOCK_SINGLE_PROJECT=true)
+    proj_default, proj_desc = table_vars["PROJECT_DIR"]
+    assert "Home Anchor" in proj_desc
+    assert ".gateway/state.db" in proj_desc
+    assert "LOCK_SINGLE_PROJECT" in proj_desc
+
+
+def test_readme_home_first_quickstart_and_custom_root_doc_04():
+    """Scenario [DOC-04] and [ERR-DOC-01]: Home-First Quickstart Examples & Explicit Custom Root Guidance."""
+    readme_file = ROOT_DIR / "README.md"
+    assert readme_file.exists(), "README.md must exist"
+    content = readme_file.read_text(encoding="utf-8")
+
+    # 1. CLI examples in Quickstart / Fleet Coordinator / Workspace Plugin Integration
+    # must use public home-based paths (~/agy-workspaces/...) rather than assuming /srv/workspaces/...
+    assert "/srv/workspaces" not in content, (
+        "README.md CLI examples should not assume /srv/workspaces/ paths"
+    )
+    assert "python3 manage.py new researcher" in content
+    assert "~/agy-workspaces/deep-research" in content
+    assert "python3 manage.py attach ~/agy-workspaces/my-app" in content
+
+    # 2. Explain the Home Anchor + Per-Topic Binding Override model alongside optional LOCK_SINGLE_PROJECT=true
+    assert "Home Anchor" in content
+    assert "Per-Topic Binding" in content or "per-topic binding" in content.lower()
+    assert "LOCK_SINGLE_PROJECT" in content
+
+    # 3. Custom /srv-hosted deployments require explicit WORKSPACE_ROOT and PROJECT_DIR in .env
+    import re
+
+    srv_guidance_found = (
+        re.search(r"/srv[^\n]*require[^\n]*WORKSPACE_ROOT", content, re.IGNORECASE)
+        or re.search(r"custom[^\n]*/srv[^\n]*WORKSPACE_ROOT", content, re.IGNORECASE)
+        or re.search(r"WORKSPACE_ROOT[^\n]*/srv", content, re.IGNORECASE)
+        or "/srv-hosted deployments require explicit" in content
+        or "/srv-hosted deployments require explicit `WORKSPACE_ROOT` and `PROJECT_DIR`" in content
+    )
+    assert srv_guidance_found, (
+        "README.md must state that custom /srv-hosted deployments require explicit WORKSPACE_ROOT and PROJECT_DIR in .env"
+    )
+
+    # 4. [ERR-DOC-01] Drift guards:
+    # Must NOT claim that agy-telemote auto-detects /srv/agy-workspaces implicitly
+    assert not re.search(r"auto-detect[^\n]*/srv", content, re.IGNORECASE), (
+        "README.md must not claim auto-detection of /srv paths"
+    )
+    assert not re.search(r"implicitly[^\n]*/srv", content, re.IGNORECASE), (
+        "README.md must not claim implicit detection of /srv paths"
+    )
+
+
+def test_readme_claim_guard_err_doc_01():
+    """Scenario [ERR-DOC-01]: Documentation Drift Guard Against Implicit /srv Auto-Detection Claims.
+
+    - README.md MUST NOT claim that agy-telemote auto-detects /srv/agy-workspaces implicitly.
+    - README.md MUST NOT present unconditional Single-Project Mode as disallowing Topic Bindings
+      when LOCK_SINGLE_PROJECT is unset or false.
+    """
+    readme_file = ROOT_DIR / "README.md"
+    assert readme_file.exists(), "README.md must exist"
+    content = readme_file.read_text(encoding="utf-8")
+
+    import re
+
+    # 1. Anti-drift: Must NOT claim auto-detection or implicit detection of /srv or /srv/agy-workspaces
+    assert not re.search(r"auto-detect[^\n]*/srv", content, re.IGNORECASE), (
+        "README.md must not claim auto-detection of /srv paths"
+    )
+    assert not re.search(r"implicitly[^\n]*/srv", content, re.IGNORECASE), (
+        "README.md must not claim implicit detection of /srv paths"
+    )
+    assert not re.search(r"/srv/agy-workspaces[^\n]*auto-detect", content, re.IGNORECASE), (
+        "README.md must not claim /srv/agy-workspaces is auto-detected"
+    )
+
+    # 2. Claim guard: Must NOT claim unconditional "100% Single-Project Mode"
+    assert not re.search(r"100%\s+Single-Project\s+Mode", content, re.IGNORECASE), (
+        "README.md must not claim unconditional '100% Single-Project Mode'"
+    )
+
+    # 3. Claim guard: Must NOT present Single-Project Mode as unconditional or disallowing Topic Bindings
+    # without LOCK_SINGLE_PROJECT=true
+    assert not re.search(r"Under Single-Project Mode \(or when `LOCK_SINGLE_PROJECT=true` is enabled\)", content), (
+        "README.md must not present Single-Project Mode as the default/unconditional mode"
+    )
+
+    # 4. Positive verification: Must document Home Anchor + Per-Topic Binding model alongside LOCK_SINGLE_PROJECT
+    assert "Home Anchor" in content
+    assert "LOCK_SINGLE_PROJECT" in content
+
+
+
 
 
 
