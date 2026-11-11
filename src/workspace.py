@@ -1,10 +1,16 @@
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import logging
 from pathlib import Path
-from typing import Optional
+import secrets
+import threading
+import time
+from typing import Callable, Optional
 import unicodedata
 
 from src import config
+
+logger = logging.getLogger(__name__)
 
 PROTECTED_SYSTEM_ROOTS = frozenset(
     {
@@ -36,6 +42,171 @@ class ResolvedWorkspace:
     is_home_anchor: bool
     exists: bool
     raw_input: str = ""
+
+
+@dataclass(frozen=True)
+class PendingBindRequest:
+    token: str
+    chat_id: int
+    thread_id: int
+    user_id: int
+    target_path: Path
+    created_at: float = field(default_factory=time.monotonic)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.target_path, Path):
+            object.__setattr__(self, "target_path", Path(self.target_path))
+
+
+class PendingBindTracker:
+    """In-memory ephemeral tracker for missing-directory Confirmation Gates with 5-minute TTL."""
+
+    DEFAULT_TTL: float = 300.0  # 5 minutes / 300 seconds
+
+    _default: Optional["PendingBindTracker"] = None
+    _default_lock: threading.Lock = threading.Lock()
+
+    def __init__(
+        self,
+        ttl: float = 300.0,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.ttl = ttl
+        self.clock_fn = clock_fn
+        self._requests: dict[str, PendingBindRequest] = {}
+        self._lock = threading.RLock()
+        self.register = self.register_request  # type: ignore[assignment]
+        self.get = self.get_request  # type: ignore[assignment]
+        self.consume = self.consume_request  # type: ignore[assignment]
+        self.remove = self.remove_request  # type: ignore[assignment]
+        self.clear = self.clear_requests  # type: ignore[assignment]
+        self.get_pending = self.get_pending_request  # type: ignore[assignment]
+
+    @classmethod
+    def get_default(cls) -> "PendingBindTracker":
+        with cls._default_lock:
+            if cls._default is None:
+                cls._default = cls()
+            return cls._default
+
+    @classmethod
+    def reset_default(cls) -> None:
+        with cls._default_lock:
+            cls._default = None
+
+    @classmethod
+    def set_default(cls, tracker: Optional["PendingBindTracker"]) -> None:
+        with cls._default_lock:
+            cls._default = tracker
+
+    def register_request(
+        self,
+        chat_id: int,
+        thread_id: int,
+        user_id: int,
+        target_path: Path | str,
+        token: Optional[str] = None,
+    ) -> PendingBindRequest:
+        with self._lock:
+            self._prune_expired_locked()
+            tok = token or secrets.token_hex(16)
+            path_obj = Path(target_path).resolve() if not isinstance(target_path, Path) else target_path
+            req = PendingBindRequest(
+                token=tok,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                user_id=user_id,
+                target_path=path_obj,
+                created_at=self.clock_fn(),
+            )
+            self._requests[tok] = req
+            return req
+
+    def get_request(self, token: str) -> Optional[PendingBindRequest]:
+        with self._lock:
+            req = self._requests.get(token)
+            if not req:
+                return None
+            if (self.clock_fn() - req.created_at) > self.ttl:
+                del self._requests[token]
+                return None
+            return req
+
+    def consume_request(self, token: str) -> Optional[PendingBindRequest]:
+        with self._lock:
+            req = self._requests.pop(token, None)
+            if not req:
+                return None
+            if (self.clock_fn() - req.created_at) > self.ttl:
+                return None
+            return req
+
+    def remove_request(self, token: str) -> Optional[PendingBindRequest]:
+        with self._lock:
+            return self._requests.pop(token, None)
+
+    def clear_requests(self) -> None:
+        with self._lock:
+            self._requests.clear()
+
+    def get_pending_request(self, chat_id: int, thread_id: int) -> Optional[PendingBindRequest]:
+        with self._lock:
+            now = self.clock_fn()
+            for tok, req in list(self._requests.items()):
+                if req.chat_id == chat_id and req.thread_id == thread_id:
+                    if (now - req.created_at) > self.ttl:
+                        del self._requests[tok]
+                        return None
+                    return req
+            return None
+
+    def prune_expired(self) -> int:
+        with self._lock:
+            return self._prune_expired_locked()
+
+    def _prune_expired_locked(self) -> int:
+        now = self.clock_fn()
+        expired = [t for t, r in self._requests.items() if (now - r.created_at) > self.ttl]
+        for t in expired:
+            del self._requests[t]
+        return len(expired)
+
+    @classmethod
+    def register(
+        cls,
+        chat_id: int,
+        thread_id: int,
+        user_id: int,
+        target_path: Path | str,
+        token: Optional[str] = None,
+    ) -> PendingBindRequest:
+        return cls.get_default().register_request(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            user_id=user_id,
+            target_path=target_path,
+            token=token,
+        )
+
+    @classmethod
+    def get(cls, token: str) -> Optional[PendingBindRequest]:
+        return cls.get_default().get_request(token)
+
+    @classmethod
+    def consume(cls, token: str) -> Optional[PendingBindRequest]:
+        return cls.get_default().consume_request(token)
+
+    @classmethod
+    def remove(cls, token: str) -> Optional[PendingBindRequest]:
+        return cls.get_default().remove_request(token)
+
+    @classmethod
+    def clear(cls) -> None:
+        cls.get_default().clear_requests()
+
+    @classmethod
+    def get_pending(cls, chat_id: int, thread_id: int) -> Optional[PendingBindRequest]:
+        return cls.get_default().get_pending_request(chat_id, thread_id)
 
 
 def _normalize_root(p: Path | str) -> Path:
@@ -300,3 +471,40 @@ def is_workspace_contained(
         return True
     except (WorkspaceContainmentError, ValueError):
         return False
+
+
+def ensure_project_gateway_gitignore(target_project: Path | str) -> None:
+    """Ensure .gateway/ is listed in target_project's .gitignore idempotently.
+
+    Preserves existing rules and trailing newlines, creating .gitignore if missing.
+    Logs warning on PermissionError / OSError without raising.
+    """
+    proj_path = Path(target_project).resolve()
+    gitignore_path = proj_path / ".gitignore"
+    try:
+        if not gitignore_path.exists():
+            gitignore_path.write_text(".gateway/\n", encoding="utf-8")
+            return
+
+        content = gitignore_path.read_text(encoding="utf-8")
+        lines = [line.strip() for line in content.splitlines()]
+
+        ignored_patterns = {".gateway", ".gateway/", "/.gateway", "/.gateway/"}
+        if any(line in ignored_patterns for line in lines):
+            return
+
+        if not content:
+            new_content = ".gateway/\n"
+        elif content.endswith("\n"):
+            new_content = content + ".gateway/\n"
+        else:
+            new_content = content + "\n.gateway/\n"
+
+        gitignore_path.write_text(new_content, encoding="utf-8")
+    except (PermissionError, OSError) as exc:
+        logger.warning(
+            "Failed to ensure .gateway/ in .gitignore for target project %s: %s",
+            proj_path,
+            exc,
+        )
+

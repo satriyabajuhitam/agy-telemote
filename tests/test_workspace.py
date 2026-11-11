@@ -6,6 +6,8 @@ import unicodedata
 import pytest
 from src import config
 from src.workspace import (
+    PendingBindRequest,
+    PendingBindTracker,
     ResolvedWorkspace,
     WorkspaceContainmentError,
     get_allowed_containment_roots,
@@ -676,3 +678,91 @@ def test_err_jail_02_system_roots_and_containment_rejection(
             ]
         ), f"Expected containment violation explanation for {target!r}, got: {exc_info.value}"
         assert is_workspace_contained(target) is False
+
+
+def test_pending_bind_tracker_registration_and_get(tmp_path: Path) -> None:
+    """PendingBindTracker registers, retrieves, and checks existence of requests."""
+    PendingBindTracker.clear()
+    target = tmp_path / "my-project"
+    req = PendingBindTracker.register(
+        chat_id=-1001,
+        thread_id=55,
+        user_id=123,
+        target_path=target,
+    )
+    assert isinstance(req, PendingBindRequest)
+    assert len(req.token) >= 16
+    assert req.chat_id == -1001
+    assert req.thread_id == 55
+    assert req.user_id == 123
+    assert req.target_path == target
+
+    fetched = PendingBindTracker.get(req.token)
+    assert fetched == req
+
+    assert PendingBindTracker.get("non-existent-token") is None
+    by_topic = PendingBindTracker.get_pending(-1001, 55)
+    assert by_topic == req
+    assert PendingBindTracker.get_pending(-1001, 999) is None
+
+
+def test_pending_bind_tracker_atomic_consume(tmp_path: Path) -> None:
+    """PendingBindTracker.consume removes token atomically on first consumption."""
+    PendingBindTracker.clear()
+    target = tmp_path / "project-a"
+    req = PendingBindTracker.register(
+        chat_id=-1001,
+        thread_id=10,
+        user_id=456,
+        target_path=target,
+    )
+    # First consume succeeds
+    consumed = PendingBindTracker.consume(req.token)
+    assert consumed == req
+
+    # Second consume returns None
+    assert PendingBindTracker.consume(req.token) is None
+    assert PendingBindTracker.get(req.token) is None
+
+
+def test_pending_bind_tracker_ttl_expiration(tmp_path: Path) -> None:
+    """PendingBindTracker respects TTL and prunes expired tokens."""
+    current_time = 1000.0
+
+    def fake_clock() -> float:
+        return current_time
+
+    tracker = PendingBindTracker(ttl=300.0, clock_fn=fake_clock)
+    target = tmp_path / "expiring-proj"
+    req = tracker.register(
+        chat_id=-1001,
+        thread_id=20,
+        user_id=789,
+        target_path=target,
+    )
+
+    # At 299s, still valid
+    current_time = 1299.0
+    assert tracker.get(req.token) is not None
+
+    # At 301s, expired
+    current_time = 1301.0
+    assert tracker.get(req.token) is None
+    assert tracker.consume(req.token) is None
+
+
+def test_pending_bind_tracker_remove_and_clear(tmp_path: Path) -> None:
+    """PendingBindTracker remove and clear functionality."""
+    PendingBindTracker.clear()
+    target = tmp_path / "proj-b"
+    req = PendingBindTracker.register(-1001, 30, 111, target)
+    assert PendingBindTracker.get(req.token) is not None
+
+    removed = PendingBindTracker.remove(req.token)
+    assert removed == req
+    assert PendingBindTracker.get(req.token) is None
+
+    PendingBindTracker.register(-1001, 31, 111, target)
+    PendingBindTracker.clear()
+    assert PendingBindTracker.get_pending(-1001, 31) is None
+

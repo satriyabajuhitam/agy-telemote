@@ -28,7 +28,7 @@ from typing import (
 
 from telegram import ForceReply
 
-from . import config, db, stt
+from . import config, db, stt, workspace
 from .presentation import sync_topic_title, truncate_topic_title
 
 logger = logging.getLogger(__name__)
@@ -302,10 +302,19 @@ class UploadStorage:
 
     def _ensure_storage_dir(self) -> None:
         """Ensures uploads directory and automated .gitignore exist."""
-        self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        created = not self.uploads_dir.exists()
+        self.uploads_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if created:
+            try:
+                self.uploads_dir.chmod(0o700)
+            except OSError:
+                pass
         gitignore_path = self.uploads_dir / ".gitignore"
         if not gitignore_path.exists():
-            gitignore_path.write_text("*\n!.gitignore\n", encoding="utf-8")
+            try:
+                gitignore_path.write_text("*\n!.gitignore\n", encoding="utf-8")
+            except OSError:
+                pass
 
     def resolve_safe_path(
         self,
@@ -930,6 +939,7 @@ class _MediaGroupBuffer:
     successful_paths: set[Path] = field(default_factory=set)
     cancelled: bool = False
     leading_message: Any = None
+    storage: Optional[UploadStorage] = None
 
 
 class AlbumDebouncer:
@@ -944,6 +954,7 @@ class AlbumDebouncer:
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
         directive_tracker: Optional[PendingDirectiveTracker] = None,
+        storage_resolver: Optional[Callable[[int, int], Awaitable[UploadStorage]]] = None,
     ) -> None:
         self.storage = storage
         self.on_ingested = on_ingested
@@ -952,6 +963,7 @@ class AlbumDebouncer:
         self.sleep_fn = sleep_fn
         self.clock_fn = clock_fn
         self._directive_tracker = directive_tracker
+        self.storage_resolver = storage_resolver
         self._buffers: dict[str, _MediaGroupBuffer] = {}
 
     @property
@@ -998,7 +1010,8 @@ class AlbumDebouncer:
 
             await asyncio.wait_for(_do_download(), timeout=self.download_timeout)
 
-            if target_path.exists() and self.storage.prune_if_empty(target_path):
+            active_storage = buf.storage or self.storage
+            if target_path.exists() and active_storage.prune_if_empty(target_path):
                 logger.warning("Rejected/pruned 0-byte %s: %s", item_type, target_path)
                 buf.failed_count += 1
                 return
@@ -1102,7 +1115,12 @@ class AlbumDebouncer:
         )
         await self.on_ingested(ingested)
 
-    async def add_message(self, message: Any, bot: Any) -> None:
+    async def add_message(
+        self,
+        message: Any,
+        bot: Any,
+        storage: Optional[UploadStorage] = None,
+    ) -> None:
         """Synchronously registers buffer on arrival and coordinates trailing-edge download synchronization."""
         media_group_id = getattr(message, "media_group_id", None)
         if media_group_id is None:
@@ -1131,10 +1149,28 @@ class AlbumDebouncer:
                 bot=tg_bot,
                 created_at=self.clock_fn(),
                 leading_message=message,
+                storage=storage,
             )
         buf = self._buffers[key]
+        if buf.storage is None and storage is not None:
+            buf.storage = storage
         if buf.leading_message is None and message is not None:
             buf.leading_message = message
+
+        if buf.storage is None:
+            if self.storage_resolver is not None:
+                try:
+                    buf.storage = await self.storage_resolver(chat_id, thread_id)
+                except Exception as exc:
+                    logger.error("Failed to resolve storage in album debouncer: %s", exc)
+                    await self._safe_reply_text(
+                        message,
+                        "⚠️ Target project workspace is inaccessible or invalid.",
+                    )
+                    buf.failed_count += 1
+                    return
+            else:
+                buf.storage = self.storage
 
         # 2. Maximum 10-item cap boundary
         if buf.item_count >= 10:
@@ -1157,10 +1193,11 @@ class AlbumDebouncer:
         if not doc and not photo:
             return
 
+        active_storage = buf.storage or self.storage
         if doc:
             item_type = "document"
             try:
-                target_path = self.storage.resolve_safe_path(
+                target_path = active_storage.resolve_safe_path(
                     raw_filename=getattr(doc, "file_name", None),
                     file_id=getattr(doc, "file_id", "doc"),
                     existing_in_batch=buf.target_paths,
@@ -1181,8 +1218,9 @@ class AlbumDebouncer:
                 best_photo = photo[-1]
             else:
                 best_photo = photo
-            file_id = getattr(best_photo, "file_id", "photo")
-            target_path = self.storage.get_photo_path(file_id)
+            raw_fid = getattr(best_photo, "file_id", "photo")
+            file_id = str(raw_fid) if raw_fid else "photo"
+            target_path = active_storage.get_photo_path(file_id)
             buf.target_paths.add(target_path)
             buf.ordered_target_paths.append(target_path)
 
@@ -1280,9 +1318,12 @@ class MessageIntake:
         download_timeout: float = 30.0,
         directive_tracker: Optional[PendingDirectiveTracker] = None,
         action_tracker: Optional[PendingActionTracker] = None,
+        db_path: Optional[Path] = None,
     ) -> None:
         self._uploads_dir = Path(uploads_dir).resolve()
         self.storage = UploadStorage(self._uploads_dir)
+        self.db_path = db_path
+        self._topic_storages: dict[Path, UploadStorage] = {self._uploads_dir: self.storage}
         self.on_ingested = on_ingested
         self.transcriber = transcriber
         self.debounce_window = debounce_window
@@ -1300,6 +1341,7 @@ class MessageIntake:
             sleep_fn=self.sleep_fn,
             clock_fn=self.clock_fn,
             directive_tracker=self._directive_tracker,
+            storage_resolver=self.resolve_topic_storage,
         )
 
     @property
@@ -1332,6 +1374,82 @@ class MessageIntake:
     def uploads_dir(self, value: Path) -> None:
         self._uploads_dir = Path(value).resolve()
         self.storage.uploads_dir = self._uploads_dir
+        self._topic_storages[self._uploads_dir] = self.storage
+
+    async def resolve_topic_storage(self, chat_id: int, thread_id: int) -> UploadStorage:
+        """Resolve topic-scoped UploadStorage instance.
+
+        When LOCK_SINGLE_PROJECT is True or topic is not bound to a workspace outside
+        PROJECT_DIR, returns self.storage (global uploads_dir).
+        When bound outside PROJECT_DIR, verifies containment and target existence (failing closed
+        if absent or invalid), ensures target_project/.gateway/uploads exists with mode 0700 and
+        target_project/.gitignore includes .gateway/, then returns topic-scoped UploadStorage.
+        """
+        if getattr(config, "LOCK_SINGLE_PROJECT", False):
+            return self.storage
+
+        try:
+            topic = await db.get_topic(chat_id, thread_id, db_path=self.db_path)
+        except Exception as exc:
+            logger.warning(
+                "Error retrieving topic (%s, %s) for storage resolution: %s",
+                chat_id,
+                thread_id,
+                exc,
+            )
+            return self.storage
+
+        if not topic:
+            return self.storage
+
+        ws_str = topic.get("workspace_path")
+        if not ws_str:
+            return self.storage
+
+        resolved = workspace.resolve_workspace_target(ws_str)
+
+        if resolved.is_home_anchor:
+            return self.storage
+
+        target_project = resolved.path
+        if not target_project.is_dir():
+            logger.error(
+                "Bound target project directory does not exist for topic (%s, %s): %s",
+                chat_id,
+                thread_id,
+                target_project,
+            )
+            raise FileNotFoundError(
+                f"Bound target project directory does not exist: {target_project}"
+            )
+
+        gateway_dir = target_project / ".gateway"
+        created_gw = not gateway_dir.exists()
+        gateway_dir.mkdir(mode=0o700, exist_ok=True)
+        if created_gw:
+            try:
+                gateway_dir.chmod(0o700)
+            except OSError:
+                pass
+
+        uploads_dir = gateway_dir / "uploads"
+        created_up = not uploads_dir.exists()
+        uploads_dir.mkdir(mode=0o700, exist_ok=True)
+        if created_up:
+            try:
+                uploads_dir.chmod(0o700)
+            except OSError:
+                pass
+
+        workspace.ensure_project_gateway_gitignore(target_project)
+
+        resolved_uploads = uploads_dir.resolve()
+        if resolved_uploads in self._topic_storages:
+            return self._topic_storages[resolved_uploads]
+
+        storage = UploadStorage(resolved_uploads)
+        self._topic_storages[resolved_uploads] = storage
+        return storage
 
     async def shutdown(self, timeout: float = 2.0) -> None:
         """Gracefully flushes in-flight album debouncing and awaits downloads within timeout.
@@ -1395,6 +1513,7 @@ class MessageIntake:
         tg_bot: Any,
         message: Optional[Any] = None,
         envelope: Optional[str] = None,
+        storage: Optional[UploadStorage] = None,
     ) -> None:
         if not tg_bot:
             logger.error("No bot available to download %s %s", item_type, file_id)
@@ -1435,7 +1554,8 @@ class MessageIntake:
                     pass
             return
 
-        if self.storage.prune_if_empty(target_path):
+        active_storage = storage or self.storage
+        if active_storage.prune_if_empty(target_path):
             logger.warning("Rejected/pruned 0-byte %s: %s", item_type, target_path)
             return
 
@@ -1548,7 +1668,18 @@ class MessageIntake:
                     "🎧 _Listening to voice note..._",
                     parse_mode="Markdown",
                 )
-                voice_path = self.storage.get_voice_path(voice_file_id)
+                try:
+                    storage = await self.resolve_topic_storage(chat_id, thread_id)
+                except Exception as exc:
+                    logger.error("Failed to resolve storage for voice note: %s", exc)
+                    error_msg = "⚠️ Target project workspace is inaccessible or invalid."
+                    if status_msg:
+                        await self._safe_edit_text(status_msg, error_msg)
+                    else:
+                        await self._safe_reply_text(message, error_msg)
+                    return
+
+                voice_path = storage.get_voice_path(voice_file_id)
                 if not tg_bot:
                     logger.error("No bot available to download voice note %s", voice_file_id)
                     return
@@ -1562,7 +1693,7 @@ class MessageIntake:
                     timeout=self.download_timeout,
                 )
 
-                if self.storage.prune_if_empty(voice_path):
+                if storage.prune_if_empty(voice_path):
                     logger.warning("Rejected/pruned 0-byte voice note: %s", voice_path)
                     error_msg = "⚠️ Audio voice note is empty (0-byte)."
                     if status_msg:
@@ -1636,7 +1767,17 @@ class MessageIntake:
         if getattr(message, "document", None):
             doc = message.document
             try:
-                target_path = self.storage.resolve_safe_path(doc.file_name, doc.file_id)
+                storage = await self.resolve_topic_storage(chat_id, thread_id)
+            except Exception as exc:
+                logger.error("Failed to resolve storage for document: %s", exc)
+                await self._safe_reply_text(
+                    message,
+                    "⚠️ Target project workspace is inaccessible or invalid.",
+                )
+                return
+
+            try:
+                target_path = storage.resolve_safe_path(doc.file_name, doc.file_id)
             except PathTraversalError as exc:
                 logger.warning("Path traversal attempt blocked: %s", exc)
                 await self._safe_reply_text(message, "⚠️ Nama file tidak valid.")
@@ -1652,16 +1793,27 @@ class MessageIntake:
                 user_message_id=user_message_id,
                 tg_bot=tg_bot,
                 message=message,
+                storage=storage,
             )
             return
 
-        # 3. Single Photo
+        # 4. Single Photo
         if getattr(message, "photo", None):
             photos = message.photo
             if not photos:
                 return
             photo = photos[-1]
-            target_path = self.storage.get_photo_path(photo.file_id)
+            try:
+                storage = await self.resolve_topic_storage(chat_id, thread_id)
+            except Exception as exc:
+                logger.error("Failed to resolve storage for photo: %s", exc)
+                await self._safe_reply_text(
+                    message,
+                    "⚠️ Target project workspace is inaccessible or invalid.",
+                )
+                return
+
+            target_path = storage.get_photo_path(photo.file_id)
 
             await self._download_and_dispatch_single(
                 file_id=photo.file_id,
@@ -1673,6 +1825,7 @@ class MessageIntake:
                 user_message_id=user_message_id,
                 tg_bot=tg_bot,
                 message=message,
+                storage=storage,
             )
             return
 
@@ -1689,7 +1842,7 @@ class MessageIntake:
                 thread_id=thread_id,
                 user_message_id=user_message_id,
             )
-            reply_ctx: Optional[str] = None
+            reply_ctx = None
             if envelope and getattr(config, "INJECT_REPLY_CONTEXT", True):
                 reply_ctx = _extract_reply_context_safe(message, tg_bot)
 
