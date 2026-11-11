@@ -1082,10 +1082,36 @@ def _expand_manage_path(raw: str | Path | None) -> Path:
     return Path(cleaned).expanduser().resolve()
 
 
+def _check_env_protected_paths(env_vars: dict[str, str | None], agent_slug: str | None = None) -> str | None:
+    prefix = f"Agent '{agent_slug}'" if agent_slug else "Configuration"
+    custom_db = env_vars.get("DB_PATH")
+    if custom_db and str(custom_db).strip():
+        db_path = _expand_manage_path(custom_db)
+        if is_dangerous_system_path(db_path):
+            return f"Error: {prefix} DB_PATH '{custom_db}' points to a protected system path ('{db_path}')."
+
+    project_dir_str = env_vars.get("PROJECT_DIR")
+    if project_dir_str and str(project_dir_str).strip():
+        project_dir = _expand_manage_path(project_dir_str)
+        if is_dangerous_system_path(project_dir):
+            return f"Error: {prefix} PROJECT_DIR '{project_dir_str}' points to a protected system path ('{project_dir}')."
+
+    workspace_root_str = env_vars.get("WORKSPACE_ROOT")
+    if workspace_root_str and str(workspace_root_str).strip():
+        workspace_root = _expand_manage_path(workspace_root_str)
+        if is_dangerous_system_path(workspace_root):
+            return f"Error: {prefix} WORKSPACE_ROOT '{workspace_root_str}' points to a protected system path ('{workspace_root}')."
+        default_proj = (workspace_root / "default").resolve()
+        if is_dangerous_system_path(default_proj):
+            return f"Error: {prefix} default project directory under WORKSPACE_ROOT points to a protected system path ('{default_proj}')."
+
+    return None
+
+
 def _get_agent_db_path(env_file: Path) -> Path | None:
     env_vars = dotenv.dotenv_values(env_file)
     custom_db = env_vars.get("DB_PATH")
-    if custom_db:
+    if custom_db and str(custom_db).strip():
         db_path = _expand_manage_path(custom_db)
         if is_dangerous_system_path(db_path):
             return None
@@ -1093,14 +1119,14 @@ def _get_agent_db_path(env_file: Path) -> Path | None:
             db_path.parent.mkdir(parents=True, exist_ok=True)
         return db_path
     project_dir_str = env_vars.get("PROJECT_DIR")
-    if project_dir_str:
+    if project_dir_str and str(project_dir_str).strip():
         project_dir = _expand_manage_path(project_dir_str)
         if is_dangerous_system_path(project_dir):
             return None
         ensure_gateway_directory(project_dir)
         return project_dir / ".gateway" / "state.db"
     workspace_root_str = env_vars.get("WORKSPACE_ROOT")
-    if workspace_root_str:
+    if workspace_root_str and str(workspace_root_str).strip():
         workspace_root = _expand_manage_path(workspace_root_str)
         project_dir = (workspace_root / "default").resolve()
         if is_dangerous_system_path(project_dir):
@@ -1155,6 +1181,11 @@ def cmd_update(args) -> int:
         if not env_file:
             print(f"Error: Configuration for agent '{slug}' not found.")
             return 1
+        env_vars = dotenv.dotenv_values(env_file)
+        protected_err = _check_env_protected_paths(env_vars, agent_slug=slug)
+        if protected_err:
+            print(protected_err, file=sys.stderr)
+            return 1
         db_path = _get_agent_db_path(env_file)
         if not db_path:
             print(f"Error: Agent '{slug}' configuration lacks PROJECT_DIR or DB_PATH.")
@@ -1166,6 +1197,13 @@ def cmd_update(args) -> int:
             return 1
     else:
         agents = _discover_agents()
+        for s, env_file in sorted(agents.items()):
+            env_vars = dotenv.dotenv_values(env_file)
+            protected_err = _check_env_protected_paths(env_vars, agent_slug=s)
+            if protected_err:
+                print(protected_err, file=sys.stderr)
+                return 1
+
         discovered_db_paths: list[Path] = []
         for env_file in agents.values():
             db_p = _get_agent_db_path(env_file)
@@ -1177,6 +1215,18 @@ def cmd_update(args) -> int:
                 for db_p in discovered_db_paths:
                     asyncio.run(apply_migrations(db_p))
             else:
+                if is_dangerous_system_path(config.DB_PATH):
+                    print(
+                        f"Error: Standalone DB_PATH '{config.DB_PATH}' is a protected system path.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if is_dangerous_system_path(config.PROJECT_DIR):
+                    print(
+                        f"Error: Standalone PROJECT_DIR '{config.PROJECT_DIR}' is a protected system path.",
+                        file=sys.stderr,
+                    )
+                    return 1
                 asyncio.run(apply_migrations())
         except Exception as e:
             print(f"Error applying migrations: {e}")

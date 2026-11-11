@@ -7,6 +7,7 @@ import pytest
 from unittest.mock import patch, MagicMock
 import httpx
 import manage
+from src import config
 
 
 def test_validate_slug():
@@ -1527,6 +1528,7 @@ def test_get_service_status_generic_exception(monkeypatch):
 
 def test_find_agent_config_precedence(tmp_path, monkeypatch):
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path / "repo")
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     repo_env = tmp_path / "repo" / "environments"
@@ -1548,6 +1550,7 @@ def test_find_agent_config_precedence(tmp_path, monkeypatch):
 
 def test_cmd_list_precedence_user_config_over_repo_environments(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path / "repo")
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "get_service_status", lambda slug: "inactive")
 
@@ -1574,6 +1577,7 @@ def test_cmd_list_precedence_user_config_over_repo_environments(tmp_path, monkey
 
 def test_find_agent_config_evaluates_only_two_canonical_candidates(tmp_path, monkeypatch):
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path / "repo")
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     mock_default_env_dir = MagicMock(side_effect=AssertionError("get_default_env_dir should not be called"))
@@ -1607,6 +1611,7 @@ def test_find_agent_config_evaluates_only_two_canonical_candidates(tmp_path, mon
 
 def test_cmd_list_scans_only_distinct_directories(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path / "repo")
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "get_service_status", lambda slug: "inactive")
 
@@ -1949,6 +1954,7 @@ def test_attach_fresh_workspace_directory(mock_token, tmp_path, monkeypatch):
     (template_dir / "skills" / "telemote-ops" / "SKILL.md").write_text("---\nname: telemote-ops\n---\n")
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "my_project"
@@ -2004,6 +2010,7 @@ def test_attach_idempotent_existing_workspace(tmp_path, monkeypatch, capsys):
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "existing_project"
@@ -2060,6 +2067,7 @@ def test_attach_fresh_cli_argv(mock_token, tmp_path, monkeypatch):
     (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "cli_project"
@@ -2091,6 +2099,7 @@ def test_attach_idempotent_cli_argv(tmp_path, monkeypatch):
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "existing_cli_project"
@@ -2117,6 +2126,7 @@ def test_attach_overwrite_replaces_assets_and_env(mock_token, tmp_path, monkeypa
     (template_dir / "plugin.json").write_text('{"name": "updated-version"}\n')
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "target_overwrite"
@@ -2149,6 +2159,7 @@ def test_attach_missing_token_fails(tmp_path, monkeypatch, capsys):
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "no_token_project"
@@ -2179,6 +2190,7 @@ def test_attach_fail_closed_nonexistent_directory(tmp_path, monkeypatch, capsys)
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     nonexistent = tmp_path / "does_not_exist"
@@ -2200,6 +2212,7 @@ def test_attach_fail_closed_nonexistent_cli_argv(tmp_path, monkeypatch, capsys):
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     nonexistent = tmp_path / "cli_nonexistent"
@@ -2218,6 +2231,7 @@ def test_attach_fail_closed_unreadable_directory(tmp_path, monkeypatch, capsys):
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     unreadable_dir = tmp_path / "unreadable"
@@ -2243,6 +2257,7 @@ def test_attach_fail_closed_not_a_directory(tmp_path, monkeypatch, capsys):
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     regular_file = tmp_path / "some_file.txt"
@@ -2265,6 +2280,7 @@ def test_attach_fail_closed_unwritable_directory(tmp_path, monkeypatch, capsys):
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     unwritable_dir = tmp_path / "unwritable"
@@ -2291,6 +2307,7 @@ def test_attach_fail_closed_dangerous_system_paths(dangerous_path, tmp_path, mon
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     args = MagicMock()
@@ -2310,6 +2327,7 @@ def test_attach_fail_closed_unsearchable_directory(tmp_path, monkeypatch, capsys
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     unsearchable_dir = tmp_path / "unsearchable"
@@ -2336,6 +2354,7 @@ def test_attach_fail_closed_dangerous_system_subdirectories(dangerous_subpath, t
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     args = MagicMock()
@@ -2355,6 +2374,7 @@ def test_attach_fail_closed_symlink_to_dangerous_path(tmp_path, monkeypatch, cap
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     symlink_dir = tmp_path / "symlink_to_etc"
@@ -2377,6 +2397,7 @@ def test_attach_fail_closed_symlink_to_file(tmp_path, monkeypatch, capsys):
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     reg_file = tmp_path / "target.txt"
@@ -2402,6 +2423,7 @@ def test_attach_fail_closed_whitespace_target_dir(whitespace_dir, tmp_path, monk
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     args = MagicMock()
@@ -2421,6 +2443,7 @@ def test_attach_fail_closed_unwritable_directory_with_create_flag(tmp_path, monk
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     unwritable_dir = tmp_path / "unwritable_with_flag"
@@ -2446,6 +2469,7 @@ def test_attach_fail_closed_unreadable_directory_with_create_flag(tmp_path, monk
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     unreadable_dir = tmp_path / "unreadable_with_flag"
@@ -2472,6 +2496,7 @@ def test_attach_fail_closed_dangerous_system_paths_with_create_flag(dangerous_pa
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     args = MagicMock()
@@ -2496,6 +2521,7 @@ def test_attach_creates_directory_when_flag_passed(mock_token, tmp_path, monkeyp
     (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     new_dir = tmp_path / "new_created_dir"
@@ -2527,6 +2553,7 @@ def test_attach_invalid_token_does_not_mutate_filesystem(mock_token, tmp_path, m
     (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "invalid_token_project"
@@ -2563,6 +2590,7 @@ def test_attach_invalid_allowed_users_does_not_mutate_filesystem(mock_token, tmp
     (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "invalid_users_project"
@@ -2593,6 +2621,7 @@ def test_attach_invalid_slug_does_not_mutate_filesystem(tmp_path, monkeypatch, c
     (repo_dir / "pyproject.toml").touch()
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "invalid_slug_project"
@@ -2628,6 +2657,7 @@ def test_attach_existing_gateway_gitignore_appends_all_missing_patterns(mock_tok
     (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n')
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "existing_gw_project"
@@ -2670,6 +2700,7 @@ def test_attach_secures_existing_env_permissions(tmp_path, monkeypatch):
     (repo_dir / "pyproject.toml").touch()
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "unsecured_project"
@@ -2710,6 +2741,7 @@ def test_attach_existing_plugin_assets_without_env_provisions_env(mock_token, tm
     (template_dir / "plugin.json").write_text('{"name": "bundled"}\n')
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "prebundled_project"
@@ -3237,6 +3269,7 @@ def test_cmd_update_lifecycle_git_checkout_and_service_restart(tmp_path, monkeyp
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
     monkeypatch.setattr(manage.config, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     executed_cmds = []
@@ -3290,6 +3323,7 @@ def test_cmd_update_skips_git_pull_when_not_in_git_checkout(tmp_path, monkeypatc
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
     monkeypatch.setattr(manage.config, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     executed_cmds = []
@@ -3389,6 +3423,7 @@ def test_cmd_update_without_slug_restarts_active_services(tmp_path, monkeypatch)
     (repo_dir / "requirements.txt").touch()
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     env_dir = tmp_path / "home" / ".config" / "agy-telemote"
@@ -3438,6 +3473,7 @@ def test_cmd_update_nonexistent_slug_aborts_without_migration_or_restart(tmp_pat
     (repo_dir / "requirements.txt").touch()
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     executed_cmds = []
@@ -3476,6 +3512,7 @@ def test_cmd_update_migration_failure_halts_pipeline(tmp_path, monkeypatch, caps
     (env_dir / "broken-bot.env").write_text(f"PROJECT_DIR={proj_dir}\n")
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     executed_cmds = []
@@ -3516,6 +3553,7 @@ def test_cmd_update_systemctl_failure_returns_exit_code(tmp_path, monkeypatch, c
     (env_dir / "failing-svc.env").write_text(f"PROJECT_DIR={proj_dir}\n")
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     def fake_subprocess_run(cmd, *args, **kwargs):
@@ -3550,6 +3588,7 @@ def test_cmd_update_systemctl_missing_returns_1(tmp_path, monkeypatch, capsys):
     (env_dir / "bot.env").write_text(f"PROJECT_DIR={proj_dir}\n")
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     def fake_subprocess_run(cmd, *args, **kwargs):
@@ -3583,6 +3622,7 @@ def test_cmd_update_systemctl_oserror_returns_1(tmp_path, monkeypatch, capsys):
     (env_dir / "bot.env").write_text(f"PROJECT_DIR={proj_dir}\n")
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     def fake_subprocess_run(cmd, *args, **kwargs):
@@ -3616,6 +3656,7 @@ def test_cmd_update_multi_agent_systemctl_failure_returns_exit_code(tmp_path, mo
     (env_dir / "bot-a.env").write_text(f"PROJECT_DIR={proj_dir}\n")
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "get_service_status", lambda slug: "active")
 
@@ -3702,6 +3743,7 @@ def test_cmd_update_explicit_db_path(tmp_path, monkeypatch):
     (env_dir / "custom-bot.env").write_text(f"DB_PATH={custom_db}\n")
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     migrated_dbs = []
@@ -3791,6 +3833,7 @@ def test_cmd_update_virtualenv_pip_and_run_systemctl(tmp_path, monkeypatch):
     (env_dir / "my-bot.env").write_text(f"PROJECT_DIR={proj_dir}\n")
 
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     executed_cmds = []
@@ -3883,6 +3926,7 @@ def test_wizard_prompting_full_flow(mock_ensure_gw, mock_systemctl, tmp_path, mo
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
     monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
@@ -3939,6 +3983,7 @@ def test_wizard_prompting_invalid_token_fails_early(tmp_path, monkeypatch, capsy
     """[WIZ-01] Wizard validates token immediately against Telegram API and terminates on failure."""
     (tmp_path / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
 
@@ -3979,6 +4024,7 @@ def test_wizard_prompting_invalid_numeric_user_id_fails_early(tmp_path, monkeypa
     """[WIZ-01] Wizard validates user IDs immediately and terminates before project dir prompt."""
     (tmp_path / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
 
@@ -4026,6 +4072,7 @@ def test_wizard_headless_flag_execution(mock_ensure_gw, mock_systemctl, tmp_path
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
     # Stdin reports as tty, but all flags are present
@@ -4078,6 +4125,7 @@ def test_wizard_headless_main_cli_dispatch(mock_ensure_gw, mock_systemctl, tmp_p
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
 
@@ -4123,6 +4171,7 @@ def test_wizard_prompting_cli_token_invalid_fails_early_in_interactive_mode(tmp_
     """[WIZ-01] CLI-provided token in interactive mode validates immediately before downstream prompts."""
     (tmp_path / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
 
@@ -4159,6 +4208,7 @@ def test_wizard_prompting_cli_users_invalid_fails_early_in_interactive_mode(tmp_
     """[WIZ-01] CLI-provided user IDs in interactive mode validate immediately before downstream prompts."""
     (tmp_path / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
 
@@ -4196,6 +4246,7 @@ def test_wizard_rejects_dangerous_system_path(tmp_path, monkeypatch, capsys):
     """[WIZ-01][WIZ-02] Target project directory in protected system path is rejected."""
     (tmp_path / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     mock_token_res = manage.TokenValidationResult(
@@ -4229,6 +4280,7 @@ def test_wizard_whitespace_project_dir_rejected(tmp_path, monkeypatch, capsys):
     """[WIZ-02] Whitespace-only project directory is rejected in non-interactive execution."""
     (tmp_path / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
 
@@ -4254,6 +4306,7 @@ def test_cmd_new_rejects_invalid_model_non_interactive(mock_token, tmp_path, mon
     """[SEC-01] cmd_new rejects invalid model with exit code 1 in non-interactive mode."""
     (tmp_path / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
     monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
@@ -4287,6 +4340,7 @@ def test_cmd_new_rejects_invalid_model_interactive(mock_token, tmp_path, monkeyp
     """[SEC-01] cmd_new rejects invalid model with exit code 1 in interactive mode."""
     (tmp_path / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
     monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
@@ -4323,6 +4377,7 @@ def test_cmd_attach_rejects_invalid_model(mock_token, tmp_path, monkeypatch, cap
     repo_dir.mkdir()
     (repo_dir / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
 
     target_dir = tmp_path / "attach_model_project"
@@ -4425,4 +4480,110 @@ def test_get_agent_db_path_rejects_dangerous_system_path(tmp_path):
 
     env_file.write_text("PROJECT_DIR=/etc\n")
     assert manage._get_agent_db_path(env_file) is None
+
+
+def test_edge_path_02_cmd_update_rejects_protected_system_paths_with_slug(tmp_path, monkeypatch, capsys):
+    """Scenario [EDGE-PATH-02]: manage.py update rejects protected system paths (/etc, /etc/state.db) with exit code 1."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "requirements.txt").touch()
+
+    env_dir = tmp_path / "home" / ".config" / "agy-telemote"
+    env_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    migrated_dbs = []
+
+    async def fake_apply_migrations(db_path=None):
+        migrated_dbs.append(db_path)
+
+    monkeypatch.setattr(manage, "apply_migrations", fake_apply_migrations)
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    # 1. Agent with PROJECT_DIR=/etc
+    (env_dir / "bad-proj.env").write_text("PROJECT_DIR=/etc\n")
+    args = MagicMock()
+    args.slug = "bad-proj"
+
+    ret = manage.cmd_update(args)
+    assert ret == 1
+    assert len(migrated_dbs) == 0
+    captured = capsys.readouterr()
+    assert "protected system path" in captured.err.lower() or "protected system path" in captured.out.lower()
+    assert not Path("/etc/.gateway").exists()
+
+    # 2. Agent with DB_PATH=/etc/state.db
+    (env_dir / "bad-db.env").write_text("DB_PATH=/etc/state.db\n")
+    args = MagicMock()
+    args.slug = "bad-db"
+
+    ret = manage.cmd_update(args)
+    assert ret == 1
+    assert len(migrated_dbs) == 0
+    captured = capsys.readouterr()
+    assert "protected system path" in captured.err.lower() or "protected system path" in captured.out.lower()
+
+
+def test_edge_path_02_cmd_update_rejects_discovered_agents_with_protected_paths(tmp_path, monkeypatch, capsys):
+    """Scenario [EDGE-PATH-02]: manage.py update without slug rejects discovered agents with protected system paths."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "requirements.txt").touch()
+
+    env_dir = tmp_path / "home" / ".config" / "agy-telemote"
+    env_dir.mkdir(parents=True)
+    (env_dir / "bad-agent.env").write_text("DB_PATH=/etc/state.db\n")
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    migrated_dbs = []
+
+    async def fake_apply_migrations(db_path=None):
+        migrated_dbs.append(db_path)
+
+    monkeypatch.setattr(manage, "apply_migrations", fake_apply_migrations)
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        return mock_proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    args = MagicMock()
+    args.slug = None
+
+    ret = manage.cmd_update(args)
+    assert ret == 1
+    assert len(migrated_dbs) == 0
+    captured = capsys.readouterr()
+    assert "protected system path" in captured.err.lower() or "protected system path" in captured.out.lower()
+
+
+def test_edge_path_02_manage_project_dir_precedence_over_workspace_root(tmp_path, monkeypatch):
+    """Scenario [EDGE-PATH-02]: manage.py _get_agent_db_path honors PROJECT_DIR precedence over WORKSPACE_ROOT."""
+    env_dir = tmp_path / "home" / ".config" / "agy-telemote"
+    env_dir.mkdir(parents=True)
+    agent_env = env_dir / "alpha.env"
+    agent_env.write_text("WORKSPACE_ROOT=/srv/agy-workspaces\nPROJECT_DIR=~/custom-alpha\n")
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", tmp_path / "home")
+    monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path / "home")
+
+    resolved_db = manage._get_agent_db_path(agent_env)
+    expected_db = (tmp_path / "home" / "custom-alpha" / ".gateway" / "state.db").resolve()
+    assert resolved_db == expected_db
+    assert resolved_db != (Path("/srv/agy-workspaces") / "default" / ".gateway" / "state.db").resolve()
+
 
