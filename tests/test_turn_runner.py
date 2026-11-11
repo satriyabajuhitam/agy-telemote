@@ -5883,6 +5883,133 @@ async def test_post_reset_recovery_and_concurrent_debounce(tmp_path: Path, caplo
             store_flows.close()
 
 
+@pytest.mark.asyncio
+async def test_turn_bind_01_turn_runner_resolves_bound_topic_from_db_without_defaulting(
+    tmp_path, monkeypatch, mock_process_factory
+):
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink, TurnSession
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    marketing_dir = ws_root / "marketing"
+    marketing_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+    )
+
+    spawned_calls = []
+    stream = [
+        b'{"event": "result", "result": {"response": "Direct TurnRunner done", "status": "SUCCESS"}}\n',
+    ]
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        return await base_launcher(*cmd, **kwargs)
+
+    runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
+    sess = TurnSession(chat_id=-1001, thread_id=42, workspace_path=None)
+    sink = InMemoryProgressSink()
+
+    res = await runner.run_turn(prompt="Direct test", session=sess, sink=sink)
+    assert res.is_error is False
+
+    assert len(spawned_calls) == 1
+    call = spawned_calls[0]
+    cmd = call["cmd"]
+    kwargs = call["kwargs"]
+
+    expected_marketing_path = str(marketing_dir.resolve())
+    expected_home_path = str(home_dir.resolve())
+
+    assert kwargs.get("cwd") == expected_marketing_path
+    assert kwargs.get("cwd") != expected_home_path
+
+    assert "--add-dir" in cmd
+    assert cmd[cmd.index("--add-dir") + 1] == expected_marketing_path
+
+    expected_project_id = projects.get_or_create_project_id(expected_marketing_path)
+    assert cmd[cmd.index("--project") + 1] == expected_project_id
+    assert kwargs["env"]["ANTIGRAVITY_PROJECT_ID"] == expected_project_id
+
+
+@pytest.mark.asyncio
+async def test_turn_bind_02_turn_runner_allowed_workspace_roots_without_fallback(
+    tmp_path, monkeypatch, mock_process_factory
+):
+    from src import config, db
+    from src.turn_runner import TurnRunner, InMemoryProgressSink, TurnSession
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+
+    allowed_root = tmp_path / "var_www"
+    client_dir = allowed_root / "client-a"
+    client_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (allowed_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=43,
+        topic_name="Client A",
+        workspace_path=str(client_dir),
+    )
+
+    spawned_calls = []
+    stream = [
+        b'{"event": "result", "result": {"response": "Direct TurnRunner client done", "status": "SUCCESS"}}\n',
+    ]
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        return await base_launcher(*cmd, **kwargs)
+
+    runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
+    sess = TurnSession(chat_id=-1001, thread_id=43, workspace_path=None)
+    sink = InMemoryProgressSink()
+
+    res = await runner.run_turn(prompt="Direct client test", session=sess, sink=sink)
+    assert res.is_error is False
+
+    assert len(spawned_calls) == 1
+    call = spawned_calls[0]
+    kwargs = call["kwargs"]
+
+    expected_client_path = str(client_dir.resolve())
+    expected_home_path = str(home_dir.resolve())
+
+    assert kwargs.get("cwd") == expected_client_path
+    assert kwargs.get("cwd") != expected_home_path
+
+
+
 
 
 

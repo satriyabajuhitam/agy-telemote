@@ -1095,7 +1095,7 @@ class TurnRunner:
         effective_sink: ProgressSink = sink if sink is not None else InMemoryProgressSink()
         sink = effective_sink
 
-        workspace = str(cwd or sess.workspace_path or config.PROJECT_DIR)
+        raw_workspace = str(cwd or sess.workspace_path or "").strip()
         selected_model = model or sess.model or config.DEFAULT_MODEL
         raw_cid = getattr(sess, "conversation_id", None)
         current_conv_id = (
@@ -1113,16 +1113,21 @@ class TurnRunner:
         else:
             raw_effort = None
 
-        if not raw_effort and sess.chat_id is not None:
+        if (not raw_effort or not raw_workspace) and sess.chat_id is not None:
             try:
                 topic_rec = await db.get_topic(
                     sess.chat_id, sess.thread_id, db_path=self.db_path
                 )
                 if topic_rec:
-                    raw_effort = topic_rec.get("effort")
+                    if not raw_effort:
+                        raw_effort = topic_rec.get("effort")
+                    if not raw_workspace:
+                        raw_ws = topic_rec.get("workspace_path")
+                        if raw_ws:
+                            raw_workspace = str(raw_ws).strip()
             except Exception as e:
                 logger.warning(
-                    "Database error fetching topic effort for chat %s thread %s: %s",
+                    "Database error fetching topic record for chat %s thread %s: %s",
                     sess.chat_id,
                     sess.thread_id,
                     e,
@@ -1140,12 +1145,43 @@ class TurnRunner:
 
         sess.effort = selected_effort
 
+        project_root = Path(config.PROJECT_DIR).resolve()
+        if getattr(config, "LOCK_SINGLE_PROJECT", False):
+            if raw_workspace:
+                try:
+                    ws_path = Path(raw_workspace).resolve()
+                    if ws_path.is_dir() and (
+                        ws_path == project_root or ws_path.is_relative_to(project_root)
+                    ):
+                        workspace = str(ws_path)
+                    else:
+                        workspace = str(project_root)
+                except Exception:
+                    workspace = str(project_root)
+            else:
+                workspace = str(project_root)
+        else:
+            if raw_workspace:
+                try:
+                    from .workspace import resolve_workspace_target
+                    resolved_ws = resolve_workspace_target(raw_workspace)
+                    if resolved_ws.path.is_dir():
+                        workspace = str(resolved_ws.path)
+                    else:
+                        workspace = str(resolved_ws.path) if Path(raw_workspace).resolve().exists() else str(project_root)
+                except Exception:
+                    workspace = str(Path(raw_workspace).resolve())
+            else:
+                workspace = str(project_root)
+
         cwd_str = workspace
         if cwd_str.startswith("file://"):
             cwd_str = cwd_str[7:]
         target_dir = Path(cwd_str).resolve()
-        target_dir.mkdir(parents=True, exist_ok=True)
+        if target_dir == project_root or target_dir.exists():
+            target_dir.mkdir(parents=True, exist_ok=True)
         working_dir = str(target_dir)
+        sess.workspace_path = working_dir
 
         await sink.on_heartbeat()
 

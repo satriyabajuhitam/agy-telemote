@@ -557,14 +557,27 @@ class TopicQueue:
         project_root = Path(config.PROJECT_DIR).resolve()
         workspace = str(project_root)
         if raw_ws:
-            try:
-                ws_path = Path(raw_ws).resolve()
-                if ws_path.is_dir() and (
-                    ws_path == project_root or ws_path.is_relative_to(project_root)
-                ):
-                    workspace = str(ws_path)
-            except Exception:
-                workspace = str(project_root)
+            if getattr(config, "LOCK_SINGLE_PROJECT", False):
+                try:
+                    ws_path = Path(raw_ws).resolve()
+                    if ws_path.is_dir() and (
+                        ws_path == project_root or ws_path.is_relative_to(project_root)
+                    ):
+                        workspace = str(ws_path)
+                    else:
+                        workspace = str(project_root)
+                except Exception:
+                    workspace = str(project_root)
+            else:
+                try:
+                    from .workspace import resolve_workspace_target
+                    resolved_ws = resolve_workspace_target(raw_ws)
+                    if resolved_ws.path.is_dir():
+                        workspace = str(resolved_ws.path)
+                    else:
+                        workspace = str(project_root)
+                except Exception:
+                    workspace = str(project_root)
         model = topic.get("model", config.DEFAULT_MODEL) if topic else config.DEFAULT_MODEL
         effort = (
             topic.get("effort")
@@ -710,6 +723,8 @@ class TopicQueue:
         for key in self._resolve_keys(thread_id, chat_id):
             task = self._active_tasks.get(key)
             if task and not task.done():
+                return True
+            if key in self._active_turns:
                 return True
         return False
 

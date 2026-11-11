@@ -2380,3 +2380,286 @@ async def test_topic_queue_status_asymmetric_idle_occupancy_tie_breaking():
     assert status_sg.chat_id == -1001234567890
     assert status_sg.queued_count == 2
 
+
+@pytest.mark.asyncio
+async def test_topic_queue_err_bind_03_queued_turn_prior_to_execution():
+    """[ERR-BIND-03]: TopicQueue correctly reports queue_size=1 and is_active=False prior to subprocess execution."""
+    import time
+
+    queue = TopicQueue(max_concurrent=1)
+    prompt = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=42,
+        user_message_id=99,
+        prompt="queued turn prior to execution",
+        files=(),
+    )
+    turn = QueuedTurn(prompt=prompt, enqueued_at=time.time(), initial_position=1)
+    q = queue._get_or_create_queue((-1001, 42))
+    await q.put(turn)
+
+    # Prior to worker consumer task or subprocess execution
+    assert queue.is_active(42, chat_id=-1001) is False
+    assert queue.queue_size(42, chat_id=-1001) == 1
+
+    # Verify status snapshot
+    st = queue.status(42, chat_id=-1001)
+    assert st.is_active is False
+    assert st.queued_count == 1
+    assert st.chat_id == -1001
+
+    # Verify combined boolean condition used by bind_handler mid-turn guard
+    assert (queue.is_active(42, chat_id=-1001) or queue.queue_size(42, chat_id=-1001) > 0) is True
+
+    # Queue remains untouched
+    assert queue.queue_size(42, chat_id=-1001) == 1
+
+
+setattr(test_topic_queue_err_bind_03_queued_turn_prior_to_execution, "ERR-BIND-03", True)
+setattr(test_topic_queue_err_bind_03_queued_turn_prior_to_execution, "ERR_BIND_03", True)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_mid_turn_guard_isolation_EDGE_BIND_02():
+    """[EDGE-BIND-02]: TopicQueue provides per-topic mid-turn guard isolation between active/queued topics and idle topics."""
+    queue = TopicQueue(max_concurrent=2)
+
+    # Topic A: (-1001, 42) has an active running turn
+    mock_task_42 = MagicMock(spec=asyncio.Task)
+    mock_task_42.done.return_value = False
+    queue._active_tasks[(-1001, 42)] = mock_task_42
+
+    # Topic B: (-1001, 43) is completely idle
+    assert queue.is_active(42, chat_id=-1001) is True
+    assert queue.is_active(43, chat_id=-1001) is False
+    assert queue.queue_size(42, chat_id=-1001) == 0
+    assert queue.queue_size(43, chat_id=-1001) == 0
+
+    # Topic A: task finishes, but a new turn is queued in buffer
+    queue._active_tasks.pop((-1001, 42), None)
+    q_42 = _TopicQueueBuffer()
+    await q_42.put(MagicMock(spec=QueuedTurn))
+    queue._queues[(-1001, 42)] = q_42
+
+    assert queue.is_active(42, chat_id=-1001) is False
+    assert queue.queue_size(42, chat_id=-1001) == 1
+    assert queue.is_active(43, chat_id=-1001) is False
+    assert queue.queue_size(43, chat_id=-1001) == 0
+
+    # Topic A active turn also recognized via _active_turns
+    queue._queues.pop((-1001, 42), None)
+    mock_turn = MagicMock(spec=QueuedTurn)
+    queue._active_turns[(-1001, 42)] = mock_turn
+
+    assert queue.is_active(42, chat_id=-1001) is True
+    assert queue.is_active(43, chat_id=-1001) is False
+
+
+setattr(
+    test_topic_queue_mid_turn_guard_isolation_EDGE_BIND_02,
+    "EDGE-BIND-02",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_turn_bind_01_bound_topic_executes_in_target_project_with_matching_project_id(
+    tmp_path, monkeypatch
+):
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    marketing_dir = ws_root / "marketing"
+    marketing_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+    )
+
+    spawned_calls = []
+
+    async def fake_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99999
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        lines = [
+            b'{"event": "result", "result": {"response": "Marketing turn done", "status": "SUCCESS"}}\n',
+        ]
+
+        async def readline():
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+
+        async def stderr_read(n=4096):
+            return b""
+
+        proc.stderr.read = AsyncMock(side_effect=stderr_read)
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=fake_launcher)
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    prompt = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=42,
+        user_message_id=10,
+        prompt="Execute marketing task",
+        files=(),
+    )
+
+    await queue.dispatch(prompt)
+    await queue.join(42, chat_id=-1001)
+
+    assert len(spawned_calls) == 1
+    call = spawned_calls[0]
+    cmd = call["cmd"]
+    kwargs = call["kwargs"]
+
+    expected_marketing_path = str(marketing_dir.resolve())
+    expected_home_path = str(home_dir.resolve())
+
+    # [TURN-BIND-01]: cwd MUST be set to the resolved marketing directory, NOT Home Anchor
+    assert kwargs.get("cwd") == expected_marketing_path
+    assert kwargs.get("cwd") != expected_home_path
+
+    # Subprocess cmd MUST have --add-dir and --project resolved for marketing
+    assert "--add-dir" in cmd
+    add_dir_idx = cmd.index("--add-dir")
+    assert cmd[add_dir_idx + 1] == expected_marketing_path
+
+    expected_project_id = projects.get_or_create_project_id(expected_marketing_path)
+    home_project_id = projects.get_or_create_project_id(expected_home_path)
+    assert expected_project_id != home_project_id
+
+    assert "--project" in cmd
+    project_idx = cmd.index("--project")
+    assert cmd[project_idx + 1] == expected_project_id
+
+    # ANTIGRAVITY_PROJECT_ID in env MUST match marketing project ID
+    assert kwargs.get("env") is not None
+    assert kwargs["env"].get("ANTIGRAVITY_PROJECT_ID") == expected_project_id
+
+
+@pytest.mark.asyncio
+async def test_turn_bind_02_allowed_workspace_roots_executes_without_fallback(
+    tmp_path, monkeypatch
+):
+    from src import config, db
+    from src.turn_runner import TurnRunner, InMemoryProgressSink
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+
+    allowed_root = tmp_path / "var_www"
+    client_dir = allowed_root / "client-a"
+    client_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (allowed_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=43,
+        topic_name="Client A",
+        workspace_path=str(client_dir),
+    )
+
+    spawned_calls = []
+
+    async def fake_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99998
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        lines = [
+            b'{"event": "result", "result": {"response": "Client-a turn done", "status": "SUCCESS"}}\n',
+        ]
+
+        async def readline():
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+
+        async def stderr_read(n=4096):
+            return b""
+
+        proc.stderr.read = AsyncMock(side_effect=stderr_read)
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=fake_launcher)
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    prompt = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=43,
+        user_message_id=11,
+        prompt="Execute client-a task",
+        files=(),
+    )
+
+    await queue.dispatch(prompt)
+    await queue.join(43, chat_id=-1001)
+
+    assert len(spawned_calls) == 1
+    call = spawned_calls[0]
+    kwargs = call["kwargs"]
+
+    expected_client_path = str(client_dir.resolve())
+    expected_home_path = str(home_dir.resolve())
+
+    # [TURN-BIND-02]: TopicQueue MUST NOT clamp or fall back to PROJECT_DIR
+    assert kwargs.get("cwd") == expected_client_path
+    assert kwargs.get("cwd") != expected_home_path
+
+
+
