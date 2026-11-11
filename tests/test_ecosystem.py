@@ -615,6 +615,113 @@ def test_edge_path_01_home_anchor_encapsulation_and_manage_py_tilde_expansion(mo
         assert res_td == 0
 
 
+def test_readme_configuration_reference_doc_03():
+    """Scenario [DOC-03]: Configuration Reference Coverage in README.md."""
+    readme_file = ROOT_DIR / "README.md"
+    assert readme_file.exists(), "README.md must exist"
+    content = readme_file.read_text(encoding="utf-8")
+
+    # Locate Configuration Reference section
+    assert "### Configuration Reference (`.env`)" in content
+    config_section = content.split("### Configuration Reference (`.env`)")[1].split("\n---\n")[0]
+
+    import re
+
+    # Parse table rows: | `VAR` | default | description |
+    rows = re.findall(r"\|\s*`([A-Z0-9_]+)`\s*\|\s*([^|]+)\|\s*([^|]+)\|", config_section)
+    table_vars = {var: (default.strip(), desc.strip()) for var, default, desc in rows}
+
+    baseline_and_new_vars = [
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_USERS",
+        "WORKSPACE_ROOT",
+        "PROJECT_DIR",
+        "ALLOWED_WORKSPACE_ROOTS",
+        "LOCK_SINGLE_PROJECT",
+        "DEFAULT_MODEL",
+        "MAX_CONCURRENT_AGENTS",
+        "STT_IDLE_TTL",
+        "AGY_AGENT",
+        "AGY_ENV_FILE",
+        "AGY_BIN",
+        "BRAIN_DIR",
+        "ANTIGRAVITY_LS_ADDRESS",
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "WHISPER_MODEL",
+        "WHISPER_DEVICE",
+        "WHISPER_COMPUTE_TYPE",
+        "ENABLE_VOICE",
+        "DB_PATH",
+        "LOG_LEVEL",
+    ]
+
+    for var in baseline_and_new_vars:
+        assert var in table_vars, f"Variable `{var}` must be documented in Configuration Reference table"
+
+    # WORKSPACE_ROOT default ~/agy-workspaces
+    ws_default, ws_desc = table_vars["WORKSPACE_ROOT"]
+    assert "~/agy-workspaces" in ws_default
+
+    # ALLOWED_WORKSPACE_ROOTS default empty
+    allowed_default, allowed_desc = table_vars["ALLOWED_WORKSPACE_ROOTS"]
+    assert any(token in allowed_default.lower() for token in ["empty", "none", "*empty*", "*none*"])
+
+    # LOCK_SINGLE_PROJECT default false
+    lock_default, lock_desc = table_vars["LOCK_SINGLE_PROJECT"]
+    assert "false" in lock_default.lower()
+
+    # PROJECT_DIR description: default Target Project and Home Anchor hosting .gateway/state.db (locked strictly only when LOCK_SINGLE_PROJECT=true)
+    proj_default, proj_desc = table_vars["PROJECT_DIR"]
+    assert "Home Anchor" in proj_desc
+    assert ".gateway/state.db" in proj_desc
+    assert "LOCK_SINGLE_PROJECT" in proj_desc
+
+
+def test_readme_home_first_quickstart_and_custom_root_doc_04():
+    """Scenario [DOC-04] and [ERR-DOC-01]: Home-First Quickstart Examples & Explicit Custom Root Guidance."""
+    readme_file = ROOT_DIR / "README.md"
+    assert readme_file.exists(), "README.md must exist"
+    content = readme_file.read_text(encoding="utf-8")
+
+    # 1. CLI examples in Quickstart / Fleet Coordinator / Workspace Plugin Integration
+    # must use public home-based paths (~/agy-workspaces/...) rather than assuming /srv/workspaces/...
+    assert "/srv/workspaces" not in content, (
+        "README.md CLI examples should not assume /srv/workspaces/ paths"
+    )
+    assert "python3 manage.py new researcher" in content
+    assert "~/agy-workspaces/deep-research" in content
+    assert "python3 manage.py attach ~/agy-workspaces/my-app" in content
+
+    # 2. Explain the Home Anchor + Per-Topic Binding Override model alongside optional LOCK_SINGLE_PROJECT=true
+    assert "Home Anchor" in content
+    assert "Per-Topic Binding" in content or "per-topic binding" in content.lower()
+    assert "LOCK_SINGLE_PROJECT" in content
+
+    # 3. Custom /srv-hosted deployments require explicit WORKSPACE_ROOT and PROJECT_DIR in .env
+    import re
+
+    srv_guidance_found = (
+        re.search(r"/srv[^\n]*require[^\n]*WORKSPACE_ROOT", content, re.IGNORECASE)
+        or re.search(r"custom[^\n]*/srv[^\n]*WORKSPACE_ROOT", content, re.IGNORECASE)
+        or re.search(r"WORKSPACE_ROOT[^\n]*/srv", content, re.IGNORECASE)
+        or "/srv-hosted deployments require explicit" in content
+        or "/srv-hosted deployments require explicit `WORKSPACE_ROOT` and `PROJECT_DIR`" in content
+    )
+    assert srv_guidance_found, (
+        "README.md must state that custom /srv-hosted deployments require explicit WORKSPACE_ROOT and PROJECT_DIR in .env"
+    )
+
+    # 4. [ERR-DOC-01] Drift guards:
+    # Must NOT claim that agy-telemote auto-detects /srv/agy-workspaces implicitly
+    assert not re.search(r"auto-detect[^\n]*/srv", content, re.IGNORECASE), (
+        "README.md must not claim auto-detection of /srv paths"
+    )
+    assert not re.search(r"implicitly[^\n]*/srv", content, re.IGNORECASE), (
+        "README.md must not claim implicit detection of /srv paths"
+    )
+
+
+
 
 
 
