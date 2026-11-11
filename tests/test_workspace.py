@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+import socket
 import unicodedata
 
 import pytest
@@ -180,6 +182,28 @@ def test_edge_jail_01_symbolic_link_inside_workspace_root_to_allowed_root(
     assert res_path.matched_root == allowed_dir.resolve()
     assert res_path.exists is True
 
+    # 4. Nested subdirectory inside symlink (existing on disk)
+    sub_dir = client_b / "sub-dir"
+    sub_dir.mkdir(parents=True)
+    res_sub = resolve_workspace_target("linked-client/sub-dir")
+    assert res_sub.path == sub_dir.resolve()
+    assert res_sub.matched_root == allowed_dir.resolve()
+    assert res_sub.exists is True
+
+    # 5. Nested prospective subdirectory inside symlink (non-existent on disk)
+    res_new = resolve_workspace_target("linked-client/new-project")
+    assert res_new.path == (client_b / "new-project").resolve()
+    assert res_new.matched_root == allowed_dir.resolve()
+    assert res_new.exists is False
+
+    # 6. Chained symbolic link resolution
+    chained_symlink = ws_root / "chained-link"
+    chained_symlink.symlink_to(symlink)
+    res_chained = resolve_workspace_target("chained-link")
+    assert res_chained.path == client_b.resolve()
+    assert res_chained.matched_root == allowed_dir.resolve()
+    assert res_chained.exists is True
+
 
 def test_edge_jail_02_spaces_unicode_mixed_casing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -257,6 +281,27 @@ def test_edge_jail_02_spaces_unicode_mixed_casing(
     assert res_nonexistent.path == (ws_root / "Marketing Dept" / "Future Campaign").resolve()
     assert res_nonexistent.exists is False
 
+    # 5. Mixed NFD on disk for parent and NFC for child (with accents)
+    p_nfd = ws_root / unicodedata.normalize("NFD", "Café")
+    p_nfd.mkdir(parents=True)
+    c_nfc = p_nfd / unicodedata.normalize("NFC", "Crème")
+    c_nfc.mkdir(parents=True)
+    res_mixed_unicode = resolve_workspace_target("Café/Crème")
+    assert res_mixed_unicode.path == c_nfc.resolve()
+    assert res_mixed_unicode.exists is True
+
+    # 6. Diverse international scripts and emoji directory names
+    dir_i18n = ws_root / "🚀-launch" / "プロジェクト"
+    dir_i18n.mkdir(parents=True)
+    res_i18n = resolve_workspace_target("🚀-launch/プロジェクト")
+    assert res_i18n.path == dir_i18n.resolve()
+    assert res_i18n.exists is True
+
+    # 7. Path object and trailing slash inputs
+    res_path_input = resolve_workspace_target(Path("Marketing Dept/Q4 Launch/"))
+    assert res_path_input.path == dir_spaces.resolve()
+    assert res_path_input.exists is True
+
 
 def test_err_jail_03_symlink_escape_and_file_target_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -321,6 +366,28 @@ def test_err_jail_03_symlink_escape_and_file_target_fail_closed(
     with pytest.raises(WorkspaceContainmentError):
         resolve_workspace_target("file-link")
 
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("README.md/sub")
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("file-link/sub")
+
+    # Trailing slashes on non-directory or escaping targets
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("escape/")
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("outside-link/")
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("dangling/")
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("README.md/")
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("file-link/")
+
     # Absolute / tilde forms
     with pytest.raises(WorkspaceContainmentError):
         resolve_workspace_target(str(readme_file))
@@ -337,13 +404,181 @@ def test_err_jail_03_symlink_escape_and_file_target_fail_closed(
     # Verify helper is_workspace_contained fails closed
     assert is_workspace_contained("escape") is False
     assert is_workspace_contained("escape/sub") is False
+    assert is_workspace_contained("escape/") is False
     assert is_workspace_contained("outside-link") is False
+    assert is_workspace_contained("outside-link/sub") is False
+    assert is_workspace_contained("outside-link/") is False
     assert is_workspace_contained("dangling") is False
+    assert is_workspace_contained("dangling/sub") is False
+    assert is_workspace_contained("dangling/") is False
     assert is_workspace_contained("README.md") is False
+    assert is_workspace_contained("README.md/") is False
+    assert is_workspace_contained("README.md/sub") is False
     assert is_workspace_contained("file-link") is False
+    assert is_workspace_contained("file-link/") is False
+    assert is_workspace_contained("file-link/sub") is False
 
 
-@pytest.mark.parametrize(
+def test_err_jail_03_chained_symlinks_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ERR-JAIL-03] Chained symbolic links pointing outside containment or to broken targets fail closed."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+
+    ws_root = fake_home / "agy-workspaces"
+    ws_root.mkdir(parents=True)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+    monkeypatch.setattr(config, "PROJECT_DIR", ws_root / "default")
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir(parents=True)
+
+    # 1. Chained link to protected /etc
+    escape_link = ws_root / "escape"
+    escape_link.symlink_to("/etc")
+    chained_escape = ws_root / "chained-escape"
+    chained_escape.symlink_to(escape_link)
+
+    # 2. Chained link to outside directory
+    outside_link = ws_root / "outside-link"
+    outside_link.symlink_to(outside_dir)
+    chained_outside = ws_root / "chained-outside"
+    chained_outside.symlink_to(outside_link)
+
+    # 3. Chained link to broken target
+    dangling_link = ws_root / "dangling"
+    dangling_link.symlink_to(ws_root / "missing-target")
+    chained_dangling = ws_root / "chained-dangling"
+    chained_dangling.symlink_to(dangling_link)
+
+    # 4. Chained link to regular file
+    readme = ws_root / "README.md"
+    readme.write_text("# Readme\n", encoding="utf-8")
+    file_link = ws_root / "file-link"
+    file_link.symlink_to(readme)
+    chained_file = ws_root / "chained-file"
+    chained_file.symlink_to(file_link)
+
+    # 5. Relative symlink escaping containment roots via parent segment
+    rel_escape = ws_root / "rel-escape"
+    rel_escape.symlink_to("../outside_dir")
+
+    chained_cases = [
+        "chained-escape",
+        "chained-escape/sub",
+        "chained-escape/",
+        "chained-outside",
+        "chained-outside/sub",
+        "chained-outside/",
+        "chained-dangling",
+        "chained-dangling/sub",
+        "chained-dangling/",
+        "chained-file",
+        "chained-file/sub",
+        "chained-file/",
+        "rel-escape",
+        "rel-escape/sub",
+        "rel-escape/",
+    ]
+
+    for case in chained_cases:
+        with pytest.raises(WorkspaceContainmentError):
+            resolve_workspace_target(case)
+        assert is_workspace_contained(case) is False
+
+
+def test_err_jail_03_non_directory_special_files_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ERR-JAIL-03] FIFO and Unix domain socket files reject fail closed."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+
+    ws_root = fake_home / "agy-workspaces"
+    ws_root.mkdir(parents=True)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+    monkeypatch.setattr(config, "PROJECT_DIR", ws_root / "default")
+
+    fifo_path = ws_root / "stream.fifo"
+    os.mkfifo(fifo_path)
+    fifo_link = ws_root / "fifo-link"
+    fifo_link.symlink_to(fifo_path)
+
+    sock_path = ws_root / "agent.sock"
+    server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server_sock.bind(str(sock_path))
+    except OSError:
+        server_sock.close()
+        pytest.skip("Host does not support Unix domain socket binding in tmp_path")
+
+    sock_link = ws_root / "sock-link"
+    sock_link.symlink_to(sock_path)
+
+    special_cases = [
+        "stream.fifo",
+        "stream.fifo/sub",
+        "stream.fifo/",
+        "fifo-link",
+        "fifo-link/sub",
+        "fifo-link/",
+        "agent.sock",
+        "agent.sock/sub",
+        "agent.sock/",
+        "sock-link",
+        "sock-link/sub",
+        "sock-link/",
+    ]
+
+    try:
+        for case in special_cases:
+            with pytest.raises(WorkspaceContainmentError):
+                resolve_workspace_target(case)
+            assert is_workspace_contained(case) is False
+    finally:
+        server_sock.close()
+
+
+def test_err_jail_03_symlink_loops_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ERR-JAIL-03] Circular symbolic link references reject fail closed without recursion hang."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+
+    ws_root = fake_home / "agy-workspaces"
+    ws_root.mkdir(parents=True)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+    monkeypatch.setattr(config, "PROJECT_DIR", ws_root / "default")
+
+    loop_a = ws_root / "loop-a"
+    loop_b = ws_root / "loop-b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    loop_cases = [
+        "loop-a",
+        "loop-a/sub",
+        "loop-a/",
+        "loop-b",
+        "loop-b/sub",
+        "loop-b/",
+    ]
+
+    for case in loop_cases:
+        with pytest.raises(WorkspaceContainmentError):
+            resolve_workspace_target(case)
+        assert is_workspace_contained(case) is False
+
+
+@pytest.mark.parametrize(  # type: ignore[untyped-decorator]
     "invalid_input",
     [
         "../",
@@ -354,6 +589,9 @@ def test_err_jail_03_symlink_escape_and_file_target_fail_closed(
         "~root/.ssh",
         "~otheruser/ws",
         "~",
+        "~/",
+        "~/.",
+        "~//",
         ".",
         "./",
         ".//",
