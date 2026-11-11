@@ -5,7 +5,7 @@ import types
 import warnings
 from pathlib import Path
 from typing import Optional
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 logger = logging.getLogger("agy-telemote")
 
@@ -123,13 +123,33 @@ def resolve_env_file(
     return None
 
 
-# Load environment variables
-ENV_FILE = resolve_env_file()
+def _load_environment() -> Optional[Path]:
+    default_env = (BASE_DIR / ".env").resolve() if (BASE_DIR / ".env").is_file() else None
+    resolved_env = resolve_env_file()
+
+    initial_environ_keys = set(os.environ.keys())
+
+    if default_env and default_env.is_file():
+        load_dotenv(default_env, override=False)
+
+    if resolved_env and resolved_env.is_file():
+        if default_env and resolved_env.resolve() == default_env:
+            pass
+        else:
+            file_values = dotenv_values(resolved_env)
+            for key, val in file_values.items():
+                if key not in initial_environ_keys and val is not None:
+                    os.environ[key] = val
+        return resolved_env
+    elif default_env:
+        return default_env
+    else:
+        load_dotenv()
+        return None
+
+
+ENV_FILE = _load_environment()
 env_file = ENV_FILE
-if env_file and env_file.is_file():
-    load_dotenv(env_file)
-else:
-    load_dotenv()
 
 # Re-read AGY_AGENT in case it was loaded from the env file
 AGY_AGENT = os.getenv("AGY_AGENT", "").strip()
@@ -143,10 +163,12 @@ for item in _raw_allowed.split(","):
     if item.isdigit() or (item.startswith("-") and item[1:].isdigit()):
         TELEGRAM_ALLOWED_USERS.add(int(item))
 
+
 def is_user_allowed(user_id: int) -> bool:
     if not TELEGRAM_ALLOWED_USERS:
         return False
     return user_id in TELEGRAM_ALLOWED_USERS
+
 
 def _expand_path_override(raw: Optional[str], fallback: Path, var_name: str = "") -> Path:
     try:
@@ -315,6 +337,72 @@ LOCK_SINGLE_PROJECT: bool = _parse_bool_env(
 )
 
 
+DANGEROUS_SYSTEM_PATHS: set[Path] = {
+    Path("/"),
+    Path("/etc"),
+    Path("/usr"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/sys"),
+    Path("/proc"),
+    Path("/dev"),
+    Path("/boot"),
+    Path("/root"),
+    Path("/var"),
+}
+if os.name == "nt":
+    _sys_root = os.environ.get("SystemRoot", "C:\\Windows")
+    if _sys_root:
+        DANGEROUS_SYSTEM_PATHS.add(Path(_sys_root))
+
+PROTECTED_SYSTEM_ROOTS: set[Path] = {
+    Path("/etc"),
+    Path("/usr"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/sys"),
+    Path("/proc"),
+    Path("/dev"),
+    Path("/boot"),
+    Path("/root"),
+}
+if os.name == "nt":
+    _sys_root = os.environ.get("SystemRoot", "C:\\Windows")
+    if _sys_root:
+        PROTECTED_SYSTEM_ROOTS.add(Path(_sys_root))
+
+
+def is_dangerous_system_path(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except (OSError, ValueError, RuntimeError):
+        resolved = path
+    if resolved == Path(resolved.anchor):
+        return True
+    if resolved in DANGEROUS_SYSTEM_PATHS or path in DANGEROUS_SYSTEM_PATHS:
+        return True
+    for dangerous in DANGEROUS_SYSTEM_PATHS:
+        try:
+            if dangerous.exists() and resolved == dangerous.resolve():
+                return True
+        except (OSError, ValueError, RuntimeError):
+            pass
+    for root in PROTECTED_SYSTEM_ROOTS:
+        try:
+            resolved_root = root.resolve() if root.exists() else root
+            if resolved == resolved_root or resolved.is_relative_to(resolved_root):
+                return True
+            if path == root or path.is_relative_to(root):
+                return True
+        except (OSError, ValueError, RuntimeError):
+            pass
+    return False
+
+
 def _parse_allowed_workspace_roots(raw_value: Optional[object]) -> tuple[Path, ...]:
     if not raw_value:
         return ()
@@ -330,7 +418,52 @@ def _parse_allowed_workspace_roots(raw_value: Optional[object]) -> tuple[Path, .
         cleaned = item.strip()
         if not cleaned:
             continue
-        resolved = _expand_path_override(cleaned, fallback=USER_HOME_DIR)
+        if "\x00" in cleaned:
+            logger.warning(
+                "Ignoring malformed entry in ALLOWED_WORKSPACE_ROOTS (contains null byte): %r",
+                cleaned,
+            )
+            continue
+        try:
+            if cleaned == "~":
+                candidate = USER_HOME_DIR
+            elif cleaned.startswith("~/"):
+                candidate = USER_HOME_DIR / cleaned[2:]
+            elif cleaned.startswith("~"):
+                candidate = Path(cleaned).expanduser()
+                if str(candidate).startswith("~"):
+                    logger.warning(
+                        "Ignoring unresolvable user home entry %r in ALLOWED_WORKSPACE_ROOTS",
+                        cleaned,
+                    )
+                    continue
+            else:
+                candidate = Path(cleaned)
+        except (ValueError, RuntimeError, KeyError, OSError) as e:
+            logger.warning(
+                "Ignoring malformed or unresolvable entry %r in ALLOWED_WORKSPACE_ROOTS: %s",
+                cleaned,
+                e,
+            )
+            continue
+
+        try:
+            resolved = candidate.resolve()
+        except (ValueError, RuntimeError, OSError) as e:
+            logger.warning(
+                "Ignoring unresolvable entry %r in ALLOWED_WORKSPACE_ROOTS: %s",
+                cleaned,
+                e,
+            )
+            continue
+
+        if is_dangerous_system_path(candidate) or is_dangerous_system_path(resolved):
+            logger.warning(
+                "Ignoring dangerous or protected system root %r in ALLOWED_WORKSPACE_ROOTS",
+                cleaned,
+            )
+            continue
+
         if resolved not in seen:
             seen.add(resolved)
             roots.append(resolved)
@@ -342,11 +475,14 @@ ALLOWED_WORKSPACE_ROOTS: tuple[Path, ...] = _parse_allowed_workspace_roots(
 )
 
 
-
 class _ConfigModule(types.ModuleType):
     @property
     def DEFAULT_WORKSPACE_ROOT(self) -> Path:
-        warnings.warn("DEFAULT_WORKSPACE_ROOT is deprecated and will be removed in Phase 3", DeprecationWarning, stacklevel=2)
+        warnings.warn(
+            "DEFAULT_WORKSPACE_ROOT is deprecated and will be removed in Phase 3",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         val = self.__dict__.get("_custom_DEFAULT_WORKSPACE_ROOT")
         if isinstance(val, Path):
             return val
@@ -362,7 +498,11 @@ class _ConfigModule(types.ModuleType):
 
     @property
     def NO_PROJECT_ID(self) -> str:
-        warnings.warn("NO_PROJECT_ID is deprecated and will be removed in Phase 2", DeprecationWarning, stacklevel=2)
+        warnings.warn(
+            "NO_PROJECT_ID is deprecated and will be removed in Phase 2",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         val = self.__dict__.get("_custom_NO_PROJECT_ID")
         if isinstance(val, str):
             return val
@@ -375,5 +515,6 @@ class _ConfigModule(types.ModuleType):
     @NO_PROJECT_ID.deleter
     def NO_PROJECT_ID(self) -> None:
         self.__dict__.pop("_custom_NO_PROJECT_ID", None)
+
 
 sys.modules[__name__].__class__ = _ConfigModule

@@ -2,16 +2,19 @@ from pathlib import Path
 import pytest
 from src import config
 
+
 def test_is_user_allowed_with_configured_users(monkeypatch):
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123456789, 987654321})
     assert config.is_user_allowed(123456789) is True
     assert config.is_user_allowed(987654321) is True
     assert config.is_user_allowed(999999999) is False
 
+
 def test_is_user_allowed_empty_fails_closed(monkeypatch):
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", set())
     assert config.is_user_allowed(123456789) is False
     assert config.is_user_allowed(0) is False
+
 
 def test_config_paths_resolved():
     assert isinstance(config.USER_HOME_DIR, Path)
@@ -34,8 +37,10 @@ def test_config_paths_resolved():
     assert config.ALLOWED_EFFORTS == {"low", "medium", "high"}
     assert config.DEFAULT_EFFORT in config.ALLOWED_EFFORTS
 
+
 def test_default_effort_env_override_and_fallback(monkeypatch):
     import importlib
+
     monkeypatch.setenv("DEFAULT_EFFORT", "high")
     importlib.reload(config)
     try:
@@ -52,8 +57,10 @@ def test_default_effort_env_override_and_fallback(monkeypatch):
         monkeypatch.delenv("DEFAULT_EFFORT", raising=False)
         importlib.reload(config)
 
+
 def test_project_dir_env_override(monkeypatch):
     import importlib
+
     test_custom = "/custom/agy/project"
     monkeypatch.setenv("PROJECT_DIR", test_custom)
     importlib.reload(config)
@@ -62,6 +69,7 @@ def test_project_dir_env_override(monkeypatch):
     finally:
         monkeypatch.delenv("PROJECT_DIR", raising=False)
         importlib.reload(config)
+
 
 def test_project_dir_fallback_when_unset_or_empty(monkeypatch):
     import importlib
@@ -357,6 +365,7 @@ def test_err_path_02_invalid_home_with_null_byte_falls_back(monkeypatch):
 
 def test_deprecated_shims():
     import pytest
+
     with pytest.deprecated_call():
         legacy_ws = config.DEFAULT_WORKSPACE_ROOT
         assert isinstance(legacy_ws, Path)
@@ -459,6 +468,7 @@ def test_resolve_env_file_standalone_fallback(tmp_path):
 
 def test_agent_env_file_reload_integration(tmp_path, monkeypatch):
     import importlib
+
     # Set up ~/.config/agy-telemote/<agent>.env in isolated tmp_path
     agent_name = "testbot"
     user_env_file = tmp_path / ".config" / "agy-telemote" / f"{agent_name}.env"
@@ -489,6 +499,7 @@ def test_agent_env_file_reload_integration(tmp_path, monkeypatch):
 
 def test_enable_voice_variations(monkeypatch):
     import importlib
+
     try:
         for truthy in ("true", "True", "1", "yes", "YES"):
             monkeypatch.setenv("ENABLE_VOICE", truthy)
@@ -532,9 +543,8 @@ def test_systemd_template_service_syntax(tmp_path):
     if shutil.which("systemd-analyze"):
         # Verify syntax against systemd-analyze on rendered unit
         rendered_unit = tmp_path / "test-verify-service.service"
-        rendered_content = (
-            content.replace("@REPO_DIR@", str(config.BASE_DIR.resolve()))
-            .replace("@PYTHON_BIN@", sys.executable)
+        rendered_content = content.replace("@REPO_DIR@", str(config.BASE_DIR.resolve())).replace(
+            "@PYTHON_BIN@", sys.executable
         )
         rendered_unit.write_text(rendered_content)
 
@@ -598,13 +608,14 @@ def test_install_script_includes_template_service():
 
 def test_install_script_rendering_output(tmp_path):
     import subprocess
+
     repo_dir = "/srv/custom/repo"
     python_bin = "/srv/custom/repo/.venv/bin/python"
     dest_file = tmp_path / "agy-telemote@.service"
 
     cmd = (
         f'sed -e "s|@REPO_DIR@|{repo_dir}|g" -e "s|@PYTHON_BIN@|{python_bin}|g" '
-        f'systemd/agy-telemote@.service'
+        f"systemd/agy-telemote@.service"
     )
     res = subprocess.run(
         cmd,
@@ -644,6 +655,7 @@ def test_install_script_rendering_output(tmp_path):
 )
 def test_max_concurrent_agents_parsing(env_val, expected, monkeypatch):
     import importlib
+
     monkeypatch.setenv("MAX_CONCURRENT_AGENTS", env_val)
     try:
         importlib.reload(config)
@@ -655,6 +667,7 @@ def test_max_concurrent_agents_parsing(env_val, expected, monkeypatch):
 
 def test_inject_origin_metadata_default_cfg_01(monkeypatch):
     import importlib
+
     monkeypatch.delenv("INJECT_ORIGIN_METADATA", raising=False)
     importlib.reload(config)
     try:
@@ -671,6 +684,7 @@ def test_inject_origin_metadata_default_cfg_01(monkeypatch):
 )
 def test_inject_origin_metadata_truthy_edge_03(truthy_val, monkeypatch):
     import importlib
+
     monkeypatch.setenv("INJECT_ORIGIN_METADATA", truthy_val)
     try:
         importlib.reload(config)
@@ -686,6 +700,7 @@ def test_inject_origin_metadata_truthy_edge_03(truthy_val, monkeypatch):
 )
 def test_inject_origin_metadata_falsy_edge_03(falsy_val, monkeypatch):
     import importlib
+
     monkeypatch.setenv("INJECT_ORIGIN_METADATA", falsy_val)
     try:
         importlib.reload(config)
@@ -702,6 +717,7 @@ def test_inject_origin_metadata_falsy_edge_03(falsy_val, monkeypatch):
 def test_inject_origin_metadata_invalid_failsafe_err_04(invalid_val, monkeypatch, caplog):
     import importlib
     import logging
+
     monkeypatch.setenv("INJECT_ORIGIN_METADATA", invalid_val)
     try:
         with caplog.at_level(logging.WARNING, logger="agy-telemote"):
@@ -709,6 +725,7 @@ def test_inject_origin_metadata_invalid_failsafe_err_04(invalid_val, monkeypatch
             assert config.INJECT_ORIGIN_METADATA is True
             assert any("INJECT_ORIGIN_METADATA" in r.message for r in caplog.records)
             from src import intake
+
             assert intake.config.INJECT_ORIGIN_METADATA is True
     finally:
         monkeypatch.delenv("INJECT_ORIGIN_METADATA", raising=False)
@@ -717,6 +734,7 @@ def test_inject_origin_metadata_invalid_failsafe_err_04(invalid_val, monkeypatch
 
 def test_parse_bool_env_non_string_err_04(caplog):
     import logging
+
     with caplog.at_level(logging.WARNING, logger="agy-telemote"):
         result = config._parse_bool_env(12345, default=True, var_name="TEST_VAR")
         assert result is True
@@ -729,12 +747,14 @@ def test_parse_bool_env_non_string_err_04(caplog):
 )
 def test_inject_origin_metadata_opt_out_cfg_02(opt_out_val, monkeypatch):
     import importlib
+
     monkeypatch.setenv("INJECT_ORIGIN_METADATA", opt_out_val)
     try:
         importlib.reload(config)
         assert config.INJECT_ORIGIN_METADATA is False
 
         from src import intake
+
         assert intake.config.INJECT_ORIGIN_METADATA is False
     finally:
         monkeypatch.delenv("INJECT_ORIGIN_METADATA", raising=False)
@@ -786,7 +806,9 @@ def test_conf_02_explicit_allow_dm_topics_true(env_val, _scenario, monkeypatch):
         ("off", "EDGE-CONF-01"),
     ],
 )
-def test_edge_conf_01_malformed_or_untruthy_allow_dm_topics_default_safely_false(untruthy_val, _scenario, monkeypatch):
+def test_edge_conf_01_malformed_or_untruthy_allow_dm_topics_default_safely_false(
+    untruthy_val, _scenario, monkeypatch
+):
     """Scenario [EDGE-CONF-01]: Malformed or untruthy ALLOW_DM_TOPICS values default safely to False."""
     import importlib
 
@@ -800,7 +822,9 @@ def test_edge_conf_01_malformed_or_untruthy_allow_dm_topics_default_safely_false
 
 
 @pytest.mark.parametrize("_scenario", ["ERR-CONF-01"])
-def test_err_conf_01_corrupted_or_non_string_env_value_logs_warning_and_defaults_false(_scenario, caplog):
+def test_err_conf_01_corrupted_or_non_string_env_value_logs_warning_and_defaults_false(
+    _scenario, caplog
+):
     """Scenario [ERR-CONF-01]: Corrupted or non-string environment value logs warning and safely defaults ALLOW_DM_TOPICS to False."""
     import logging
 
@@ -863,7 +887,9 @@ def test_conf_root_01_allowed_workspace_roots_parses_comma_separated_paths(_scen
         ("invalid", False, "CONF-ROOT-02"),
     ],
 )
-def test_conf_root_02_lock_single_project_boolean_evaluation(env_val, expected, _scenario, monkeypatch):
+def test_conf_root_02_lock_single_project_boolean_evaluation(
+    env_val, expected, _scenario, monkeypatch
+):
     """Scenario [CONF-ROOT-02]: LOCK_SINGLE_PROJECT defaults to False and supports strict opt-out."""
     import importlib
 
@@ -881,6 +907,254 @@ def test_conf_root_02_lock_single_project_boolean_evaluation(env_val, expected, 
         importlib.reload(config)
 
 
+@pytest.mark.parametrize(
+    ("raw_env", "expected", "_scenario"),
+    [
+        ("", (), "EDGE-CONF-ROOT-01"),
+        (", , ", (), "EDGE-CONF-ROOT-01"),
+        (
+            "/var/www, /var/www/, ~/work, ~/work",
+            (
+                Path("/var/www").resolve(),
+                (config.USER_HOME_DIR / "work").resolve(),
+            ),
+            "EDGE-CONF-ROOT-01",
+        ),
+        (
+            "/var/www, ",
+            (Path("/var/www").resolve(),),
+            "EDGE-CONF-ROOT-01",
+        ),
+        (
+            ", /var/www, , /var/www/ ",
+            (Path("/var/www").resolve(),),
+            "EDGE-CONF-ROOT-01",
+        ),
+        (
+            "/var/www, ~/work, /var/www",
+            (
+                Path("/var/www").resolve(),
+                (config.USER_HOME_DIR / "work").resolve(),
+            ),
+            "EDGE-CONF-ROOT-01",
+        ),
+    ],
+)
+def test_edge_conf_root_01_duplicate_entries_trailing_commas_and_empty_allowed_workspace_roots_normalize(
+    raw_env, expected, _scenario, monkeypatch
+):
+    """Scenario [EDGE-CONF-ROOT-01]: Duplicate entries, trailing commas, and empty ALLOWED_WORKSPACE_ROOTS normalize cleanly."""
+    import importlib
+
+    monkeypatch.setenv("ALLOWED_WORKSPACE_ROOTS", raw_env)
+    try:
+        importlib.reload(config)
+        assert config.ALLOWED_WORKSPACE_ROOTS == expected
+        for p in config.ALLOWED_WORKSPACE_ROOTS:
+            assert isinstance(p, Path)
+    finally:
+        monkeypatch.delenv("ALLOWED_WORKSPACE_ROOTS", raising=False)
+        importlib.reload(config)
 
 
+@pytest.mark.parametrize("_scenario", ["EDGE-CONF-ROOT-01"])
+def test_edge_conf_root_01_parse_allowed_workspace_roots_direct_inputs(_scenario, caplog):
+    """Scenario [EDGE-CONF-ROOT-01]: _parse_allowed_workspace_roots handles None, empty, whitespace, and non-string inputs."""
+    import logging
 
+    assert config._parse_allowed_workspace_roots("") == ()
+    assert config._parse_allowed_workspace_roots(", , ") == ()
+    assert config._parse_allowed_workspace_roots("   ") == ()
+    assert config._parse_allowed_workspace_roots(None) == ()
+
+    with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+        assert config._parse_allowed_workspace_roots(12345) == ()  # type: ignore[arg-type]
+        assert any("ALLOWED_WORKSPACE_ROOTS" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("malformed_val", "_scenario"),
+    [
+        ("disabled", "ERR-CONF-ROOT-01"),
+        ("2", "ERR-CONF-ROOT-01"),
+        ("invalid", "ERR-CONF-ROOT-01"),
+        ("!@#$", "ERR-CONF-ROOT-01"),
+    ],
+)
+def test_err_conf_root_01_unrecognized_or_malformed_lock_single_project_logs_warning_and_defaults_false(
+    malformed_val, _scenario, caplog, monkeypatch
+):
+    """Scenario [ERR-CONF-ROOT-01]: Unrecognized or malformed LOCK_SINGLE_PROJECT logs warning and defaults False."""
+    import importlib
+    import logging
+
+    monkeypatch.setenv("LOCK_SINGLE_PROJECT", malformed_val)
+    with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+        try:
+            importlib.reload(config)
+            assert config.LOCK_SINGLE_PROJECT is False
+            warnings = [
+                r
+                for r in caplog.records
+                if r.name == "agy-telemote"
+                and r.levelno >= logging.WARNING
+                and "LOCK_SINGLE_PROJECT" in r.message
+            ]
+            assert len(warnings) >= 1
+        finally:
+            monkeypatch.delenv("LOCK_SINGLE_PROJECT", raising=False)
+            importlib.reload(config)
+
+
+@pytest.mark.parametrize(
+    ("malformed_val", "_scenario"),
+    [
+        ("disabled", "ERR-CONF-ROOT-01"),
+        ("!@#$", "ERR-CONF-ROOT-01"),
+    ],
+)
+def test_err_conf_root_01_malformed_lock_single_project_in_dotenv_file(
+    malformed_val, _scenario, tmp_path, caplog, monkeypatch
+):
+    """Scenario [ERR-CONF-ROOT-01]: Malformed LOCK_SINGLE_PROJECT in .env file logs warning and defaults False."""
+    import importlib
+    import logging
+
+    dotenv_path = tmp_path / ".env"
+    dotenv_path.write_text(f"LOCK_SINGLE_PROJECT={malformed_val}\n", encoding="utf-8")
+
+    monkeypatch.delenv("LOCK_SINGLE_PROJECT", raising=False)
+    monkeypatch.setenv("AGY_ENV_FILE", str(dotenv_path))
+    with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+        try:
+            importlib.reload(config)
+            assert config.LOCK_SINGLE_PROJECT is False
+            warnings = [
+                r
+                for r in caplog.records
+                if r.name == "agy-telemote"
+                and r.levelno >= logging.WARNING
+                and "LOCK_SINGLE_PROJECT" in r.message
+            ]
+            assert len(warnings) >= 1
+        finally:
+            monkeypatch.delenv("AGY_ENV_FILE", raising=False)
+            monkeypatch.delenv("LOCK_SINGLE_PROJECT", raising=False)
+            importlib.reload(config)
+
+
+@pytest.mark.parametrize("_scenario", ["EDGE-CONF-ROOT-02"])
+def test_edge_conf_root_02_simultaneous_lock_single_project_and_allowed_roots_precedence(
+    _scenario, tmp_path, monkeypatch
+):
+    """Scenario [EDGE-CONF-ROOT-02]: Simultaneous LOCK_SINGLE_PROJECT and ALLOWED_WORKSPACE_ROOTS preserve env precedence without conflict."""
+    import importlib
+    import sys
+
+    checkout_env = config.BASE_DIR / ".env"
+    had_checkout_env = checkout_env.exists()
+    original_checkout_content = (
+        checkout_env.read_text(encoding="utf-8") if had_checkout_env else None
+    )
+
+    higher_env = tmp_path / "agent.env"
+    higher_env.write_text("LOCK_SINGLE_PROJECT=false\n", encoding="utf-8")
+
+    try:
+        # 1. Checkout .env sets LOCK_SINGLE_PROJECT="true" and ALLOWED_WORKSPACE_ROOTS="/var/www"
+        # alongside higher-precedence AGY_ENV_FILE setting LOCK_SINGLE_PROJECT="false"
+        checkout_env.write_text(
+            "LOCK_SINGLE_PROJECT=true\nALLOWED_WORKSPACE_ROOTS=/var/www\n",
+            encoding="utf-8",
+        )
+        monkeypatch.delenv("LOCK_SINGLE_PROJECT", raising=False)
+        monkeypatch.delenv("ALLOWED_WORKSPACE_ROOTS", raising=False)
+        monkeypatch.setenv("AGY_ENV_FILE", str(higher_env))
+
+        importlib.reload(config)
+
+        assert config.LOCK_SINGLE_PROJECT is False
+        assert config.ALLOWED_WORKSPACE_ROOTS == (Path("/var/www").resolve(),)
+
+        # 2. Test CLI --env argument precedence
+        monkeypatch.delenv("AGY_ENV_FILE", raising=False)
+        cli_higher_env = tmp_path / "cli_agent.env"
+        cli_higher_env.write_text("LOCK_SINGLE_PROJECT=false\n", encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", ["bot.py", f"--env={cli_higher_env}"])
+
+        importlib.reload(config)
+
+        assert config.LOCK_SINGLE_PROJECT is False
+        assert config.ALLOWED_WORKSPACE_ROOTS == (Path("/var/www").resolve(),)
+
+        # 3. Test both flags active together in checkout .env without higher-precedence file
+        monkeypatch.setattr(sys, "argv", ["bot.py"])
+        monkeypatch.delenv("LOCK_SINGLE_PROJECT", raising=False)
+        monkeypatch.delenv("ALLOWED_WORKSPACE_ROOTS", raising=False)
+        checkout_env.write_text(
+            "LOCK_SINGLE_PROJECT=true\nALLOWED_WORKSPACE_ROOTS=/var/www\n",
+            encoding="utf-8",
+        )
+
+        importlib.reload(config)
+
+        assert config.LOCK_SINGLE_PROJECT is True
+        assert config.ALLOWED_WORKSPACE_ROOTS == (Path("/var/www").resolve(),)
+    finally:
+        if had_checkout_env and original_checkout_content is not None:
+            checkout_env.write_text(original_checkout_content, encoding="utf-8")
+        elif checkout_env.exists():
+            checkout_env.unlink()
+        monkeypatch.delenv("AGY_ENV_FILE", raising=False)
+        monkeypatch.delenv("LOCK_SINGLE_PROJECT", raising=False)
+        monkeypatch.delenv("ALLOWED_WORKSPACE_ROOTS", raising=False)
+        importlib.reload(config)
+
+
+@pytest.mark.parametrize("_scenario", ["ERR-CONF-ROOT-02"])
+def test_err_conf_root_02_dangerous_system_roots_symlinks_and_malformed_tokens_filtered(
+    _scenario, tmp_path, caplog, monkeypatch
+):
+    """Scenario [ERR-CONF-ROOT-02]: Dangerous system roots, symlinks to system paths, and malformed entries in ALLOWED_WORKSPACE_ROOTS are filtered safely."""
+    import importlib
+    import logging
+
+    symlink_to_etc = tmp_path / "symlink_to_etc"
+    try:
+        symlink_to_etc.symlink_to(Path("/etc"))
+    except OSError:
+        pytest.skip("Filesystem does not support symlinks")
+
+    # 1. Direct function call testing with null byte, nonexistent user, system roots, symlink, and traversal
+    raw_input = (
+        f"/, /etc, /etc/systemd, /usr, /root, /var, {symlink_to_etc}, "
+        f"/var/www/../../etc, /bad\x00path, ~nonexistentuser/ws, /var/www"
+    )
+
+    with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+        roots = config._parse_allowed_workspace_roots(raw_input)
+        assert roots == (Path("/var/www").resolve(),)
+        warning_records = [
+            r for r in caplog.records if r.name == "agy-telemote" and r.levelno >= logging.WARNING
+        ]
+        assert len(warning_records) >= 1
+        logged_messages = " ".join(r.message for r in warning_records)
+        assert "/etc" in logged_messages or "system root" in logged_messages
+
+    # 2. Environment reload integration (testing without null byte since os.environ rejects null bytes)
+    caplog.clear()
+    env_input = (
+        f"/, /etc, /etc/systemd, /usr, /root, /var, {symlink_to_etc}, "
+        f"/var/www/../../etc, ~nonexistentuser/ws, /var/www"
+    )
+    monkeypatch.setenv("ALLOWED_WORKSPACE_ROOTS", env_input)
+    with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+        try:
+            importlib.reload(config)
+            assert config.ALLOWED_WORKSPACE_ROOTS == (Path("/var/www").resolve(),)
+            assert any(
+                "agy-telemote" == r.name and r.levelno >= logging.WARNING for r in caplog.records
+            )
+        finally:
+            monkeypatch.delenv("ALLOWED_WORKSPACE_ROOTS", raising=False)
+            importlib.reload(config)
