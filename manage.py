@@ -1068,11 +1068,25 @@ def _discover_agents() -> dict[str, Path]:
     return agents
 
 
+def _expand_manage_path(raw: str | Path | None) -> Path:
+    home = getattr(config, "USER_HOME_DIR", USER_HOME_DIR)
+    if raw is None:
+        return home.resolve()
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return home.resolve()
+    if cleaned == "~":
+        return home.resolve()
+    if cleaned.startswith("~/") or cleaned.startswith("~\\"):
+        return (home / cleaned[2:]).resolve()
+    return Path(cleaned).expanduser().resolve()
+
+
 def _get_agent_db_path(env_file: Path) -> Path | None:
     env_vars = dotenv.dotenv_values(env_file)
     custom_db = env_vars.get("DB_PATH")
     if custom_db:
-        db_path = Path(custom_db)
+        db_path = _expand_manage_path(custom_db)
         if is_dangerous_system_path(db_path):
             return None
         if db_path.parent:
@@ -1080,7 +1094,15 @@ def _get_agent_db_path(env_file: Path) -> Path | None:
         return db_path
     project_dir_str = env_vars.get("PROJECT_DIR")
     if project_dir_str:
-        project_dir = Path(project_dir_str)
+        project_dir = _expand_manage_path(project_dir_str)
+        if is_dangerous_system_path(project_dir):
+            return None
+        ensure_gateway_directory(project_dir)
+        return project_dir / ".gateway" / "state.db"
+    workspace_root_str = env_vars.get("WORKSPACE_ROOT")
+    if workspace_root_str:
+        workspace_root = _expand_manage_path(workspace_root_str)
+        project_dir = (workspace_root / "default").resolve()
         if is_dangerous_system_path(project_dir):
             return None
         ensure_gateway_directory(project_dir)
@@ -1366,14 +1388,18 @@ def cmd_teardown(args: argparse.Namespace) -> int:
 
     project_path: Path | None = None
     if getattr(args, "project_dir", None):
-        project_path = Path(args.project_dir).expanduser().resolve()
+        project_path = _expand_manage_path(args.project_dir)
     else:
         config_path = find_agent_config(slug)
         if config_path and config_path.is_file():
             env_vars = dotenv.dotenv_values(config_path)
             p_str = env_vars.get("PROJECT_DIR")
             if p_str:
-                project_path = Path(p_str).expanduser().resolve()
+                project_path = _expand_manage_path(p_str)
+            else:
+                ws_str = env_vars.get("WORKSPACE_ROOT")
+                if ws_str:
+                    project_path = (_expand_manage_path(ws_str) / "default").resolve()
 
     if project_path is None:
         cwd_candidate = Path.cwd()

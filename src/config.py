@@ -175,7 +175,11 @@ ENABLE_VOICE = os.getenv("ENABLE_VOICE", "true").strip().lower() in ("true", "1"
 
 # Gateway State
 GATEWAY_DIR = PROJECT_DIR / ".gateway"
-DB_PATH = Path(os.getenv("DB_PATH", str(GATEWAY_DIR / "state.db")))
+_raw_db_path = os.getenv("DB_PATH")
+if _raw_db_path is not None and _raw_db_path.strip():
+    DB_PATH = _expand_path_override(_raw_db_path, GATEWAY_DIR / "state.db")
+else:
+    DB_PATH = GATEWAY_DIR / "state.db"
 UPLOADS_DIR = GATEWAY_DIR / "uploads"
 
 # Logging

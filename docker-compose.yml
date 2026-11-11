@@ -14,7 +14,8 @@ services:
       - ${HOME}/.local/bin/agy:/home/agyuser/.local/bin/agy:ro
       - ${HOME}/.gemini:/home/agyuser/.gemini
       # Target Project directory: state.db & uploads encapsulated in .gateway/
-      - ${PROJECT_DIR:-/srv/agy-workspaces/default}:${PROJECT_DIR:-/srv/agy-workspaces/default}
+      - ${WORKSPACE_ROOT:-${HOME}/agy-workspaces}:${WORKSPACE_ROOT:-/home/agyuser/agy-workspaces}
+      - ${PROJECT_DIR:-${HOME}/agy-workspaces/default}:${PROJECT_DIR:-/home/agyuser/agy-workspaces/default}
     environment:
       - HOME=/home/agyuser
       - PYTHONUNBUFFERED=1
