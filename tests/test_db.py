@@ -813,3 +813,78 @@ setattr(
     True,
 )
 
+
+@pytest.mark.asyncio
+async def test_scenario_bind_02_bind_topic_workspace_db_contract(tmp_db_path, monkeypatch):
+    """[BIND-02] bind_topic_workspace updates workspace_path and atomically resets conversation_id and last_synced_step_index."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "DEFAULT_MODEL", "gemini-3.8-flash")
+    monkeypatch.setattr(config, "DEFAULT_EFFORT", "medium")
+    await db.init_db(tmp_db_path)
+
+    # 1. Existing topic: verify workspace update and atomic session reset while preserving metadata
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=50,
+        topic_name="Feature-Backend",
+        workspace_path="/old/workspace/path",
+        conversation_id="conv-old",
+        model="claude-sonnet-4-6",
+        last_synced_step_index=5,
+        effort="high",
+        db_path=tmp_db_path,
+    )
+
+    await db.bind_topic_workspace(
+        chat_id=-1001,
+        thread_id=50,
+        workspace_path="/new/resolved/backend/",
+        db_path=tmp_db_path,
+    )
+
+    t50 = await db.get_topic(chat_id=-1001, thread_id=50, db_path=tmp_db_path)
+    assert t50 is not None
+    assert t50["workspace_path"] == "/new/resolved/backend"  # trailing slash normalized
+    assert t50["conversation_id"] is None
+    assert t50["last_synced_step_index"] == 0
+    assert t50["topic_name"] == "Feature-Backend"
+    assert t50["model"] == "claude-sonnet-4-6"
+    assert t50["effort"] == "high"
+
+    # 2. Non-existent topic: verify insert with default names, model, effort, and workspace
+    # thread_id == 0 -> "General"
+    await db.bind_topic_workspace(
+        chat_id=500,
+        thread_id=0,
+        workspace_path="/ws/flat-dm",
+        db_path=tmp_db_path,
+    )
+    t0 = await db.get_topic(chat_id=500, thread_id=0, db_path=tmp_db_path)
+    assert t0 is not None
+    assert t0["topic_name"] == "General"
+    assert t0["workspace_path"] == "/ws/flat-dm"
+    assert t0["conversation_id"] is None
+    assert t0["last_synced_step_index"] == 0
+    assert t0["model"] == "gemini-3.8-flash"
+    assert t0["effort"] == "medium"
+
+    # thread_id > 0 -> "Topic-{thread_id}"
+    await db.bind_topic_workspace(
+        chat_id=-1001,
+        thread_id=77,
+        workspace_path="/ws/topic-77",
+        db_path=tmp_db_path,
+    )
+    t77 = await db.get_topic(chat_id=-1001, thread_id=77, db_path=tmp_db_path)
+    assert t77 is not None
+    assert t77["topic_name"] == "Topic-77"
+    assert t77["workspace_path"] == "/ws/topic-77"
+    assert t77["conversation_id"] is None
+    assert t77["last_synced_step_index"] == 0
+    assert t77["model"] == "gemini-3.8-flash"
+    assert t77["effort"] == "medium"
+
+
+setattr(test_scenario_bind_02_bind_topic_workspace_db_contract, "BIND-02", True)
+
+

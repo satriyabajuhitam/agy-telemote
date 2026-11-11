@@ -3,6 +3,7 @@ from datetime import datetime, timezone, timedelta
 import math
 from pathlib import Path
 import re
+import shlex
 import sys
 import time
 from typing import Any
@@ -24,6 +25,11 @@ from .. import db
 from .. import agentapi
 from .. import projects
 from .. import stt
+from ..workspace import (
+    get_allowed_containment_roots,
+    resolve_workspace_target,
+    WorkspaceContainmentError,
+)
 from ..auth import check_auth
 from ..identity import parse_agent_profile
 from ..intake import (
@@ -373,20 +379,179 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await safe_reply(update.message, status_msg)
 
 
+SYNTAX_BIND_GUIDANCE: str = (
+    "⚠️ *Invalid `/bind` Syntax*\n\n"
+    "Usage:\n"
+    "• `/bind` — Inspect active target project and containment roots\n"
+    "• `/bind <target>` — Bind topic to target directory\n"
+    "• `/bind <target> --create` — Create directory and bind topic"
+)
+
+ROOT_BIND_REJECTION_NOTICE: str = (
+    "⚠️ Target Project cannot be bound in the Supergroup Threaded Root (Tab 'All').\n"
+    "Please run `/bind` inside a specific Topic tab or use `/new <title> --dir <path>` to create a new Topic Session."
+)
+
+
 async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
         return
 
-    project_name, project_path = _get_project_display_info()
+    chat = update.effective_chat
+    chat_id = chat.id if chat else 0
+    thread_id = update.message.message_thread_id or 0
+    bot = context.bot if context else None
 
-    msg = (
-        "ℹ️ *Single-Project Mode Active*\n"
-        "────────────────────────\n"
-        "All Sessions are automatically bound to Target Project:\n"
-        f"📁 `{project_name}` (`{project_path}`)\n\n"
-        "`/bind` is disabled. Use `/new [title]` to start a new Topic Session!"
+    bot_data_has_topics = False
+    if context and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+        bot_data_has_topics = bool(context.bot_data.get("has_topics_enabled", False))
+
+    if (is_threaded_mode(bot, chat) or bot_data_has_topics) and thread_id == 0:
+        await safe_reply(update.message, ROOT_BIND_REJECTION_NOTICE)
+        return
+
+    if bool(getattr(config, "LOCK_SINGLE_PROJECT", False)):
+        project_name, project_path = _get_project_display_info()
+        msg = (
+            "ℹ️ *Single-Project Mode Active*\n"
+            "────────────────────────\n"
+            "All Sessions are automatically bound to Target Project:\n"
+            f"📁 `{project_name}` (`{project_path}`)\n\n"
+            "`/bind` is disabled. Use `/new [title]` to start a new Topic Session!"
+        )
+        await safe_reply(update.message, msg)
+        return
+
+    raw_text = update.message.text or update.message.caption or ""
+    parts = raw_text.strip().split(maxsplit=1)
+    arg_text = parts[1].strip() if len(parts) > 1 else ""
+    if not arg_text and context and context.args:
+        arg_text = " ".join(context.args).strip()
+
+    if not arg_text:
+        tokens: list[str] = []
+    else:
+        try:
+            tokens = shlex.split(arg_text)
+        except ValueError:
+            await safe_reply(update.message, SYNTAX_BIND_GUIDANCE)
+            return
+
+    if any(t.strip() == "" for t in tokens):
+        await safe_reply(update.message, SYNTAX_BIND_GUIDANCE)
+        return
+
+    if len(tokens) == 0:
+        topic = await db.get_topic(chat_id, thread_id)
+        raw_target_str = topic.get("workspace_path") if topic else None
+        active_target_str = str(raw_target_str) if raw_target_str else str(config.PROJECT_DIR)
+
+        try:
+            user_home = Path(getattr(config, "USER_HOME_DIR", Path.home())).resolve()
+            if active_target_str == "~" or active_target_str.startswith("~/"):
+                if active_target_str == "~":
+                    resolved_active = str(user_home)
+                else:
+                    resolved_active = str((user_home / active_target_str[2:]).resolve())
+            else:
+                resolved_active = str(Path(active_target_str).expanduser().resolve())
+        except Exception:
+            resolved_active = active_target_str
+
+        allowed_roots = get_allowed_containment_roots()
+        roots_lines = "\n".join(f"• `{r}`" for r in allowed_roots)
+
+        msg = (
+            "📁 *Topic Target Project Binding*\n"
+            "────────────────────────\n"
+            f"• Active Target Project: `{resolved_active}`\n"
+            f"• Home Anchor: `{config.PROJECT_DIR}`\n"
+            f"• Workspace Root: `{config.WORKSPACE_ROOT}`\n"
+            "• Allowed Containment Roots:\n"
+            f"{roots_lines}\n\n"
+            "💡 *Usage Examples:*\n"
+            "• `/bind <shorthand>` (e.g. `/bind backend`)\n"
+            "• `/bind ~/agy-workspaces/<subfolder>`\n"
+            "• `/bind <path> --create`"
+        )
+        await safe_reply(update.message, msg)
+        return
+
+    flags = [t for t in tokens if t.startswith("--")]
+    positional = [t for t in tokens if not t.startswith("--")]
+
+    for f in flags:
+        if f != "--create":
+            await safe_reply(update.message, SYNTAX_BIND_GUIDANCE)
+            return
+
+    if len(positional) != 1 or not positional[0].strip():
+        await safe_reply(update.message, SYNTAX_BIND_GUIDANCE)
+        return
+
+    raw_target = positional[0].strip()
+    has_create_flag = "--create" in flags
+
+    if topic_queue.is_active(thread_id, chat_id=chat_id) or topic_queue.queue_size(thread_id, chat_id=chat_id) > 0:
+        await safe_reply(
+            update.message,
+            "⚠️ Cannot switch target project while a turn is actively running or queued in this topic. "
+            "Please wait for completion or send `/stop` first."
+        )
+        return
+
+    try:
+        resolved_ws = resolve_workspace_target(raw_target)
+    except WorkspaceContainmentError as e:
+        await safe_reply(update.message, f"❌ Workspace binding rejected: {e}")
+        return
+
+    topic = await db.get_topic(chat_id, thread_id)
+    raw_current_path = topic.get("workspace_path") if topic else None
+    current_path_str = str(raw_current_path) if raw_current_path else str(config.PROJECT_DIR)
+    try:
+        current_path_resolved = Path(current_path_str).expanduser().resolve()
+    except Exception:
+        current_path_resolved = Path(current_path_str)
+
+    if current_path_resolved == resolved_ws.path:
+        project_name = resolved_ws.path.name.replace("`", "")
+        await safe_reply(
+            update.message,
+            f"ℹ️ Topic is already bound to Target Project `{project_name}` (`{resolved_ws.path}`)."
+        )
+        return
+
+    if not resolved_ws.exists:
+        if has_create_flag:
+            try:
+                resolved_ws.path.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                await safe_reply(update.message, f"❌ Failed to create directory `{resolved_ws.path}`: {e}")
+                return
+        else:
+            await safe_reply(
+                update.message,
+                f"❌ Target directory does not exist: `{resolved_ws.path}`.\n"
+                f"Use `/bind {raw_target} --create` to create it."
+            )
+            return
+
+    await db.bind_topic_workspace(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        workspace_path=str(resolved_ws.path),
     )
-    await safe_reply(update.message, msg)
+    PendingDirectiveTracker.clear_pending(chat_id, thread_id)
+
+    project_name = resolved_ws.path.name.replace("`", "")
+    project_path = str(resolved_ws.path).replace("`", "")
+    confirm_msg = (
+        f"✅ Bound Topic to Target Project `{project_name}`!\n"
+        f"• Path: `{project_path}`\n"
+        "• Session trajectory has been reset."
+    )
+    await safe_reply(update.message, confirm_msg)
 
 
 async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -922,14 +1087,22 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
 
-    project_name, project_path = _get_project_display_info()
+    topic = await db.get_topic(chat_id, thread_id) if thread_id >= 0 else None
+    bound_path_raw = topic.get("workspace_path") if topic else None
+    if bound_path_raw:
+        target_dir = Path(str(bound_path_raw))
+    else:
+        target_dir = config.PROJECT_DIR
+
+    project_name = target_dir.name.replace("`", "")
+    project_path = str(target_dir).replace("`", "")
+
     try:
-        project_id = str(projects.get_or_create_project_id(config.PROJECT_DIR)).replace("`", "")
+        project_id = str(projects.get_or_create_project_id(target_dir)).replace("`", "")
     except Exception as e:
         config.logger.warning("Could not obtain project ID for status: %s", e)
         project_id = "unknown"
 
-    topic = await db.get_topic(chat_id, thread_id) if thread_id >= 0 else None
     raw_topic_name = (
         topic.get("topic_name", "General")
         if topic
@@ -951,7 +1124,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     cpu_pct = psutil.cpu_percent(interval=None)
     mem = psutil.virtual_memory()
     try:
-        disk_target = str(config.PROJECT_DIR) if config.PROJECT_DIR.exists() else "/"
+        disk_target = str(target_dir) if target_dir.exists() else "/"
         disk = psutil.disk_usage(disk_target)
         disk_free_gb = disk.free // (1024**3)
         disk_percent = disk.percent
@@ -974,11 +1147,33 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     stt_loaded = stt.is_model_loaded()
     stt_status = "Ready in RAM 🟢" if stt_loaded else "Idle / Standby 💤"
 
-    profile = parse_agent_profile(config.PROJECT_DIR)
+    profile = parse_agent_profile(target_dir)
     safe_profile_name = profile.name.replace("`", "")
     safe_profile_source = profile.source.replace("`", "")
     profile_archetype_line = (
         f"• Archetype: `{profile.archetype.replace('`', '')}`\n" if profile.archetype else ""
+    )
+
+    home_anchor_note = ""
+    try:
+        target_dir_resolved = target_dir.resolve()
+        home_anchor_resolved = config.PROJECT_DIR.resolve()
+        if target_dir_resolved != home_anchor_resolved:
+            home_anchor_note = f"• Home Anchor: `{config.PROJECT_DIR}`\n"
+    except Exception:
+        pass
+
+    missing_dir_warning = ""
+    if not target_dir.exists():
+        missing_dir_warning = "⚠️ *Warning:* Bound workspace directory does not exist on disk!\n"
+
+    target_project_section = (
+        "📁 *Active Target Project:*\n"
+        f"• Target Project: `{project_name}`\n"
+        f"• Path: `{project_path}`\n"
+        f"{home_anchor_note}"
+        f"• Project ID: `{project_id}`\n"
+        + (f"{missing_dir_warning}\n" if missing_dir_warning else "\n")
     )
 
     msg = (
@@ -988,10 +1183,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"• Persona: `{safe_profile_name}`\n"
         f"{profile_archetype_line}"
         f"• Identity Source: `{safe_profile_source}`\n\n"
-        "📁 *Active Target Project:*\n"
-        f"• Target Project: `{project_name}`\n"
-        f"• Path: `{project_path}`\n"
-        f"• Project ID: `{project_id}`\n\n"
+        f"{target_project_section}"
         "💬 *Active Session:*\n"
         f"• Thread: {thread_label}\n"
         f"• AI Model: `{topic_model}` (`{cli_model}`)\n"

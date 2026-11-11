@@ -61,6 +61,7 @@ async def test_stub_create_handler(monkeypatch):
 @pytest.mark.asyncio
 async def test_stub_bind_handler(monkeypatch):
     monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", True)
     update, context = make_mock_update(user_id=123, text="/bind my-folder", args=["my-folder"])
     await commands.bind_handler(update, context)
     update.message.reply_text.assert_called_once()
@@ -9087,4 +9088,161 @@ async def test_new_handler_flat_dm_drains_running_turn_edge_cmd_new_03(
         assert topic is not None
         assert topic["topic_name"] == "Fresh Task"
         assert topic["conversation_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_scenario_bind_01_bare_bind_inspection(tmp_db_path, tmp_path, monkeypatch):
+    """[BIND-01] Bare /bind inspects active Target Project, Home Anchor, and containment roots without DB mutation."""
+    user_home = tmp_path / "home"
+    ws_root = user_home / "agy-workspaces"
+    marketing_dir = ws_root / "marketing"
+    marketing_dir.mkdir(parents=True, exist_ok=True)
+    allowed_var_www = tmp_path / "var_www"
+    allowed_var_www.mkdir(parents=True, exist_ok=True)
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (allowed_var_www,))
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    await db.init_db(tmp_db_path)
+
+    # Pre-populate Topic 42 bound to marketing directory
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing Topic",
+        workspace_path=str(marketing_dir.resolve()),
+        conversation_id="conv-mkt-42",
+        model="gemini-3.8-flash",
+        last_synced_step_index=3,
+        db_path=tmp_db_path,
+    )
+
+    # 1. Bare /bind in Topic 42
+    update_42, context_42 = make_mock_update(user_id=123, chat_id=-1001, thread_id=42, text="/bind")
+    await commands.bind_handler(update_42, context_42)
+
+    update_42.message.reply_text.assert_called_once()
+    reply_42 = update_42.message.reply_text.call_args[0][0]
+
+    resolved_marketing = str(marketing_dir.resolve())
+    assert resolved_marketing in reply_42
+    assert str(home_anchor.resolve()) in reply_42 or str(home_anchor) in reply_42
+    assert str(ws_root.resolve()) in reply_42 or str(ws_root) in reply_42
+    assert str(allowed_var_www.resolve()) in reply_42 or str(allowed_var_www) in reply_42
+    assert "/bind" in reply_42
+
+    # Verify state.db was not mutated and conversation_id was not reset
+    topic_after_42 = await db.get_topic(-1001, 42, db_path=tmp_db_path)
+    assert topic_after_42 is not None
+    assert topic_after_42["conversation_id"] == "conv-mkt-42"
+    assert topic_after_42["last_synced_step_index"] == 3
+
+    # 2. Bare /bind in 1-on-1 Flat DM (chat_id=500, thread_id=0) not yet registered
+    update_500, context_500 = make_mock_update(user_id=123, chat_id=500, thread_id=0, text="/bind")
+    update_500.effective_chat.type = "private"
+    update_500.effective_chat.is_forum = False
+    await commands.bind_handler(update_500, context_500)
+
+    update_500.message.reply_text.assert_called_once()
+    reply_500 = update_500.message.reply_text.call_args[0][0]
+    assert str(home_anchor.resolve()) in reply_500 or str(home_anchor) in reply_500
+
+    # Verify no extraneous row inserted into state.db
+    assert await db.get_topic(500, 0, db_path=tmp_db_path) is None
+
+
+setattr(test_scenario_bind_01_bare_bind_inspection, "BIND-01", True)
+
+
+@pytest.mark.asyncio
+async def test_scenario_bind_02_topic_rebind_atomic_reset_and_status(tmp_db_path, tmp_path, monkeypatch):
+    """[BIND-02] Switching a Forum Topic to a different Target Project resets Session state atomically and updates /status."""
+    from src.intake import PendingDirectiveTracker
+
+    user_home = tmp_path / "home"
+    ws_root = user_home / "agy-workspaces"
+    backend_dir = ws_root / "backend"
+    backend_dir.mkdir(parents=True, exist_ok=True)
+    identity_dir = backend_dir / ".agents" / "identity"
+    identity_dir.mkdir(parents=True, exist_ok=True)
+    (identity_dir / "SOUL.md").write_text(
+        "---\nname: Backend Lead\narchetype: Systems Architect\n---\n",
+        encoding="utf-8",
+    )
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    await db.init_db(tmp_db_path)
+
+    # GIVEN Topic (-1001, 50) bound to PROJECT_DIR with active session and pending directive
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=50,
+        topic_name="Backend Discussion",
+        workspace_path=str(home_anchor),
+        conversation_id="conv-old",
+        model="claude-sonnet-4-6",
+        last_synced_step_index=5,
+        effort="high",
+        db_path=tmp_db_path,
+    )
+    PendingDirectiveTracker.set_pending(-1001, 50, "/test")
+    assert PendingDirectiveTracker.get_pending(-1001, 50) is not None
+
+    # WHEN user invokes /bind backend
+    update_bind, context_bind = make_mock_update(
+        user_id=123,
+        chat_id=-1001,
+        thread_id=50,
+        text="/bind backend",
+        args=["backend"],
+    )
+    await commands.bind_handler(update_bind, context_bind)
+
+    update_bind.message.reply_text.assert_called_once()
+
+    # THEN db.bind_topic_workspace updated workspace_path and atomically reset session
+    topic_after = await db.get_topic(-1001, 50, db_path=tmp_db_path)
+    assert topic_after is not None
+    assert topic_after["workspace_path"] == str(backend_dir.resolve())
+    assert topic_after["conversation_id"] is None
+    assert topic_after["last_synced_step_index"] == 0
+    assert topic_after["topic_name"] == "Backend Discussion"
+    assert topic_after["model"] == "claude-sonnet-4-6"
+    assert topic_after["effort"] == "high"
+
+    # AND PendingDirectiveTracker is cleared
+    assert PendingDirectiveTracker.get_pending(-1001, 50) is None
+
+    # AND invoking /status in Topic 50 displays "backend", its path, project_id, and Agent Profile
+    update_status, context_status = make_mock_update(
+        user_id=123,
+        chat_id=-1001,
+        thread_id=50,
+        text="/status",
+    )
+    await commands.status_handler(update_status, context_status)
+    update_status.message.reply_text.assert_called_once()
+    status_reply = update_status.message.reply_text.call_args[0][0]
+
+    assert "backend" in status_reply
+    assert str(backend_dir.resolve()) in status_reply
+    assert "Backend Lead" in status_reply
+
+
+setattr(test_scenario_bind_02_topic_rebind_atomic_reset_and_status, "BIND-02", True)
+
 
