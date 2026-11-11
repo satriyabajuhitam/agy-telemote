@@ -1426,13 +1426,14 @@ def test_new_interactive_create_project_dir_flag_skips_prompt(mock_ensure, mock_
 
 
 @patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
-def test_new_interactive_empty_project_dir_input_rejected(mock_token, tmp_path, monkeypatch, capsys):
+def test_new_interactive_empty_project_dir_input_declines_creation(mock_token, tmp_path, monkeypatch, capsys):
     (tmp_path / "pyproject.toml").touch()
     monkeypatch.setattr(manage, "BASE_DIR", tmp_path)
     monkeypatch.setattr(manage, "USER_HOME_DIR", tmp_path)
     monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
 
-    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    inputs = iter(["", "n"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
 
     args = MagicMock()
     args.slug = "test-agent"
@@ -1448,7 +1449,7 @@ def test_new_interactive_empty_project_dir_input_rejected(mock_token, tmp_path, 
 
     assert exc.value.code == 1
     captured = capsys.readouterr()
-    assert "Error: Target Project Directory is required." in captured.out
+    assert "does not exist" in captured.out
 
 
 def test_new_interactive_eof_handled(tmp_path, monkeypatch, capsys):
@@ -4585,5 +4586,165 @@ def test_edge_path_02_manage_project_dir_precedence_over_workspace_root(tmp_path
     expected_db = (tmp_path / "home" / "custom-alpha" / ".gateway" / "state.db").resolve()
     assert resolved_db == expected_db
     assert resolved_db != (Path("/srv/agy-workspaces") / "default" / ".gateway" / "state.db").resolve()
+
+
+# --- Ticket 09: Setup Wizard Non-Root Onboarding Defaults [WIZ-04] ---
+
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="DefaultBot"))
+def test_wiz_04_interactive_enter_defaults_to_home_agy_workspaces_default(
+    mock_token, mock_systemctl, tmp_path, monkeypatch, capsys
+):
+    """[WIZ-04] Interactive Enter at Target Project prompt defaults to ~/agy-workspaces/default and provisions without sudo."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+
+    expected_proj = (fake_home / "agy-workspaces" / "default").resolve()
+    assert not expected_proj.exists()
+
+    inputs = iter([
+        "wiz-default",
+        "123456:VALID_TOKEN",
+        "123456",
+        "",
+        "flash",
+        "y",
+    ])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    args = MagicMock()
+    args.slug = None
+    args.token = None
+    args.project_dir = None
+    args.allowed_users = None
+    args.model = None
+    args.overwrite = False
+    args.create_project_dir = False
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+
+    assert expected_proj.is_dir()
+    gw_dir = expected_proj / ".gateway"
+    assert gw_dir.is_dir()
+    assert stat.S_IMODE(gw_dir.stat().st_mode) == 0o700
+
+    env_file = manage.get_default_env_dir() / "wiz-default.env"
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    content = env_file.read_text()
+    assert f"PROJECT_DIR={expected_proj}" in content
+
+
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="CustomWsBot"))
+def test_wiz_04_interactive_configured_workspace_root_default(
+    mock_token, mock_systemctl, tmp_path, monkeypatch
+):
+    """[WIZ-04] Interactive Enter defaults to WORKSPACE_ROOT / default when WORKSPACE_ROOT is configured."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    custom_ws = tmp_path / "custom_workspaces"
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setenv("WORKSPACE_ROOT", str(custom_ws))
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: True)
+
+    expected_proj = (custom_ws / "default").resolve()
+    assert not expected_proj.exists()
+
+    inputs = iter([
+        "custom-ws-agent",
+        "123456:VALID_TOKEN",
+        "123456",
+        "",
+        "flash",
+        "y",
+    ])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    args = MagicMock()
+    args.slug = None
+    args.token = None
+    args.project_dir = None
+    args.allowed_users = None
+    args.model = None
+    args.overwrite = False
+    args.create_project_dir = False
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+
+    assert expected_proj.is_dir()
+    gw_dir = expected_proj / ".gateway"
+    assert gw_dir.is_dir()
+    assert stat.S_IMODE(gw_dir.stat().st_mode) == 0o700
+
+    env_file = manage.get_default_env_dir() / "custom-ws-agent.env"
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    content = env_file.read_text()
+    assert f"PROJECT_DIR={expected_proj}" in content
+
+
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="HeadlessBot"))
+def test_wiz_04_non_interactive_omitting_project_dir_with_create_flag(
+    mock_token, mock_systemctl, tmp_path, monkeypatch
+):
+    """[WIZ-04] Non-interactive headless execution omitting --project-dir with --create-project-dir defaults to home default."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "pyproject.toml").touch()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    expected_proj = (fake_home / "agy-workspaces" / "default").resolve()
+    assert not expected_proj.exists()
+
+    args = MagicMock()
+    args.slug = "headless-default"
+    args.token = "123456:VALID_TOKEN"
+    args.allowed_users = "123456"
+    args.project_dir = None
+    args.model = "flash"
+    args.overwrite = False
+    args.create_project_dir = True
+
+    ret = manage.cmd_new(args)
+    assert ret == 0
+
+    assert expected_proj.is_dir()
+    gw_dir = expected_proj / ".gateway"
+    assert gw_dir.is_dir()
+    assert stat.S_IMODE(gw_dir.stat().st_mode) == 0o700
+
+    env_file = manage.get_default_env_dir() / "headless-default.env"
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    content = env_file.read_text()
+    assert f"PROJECT_DIR={expected_proj}" in content
+
 
 

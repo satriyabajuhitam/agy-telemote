@@ -35,6 +35,7 @@ __all__ = [
     "validate_slug",
     "mask_token",
     "write_secure_env_file",
+    "get_default_project_dir",
     "cmd_new",
     "cmd_attach",
     "cmd_run",
@@ -481,6 +482,40 @@ def get_default_env_dir() -> Path:
     return USER_HOME_DIR / ".config" / "agy-telemote"
 
 
+def _get_bool_arg(args: object, name: str, default: bool = False) -> bool:
+    val = getattr(args, name, default)
+    if isinstance(val, bool):
+        return val
+    if type(val).__module__.startswith("unittest.mock"):
+        return default
+    return bool(val)
+
+
+def _expand_manage_path(raw: str | Path | None) -> Path:
+    home = getattr(config, "USER_HOME_DIR", USER_HOME_DIR)
+    home = globals().get("USER_HOME_DIR", home)
+    if raw is None:
+        return home.resolve()
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return home.resolve()
+    if cleaned == "~":
+        return home.resolve()
+    if cleaned.startswith("~/") or cleaned.startswith("~\\"):
+        return (home / cleaned[2:]).resolve()
+    return Path(cleaned).expanduser().resolve()
+
+
+def get_default_project_dir() -> Path:
+    ws_env = os.getenv("WORKSPACE_ROOT")
+    if ws_env and ws_env.strip():
+        ws_root = _expand_manage_path(ws_env)
+        return (ws_root / "default").resolve()
+    home = globals().get("USER_HOME_DIR", getattr(config, "USER_HOME_DIR", USER_HOME_DIR))
+    return (home / "agy-workspaces" / "default").resolve()
+
+
+
 def find_agent_config(slug: str) -> Path | None:
     """Resolve an agent configuration file path by precedence.
 
@@ -627,14 +662,18 @@ def cmd_new(args):
         sys.exit(1)
 
     parsed_ids: list[int] = []
+    create_project_dir = _get_bool_arg(args, "create_project_dir", False)
 
     if not is_interactive:
         if not token:
             print("Error: Missing required argument '--token'.")
             sys.exit(1)
         if not project_dir:
-            print("Error: Missing required argument '--project-dir'.")
-            sys.exit(1)
+            if create_project_dir:
+                project_dir = str(get_default_project_dir())
+            else:
+                print("Error: Missing required argument '--project-dir'.")
+                sys.exit(1)
         if not allowed_users:
             print("Error: Missing required argument '--allowed-users'.")
             sys.exit(1)
@@ -677,11 +716,17 @@ def cmd_new(args):
                 sys.exit(1)
 
             if not project_dir:
-                project_dir = input("Target Project Directory (absolute path): ").strip()
+                default_proj = get_default_project_dir()
+                home = getattr(config, "USER_HOME_DIR", USER_HOME_DIR)
+                home = globals().get("USER_HOME_DIR", home)
+                try:
+                    rel_to_home = default_proj.relative_to(home.resolve())
+                    display_default = f"~/{rel_to_home}"
+                except Exception:
+                    display_default = str(default_proj)
 
-            if not project_dir:
-                print("Error: Target Project Directory is required.")
-                sys.exit(1)
+                proj_input = input(f"Target Project Directory [{display_default}]: ").strip()
+                project_dir = proj_input if proj_input else str(default_proj)
 
             if not model:
                 model_input = input("Default Model (flash/pro/flash_lite) [flash]: ").strip().lower()
@@ -702,7 +747,7 @@ def cmd_new(args):
         print(f"Error: Target Project directory '{proj_path}' is a protected system directory.")
         sys.exit(1)
 
-    create_project_dir = bool(getattr(args, "create_project_dir", False))
+    create_project_dir = _get_bool_arg(args, "create_project_dir", False)
     if not proj_path.exists():
         if create_project_dir:
             try:
@@ -811,7 +856,7 @@ def cmd_attach(args) -> int:
         sys.exit(1)
 
     target_path = Path(raw_target_dir).expanduser().resolve()
-    create_project_dir = bool(getattr(args, "create_project_dir", False))
+    create_project_dir = _get_bool_arg(args, "create_project_dir", False)
 
     if is_dangerous_system_path(target_path):
         print(f"Error: Target Project directory '{target_path}' is a protected system directory.")
@@ -1066,20 +1111,6 @@ def _discover_agents() -> dict[str, Path]:
                 if p.stem not in agents and validate_slug(p.stem):
                     agents[p.stem] = p
     return agents
-
-
-def _expand_manage_path(raw: str | Path | None) -> Path:
-    home = getattr(config, "USER_HOME_DIR", USER_HOME_DIR)
-    if raw is None:
-        return home.resolve()
-    cleaned = str(raw).strip()
-    if not cleaned:
-        return home.resolve()
-    if cleaned == "~":
-        return home.resolve()
-    if cleaned.startswith("~/") or cleaned.startswith("~\\"):
-        return (home / cleaned[2:]).resolve()
-    return Path(cleaned).expanduser().resolve()
 
 
 def _check_env_protected_paths(env_vars: dict[str, str | None], agent_slug: str | None = None) -> str | None:

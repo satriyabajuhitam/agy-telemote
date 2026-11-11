@@ -1065,3 +1065,71 @@ def test_readme_config_doc_03():
         "Troubleshooting must include network retry/timeout tuning recipe"
     )
 
+
+# --- Ticket 09: Setup Wizard Non-Root Onboarding Defaults [WIZ-05] ---
+
+def test_wiz_05_install_sh_copies_env_example_mode_0600_when_env_absent(tmp_path):
+    """[WIZ-05] install.sh copies .env.example with mode 0600 when .env is absent."""
+    install_script = REPO_ROOT / "install.sh"
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    (fake_repo / "requirements.txt").touch()
+    (fake_repo / ".env.example").write_text(
+        'WORKSPACE_ROOT="~/agy-workspaces"\nPROJECT_DIR="~/agy-workspaces/default"\n'
+    )
+
+    run_cmd = f". {install_script} && setup_env {fake_repo}/.env {fake_repo}/.env.example"
+    res = subprocess.run(
+        ["bash", "-c", run_cmd],
+        cwd=fake_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    created_env = fake_repo / ".env"
+    assert created_env.is_file()
+    assert stat.S_IMODE(created_env.stat().st_mode) == 0o600
+    content = created_env.read_text()
+    assert 'WORKSPACE_ROOT="~/agy-workspaces"' in content
+    assert 'PROJECT_DIR="~/agy-workspaces/default"' in content
+
+
+def test_wiz_05_install_sh_warning_guidance_references_home_default_not_srv(tmp_path):
+    """[WIZ-05] install.sh warns referencing ~/agy-workspaces/default and NOT /srv/agy-workspaces/tele-space."""
+    install_script = REPO_ROOT / "install.sh"
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    (fake_repo / "requirements.txt").touch()
+    (fake_repo / ".env.example").write_text(
+        'WORKSPACE_ROOT="~/agy-workspaces"\nPROJECT_DIR="~/agy-workspaces/default"\n'
+    )
+    # Existing .env lacking PROJECT_DIR
+    (fake_repo / ".env").write_text('TELEGRAM_BOT_TOKEN="sample"\n')
+
+    run_cmd = f". {install_script} && setup_env {fake_repo}/.env {fake_repo}/.env.example"
+    res = subprocess.run(
+        ["bash", "-c", run_cmd],
+        cwd=fake_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    combined_output = f"{res.stdout}\n{res.stderr}"
+    assert "~/agy-workspaces/default" in combined_output
+    assert "/srv/agy-workspaces" not in combined_output
+    assert "/srv/agy-workspaces/tele-space" not in combined_output
+
+
+def test_wiz_05_install_sh_tolerates_loginctl_unavailability_without_sudo():
+    """[WIZ-05] install.sh registers user systemd units and tolerates loginctl enable-linger unavailability without sudo."""
+    install_content = (REPO_ROOT / "install.sh").read_text()
+    # Must register user-scoped units
+    assert "~/.config/systemd/user/" in install_content
+    # Must tolerate loginctl enable-linger without failing
+    assert "loginctl enable-linger" in install_content
+    assert "|| true" in install_content
+    # Must not invoke sudo for linger or service registration
+    assert "sudo systemctl" not in install_content
+    assert "sudo loginctl" not in install_content
+
+
