@@ -718,4 +718,98 @@ setattr(
 )
 
 
+@pytest.mark.asyncio
+async def test_scenario_edge_boot_01_trailing_slash_normalization_and_idempotency(tmp_db_path, monkeypatch):
+    """Scenario [EDGE-BOOT-01]: Trailing-slash normalization and repeated boot syncs remain idempotent.
+
+    GIVEN a Topic bound to "/srv/ws/marketing/" (with trailing slash) and config.LOCK_SINGLE_PROJECT set to True
+          with PROJECT_DIR="/srv/ws/marketing",
+      OR a Topic bound to "/srv/ws/other" with config.LOCK_SINGLE_PROJECT set to False
+    WHEN db.sync_all_topics_workspace(config.PROJECT_DIR) runs twice in succession
+    THEN trailing slashes MUST normalize identically without resetting conversation_id, last_synced_step_index,
+         or mutating updated_at unnecessarily.
+    """
+    await db.init_db(db_path=tmp_db_path)
+
+    # 1. LOCK_SINGLE_PROJECT = True: topic with trailing slash matching PROJECT_DIR
+    async with db.get_db_connection(tmp_db_path) as conn:
+        await conn.execute("""
+            INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path, conversation_id, last_synced_step_index)
+            VALUES (-1001, 101, 'Marketing Slash', '/srv/ws/marketing/', 'conv-mkt', 5)
+        """)
+        await conn.commit()
+
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", True)
+    monkeypatch.setattr(config, "PROJECT_DIR", Path("/srv/ws/marketing"))
+
+    # First sync
+    await db.sync_all_topics_workspace(config.PROJECT_DIR, db_path=tmp_db_path)
+    t101_run1 = await db.get_topic(chat_id=-1001, thread_id=101, db_path=tmp_db_path)
+    assert t101_run1 is not None
+    assert t101_run1["workspace_path"] == "/srv/ws/marketing"
+    assert t101_run1["conversation_id"] == "conv-mkt"
+    assert t101_run1["last_synced_step_index"] == 5
+    run1_updated_at = t101_run1["updated_at"]
+
+    # Second sync (idempotency check)
+    await db.sync_all_topics_workspace(config.PROJECT_DIR, db_path=tmp_db_path)
+    t101_run2 = await db.get_topic(chat_id=-1001, thread_id=101, db_path=tmp_db_path)
+    assert t101_run2 is not None
+    assert t101_run2["workspace_path"] == "/srv/ws/marketing"
+    assert t101_run2["conversation_id"] == "conv-mkt"
+    assert t101_run2["last_synced_step_index"] == 5
+    assert t101_run2["updated_at"] == run1_updated_at
+
+    # 2. LOCK_SINGLE_PROJECT = False: topic bound to "/srv/ws/other" and topic with trailing slash "/srv/ws/other-slash/"
+    async with db.get_db_connection(tmp_db_path) as conn:
+        await conn.execute("""
+            INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path, conversation_id, last_synced_step_index)
+            VALUES (-1001, 201, 'Other Topic', '/srv/ws/other', 'conv-other', 7),
+                   (-1001, 202, 'Other Slash', '/srv/ws/other-slash/', 'conv-other-slash', 9)
+        """)
+        await conn.commit()
+
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    monkeypatch.setattr(config, "PROJECT_DIR", Path("/srv/ws/default"))
+
+    t201_before = await db.get_topic(chat_id=-1001, thread_id=201, db_path=tmp_db_path)
+    assert t201_before is not None
+
+    # First sync
+    await db.sync_all_topics_workspace(config.PROJECT_DIR, db_path=tmp_db_path)
+
+    t201_run1 = await db.get_topic(chat_id=-1001, thread_id=201, db_path=tmp_db_path)
+    assert t201_run1 is not None
+    assert t201_run1["workspace_path"] == "/srv/ws/other"
+    assert t201_run1["conversation_id"] == "conv-other"
+    assert t201_run1["last_synced_step_index"] == 7
+    assert t201_run1["updated_at"] == t201_before["updated_at"]
+
+    t202_run1 = await db.get_topic(chat_id=-1001, thread_id=202, db_path=tmp_db_path)
+    assert t202_run1 is not None
+    assert t202_run1["workspace_path"] == "/srv/ws/other-slash"
+    assert t202_run1["conversation_id"] == "conv-other-slash"
+    assert t202_run1["last_synced_step_index"] == 9
+    t202_updated_at_run1 = t202_run1["updated_at"]
+
+    # Second sync
+    await db.sync_all_topics_workspace(config.PROJECT_DIR, db_path=tmp_db_path)
+
+    t201_run2 = await db.get_topic(chat_id=-1001, thread_id=201, db_path=tmp_db_path)
+    assert t201_run2 is not None
+    assert t201_run2["updated_at"] == t201_before["updated_at"]
+
+    t202_run2 = await db.get_topic(chat_id=-1001, thread_id=202, db_path=tmp_db_path)
+    assert t202_run2 is not None
+    assert t202_run2["workspace_path"] == "/srv/ws/other-slash"
+    assert t202_run2["conversation_id"] == "conv-other-slash"
+    assert t202_run2["last_synced_step_index"] == 9
+    assert t202_run2["updated_at"] == t202_updated_at_run1
+
+
+setattr(
+    test_scenario_edge_boot_01_trailing_slash_normalization_and_idempotency,
+    "EDGE-BOOT-01",
+    True,
+)
 
