@@ -101,6 +101,20 @@ _default_ws_root = Path("/srv/agy-workspaces") if Path("/srv/agy-workspaces").is
 _raw_project_dir = os.getenv("PROJECT_DIR", "").strip()
 PROJECT_DIR = Path(_raw_project_dir if _raw_project_dir else str(_default_ws_root / "default")).resolve()
 
+_raw_workspace_root = os.getenv("WORKSPACE_ROOT", "").strip()
+WORKSPACE_ROOT: Path = (
+    Path(_raw_workspace_root).expanduser().resolve()
+    if _raw_workspace_root
+    else _default_ws_root.resolve()
+)
+
+_raw_allowed_roots = os.getenv("ALLOWED_WORKSPACE_ROOTS", "").strip()
+ALLOWED_WORKSPACE_ROOTS: tuple[Path, ...] = tuple(
+    Path(p.strip()).expanduser().resolve()
+    for p in _raw_allowed_roots.split(",")
+    if p.strip()
+)
+
 PRIMARY_MODELS = [
     "gemini-3.8-flash",
     "claude-sonnet-4-6",
@@ -216,38 +230,44 @@ ALLOW_DM_TOPICS: bool = _parse_bool_env(
     var_name="ALLOW_DM_TOPICS",
 )
 
+LOCK_SINGLE_PROJECT: bool = _parse_bool_env(
+    os.getenv("LOCK_SINGLE_PROJECT"),
+    default=False,
+    var_name="LOCK_SINGLE_PROJECT",
+)
+
 
 class _ConfigModule(types.ModuleType):
     @property
-    def DEFAULT_WORKSPACE_ROOT(self):
+    def DEFAULT_WORKSPACE_ROOT(self) -> Path:
         warnings.warn("DEFAULT_WORKSPACE_ROOT is deprecated and will be removed in Phase 3", DeprecationWarning, stacklevel=2)
         val = self.__dict__.get("_custom_DEFAULT_WORKSPACE_ROOT")
         if val is not None:
-            return val
+            return Path(val)
         return PROJECT_DIR.parent if PROJECT_DIR.parent.name else _default_ws_root
 
     @DEFAULT_WORKSPACE_ROOT.setter
-    def DEFAULT_WORKSPACE_ROOT(self, value):
+    def DEFAULT_WORKSPACE_ROOT(self, value: Path) -> None:
         self._custom_DEFAULT_WORKSPACE_ROOT = value
 
     @DEFAULT_WORKSPACE_ROOT.deleter
-    def DEFAULT_WORKSPACE_ROOT(self):
+    def DEFAULT_WORKSPACE_ROOT(self) -> None:
         self.__dict__.pop("_custom_DEFAULT_WORKSPACE_ROOT", None)
 
     @property
-    def NO_PROJECT_ID(self):
+    def NO_PROJECT_ID(self) -> str:
         warnings.warn("NO_PROJECT_ID is deprecated and will be removed in Phase 2", DeprecationWarning, stacklevel=2)
         val = self.__dict__.get("_custom_NO_PROJECT_ID")
         if val is not None:
-            return val
+            return str(val)
         return "outside-of-project"
 
     @NO_PROJECT_ID.setter
-    def NO_PROJECT_ID(self, value):
+    def NO_PROJECT_ID(self, value: str) -> None:
         self._custom_NO_PROJECT_ID = value
 
     @NO_PROJECT_ID.deleter
-    def NO_PROJECT_ID(self):
+    def NO_PROJECT_ID(self) -> None:
         self.__dict__.pop("_custom_NO_PROJECT_ID", None)
 
 sys.modules[__name__].__class__ = _ConfigModule
