@@ -1,4 +1,6 @@
 from pathlib import Path
+import unicodedata
+
 import pytest
 from src import config
 from src.workspace import (
@@ -40,7 +42,9 @@ def test_jail_01_shorthand_relative_paths(tmp_path: Path, monkeypatch: pytest.Mo
     assert res_nested.raw_input == "team/app/"
 
 
-def test_jail_01_shorthand_tilde_configured_workspace_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_jail_01_shorthand_tilde_configured_workspace_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """[JAIL-01] Verify resolution when config.WORKSPACE_ROOT is configured as ~/agy-workspaces."""
     fake_home = tmp_path / "home"
     fake_home.mkdir(parents=True)
@@ -55,7 +59,9 @@ def test_jail_01_shorthand_tilde_configured_workspace_root(tmp_path: Path, monke
     assert res.exists is False
 
 
-def test_jail_02_allowed_roots_and_home_anchor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_jail_02_allowed_roots_and_home_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """[JAIL-02] Absolute and tilde paths resolve cleanly inside ALLOWED_WORKSPACE_ROOTS and Home Anchor."""
     fake_home = tmp_path / "home"
     fake_home.mkdir(parents=True)
@@ -129,3 +135,306 @@ def test_jail_helper_functions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
     with pytest.raises(WorkspaceContainmentError):
         resolve_workspace_target("/etc/passwd")
+
+
+def test_edge_jail_01_symbolic_link_inside_workspace_root_to_allowed_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-JAIL-01] Symbolic link inside WORKSPACE_ROOT pointing to ALLOWED_WORKSPACE_ROOTS resolves canonically."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+
+    ws_root = fake_home / "agy-workspaces"
+    ws_root.mkdir(parents=True)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+
+    allowed_dir = tmp_path / "var_www"
+    allowed_dir.mkdir(parents=True)
+    client_b = allowed_dir / "client-b"
+    client_b.mkdir(parents=True)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (allowed_dir,))
+
+    # Create symlink: ${WORKSPACE_ROOT}/linked-client -> /var/www/client-b
+    symlink = ws_root / "linked-client"
+    symlink.symlink_to(client_b)
+
+    # 1. Shorthand resolution from symlink name
+    res = resolve_workspace_target("linked-client")
+    assert isinstance(res, ResolvedWorkspace)
+    assert res.path == client_b.resolve()
+    assert res.matched_root == allowed_dir.resolve()
+    assert res.is_home_anchor is False
+    assert res.exists is True
+    assert res.raw_input == "linked-client"
+
+    # 2. Tilde path resolution through symlink
+    res_tilde = resolve_workspace_target("~/agy-workspaces/linked-client")
+    assert res_tilde.path == client_b.resolve()
+    assert res_tilde.matched_root == allowed_dir.resolve()
+    assert res_tilde.exists is True
+
+    # 3. Path object resolution through symlink
+    res_path = resolve_workspace_target(symlink)
+    assert res_path.path == client_b.resolve()
+    assert res_path.matched_root == allowed_dir.resolve()
+    assert res_path.exists is True
+
+
+def test_edge_jail_02_spaces_unicode_mixed_casing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-JAIL-02] Folder names containing spaces, Unicode, and mixed case inside WORKSPACE_ROOT resolve and normalize cleanly."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+
+    # Configure WORKSPACE_ROOT as tilde path (~/agy-workspaces) to verify normalization
+    ws_root = fake_home / "agy-workspaces"
+    ws_root.mkdir(parents=True)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", Path("~/agy-workspaces"))
+
+    # Create target directories on disk
+    dir_spaces = ws_root / "Marketing Dept" / "Q4 Launch"
+    dir_spaces.mkdir(parents=True)
+
+    dir_unicode = ws_root / "proyék" / "fitur-utama"
+    dir_unicode.mkdir(parents=True)
+
+    dir_mixed_case = ws_root / "BackendServices" / "API"
+    dir_mixed_case.mkdir(parents=True)
+
+    dir_alpha = ws_root / "Project Alpha"
+    dir_alpha.mkdir(parents=True)
+
+    dir_sprint = ws_root / "team" / "Design Sprint"
+    dir_sprint.mkdir(parents=True)
+
+    # 1. Spaces in path segments
+    res_spaces = resolve_workspace_target("Marketing Dept/Q4 Launch")
+    assert res_spaces.path == dir_spaces.resolve()
+    assert res_spaces.matched_root == ws_root.resolve()
+    assert res_spaces.exists is True
+    assert res_spaces.path.name == "Q4 Launch"
+    assert res_spaces.path.parent.name == "Marketing Dept"
+
+    # Leading/trailing spaces on input string are stripped without corrupting internal spaces
+    res_spaces_padded = resolve_workspace_target("  Marketing Dept/Q4 Launch  ")
+    assert res_spaces_padded.path == dir_spaces.resolve()
+    assert res_spaces_padded.exists is True
+
+    # 2. Unicode characters (NFC and decomposed NFD)
+    res_unicode = resolve_workspace_target("proyék/fitur-utama")
+    assert res_unicode.path == dir_unicode.resolve()
+    assert res_unicode.matched_root == ws_root.resolve()
+    assert res_unicode.exists is True
+
+    # Decomposed NFD input resolves to the NFC directory without encoding corruption
+    nfd_input = unicodedata.normalize("NFD", "proyék/fitur-utama")
+    res_nfd = resolve_workspace_target(nfd_input)
+    assert res_nfd.path == dir_unicode.resolve()
+    assert res_nfd.exists is True
+
+    # 3. Mixed casing preserved exactly
+    res_casing = resolve_workspace_target("BackendServices/API")
+    assert res_casing.path == dir_mixed_case.resolve()
+    assert res_casing.matched_root == ws_root.resolve()
+    assert res_casing.exists is True
+    assert res_casing.path.name == "API"
+    assert res_casing.path.parent.name == "BackendServices"
+
+    res_alpha = resolve_workspace_target("Project Alpha")
+    assert res_alpha.path == dir_alpha.resolve()
+    assert res_alpha.exists is True
+    assert res_alpha.path.name == "Project Alpha"
+
+    res_sprint = resolve_workspace_target("team/Design Sprint")
+    assert res_sprint.path == dir_sprint.resolve()
+    assert res_sprint.exists is True
+
+    # 4. Non-existent path with spaces still resolves without corruption
+    res_nonexistent = resolve_workspace_target("Marketing Dept/Future Campaign")
+    assert res_nonexistent.path == (ws_root / "Marketing Dept" / "Future Campaign").resolve()
+    assert res_nonexistent.exists is False
+
+
+def test_err_jail_03_symlink_escape_and_file_target_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ERR-JAIL-03] Escaping symbolic links, broken symbolic links, and regular files fail closed."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+
+    ws_root = fake_home / "agy-workspaces"
+    ws_root.mkdir(parents=True)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+    monkeypatch.setattr(config, "PROJECT_DIR", ws_root / "default")
+
+    # 1. Existing symbolic link pointing to /etc (or directory outside containment roots)
+    escape_link = ws_root / "escape"
+    escape_link.symlink_to("/etc")
+
+    # 2. Broken symbolic link pointing to missing target
+    dangling_link = ws_root / "dangling"
+    dangling_link.symlink_to(ws_root / "missing-target")
+
+    # 3. Regular file
+    readme_file = ws_root / "README.md"
+    readme_file.write_text("# Test Readme\n", encoding="utf-8")
+
+    # 4. Escaping symlink to outside directory not in PROTECTED_SYSTEM_ROOTS
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir(parents=True)
+    outside_link = ws_root / "outside-link"
+    outside_link.symlink_to(outside_dir)
+
+    # 5. Symlink pointing to regular file
+    file_link = ws_root / "file-link"
+    file_link.symlink_to(readme_file)
+
+    # THEN "escape" and "escape/sub" MUST raise WorkspaceContainmentError
+    with pytest.raises(WorkspaceContainmentError, match="protected system path|outside allowed"):
+        resolve_workspace_target("escape")
+
+    with pytest.raises(WorkspaceContainmentError, match="protected system path|outside allowed"):
+        resolve_workspace_target("escape/sub")
+
+    # THEN "outside-link" and "outside-link/sub" MUST raise WorkspaceContainmentError
+    with pytest.raises(WorkspaceContainmentError, match="outside allowed"):
+        resolve_workspace_target("outside-link")
+
+    with pytest.raises(WorkspaceContainmentError, match="outside allowed"):
+        resolve_workspace_target("outside-link/sub")
+
+    # AND "dangling" and "README.md" MUST raise WorkspaceContainmentError
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("dangling")
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("dangling/sub")
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("README.md")
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("file-link")
+
+    # Absolute / tilde forms
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target(str(readme_file))
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target(str(dangling_link))
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("~/agy-workspaces/README.md")
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target("~/agy-workspaces/dangling")
+
+    # Verify helper is_workspace_contained fails closed
+    assert is_workspace_contained("escape") is False
+    assert is_workspace_contained("escape/sub") is False
+    assert is_workspace_contained("outside-link") is False
+    assert is_workspace_contained("dangling") is False
+    assert is_workspace_contained("README.md") is False
+    assert is_workspace_contained("file-link") is False
+
+
+@pytest.mark.parametrize(
+    "invalid_input",
+    [
+        "../",
+        "..",
+        "../secret",
+        "marketing/../../etc",
+        "~/agy-workspaces/../.ssh",
+        "~root/.ssh",
+        "~otheruser/ws",
+        "~",
+        ".",
+        "./",
+        ".//",
+        " . ",
+        "",
+        "   ",
+        "\t\n",
+        "marketing\x00",
+        "proj\x00dir",
+        Path(".."),
+        Path("../secret"),
+        Path("."),
+        Path(""),
+    ],
+)
+def test_err_jail_01_traversal_and_escape_rejection(
+    invalid_input: str | Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[ERR-JAIL-01] Path traversal, control bytes, foreign tildes, empty strings, and dot shorthand are rejected without touching disk."""
+
+    def forbidden_call(*args: object, **kwargs: object) -> None:
+        pytest.fail(f"Filesystem resolution invoked for input {invalid_input!r}!")
+
+    monkeypatch.setattr("src.workspace._normalize_root", forbidden_call)
+    monkeypatch.setattr("src.workspace.Path.resolve", forbidden_call)
+
+    with pytest.raises(WorkspaceContainmentError):
+        resolve_workspace_target(invalid_input)
+
+    assert is_workspace_contained(invalid_input) is False
+
+
+def test_err_jail_02_system_roots_and_containment_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[ERR-JAIL-02] Out-of-bounds paths, bare WORKSPACE_ROOT, and protected system roots are rejected."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+
+    ws_root = fake_home / "agy-workspaces"
+    ws_root.mkdir(parents=True)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+
+    anchor_dir = ws_root / "default"
+    anchor_dir.mkdir(parents=True)
+    monkeypatch.setattr(config, "PROJECT_DIR", anchor_dir)
+
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+
+    out_of_bounds_inputs: list[str | Path] = [
+        "/etc/systemd",
+        "/",
+        "/var",
+        "/tmp/unlisted",
+        str(fake_home),
+        str(ws_root),
+        ws_root,
+        "/opt/secret",
+        "/home/other",
+        "/usr",
+        "/root",
+        Path("/etc/systemd"),
+        Path("/"),
+        Path("/var"),
+        fake_home,
+    ]
+
+    for target in out_of_bounds_inputs:
+        with pytest.raises(WorkspaceContainmentError) as exc_info:
+            resolve_workspace_target(target)
+        err_msg = str(exc_info.value).lower()
+        assert any(
+            phrase in err_msg
+            for phrase in [
+                "outside allowed workspace containment roots",
+                "protected system path",
+                "bare workspace_root",
+                "user home directory",
+            ]
+        ), f"Expected containment violation explanation for {target!r}, got: {exc_info.value}"
+        assert is_workspace_contained(target) is False

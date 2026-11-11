@@ -2,6 +2,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+import unicodedata
 
 from src import config
 
@@ -39,15 +40,15 @@ class ResolvedWorkspace:
 
 def _normalize_root(p: Path | str) -> Path:
     p_path = Path(p)
-    raw = str(p_path)
+    raw = unicodedata.normalize("NFC", str(p_path).strip())
     if raw == "~" or raw.startswith("~/"):
         user_home = Path(getattr(config, "USER_HOME_DIR", Path.home())).resolve()
         if raw == "~":
             return user_home
         return (user_home / raw[2:]).resolve()
     elif raw.startswith("~"):
-        return p_path.expanduser().resolve()
-    return p_path.resolve()
+        return Path(raw).expanduser().resolve()
+    return Path(raw).resolve()
 
 
 def _is_protected_system_path(resolved: Path, allowed_roots: list[Path]) -> bool:
@@ -66,9 +67,17 @@ def get_allowed_containment_roots(
     project_dir: Optional[Path] = None,
 ) -> tuple[Path, ...]:
     """Return all canonical containment roots permitted for workspace binding."""
-    ws_root_cfg = workspace_root if workspace_root is not None else getattr(config, "WORKSPACE_ROOT", None)
-    raw_allowed = allowed_roots if allowed_roots is not None else getattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
-    home_anchor_cfg = project_dir if project_dir is not None else getattr(config, "PROJECT_DIR", None)
+    ws_root_cfg = (
+        workspace_root if workspace_root is not None else getattr(config, "WORKSPACE_ROOT", None)
+    )
+    raw_allowed = (
+        allowed_roots
+        if allowed_roots is not None
+        else getattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+    )
+    home_anchor_cfg = (
+        project_dir if project_dir is not None else getattr(config, "PROJECT_DIR", None)
+    )
 
     roots: list[Path] = []
     if ws_root_cfg is not None:
@@ -97,7 +106,7 @@ def resolve_workspace_target(
     expand against USER_HOME_DIR; and absolute paths validate against
     ALLOWED_WORKSPACE_ROOTS or Home Anchor PROJECT_DIR.
     """
-    raw_input = str(target).strip()
+    raw_input = unicodedata.normalize("NFC", str(target).strip())
     if not raw_input:
         raise WorkspaceContainmentError("Workspace path cannot be empty")
 
@@ -112,30 +121,86 @@ def resolve_workspace_target(
     if any(part == ".." for part in parts):
         raise WorkspaceContainmentError("Path traversal segments ('..') are not allowed")
 
-    if raw_input == "." or set(parts) == {"."}:
+    clean_parts = [p for p in parts if p]
+    if raw_input == "." or (clean_parts and set(clean_parts) == {"."}):
         raise WorkspaceContainmentError("Bare dot shorthand is not allowed")
 
-    user_home = _normalize_root(getattr(config, "USER_HOME_DIR", Path.home()))
-    ws_root_cfg = workspace_root if workspace_root is not None else getattr(config, "WORKSPACE_ROOT", None)
-    if ws_root_cfg is None:
-        ws_root_cfg = user_home / "agy-workspaces"
+    if raw_input == "~":
+        raise WorkspaceContainmentError("Bare user home '~' is not an allowed workspace")
 
-    if raw_input.startswith("~"):
-        if raw_input == "~":
-            raise WorkspaceContainmentError("Bare user home '~' is not an allowed workspace")
-        if not raw_input.startswith("~/"):
-            raise WorkspaceContainmentError(f"Foreign user tildes are not allowed: {raw_input!r}")
+    if raw_input.startswith("~") and not raw_input.startswith("~/"):
+        raise WorkspaceContainmentError(f"Foreign user tildes are not allowed: {raw_input!r}")
+
+    user_home = _normalize_root(getattr(config, "USER_HOME_DIR", Path.home()))
+    ws_root_cfg = (
+        workspace_root if workspace_root is not None else getattr(config, "WORKSPACE_ROOT", None)
+    )
+    if ws_root_cfg is None:
+        ws_root = (user_home / "agy-workspaces").resolve()
+    else:
+        ws_root = _normalize_root(ws_root_cfg)
+
+    if raw_input.startswith("~/"):
         candidate = user_home / raw_input[2:]
     elif Path(raw_input).is_absolute():
         candidate = Path(raw_input)
     else:
-        candidate = ws_root_cfg / raw_input
+        candidate = ws_root / raw_input
 
-    resolved_path = candidate.resolve()
-    ws_root = _normalize_root(ws_root_cfg)
-    home_anchor_cfg = project_dir if project_dir is not None else getattr(config, "PROJECT_DIR", None)
+    if not candidate.exists():
+        if raw_input.startswith("~/"):
+            candidate_nfd = user_home / unicodedata.normalize("NFD", raw_input[2:])
+        elif Path(raw_input).is_absolute():
+            candidate_nfd = Path(unicodedata.normalize("NFD", raw_input))
+        else:
+            candidate_nfd = ws_root / unicodedata.normalize("NFD", raw_input)
+        if candidate_nfd.exists():
+            candidate = candidate_nfd
+
+    try:
+        resolved_path = candidate.resolve()
+    except (RuntimeError, OSError) as exc:
+        raise WorkspaceContainmentError(
+            f"Cannot resolve workspace path '{candidate}': {exc}"
+        ) from exc
+
+    for p in (candidate, *candidate.parents):
+        if p.is_symlink() and not p.exists():
+            raise WorkspaceContainmentError(
+                f"Target path '{candidate}' contains broken symbolic link: '{p}'"
+            )
+        if p != candidate and p.exists() and not p.is_dir():
+            raise WorkspaceContainmentError(
+                f"Parent path segment '{p}' in '{candidate}' is not a directory"
+            )
+
+    if candidate.exists() and not candidate.is_dir():
+        raise WorkspaceContainmentError(f"Target path '{candidate}' is not a directory")
+
+    for p in (resolved_path, *resolved_path.parents):
+        if p.is_symlink() and not p.exists():
+            raise WorkspaceContainmentError(
+                f"Resolved path '{resolved_path}' contains broken symbolic link: '{p}'"
+            )
+        if p != resolved_path and p.exists() and not p.is_dir():
+            raise WorkspaceContainmentError(
+                f"Parent path segment '{p}' in '{resolved_path}' is not a directory"
+            )
+
+    if resolved_path.exists() and not resolved_path.is_dir():
+        raise WorkspaceContainmentError(
+            f"Target path '{candidate}' (resolved: '{resolved_path}') is not a directory"
+        )
+
+    home_anchor_cfg = (
+        project_dir if project_dir is not None else getattr(config, "PROJECT_DIR", None)
+    )
     home_anchor = _normalize_root(home_anchor_cfg) if home_anchor_cfg is not None else None
-    raw_allowed = allowed_roots if allowed_roots is not None else getattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+    raw_allowed = (
+        allowed_roots
+        if allowed_roots is not None
+        else getattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+    )
     allowed_list = [_normalize_root(r) for r in raw_allowed]
 
     if resolved_path == user_home:
@@ -146,6 +211,11 @@ def resolve_workspace_target(
     if _is_protected_system_path(resolved_path, allowed_list):
         raise WorkspaceContainmentError(f"Target path '{resolved_path}' is a protected system path")
 
+    if resolved_path == ws_root:
+        raise WorkspaceContainmentError(
+            f"Bare WORKSPACE_ROOT '{ws_root}' is not an allowed workspace target; target must be a subdirectory"
+        )
+
     matched_root: Optional[Path] = None
     is_home_anchor: bool = False
 
@@ -153,10 +223,6 @@ def resolve_workspace_target(
         matched_root = home_anchor
         is_home_anchor = True
     elif resolved_path.is_relative_to(ws_root):
-        if resolved_path == ws_root:
-            raise WorkspaceContainmentError(
-                f"Bare WORKSPACE_ROOT '{ws_root}' is not an allowed workspace target; target must be a subdirectory"
-            )
         matched_root = ws_root
         is_home_anchor = home_anchor is not None and resolved_path == home_anchor
     else:
@@ -166,7 +232,11 @@ def resolve_workspace_target(
                 is_home_anchor = home_anchor is not None and resolved_path == home_anchor
                 break
 
-    if matched_root is None and home_anchor is not None and resolved_path.is_relative_to(home_anchor):
+    if (
+        matched_root is None
+        and home_anchor is not None
+        and resolved_path.is_relative_to(home_anchor)
+    ):
         matched_root = home_anchor
         is_home_anchor = resolved_path == home_anchor
 
