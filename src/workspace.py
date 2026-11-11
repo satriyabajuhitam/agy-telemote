@@ -51,6 +51,31 @@ def _normalize_root(p: Path | str) -> Path:
     return Path(raw).resolve()
 
 
+def _resolve_unicode_candidate(base: Path, relative_str: str) -> Path:
+    direct = base / relative_str
+    if direct.exists():
+        return direct
+    nfd_direct = base / unicodedata.normalize("NFD", relative_str)
+    if nfd_direct.exists():
+        return nfd_direct
+    curr = base
+    parts = [p for p in relative_str.replace("\\", "/").split("/") if p and p != "."]
+    matched = True
+    for part in parts:
+        step_nfc = curr / unicodedata.normalize("NFC", part)
+        step_nfd = curr / unicodedata.normalize("NFD", part)
+        if step_nfc.exists():
+            curr = step_nfc
+        elif step_nfd.exists():
+            curr = step_nfd
+        else:
+            matched = False
+            curr = step_nfc
+    if matched and curr.exists():
+        return curr
+    return direct
+
+
 def _is_protected_system_path(resolved: Path, allowed_roots: list[Path]) -> bool:
     for allowed in allowed_roots:
         if resolved.is_relative_to(allowed):
@@ -62,9 +87,9 @@ def _is_protected_system_path(resolved: Path, allowed_roots: list[Path]) -> bool
 
 
 def get_allowed_containment_roots(
-    workspace_root: Optional[Path] = None,
+    workspace_root: Optional[Path | str] = None,
     allowed_roots: Optional[Iterable[Path | str]] = None,
-    project_dir: Optional[Path] = None,
+    project_dir: Optional[Path | str] = None,
 ) -> tuple[Path, ...]:
     """Return all canonical containment roots permitted for workspace binding."""
     ws_root_cfg = (
@@ -82,6 +107,9 @@ def get_allowed_containment_roots(
     roots: list[Path] = []
     if ws_root_cfg is not None:
         roots.append(_normalize_root(ws_root_cfg))
+    else:
+        user_home = _normalize_root(getattr(config, "USER_HOME_DIR", Path.home()))
+        roots.append((user_home / "agy-workspaces").resolve())
     for r in raw_allowed:
         nr = _normalize_root(r)
         if nr not in roots:
@@ -95,9 +123,9 @@ def get_allowed_containment_roots(
 
 def resolve_workspace_target(
     target: Path | str,
-    workspace_root: Optional[Path] = None,
+    workspace_root: Optional[Path | str] = None,
     allowed_roots: Optional[Iterable[Path | str]] = None,
-    project_dir: Optional[Path] = None,
+    project_dir: Optional[Path | str] = None,
 ) -> ResolvedWorkspace:
     """
     Resolve and validate candidate workspace path against containment rules.
@@ -107,7 +135,7 @@ def resolve_workspace_target(
     ALLOWED_WORKSPACE_ROOTS or Home Anchor PROJECT_DIR.
     """
     raw_input = unicodedata.normalize("NFC", str(target).strip())
-    if not raw_input:
+    if target is None or not raw_input:
         raise WorkspaceContainmentError("Workspace path cannot be empty")
 
     if "\x00" in raw_input:
@@ -125,7 +153,14 @@ def resolve_workspace_target(
     if raw_input == "." or (clean_parts and set(clean_parts) == {"."}):
         raise WorkspaceContainmentError("Bare dot shorthand is not allowed")
 
-    if raw_input == "~":
+    if (
+        raw_input == "~"
+        or raw_input == "~/"
+        or (
+            raw_input.startswith("~/")
+            and (not raw_input[2:].strip("/") or set(raw_input[2:].strip("/").split("/")) == {"."})
+        )
+    ):
         raise WorkspaceContainmentError("Bare user home '~' is not an allowed workspace")
 
     if raw_input.startswith("~") and not raw_input.startswith("~/"):
@@ -141,21 +176,11 @@ def resolve_workspace_target(
         ws_root = _normalize_root(ws_root_cfg)
 
     if raw_input.startswith("~/"):
-        candidate = user_home / raw_input[2:]
+        candidate = _resolve_unicode_candidate(user_home, raw_input[2:])
     elif Path(raw_input).is_absolute():
-        candidate = Path(raw_input)
+        candidate = _resolve_unicode_candidate(Path("/"), raw_input.lstrip("/"))
     else:
-        candidate = ws_root / raw_input
-
-    if not candidate.exists():
-        if raw_input.startswith("~/"):
-            candidate_nfd = user_home / unicodedata.normalize("NFD", raw_input[2:])
-        elif Path(raw_input).is_absolute():
-            candidate_nfd = Path(unicodedata.normalize("NFD", raw_input))
-        else:
-            candidate_nfd = ws_root / unicodedata.normalize("NFD", raw_input)
-        if candidate_nfd.exists():
-            candidate = candidate_nfd
+        candidate = _resolve_unicode_candidate(ws_root, raw_input)
 
     try:
         resolved_path = candidate.resolve()
@@ -208,7 +233,8 @@ def resolve_workspace_target(
             f"Target path '{resolved_path}' is user home directory, which is not an allowed workspace"
         )
 
-    if _is_protected_system_path(resolved_path, allowed_list):
+    exempt_roots = [r for r in [ws_root, *allowed_list] if r not in PROTECTED_SYSTEM_ROOTS]
+    if _is_protected_system_path(resolved_path, exempt_roots):
         raise WorkspaceContainmentError(f"Target path '{resolved_path}' is a protected system path")
 
     if resolved_path == ws_root:
@@ -259,9 +285,9 @@ def resolve_workspace_target(
 
 def is_workspace_contained(
     target: Path | str,
-    workspace_root: Optional[Path] = None,
+    workspace_root: Optional[Path | str] = None,
     allowed_roots: Optional[Iterable[Path | str]] = None,
-    project_dir: Optional[Path] = None,
+    project_dir: Optional[Path | str] = None,
 ) -> bool:
     """Return True if target resolves within allowed containment roots."""
     try:

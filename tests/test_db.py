@@ -1,3 +1,4 @@
+from pathlib import Path
 import pytest
 from src import config, db
 
@@ -130,7 +131,8 @@ async def test_save_topic_default_workspace(tmp_db_path):
 
 
 @pytest.mark.asyncio
-async def test_sync_all_topics_workspace(tmp_db_path):
+async def test_sync_all_topics_workspace(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", True)
     await db.init_db(db_path=tmp_db_path)
     target_ws = "/srv/agy-workspaces/tele-space"
 
@@ -219,9 +221,9 @@ async def test_sync_all_topics_workspace_trailing_slashes(tmp_db_path):
 
 
 @pytest.mark.asyncio
-async def test_sync_all_topics_workspace_default_fallback(tmp_db_path):
+async def test_sync_all_topics_workspace_default_fallback(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", True)
     await db.init_db(db_path=tmp_db_path)
-    from src import config
 
     await db.save_topic(
         thread_id=320,
@@ -257,8 +259,8 @@ async def test_sync_all_topics_workspace_empty_db(tmp_db_path):
 
 
 @pytest.mark.asyncio
-async def test_sync_all_topics_workspace_with_path_object(tmp_db_path):
-    from pathlib import Path
+async def test_sync_all_topics_workspace_with_path_object(tmp_db_path, monkeypatch):
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", True)
     await db.init_db(db_path=tmp_db_path)
     target_path = Path("/srv/agy-workspaces/tele-space")
 
@@ -644,5 +646,76 @@ async def test_apply_migrations_idempotency_when_effort_column_preexists(tmp_db_
             row = await cursor.fetchone()
             assert row is not None
             assert row["v"] >= 4
+
+
+@pytest.mark.asyncio
+async def test_scenario_boot_02_sync_all_topics_workspace_backfills_unbound_topics(tmp_db_path, monkeypatch):
+    """Scenario [BOOT-02]: Boot-time synchronization backfills unbound or NULL topics to PROJECT_DIR without overwriting bound topics.
+
+    GIVEN a State Database containing:
+      - bound Topic (chat_id=-1001, thread_id=10) with workspace_path="/srv/ws/backend" and conversation_id="conv-10"
+      - legacy/unbound Topic (chat_id=-1001, thread_id=11) with workspace_path=""
+      - legacy/unbound Topic (chat_id=-1001, thread_id=12) with workspace_path=NULL and conversation_id="stale-12"
+      - legacy/unbound Topic (chat_id=-1001, thread_id=13) with workspace_path="   "
+    AND config.LOCK_SINGLE_PROJECT is False
+    WHEN db.sync_all_topics_workspace(str(config.PROJECT_DIR)) executes at boot
+    THEN Topic 10 MUST retain its workspace_path, conversation_id="conv-10", and last_synced_step_index unmodified
+    AND Topics 11, 12, and 13 MUST be backfilled to workspace_path=str(config.PROJECT_DIR) with conversation_id=None and last_synced_step_index=0.
+    """
+    async with db.get_db_connection(tmp_db_path) as conn:
+        await conn.execute("""
+            CREATE TABLE topics (
+                chat_id INTEGER NOT NULL,
+                thread_id INTEGER NOT NULL,
+                topic_name TEXT NOT NULL,
+                workspace_path TEXT,
+                conversation_id TEXT,
+                model TEXT DEFAULT 'flash',
+                last_synced_step_index INTEGER DEFAULT 0,
+                effort TEXT DEFAULT 'medium',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (chat_id, thread_id)
+            )
+        """)
+        await conn.execute("""
+            INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path, conversation_id, last_synced_step_index)
+            VALUES (-1001, 10, 'Backend Topic', '/srv/ws/backend', 'conv-10', 4),
+                   (-1001, 11, 'Topic-Empty', '', 'stale-11', 2),
+                   (-1001, 12, 'Topic-Null', NULL, 'stale-12', 3),
+                   (-1001, 13, 'Topic-Whitespace', '   ', 'stale-13', 5)
+        """)
+        await conn.commit()
+
+    project_dir = "/srv/anchors/default"
+    monkeypatch.setattr(config, "PROJECT_DIR", Path(project_dir))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    t10_before = await db.get_topic(chat_id=-1001, thread_id=10, db_path=tmp_db_path)
+    assert t10_before is not None
+
+    await db.sync_all_topics_workspace(str(config.PROJECT_DIR), db_path=tmp_db_path)
+
+    t10 = await db.get_topic(chat_id=-1001, thread_id=10, db_path=tmp_db_path)
+    assert t10 is not None
+    assert t10["workspace_path"] == "/srv/ws/backend"
+    assert t10["conversation_id"] == "conv-10"
+    assert t10["last_synced_step_index"] == 4
+    assert t10["updated_at"] == t10_before["updated_at"]
+
+    for thread_id in (11, 12, 13):
+        t = await db.get_topic(chat_id=-1001, thread_id=thread_id, db_path=tmp_db_path)
+        assert t is not None
+        assert t["workspace_path"] == project_dir
+        assert t["conversation_id"] is None
+        assert t["last_synced_step_index"] == 0
+
+
+setattr(
+    test_scenario_boot_02_sync_all_topics_workspace_backfills_unbound_topics,
+    "BOOT-02",
+    True,
+)
+
 
 

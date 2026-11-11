@@ -69,12 +69,12 @@ async def test_post_init_successful(tmp_path, monkeypatch):
 
     # Verify obsolete workspace commands are pruned
     assert "create" not in registered_names
-    assert "bind" not in registered_names
+    assert "bind" in registered_names
     assert "list" not in registered_names
 
     # Verify retained commands
     expected_retained = [
-        "start", "help", "new", "model", "effort", "clear", "stop", "status", "delete", "title",
+        "start", "help", "new", "bind", "model", "effort", "clear", "stop", "status", "delete", "title",
         "goal", "schedule", "plan", "browser", "boost", "grill_me", "teamwork", "learn"
     ]
     assert registered_names == expected_retained
@@ -328,6 +328,7 @@ async def test_post_init_real_database_migration(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "PROJECT_DIR", new_project)
     monkeypatch.setattr(config, "GATEWAY_DIR", new_project / ".gateway")
     monkeypatch.setattr(config, "UPLOADS_DIR", new_project / ".gateway" / "uploads")
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", True)
 
     # Initialize DB schema and insert pre-existing topics
     await db.init_db(real_db)
@@ -936,6 +937,84 @@ setattr(
     "ERR-15",
     True,
 )
+
+
+@pytest.mark.asyncio
+async def test_scenario_boot_01_gateway_boot_preserves_custom_per_topic_bindings(tmp_path, monkeypatch):
+    """Scenario [BOOT-01]: Gateway boot preserves custom per-topic bindings when LOCK_SINGLE_PROJECT is False.
+
+    GIVEN a State Database at PROJECT_DIR/.gateway/state.db containing:
+      - Topic (chat_id=-1001, thread_id=42) bound to "~/agy-workspaces/marketing" with conversation_id="conv-mkt-42" and last_synced_step_index=7
+      - Topic (chat_id=-1001, thread_id=43) bound to "/var/www/site" with conversation_id="conv-web-43" and last_synced_step_index=3
+    AND config.LOCK_SINGLE_PROJECT evaluates to False
+    WHEN bot.post_init(application) initializes the Gateway and executes boot-time synchronization
+    THEN .gateway/state.db MUST remain anchored under config.PROJECT_DIR
+    AND Topic 42 MUST retain workspace_path="~/agy-workspaces/marketing", conversation_id="conv-mkt-42", and last_synced_step_index=7
+    AND Topic 43 MUST retain workspace_path="/var/www/site", conversation_id="conv-web-43", and last_synced_step_index=3
+    AND set_my_commands MUST include the bind BotCommand.
+    """
+    home_anchor = tmp_path / "default_project"
+    gateway_dir = home_anchor / ".gateway"
+    db_file = gateway_dir / "state.db"
+
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "GATEWAY_DIR", gateway_dir)
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    monkeypatch.setattr(config, "UPLOADS_DIR", gateway_dir / "uploads")
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    gateway_dir.mkdir(parents=True, exist_ok=True)
+    await db.init_db(db_file)
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing Topic",
+        workspace_path="~/agy-workspaces/marketing",
+        conversation_id="conv-mkt-42",
+        last_synced_step_index=7,
+        db_path=db_file,
+    )
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=43,
+        topic_name="Web Site Topic",
+        workspace_path="/var/www/site",
+        conversation_id="conv-web-43",
+        last_synced_step_index=3,
+        db_path=db_file,
+    )
+
+    mock_app = _make_mock_app()
+    await bot.post_init(mock_app)
+
+    assert config.DB_PATH == config.PROJECT_DIR / ".gateway" / "state.db"
+    assert db_file.is_file()
+
+    t42 = await db.get_topic(chat_id=-1001, thread_id=42, db_path=db_file)
+    assert t42 is not None
+    assert t42["workspace_path"] == "~/agy-workspaces/marketing"
+    assert t42["conversation_id"] == "conv-mkt-42"
+    assert t42["last_synced_step_index"] == 7
+
+    t43 = await db.get_topic(chat_id=-1001, thread_id=43, db_path=db_file)
+    assert t43 is not None
+    assert t43["workspace_path"] == "/var/www/site"
+    assert t43["conversation_id"] == "conv-web-43"
+    assert t43["last_synced_step_index"] == 3
+
+    mock_app.bot.set_my_commands.assert_awaited_once()
+    registered_cmds = mock_app.bot.set_my_commands.call_args[0][0]
+    registered_names = [cmd.command for cmd in registered_cmds]
+    assert "bind" in registered_names
+
+
+setattr(
+    test_scenario_boot_01_gateway_boot_preserves_custom_per_topic_bindings,
+    "BOOT-01",
+    True,
+)
+
 
 
 
