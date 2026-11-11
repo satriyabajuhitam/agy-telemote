@@ -96,10 +96,29 @@ def is_user_allowed(user_id: int) -> bool:
         return False
     return user_id in TELEGRAM_ALLOWED_USERS
 
+def _expand_path_override(raw: Optional[str], fallback: Path) -> Path:
+    if raw is None:
+        return fallback.resolve()
+    cleaned = raw.strip()
+    if not cleaned:
+        return fallback.resolve()
+    if cleaned == "~":
+        return USER_HOME_DIR.resolve()
+    if cleaned.startswith("~/"):
+        return (USER_HOME_DIR / cleaned[2:]).resolve()
+    return Path(cleaned).expanduser().resolve()
+
+
 # Antigravity Settings
-_default_ws_root = Path("/srv/agy-workspaces") if Path("/srv/agy-workspaces").is_dir() else (USER_HOME_DIR / "agy-workspaces")
-_raw_project_dir = os.getenv("PROJECT_DIR", "").strip()
-PROJECT_DIR = Path(_raw_project_dir if _raw_project_dir else str(_default_ws_root / "default")).resolve()
+WORKSPACE_ROOT: Path = _expand_path_override(
+    os.getenv("WORKSPACE_ROOT"),
+    (USER_HOME_DIR / "agy-workspaces").resolve(),
+)
+_default_ws_root: Path = WORKSPACE_ROOT
+PROJECT_DIR: Path = _expand_path_override(
+    os.getenv("PROJECT_DIR"),
+    (WORKSPACE_ROOT / "default").resolve(),
+)
 
 PRIMARY_MODELS = [
     "gemini-3.8-flash",
@@ -219,35 +238,35 @@ ALLOW_DM_TOPICS: bool = _parse_bool_env(
 
 class _ConfigModule(types.ModuleType):
     @property
-    def DEFAULT_WORKSPACE_ROOT(self):
+    def DEFAULT_WORKSPACE_ROOT(self) -> Path:
         warnings.warn("DEFAULT_WORKSPACE_ROOT is deprecated and will be removed in Phase 3", DeprecationWarning, stacklevel=2)
         val = self.__dict__.get("_custom_DEFAULT_WORKSPACE_ROOT")
-        if val is not None:
+        if isinstance(val, Path):
             return val
-        return PROJECT_DIR.parent if PROJECT_DIR.parent.name else _default_ws_root
+        return PROJECT_DIR.parent if PROJECT_DIR.parent.name else WORKSPACE_ROOT
 
     @DEFAULT_WORKSPACE_ROOT.setter
-    def DEFAULT_WORKSPACE_ROOT(self, value):
+    def DEFAULT_WORKSPACE_ROOT(self, value: Path) -> None:
         self._custom_DEFAULT_WORKSPACE_ROOT = value
 
     @DEFAULT_WORKSPACE_ROOT.deleter
-    def DEFAULT_WORKSPACE_ROOT(self):
+    def DEFAULT_WORKSPACE_ROOT(self) -> None:
         self.__dict__.pop("_custom_DEFAULT_WORKSPACE_ROOT", None)
 
     @property
-    def NO_PROJECT_ID(self):
+    def NO_PROJECT_ID(self) -> str:
         warnings.warn("NO_PROJECT_ID is deprecated and will be removed in Phase 2", DeprecationWarning, stacklevel=2)
         val = self.__dict__.get("_custom_NO_PROJECT_ID")
-        if val is not None:
+        if isinstance(val, str):
             return val
         return "outside-of-project"
 
     @NO_PROJECT_ID.setter
-    def NO_PROJECT_ID(self, value):
+    def NO_PROJECT_ID(self, value: str) -> None:
         self._custom_NO_PROJECT_ID = value
 
     @NO_PROJECT_ID.deleter
-    def NO_PROJECT_ID(self):
+    def NO_PROJECT_ID(self) -> None:
         self.__dict__.pop("_custom_NO_PROJECT_ID", None)
 
 sys.modules[__name__].__class__ = _ConfigModule

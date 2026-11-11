@@ -15,6 +15,8 @@ def test_is_user_allowed_empty_fails_closed(monkeypatch):
 
 def test_config_paths_resolved():
     assert isinstance(config.USER_HOME_DIR, Path)
+    assert isinstance(config.WORKSPACE_ROOT, Path)
+    assert config.WORKSPACE_ROOT.is_absolute()
     assert isinstance(config.PROJECT_DIR, Path)
     assert config.PROJECT_DIR.is_absolute()
     assert isinstance(config.DB_PATH, Path)
@@ -65,7 +67,7 @@ def test_project_dir_fallback_when_unset_or_empty(monkeypatch):
     import importlib
 
     # Determine expected fallback
-    expected_root = Path("/srv/agy-workspaces") if Path("/srv/agy-workspaces").is_dir() else (config.USER_HOME_DIR / "agy-workspaces")
+    expected_root = (config.USER_HOME_DIR / "agy-workspaces").resolve()
     expected_default = (expected_root / "default").resolve()
 
     # 1. Test when PROJECT_DIR is empty string
@@ -84,6 +86,89 @@ def test_project_dir_fallback_when_unset_or_empty(monkeypatch):
     finally:
         monkeypatch.delenv("PROJECT_DIR", raising=False)
         importlib.reload(config)
+
+
+def test_path_01_deterministic_home_defaults_without_implicit_srv_probing(monkeypatch):
+    """Scenario [PATH-01]: Deterministic home defaults without implicit /srv probing."""
+    import importlib
+
+    expected_ws_root = (config.USER_HOME_DIR / "agy-workspaces").resolve()
+    expected_project_dir = (config.USER_HOME_DIR / "agy-workspaces" / "default").resolve()
+
+    # 1. Unset WORKSPACE_ROOT and PROJECT_DIR
+    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("PROJECT_DIR", raising=False)
+    importlib.reload(config)
+    try:
+        assert config.WORKSPACE_ROOT == expected_ws_root
+        assert config.PROJECT_DIR == expected_project_dir
+        if Path("/srv/agy-workspaces").is_dir() and config.USER_HOME_DIR != Path("/srv"):
+            assert config.WORKSPACE_ROOT != Path("/srv/agy-workspaces").resolve()
+            assert config.PROJECT_DIR != (Path("/srv/agy-workspaces") / "default").resolve()
+    finally:
+        monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+        monkeypatch.delenv("PROJECT_DIR", raising=False)
+
+    # 2. Empty WORKSPACE_ROOT and PROJECT_DIR
+    monkeypatch.setenv("WORKSPACE_ROOT", "")
+    monkeypatch.setenv("PROJECT_DIR", "")
+    importlib.reload(config)
+    try:
+        assert config.WORKSPACE_ROOT == expected_ws_root
+        assert config.PROJECT_DIR == expected_project_dir
+    finally:
+        monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+        monkeypatch.delenv("PROJECT_DIR", raising=False)
+
+    # 3. Whitespace-only WORKSPACE_ROOT and PROJECT_DIR
+    monkeypatch.setenv("WORKSPACE_ROOT", "   ")
+    monkeypatch.setenv("PROJECT_DIR", "\t  \n")
+    importlib.reload(config)
+    try:
+        assert config.WORKSPACE_ROOT == expected_ws_root
+        assert config.PROJECT_DIR == expected_project_dir
+    finally:
+        monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+        monkeypatch.delenv("PROJECT_DIR", raising=False)
+        importlib.reload(config)
+
+
+def test_path_02_explicit_env_overrides_support_custom_srv_and_tilde_paths(monkeypatch):
+    """Scenario [PATH-02]: Explicit environment overrides support custom /srv and tilde paths."""
+    import importlib
+
+    # 1. Custom /srv WORKSPACE_ROOT with unset PROJECT_DIR
+    monkeypatch.setenv("WORKSPACE_ROOT", "/srv/agy-workspaces")
+    monkeypatch.delenv("PROJECT_DIR", raising=False)
+    importlib.reload(config)
+    try:
+        assert config.WORKSPACE_ROOT == Path("/srv/agy-workspaces").resolve()
+        assert config.PROJECT_DIR == (Path("/srv/agy-workspaces") / "default").resolve()
+    finally:
+        monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+
+    # 2. Custom tilde PROJECT_DIR with unset WORKSPACE_ROOT
+    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+    monkeypatch.setenv("PROJECT_DIR", "~/custom-projects/alpha")
+    importlib.reload(config)
+    try:
+        assert config.WORKSPACE_ROOT == (config.USER_HOME_DIR / "agy-workspaces").resolve()
+        assert config.PROJECT_DIR == (config.USER_HOME_DIR / "custom-projects" / "alpha").resolve()
+    finally:
+        monkeypatch.delenv("PROJECT_DIR", raising=False)
+
+    # 3. Custom tilde WORKSPACE_ROOT and custom subfolder PROJECT_DIR
+    monkeypatch.setenv("WORKSPACE_ROOT", "~/custom-workspaces")
+    monkeypatch.setenv("PROJECT_DIR", "~/custom-workspaces/beta")
+    importlib.reload(config)
+    try:
+        assert config.WORKSPACE_ROOT == (config.USER_HOME_DIR / "custom-workspaces").resolve()
+        assert config.PROJECT_DIR == (config.USER_HOME_DIR / "custom-workspaces" / "beta").resolve()
+    finally:
+        monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+        monkeypatch.delenv("PROJECT_DIR", raising=False)
+        importlib.reload(config)
+
 
 def test_deprecated_shims():
     import pytest
