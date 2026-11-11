@@ -289,6 +289,11 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(CallbackQueryHandler(commands.model_callback_handler, pattern=r"^model_select:"))
     app.add_handler(
         CallbackQueryHandler(
+            commands.bind_callback_handler, pattern=r"^bind_(confirm|cancel):"
+        )
+    )
+    app.add_handler(
+        CallbackQueryHandler(
             commands.delete_callback_handler, pattern=r"^delete_(confirm|cancel):"
         )
     )

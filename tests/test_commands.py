@@ -9948,6 +9948,7 @@ async def test_scenario_err_bind_03_queued_turn_blocks_bind(tmp_db_path, tmp_pat
 
 
 setattr(test_scenario_err_bind_03_queued_turn_blocks_bind, "ERR-BIND-03", True)
+setattr(test_scenario_err_bind_03_queued_turn_blocks_bind, "ERR_BIND_03", True)
 
 
 @pytest.mark.asyncio

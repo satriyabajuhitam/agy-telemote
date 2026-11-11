@@ -628,7 +628,7 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     user_id = effective_user.id if effective_user else 0
     effective_chat = update.effective_chat
     chat_id = effective_chat.id if effective_chat else 0
-    thread_id = (query.message.message_thread_id or 0) if query.message else 0
+    thread_id = int(getattr(query.message, "message_thread_id", 0) or 0) if query.message else 0
 
     if user_id != pending_req.user_id:
         try:

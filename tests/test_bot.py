@@ -1225,6 +1225,26 @@ setattr(
 )
 
 
+def test_build_application_registers_bind_callback():
+    """Bot Application Registers CallbackQueryHandler for bind_confirm and bind_cancel."""
+    app = bot.build_application("123456:dummy_test_token")
+    registered_handlers = app.handlers[0]
+
+    callback_query_handlers = [
+        h for h in registered_handlers if isinstance(h, CallbackQueryHandler)
+    ]
+    bind_callbacks = [
+        h
+        for h in callback_query_handlers
+        if h.pattern is not None and h.pattern.pattern == r"^bind_(confirm|cancel):"
+    ]
+    assert len(bind_callbacks) == 1, (
+        "Expected exactly one CallbackQueryHandler registered with pattern '^bind_(confirm|cancel):'"
+    )
+    assert bind_callbacks[0].callback == commands.bind_callback_handler
+
+
+
 
 
 
