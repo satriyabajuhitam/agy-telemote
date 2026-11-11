@@ -721,6 +721,47 @@ def test_readme_home_first_quickstart_and_custom_root_doc_04():
     )
 
 
+def test_readme_claim_guard_err_doc_01():
+    """Scenario [ERR-DOC-01]: Documentation Drift Guard Against Implicit /srv Auto-Detection Claims.
+
+    - README.md MUST NOT claim that agy-telemote auto-detects /srv/agy-workspaces implicitly.
+    - README.md MUST NOT present unconditional Single-Project Mode as disallowing Topic Bindings
+      when LOCK_SINGLE_PROJECT is unset or false.
+    """
+    readme_file = ROOT_DIR / "README.md"
+    assert readme_file.exists(), "README.md must exist"
+    content = readme_file.read_text(encoding="utf-8")
+
+    import re
+
+    # 1. Anti-drift: Must NOT claim auto-detection or implicit detection of /srv or /srv/agy-workspaces
+    assert not re.search(r"auto-detect[^\n]*/srv", content, re.IGNORECASE), (
+        "README.md must not claim auto-detection of /srv paths"
+    )
+    assert not re.search(r"implicitly[^\n]*/srv", content, re.IGNORECASE), (
+        "README.md must not claim implicit detection of /srv paths"
+    )
+    assert not re.search(r"/srv/agy-workspaces[^\n]*auto-detect", content, re.IGNORECASE), (
+        "README.md must not claim /srv/agy-workspaces is auto-detected"
+    )
+
+    # 2. Claim guard: Must NOT claim unconditional "100% Single-Project Mode"
+    assert not re.search(r"100%\s+Single-Project\s+Mode", content, re.IGNORECASE), (
+        "README.md must not claim unconditional '100% Single-Project Mode'"
+    )
+
+    # 3. Claim guard: Must NOT present Single-Project Mode as unconditional or disallowing Topic Bindings
+    # without LOCK_SINGLE_PROJECT=true
+    assert not re.search(r"Under Single-Project Mode \(or when `LOCK_SINGLE_PROJECT=true` is enabled\)", content), (
+        "README.md must not present Single-Project Mode as the default/unconditional mode"
+    )
+
+    # 4. Positive verification: Must document Home Anchor + Per-Topic Binding model alongside LOCK_SINGLE_PROJECT
+    assert "Home Anchor" in content
+    assert "LOCK_SINGLE_PROJECT" in content
+
+
+
 
 
 
