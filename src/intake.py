@@ -940,6 +940,7 @@ class _MediaGroupBuffer:
     cancelled: bool = False
     leading_message: Any = None
     storage: Optional[UploadStorage] = None
+    storage_task: Optional[asyncio.Task[UploadStorage]] = None
 
 
 class AlbumDebouncer:
@@ -1045,6 +1046,13 @@ class AlbumDebouncer:
         buf = self._buffers.get(key)
         if not buf or buf.cancelled:
             return
+
+        if (
+            buf.timer_task
+            and not buf.timer_task.done()
+            and asyncio.current_task() is not buf.timer_task
+        ):
+            buf.timer_task.cancel()
 
         # Await all registered download tasks
         if buf.download_tasks:
@@ -1160,7 +1168,11 @@ class AlbumDebouncer:
         if buf.storage is None:
             if self.storage_resolver is not None:
                 try:
-                    buf.storage = await self.storage_resolver(chat_id, thread_id)
+                    if buf.storage_task is None:
+                        buf.storage_task = asyncio.create_task(
+                            self.storage_resolver(chat_id, thread_id)
+                        )
+                    buf.storage = await buf.storage_task
                 except Exception as exc:
                     logger.error("Failed to resolve storage in album debouncer: %s", exc)
                     await self._safe_reply_text(
@@ -1275,6 +1287,9 @@ class AlbumDebouncer:
                 if buf.timer_task and not buf.timer_task.done():
                     buf.timer_task.cancel()
                     tasks_to_cancel.append(buf.timer_task)
+                if buf.storage_task and not buf.storage_task.done():
+                    buf.storage_task.cancel()
+                    tasks_to_cancel.append(buf.storage_task)
                 for dt in buf.download_tasks:
                     if not dt.done():
                         dt.cancel()

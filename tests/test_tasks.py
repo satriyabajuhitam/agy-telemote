@@ -2976,6 +2976,12 @@ async def test_err_turn_bind_02_symlink_escape_fails_closed_in_topic_queue(
         spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
         proc = AsyncMock()
         proc.pid = 99997
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
         return proc
 
     runner = TurnRunner(db_path=db_file, process_launcher=fake_launcher)
@@ -3062,6 +3068,12 @@ async def test_err_turn_bind_02_permission_error_fails_closed_in_topic_queue(
         spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
         proc = AsyncMock()
         proc.pid = 99998
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
         return proc
 
     runner = TurnRunner(db_path=db_file, process_launcher=fake_launcher)

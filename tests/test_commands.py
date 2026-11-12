@@ -11201,7 +11201,14 @@ async def test_scenario_err_gate_01_unauthorized_wrong_user_wrong_topic_or_malfo
     assert PendingBindTracker.get(token) is not None
 
     # 3. Callback query carrying malformed / nonexistent token
-    malformed_queries = ["bind_confirm:malformed_fake_token_123", "bind_confirm:"]
+    malformed_queries = [
+        "bind_confirm:malformed_fake_token_123",
+        "bind_confirm:",
+        "bind_confirm:   ",
+        "bind_confirm:token:extra:colons",
+        "bind_confirm:token with spaces",
+        "bind_confirm:token\x00null",
+    ]
     for bad_data in malformed_queries:
         update_bad = MagicMock(spec=Update)
         update_bad.effective_user = MagicMock(spec=User, id=111)
@@ -11228,6 +11235,43 @@ async def test_scenario_err_gate_01_unauthorized_wrong_user_wrong_topic_or_malfo
             or "kedaluwarsa" in ans_bad.lower()
         )
         query_bad.edit_message_text.assert_not_called()
+        assert not target_dir.exists()
+        assert PendingBindTracker.get(token) is not None
+
+    # 3b. Missing effective_user, missing effective_chat, or missing query.message
+    for missing_variant in ("user", "chat", "message"):
+        update_missing = MagicMock(spec=Update)
+        update_missing.effective_user = (
+            MagicMock(spec=User, id=111) if missing_variant != "user" else None
+        )
+        update_missing.effective_chat = (
+            MagicMock(spec=Chat, id=-1001) if missing_variant != "chat" else None
+        )
+        query_missing = MagicMock()
+        query_missing.data = f"bind_confirm:{token}"
+        query_missing.answer = AsyncMock()
+        query_missing.edit_message_text = AsyncMock()
+        if missing_variant != "message":
+            query_missing.message = MagicMock(spec=Message)
+            query_missing.message.message_thread_id = 10
+        else:
+            query_missing.message = None
+        update_missing.callback_query = query_missing
+
+        await commands.bind_callback_handler(update_missing, context)
+
+        query_missing.answer.assert_called_once()
+        ans_missing = (
+            query_missing.answer.call_args[0][0]
+            if query_missing.answer.call_args[0]
+            else query_missing.answer.call_args[1].get("text", "")
+        )
+        assert (
+            "akses ditolak" in ans_missing.lower()
+            or "izin" in ans_missing.lower()
+            or "topik" in ans_missing.lower()
+        )
+        query_missing.edit_message_text.assert_not_called()
         assert not target_dir.exists()
         assert PendingBindTracker.get(token) is not None
 
@@ -11437,6 +11481,68 @@ async def test_scenario_err_gate_02_mid_turn_start_blocks_confirmation_callback_
     assert PendingBindTracker.get(token) is None
     query_after.edit_message_text.assert_called_once()
 
+    # Mid-turn busy check in thread 0 (flat DM)
+    target_dir_0 = ws_root / "campaign-mid-turn-0"
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=0,
+        topic_name="Flat DM",
+        workspace_path=str(home_anchor),
+        conversation_id="conv-0",
+        last_synced_step_index=1,
+        db_path=tmp_db_path,
+    )
+    req_0 = PendingBindTracker.register(
+        chat_id=-1001,
+        thread_id=0,
+        user_id=111,
+        target_path=target_dir_0.resolve(),
+    )
+    token_0 = req_0.token
+
+    prompt_0 = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=0,
+        user_message_id=888,
+        prompt="enqueued mid-turn task in thread 0",
+        files=(),
+    )
+    turn_0 = QueuedTurn(prompt=prompt_0, enqueued_at=time.time(), initial_position=1)
+    q_0 = real_queue._get_or_create_queue((-1001, 0))
+    await q_0.put(turn_0)
+    assert real_queue.is_topic_busy(0, chat_id=-1001) is True
+
+    update_0 = MagicMock(spec=Update)
+    update_0.effective_user = MagicMock(spec=User, id=111)
+    update_0.effective_chat = MagicMock(spec=Chat, id=-1001)
+    query_0 = MagicMock()
+    query_0.data = f"bind_confirm:{token_0}"
+    query_0.message = MagicMock(spec=Message)
+    query_0.message.message_thread_id = 0
+    query_0.answer = AsyncMock()
+    query_0.edit_message_text = AsyncMock()
+    update_0.callback_query = query_0
+
+    await commands.bind_callback_handler(update_0, context)
+
+    query_0.answer.assert_called_once()
+    ans_0 = (
+        query_0.answer.call_args[0][0]
+        if query_0.answer.call_args[0]
+        else query_0.answer.call_args[1].get("text", "")
+    )
+    assert "actively running or queued" in ans_0.lower() or "turn" in ans_0.lower()
+    assert not target_dir_0.exists()
+    assert PendingBindTracker.get(token_0) is not None
+
+    await q_0.get()
+    q_0.task_done()
+    assert real_queue.is_topic_busy(0, chat_id=-1001) is False
+
+    await commands.bind_callback_handler(update_0, context)
+    assert target_dir_0.exists()
+    assert PendingBindTracker.get(token_0) is None
+
 
 setattr(
     test_scenario_err_gate_02_mid_turn_start_blocks_confirmation_callback_preserving_request,
@@ -11448,6 +11554,64 @@ setattr(
     "ERR_GATE_02",
     True,
 )
+
+
+@pytest.mark.asyncio
+async def test_scenario_err_gate_01_bot_data_injection_and_fallback(
+    tmp_db_path, tmp_path, monkeypatch
+):
+    """[ERR-GATE-01] bind_callback_handler respects bot_data dependencies or falls back cleanly."""
+    from src.workspace import PendingBindTracker
+    from src.tasks import TopicQueue
+
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {111})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    await db.init_db(tmp_db_path)
+
+    custom_tracker = MagicMock(spec=PendingBindTracker)
+    custom_tracker.get.return_value = None
+    custom_tracker.is_consumed.return_value = False
+
+    custom_tq = MagicMock(spec=TopicQueue)
+    custom_tq.is_topic_busy.return_value = False
+
+    ctx_injected = MagicMock()
+    ctx_injected.bot_data = {
+        "pending_bind_tracker": custom_tracker,
+        "topic_queue": custom_tq,
+    }
+
+    update_inj = MagicMock(spec=Update)
+    update_inj.effective_user = MagicMock(spec=User, id=111)
+    update_inj.effective_chat = MagicMock(spec=Chat, id=-1001)
+    query_inj = MagicMock()
+    query_inj.data = "bind_confirm:custom_token_123"
+    query_inj.message = MagicMock(spec=Message)
+    query_inj.message.message_thread_id = 10
+    query_inj.answer = AsyncMock()
+    update_inj.callback_query = query_inj
+
+    await commands.bind_callback_handler(update_inj, ctx_injected)
+
+    custom_tracker.get.assert_called_once_with("custom_token_123")
+    query_inj.answer.assert_called_once()
+
+    ctx_empty = MagicMock()
+    ctx_empty.bot_data = {}
+    query_inj.answer.reset_mock()
+
+    await commands.bind_callback_handler(update_inj, ctx_empty)
+    query_inj.answer.assert_called_once()
+    ans_text = (
+        query_inj.answer.call_args[0][0]
+        if query_inj.answer.call_args[0]
+        else query_inj.answer.call_args[1].get("text", "")
+    )
+    assert "tidak ditemukan" in ans_text.lower() or "kedaluwarsa" in ans_text.lower()
+
+
+setattr(test_scenario_err_gate_01_bot_data_injection_and_fallback, "ERR-GATE-01", True)
+setattr(test_scenario_err_gate_01_bot_data_injection_and_fallback, "ERR_GATE_01", True)
 
 
 @pytest.mark.asyncio

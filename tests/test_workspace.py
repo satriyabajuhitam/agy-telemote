@@ -910,6 +910,10 @@ setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_case_b_preserves_rules_w
         ".gateway\n",
         "/.gateway/\n",
         "/.gateway\n",
+        "**/.gateway/\n",
+        "**/.gateway\n",
+        ".gateway/*\n",
+        "/.gateway/*\n",
         "node_modules/\n.gateway/\n.env\n",
         "# Ignored dirs\n.gateway/ # local gateway storage\n",
         "dist/\n  .gateway/  \n",
@@ -961,6 +965,48 @@ def test_ensure_project_gateway_gitignore_UPLOAD_03_permission_error_logs_warnin
 
 setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_permission_error_logs_warning_without_raising, "UPLOAD-03", True)
 setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_permission_error_logs_warning_without_raising, "UPLOAD_03", True)
+
+
+def test_ensure_project_gateway_gitignore_UPLOAD_03_symlink_preserves_link_and_updates_target(
+    tmp_path: Path,
+) -> None:
+    """[UPLOAD-03] Symlinked .gitignore updates target file in-place and preserves symlink."""
+    proj = tmp_path / "proj_symlink"
+    proj.mkdir()
+    real_gi = tmp_path / "shared.gitignore"
+    real_gi.write_text("existing_rule\n", encoding="utf-8")
+
+    link_gi = proj / ".gitignore"
+    link_gi.symlink_to(real_gi)
+
+    assert link_gi.is_symlink()
+    ensure_project_gateway_gitignore(proj)
+
+    assert link_gi.is_symlink()
+    assert real_gi.read_text(encoding="utf-8") == "existing_rule\n.gateway/\n"
+    assert link_gi.read_text(encoding="utf-8") == "existing_rule\n.gateway/\n"
+
+
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_symlink_preserves_link_and_updates_target, "UPLOAD-03", True)
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_symlink_preserves_link_and_updates_target, "UPLOAD_03", True)
+
+
+def test_ensure_project_gateway_gitignore_UPLOAD_03_nonexistent_project_directory_logs_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """[UPLOAD-03] Nonexistent project directory logs warning on OSError and does not raise."""
+    import logging
+
+    missing_proj = tmp_path / "does_not_exist"
+    with caplog.at_level(logging.WARNING):
+        ensure_project_gateway_gitignore(missing_proj)
+
+    assert "Failed to ensure .gateway/ in .gitignore" in caplog.text
+
+
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_nonexistent_project_directory_logs_warning, "UPLOAD-03", True)
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_nonexistent_project_directory_logs_warning, "UPLOAD_03", True)
+
 
 
 

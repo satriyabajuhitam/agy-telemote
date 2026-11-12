@@ -8058,6 +8058,329 @@ async def test_message_intake_UPLOAD_02_voice_cleanup_on_transcription_failure(
     on_ingested.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_message_intake_EDGE_UPLOAD_01_concurrent_multi_part_albums_and_documents_across_topics_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-UPLOAD-01] Concurrent multi-part albums and documents across differently bound Topics do not bleed."""
+    from src import config, db
+
+    home_anchor = tmp_path / "home_anchor"
+    home_anchor.mkdir(parents=True)
+    home_uploads = home_anchor / ".gateway" / "uploads"
+    home_uploads.mkdir(parents=True)
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(parents=True)
+    marketing_dir = workspace_root / "marketing"
+    marketing_dir.mkdir(parents=True)
+    backend_dir = workspace_root / "backend"
+    backend_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    db_path = home_anchor / ".gateway" / "state.db"
+    await db.init_db(db_path)
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+        db_path=db_path,
+    )
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=43,
+        topic_name="Backend",
+        workspace_path=str(backend_dir),
+        db_path=db_path,
+    )
+
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=home_uploads,
+        on_ingested=on_ingested,
+        db_path=db_path,
+        debounce_window=0.6,
+    )
+
+    marketing_uploads = (marketing_dir / ".gateway" / "uploads").resolve()
+    backend_uploads = (backend_dir / ".gateway" / "uploads").resolve()
+
+    # Topic 42 Album messages
+    doc_mkt = MagicMock(file_id="doc_mkt_plan", file_name="plan.pdf")
+    msg_mkt_album_1 = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=201,
+        text=None,
+        caption="Marketing Album Part 1",
+        document=doc_mkt,
+        photo=None,
+        voice=None,
+        media_group_id="mg_mkt",
+    )
+    photo_mkt = MagicMock(file_id="photo_mkt_img")
+    msg_mkt_album_2 = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=202,
+        text=None,
+        caption=None,
+        document=None,
+        photo=[photo_mkt],
+        voice=None,
+        media_group_id="mg_mkt",
+    )
+
+    # Topic 42 Standalone Document
+    doc_mkt_single = MagicMock(file_id="doc_mkt_notes", file_name="standalone_mkt.txt")
+    msg_mkt_single = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=203,
+        text=None,
+        caption="Marketing notes",
+        document=doc_mkt_single,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+    )
+
+    # Topic 43 Album messages
+    doc_be = MagicMock(file_id="doc_be_schema", file_name="schema.sql")
+    msg_be_album_1 = MagicMock(
+        chat_id=-1001,
+        message_thread_id=43,
+        message_id=301,
+        text=None,
+        caption="Backend Album Part 1",
+        document=doc_be,
+        photo=None,
+        voice=None,
+        media_group_id="mg_be",
+    )
+    photo_be = MagicMock(file_id="photo_be_img")
+    msg_be_album_2 = MagicMock(
+        chat_id=-1001,
+        message_thread_id=43,
+        message_id=302,
+        text=None,
+        caption=None,
+        document=None,
+        photo=[photo_be],
+        voice=None,
+        media_group_id="mg_be",
+    )
+
+    # Topic 43 Standalone Document
+    doc_be_single = MagicMock(file_id="doc_be_conf", file_name="standalone_be.json")
+    msg_be_single = MagicMock(
+        chat_id=-1001,
+        message_thread_id=43,
+        message_id=303,
+        text=None,
+        caption="Backend config",
+        document=doc_be_single,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+    )
+
+    # Fake bot downloader dispatch
+    async def fake_download(custom_path: Path) -> None:
+        custom_path.write_text(f"content of {custom_path.name}", encoding="utf-8")
+
+    async def get_file_dispatch(file_id: str) -> MagicMock:
+        mock_file = MagicMock()
+        mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+        return mock_file
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=get_file_dispatch)
+
+    # WHEN processed concurrently across topics
+    await asyncio.gather(
+        intake.handle_message(msg_mkt_album_1, bot=bot),
+        intake.handle_message(msg_be_album_1, bot=bot),
+        intake.handle_message(msg_mkt_album_2, bot=bot),
+        intake.handle_message(msg_be_album_2, bot=bot),
+        intake.handle_message(msg_mkt_single, bot=bot),
+        intake.handle_message(msg_be_single, bot=bot),
+    )
+
+    # Flush both album buffers
+    key_mkt = "-1001:mg_mkt"
+    key_be = "-1001:mg_be"
+    assert key_mkt in intake.album_debouncer.buffers
+    assert key_be in intake.album_debouncer.buffers
+
+    await intake.album_debouncer._flush_buffer(key_mkt)
+    await intake.album_debouncer._flush_buffer(key_be)
+
+    # Verify marketing directory content
+    mkt_files = {p.name for p in marketing_uploads.iterdir() if p.name != ".gitignore"}
+    assert "plan.pdf" in mkt_files
+    assert "photo_photo_mkt_img.jpg" in mkt_files
+    assert "standalone_mkt.txt" in mkt_files
+    # None of topic 43 files bleed into marketing
+    assert "schema.sql" not in mkt_files
+    assert "photo_photo_be_img.jpg" not in mkt_files
+    assert "standalone_be.json" not in mkt_files
+
+    # Verify backend directory content
+    be_files = {p.name for p in backend_uploads.iterdir() if p.name != ".gitignore"}
+    assert "schema.sql" in be_files
+    assert "photo_photo_be_img.jpg" in be_files
+    assert "standalone_be.json" in be_files
+    # None of topic 42 files bleed into backend
+    assert "plan.pdf" not in be_files
+    assert "photo_photo_mkt_img.jpg" not in be_files
+    assert "standalone_mkt.txt" not in be_files
+
+    # Verify home anchor uploads remain completely clean
+    home_files = {p.name for p in home_uploads.iterdir() if p.name != ".gitignore"}
+    assert home_files == set()
+
+    # Verify on_ingested calls have strict topic isolation
+    assert on_ingested.await_count >= 4
+    for call in on_ingested.await_args_list:
+        ingested: IngestedPrompt = call[0][0]
+        if ingested.thread_id == 42:
+            for file_path in ingested.files:
+                assert file_path.is_relative_to(marketing_uploads)
+                assert not file_path.is_relative_to(backend_uploads)
+                assert not file_path.is_relative_to(home_uploads)
+        elif ingested.thread_id == 43:
+            for file_path in ingested.files:
+                assert file_path.is_relative_to(backend_uploads)
+                assert not file_path.is_relative_to(marketing_uploads)
+                assert not file_path.is_relative_to(home_uploads)
+
+    # Verify .gitignore on both target projects
+    mkt_gi = marketing_dir / ".gitignore"
+    assert mkt_gi.exists()
+    assert ".gateway/" in mkt_gi.read_text(encoding="utf-8")
+
+    be_gi = backend_dir / ".gitignore"
+    assert be_gi.exists()
+    assert ".gateway/" in be_gi.read_text(encoding="utf-8")
+
+
+setattr(
+    test_message_intake_EDGE_UPLOAD_01_concurrent_multi_part_albums_and_documents_across_topics_isolation,
+    "EDGE-UPLOAD-01",
+    True,
+)
+setattr(
+    test_message_intake_EDGE_UPLOAD_01_concurrent_multi_part_albums_and_documents_across_topics_isolation,
+    "EDGE_UPLOAD_01",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_message_intake_ERR_UPLOAD_01_readonly_gitignore_warning_allows_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """[ERR-UPLOAD-01] Read-only .gitignore records warning log and document upload proceeds normally."""
+    import logging
+    from src import config, db
+
+    home_anchor = tmp_path / "home_anchor"
+    home_anchor.mkdir(parents=True)
+    home_uploads = home_anchor / ".gateway" / "uploads"
+    home_uploads.mkdir(parents=True)
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(parents=True)
+    marketing_dir = workspace_root / "marketing"
+    marketing_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    db_path = home_anchor / ".gateway" / "state.db"
+    await db.init_db(db_path)
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+        db_path=db_path,
+    )
+
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=home_uploads,
+        on_ingested=on_ingested,
+        db_path=db_path,
+    )
+
+    # Monkeypatch ensure_project_gateway_gitignore to raise PermissionError internally or fail write_text
+    orig_write = Path.write_text
+
+    def failing_write_text(self_path: Path, *args: object, **kwargs: object) -> int:
+        if self_path.name == ".gitignore" and self_path.parent == marketing_dir:
+            raise PermissionError("Permission denied: read-only .gitignore")
+        return orig_write(self_path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing_write_text)
+
+    doc = MagicMock(file_id="doc_ro_1", file_name="report_ro.pdf")
+    msg_doc = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=501,
+        text=None,
+        caption="Read-only test document",
+        document=doc,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+    )
+
+    async def fake_doc_download(custom_path: Path) -> None:
+        custom_path.write_text("%PDF-1.4 content", encoding="utf-8")
+
+    doc_file = MagicMock(download_to_drive=AsyncMock(side_effect=fake_doc_download))
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=doc_file)
+
+    with caplog.at_level(logging.WARNING):
+        await intake.handle_message(msg_doc, bot=bot)
+
+    # Warning log was recorded
+    assert "Failed to ensure .gateway/ in .gitignore" in caplog.text
+    assert "Permission denied" in caplog.text
+
+    # Upload succeeded despite gitignore warning
+    on_ingested.assert_awaited_once()
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_path = (marketing_dir / ".gateway" / "uploads" / "report_ro.pdf").resolve()
+    assert prompt.files == (expected_path,)
+    assert expected_path.exists()
+    assert expected_path.is_relative_to(marketing_dir / ".gateway" / "uploads")
+
+
+setattr(
+    test_message_intake_ERR_UPLOAD_01_readonly_gitignore_warning_allows_upload,
+    "ERR-UPLOAD-01",
+    True,
+)
+setattr(
+    test_message_intake_ERR_UPLOAD_01_readonly_gitignore_warning_allows_upload,
+    "ERR_UPLOAD_01",
+    True,
+)
+
+
+
 
 
 

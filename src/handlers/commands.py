@@ -689,7 +689,12 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 return
         else:
             user_id = update.effective_user.id if update.effective_user else 0
-            pending_req = PendingBindTracker.register(
+            active_bind_tracker = PendingBindTracker
+            if context is not None and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+                injected_b_tracker = context.bot_data.get("pending_bind_tracker")
+                if injected_b_tracker is not None:
+                    active_bind_tracker = injected_b_tracker
+            pending_req = active_bind_tracker.register(
                 chat_id=chat_id,
                 thread_id=thread_id,
                 user_id=user_id,
@@ -751,17 +756,46 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
             config.logger.warning("Failed to answer unauthorized callback query: %s", e)
         return
 
-    action, _, token = data.partition(":")
-    if not token:
+    parts = data.split(":")
+    if len(parts) != 2:
         try:
             await query.answer("Token tidak valid.", show_alert=True)
         except Exception as e:
             config.logger.warning("Failed to answer invalid token callback: %s", e)
         return
 
-    pending_req = PendingBindTracker.get(token)
+    action = parts[0]
+    token = parts[1].strip()
+    if not token or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        try:
+            await query.answer("Token tidak valid.", show_alert=True)
+        except Exception as e:
+            config.logger.warning("Failed to answer invalid token callback: %s", e)
+        return
+
+    active_tracker = PendingBindTracker
+    active_topic_queue = topic_queue
+
+    bot_data: dict[str, Any] | None = None
+    if context is not None:
+        if hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+            bot_data = context.bot_data
+        elif hasattr(context, "application") and getattr(context, "application", None) is not None:
+            app_bot_data = getattr(context.application, "bot_data", None)
+            if isinstance(app_bot_data, dict):
+                bot_data = app_bot_data
+
+    if isinstance(bot_data, dict):
+        injected_tracker = bot_data.get("pending_bind_tracker")
+        if injected_tracker is not None:
+            active_tracker = injected_tracker
+        injected_tq = bot_data.get("topic_queue")
+        if injected_tq is not None:
+            active_topic_queue = injected_tq
+
+    pending_req = active_tracker.get(token)
     if not pending_req:
-        if PendingBindTracker.is_consumed(token):
+        if active_tracker.is_consumed(token):
             try:
                 await query.answer(
                     "Permintaan sudah diproses atau kedaluwarsa.",
@@ -783,7 +817,11 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     user_id = effective_user.id if effective_user else 0
     effective_chat = update.effective_chat
     chat_id = effective_chat.id if effective_chat else 0
-    thread_id = int(getattr(query.message, "message_thread_id", 0) or 0) if query.message else 0
+    raw_thread_id = getattr(query.message, "message_thread_id", 0) if query.message else 0
+    try:
+        thread_id = int(raw_thread_id or 0)
+    except (ValueError, TypeError):
+        thread_id = 0
 
     if user_id != pending_req.user_id:
         try:
@@ -795,7 +833,7 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
             config.logger.warning("Failed to answer user mismatch callback: %s", e)
         return
 
-    if chat_id != pending_req.chat_id or thread_id != pending_req.thread_id:
+    if chat_id != pending_req.chat_id or thread_id != pending_req.thread_id or query.message is None:
         try:
             await query.answer(
                 "Akses ditolak: Permintaan tidak sesuai dengan topik ini.",
@@ -806,7 +844,7 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if action == "bind_cancel":
-        PendingBindTracker.consume(token)
+        active_tracker.consume(token)
         try:
             await query.answer("Pembuatan direktori dibatalkan.")
         except Exception as e:
@@ -819,7 +857,7 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if bool(getattr(config, "LOCK_SINGLE_PROJECT", False)):
-        PendingBindTracker.consume(token)
+        active_tracker.consume(token)
         try:
             await query.answer("Single-Project Mode aktif. /bind dinonaktifkan.", show_alert=True)
         except Exception as e:
@@ -844,15 +882,25 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     # Mid-turn Start Guard: verify TopicQueue is not busy before consuming token or modifying state
     is_busy = False
-    if hasattr(topic_queue, "is_topic_busy") and callable(topic_queue.is_topic_busy):
-        is_busy = bool(
-            topic_queue.is_topic_busy(pending_req.thread_id, chat_id=pending_req.chat_id)
-        )
-    else:
-        is_busy = bool(
-            topic_queue.is_active(pending_req.thread_id, chat_id=pending_req.chat_id)
-            or topic_queue.queue_size(pending_req.thread_id, chat_id=pending_req.chat_id) > 0
-        )
+    target_thread_id = int(pending_req.thread_id or 0)
+    target_chat_id = int(pending_req.chat_id or 0)
+    if active_topic_queue is not None:
+        try:
+            if hasattr(active_topic_queue, "is_topic_busy") and callable(active_topic_queue.is_topic_busy):
+                is_busy = bool(
+                    active_topic_queue.is_topic_busy(target_thread_id, chat_id=target_chat_id)
+                )
+            elif hasattr(active_topic_queue, "is_active") and callable(active_topic_queue.is_active):
+                q_size = 0
+                if hasattr(active_topic_queue, "queue_size") and callable(active_topic_queue.queue_size):
+                    q_size = int(active_topic_queue.queue_size(target_thread_id, chat_id=target_chat_id))
+                is_busy = bool(
+                    active_topic_queue.is_active(target_thread_id, chat_id=target_chat_id)
+                    or q_size > 0
+                )
+        except Exception as e:
+            config.logger.warning("Failed to check topic queue busy status: %s", e)
+            is_busy = False
 
     if is_busy:
         try:
@@ -865,7 +913,7 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     # Atomic single-use token consumption
-    consumed_req = PendingBindTracker.consume(token)
+    consumed_req = active_tracker.consume(token)
     if not consumed_req:
         try:
             await query.answer(
@@ -921,8 +969,11 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     if query.message:
         try:
             await query.edit_message_text(confirm_msg, parse_mode=ParseMode.MARKDOWN)
-        except Exception as edit_exc:
-            config.logger.warning("Failed to edit confirmation message: %s", edit_exc)
+        except Exception:
+            try:
+                await query.edit_message_text(confirm_msg)
+            except Exception as edit_exc:
+                config.logger.warning("Failed to edit confirmation message: %s", edit_exc)
 
     try:
         await query.answer("✅ Direktori dibuat & di-bind!")

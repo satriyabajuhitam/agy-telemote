@@ -124,6 +124,7 @@ def _format_topic_row(row: Union[aiosqlite.Row, Dict[str, Any]]) -> Dict[str, An
         topic["effort"] = eff if eff in ("low", "medium", "high") else "medium"
     else:
         topic["effort"] = "medium"
+    topic["reasoning_effort"] = topic["effort"]
     return topic
 
 
@@ -148,7 +149,10 @@ async def save_topic(
     last_synced_step_index: Optional[int] = None,
     effort: Optional[str] = None,
     db_path: Optional[Path] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> None:
+    if effort is None and reasoning_effort is not None:
+        effort = reasoning_effort
     if workspace_path is not None:
         ws_str = str(workspace_path).strip()
         final_workspace = ws_str if (ws_str and ws_str != ".") else str(config.PROJECT_DIR)

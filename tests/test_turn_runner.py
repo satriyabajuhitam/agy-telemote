@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -6244,6 +6245,12 @@ async def test_err_turn_bind_02_symlink_escape_fails_closed_in_turn_runner(
         spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
         proc = AsyncMock()
         proc.pid = 99994
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
         return proc
 
     runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
@@ -6302,6 +6309,12 @@ async def test_err_turn_bind_02_root_removed_from_allowed_roots_fails_closed(
         spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
         proc = AsyncMock()
         proc.pid = 99995
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
         return proc
 
     runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
@@ -6366,6 +6379,12 @@ async def test_err_turn_bind_02_permission_error_fails_closed_in_turn_runner(
         spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
         proc = AsyncMock()
         proc.pid = 99996
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
         return proc
 
     runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)

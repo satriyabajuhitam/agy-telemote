@@ -515,7 +515,17 @@ def ensure_project_gateway_gitignore(target_project: Path | str) -> None:
         content = gitignore_path.read_text(encoding="utf-8")
         lines = [line.strip() for line in content.splitlines()]
 
-        ignored_patterns = {".gateway", ".gateway/", "/.gateway", "/.gateway/"}
+        ignored_patterns = {
+            ".gateway",
+            ".gateway/",
+            "/.gateway",
+            "/.gateway/",
+            "**/.gateway",
+            "**/.gateway/",
+            ".gateway/*",
+            "/.gateway/*",
+            "**/.gateway/*",
+        }
         if any(
             line in ignored_patterns or line.split("#", 1)[0].strip() in ignored_patterns
             for line in lines

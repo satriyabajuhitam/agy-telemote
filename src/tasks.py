@@ -556,7 +556,6 @@ class TopicQueue:
         raw_ws = topic.get("workspace_path", "") if topic else ""
         project_root = Path(config.PROJECT_DIR).resolve()
         workspace = str(project_root)
-        ws_error: Optional[str] = None
 
         if raw_ws:
             try:
@@ -575,15 +574,7 @@ class TopicQueue:
                 else:
                     workspace = str(project_root)
             else:
-                try:
-                    from .workspace import resolve_workspace_target
-                    resolved_ws = resolve_workspace_target(raw_ws)
-                    if resolved_ws.path.is_dir():
-                        workspace = str(resolved_ws.path)
-                    else:
-                        ws_error = str(resolved_ws.path)
-                except Exception:
-                    ws_error = str(candidate) if candidate is not None else str(raw_ws)
+                workspace = str(raw_ws).strip()
 
         model = topic.get("model", config.DEFAULT_MODEL) if topic else config.DEFAULT_MODEL
         effort = (
@@ -616,26 +607,6 @@ class TopicQueue:
         # 3. TurnRunner execution
         runner = self._turn_runner or TurnRunner()
         try:
-            if ws_error is not None:
-                err_msg = (
-                    f"Bound workspace directory '{ws_error}' does not exist or is not a directory. "
-                    f"Use '/bind {raw_ws} --create' to create it, or '/bind default' to reset to default workspace."
-                )
-                logger.error(
-                    "Turn execution failed closed for chat %d thread %d: %s",
-                    prompt.chat_id,
-                    thread_id,
-                    err_msg,
-                )
-                if hasattr(sink, "on_error"):
-                    await sink.on_error(err_msg)
-                if prompt.user_message_id and prompt.bot:
-                    with contextlib.suppress(Exception):
-                        await presentation.set_reaction(
-                            prompt.bot, prompt.chat_id, prompt.user_message_id, None
-                        )
-                return
-
             result = await runner.run_turn(
                 prompt=prompt.prompt,
                 session=session,
