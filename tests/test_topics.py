@@ -1619,6 +1619,101 @@ async def test_topic_created_handler_EDGE_NEWDIR_02_preserves_custom_workspace_p
         mock_deliver_placeholder.assert_not_called()
         context_placeholder.bot.send_message.assert_not_called()
 
+    # Part C: Non-authentic name in forum_topic_created preserves placeholder and custom workspace_path
+    thread_id_non_authentic = 79
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id_non_authentic,
+        topic_name=f"Topic-{thread_id_non_authentic}",
+        workspace_path=str(backend_dir.resolve()),
+        conversation_id=None,
+        model=config.DEFAULT_MODEL,
+        last_synced_step_index=0,
+        db_path=tmp_db_path,
+    )
+
+    update_non_authentic, context_non_authentic = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id_non_authentic,
+        created_name="New Topic",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver_na:
+        await topics.topic_created_handler(update_non_authentic, context_non_authentic)
+
+        record = await db.get_topic(chat_id, thread_id_non_authentic, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == f"Topic-{thread_id_non_authentic}"
+        assert record["workspace_path"] == str(backend_dir.resolve())
+        assert record["workspace_path"] != str(home_anchor.resolve())
+        mock_deliver_na.assert_not_called()
+        context_non_authentic.bot.send_message.assert_not_called()
+
+    # Part D: Default session name preserved alongside custom workspace_path
+    thread_id_default_session = 80
+    default_session_name = f"{backend_dir.name} (New Session)"
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id_default_session,
+        topic_name=default_session_name,
+        workspace_path=str(backend_dir.resolve()),
+        conversation_id=None,
+        model=config.DEFAULT_MODEL,
+        last_synced_step_index=0,
+        db_path=tmp_db_path,
+    )
+
+    update_ds, context_ds = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id_default_session,
+        created_name=default_session_name,
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver_ds:
+        await topics.topic_created_handler(update_ds, context_ds)
+
+        record = await db.get_topic(chat_id, thread_id_default_session, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == default_session_name
+        assert record["workspace_path"] == str(backend_dir.resolve())
+        assert record["workspace_path"] != str(home_anchor.resolve())
+        mock_deliver_ds.assert_not_called()
+        context_ds.bot.send_message.assert_not_called()
+
+    # Part E: Existing conversation_id and step index preserved when forum_topic_created arrives late
+    thread_id_active = 81
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id_active,
+        topic_name="Active Custom Task",
+        workspace_path=str(backend_dir.resolve()),
+        conversation_id="conv-late-keep",
+        model="gemini-2.5-pro",
+        last_synced_step_index=9,
+        db_path=tmp_db_path,
+    )
+
+    update_active, context_active = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id_active,
+        created_name="Active Custom Task",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver_active:
+        await topics.topic_created_handler(update_active, context_active)
+
+        record = await db.get_topic(chat_id, thread_id_active, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == "Active Custom Task"
+        assert record["workspace_path"] == str(backend_dir.resolve())
+        assert record["conversation_id"] == "conv-late-keep"
+        assert record["last_synced_step_index"] == 9
+        mock_deliver_active.assert_not_called()
+        context_active.bot.send_message.assert_not_called()
+
 
 setattr(
     test_topic_created_handler_EDGE_NEWDIR_02_preserves_custom_workspace_path,

@@ -12581,6 +12581,152 @@ async def test_scenario_err_newdir_01_out_of_bounds_and_missing_dir_fail_closed(
         assert "--create" in reply_flat_missing
         assert "/new Typo Task --dir missing-dir --create" in reply_flat_missing
 
+    # 5. Supergroup symlink escaping WORKSPACE_ROOT
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    symlink_escape = ws_root / "symlink_escape"
+    symlink_escape.symlink_to(outside_dir)
+
+    update_sg_symlink, context_sg_symlink = make_mock_update(
+        user_id=123,
+        chat_id=supergroup_chat_id,
+        thread_id=supergroup_thread_id,
+        text="/new Escape Symlink --dir symlink_escape",
+        args=["Escape", "Symlink", "--dir", "symlink_escape"],
+    )
+    update_sg_symlink.effective_chat.type = "supergroup"
+    update_sg_symlink.effective_chat.is_forum = True
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(update_sg_symlink, context_sg_symlink)
+        context_sg_symlink.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_not_called()
+        mock_delete.assert_not_called()
+        update_sg_symlink.message.reply_text.assert_called_once()
+        assert "Workspace binding rejected" in update_sg_symlink.message.reply_text.call_args[0][0]
+
+    # 6. Flat DM symlink escaping WORKSPACE_ROOT
+    update_flat_symlink, context_flat_symlink = make_mock_update(
+        user_id=101,
+        chat_id=flat_chat_id,
+        thread_id=0,
+        text="/new Escape Symlink --dir symlink_escape",
+        args=["Escape", "Symlink", "--dir", "symlink_escape"],
+    )
+    update_flat_symlink.effective_chat.type = "private"
+    update_flat_symlink.effective_chat.is_forum = False
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(update_flat_symlink, context_flat_symlink)
+        context_flat_symlink.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_not_called()
+        mock_delete.assert_not_called()
+        update_flat_symlink.message.reply_text.assert_called_once()
+        assert "Workspace binding rejected" in update_flat_symlink.message.reply_text.call_args[0][0]
+
+    # 7. Supergroup and Flat DM relative path traversal tricks
+    for chat, thread, is_priv in [
+        (supergroup_chat_id, supergroup_thread_id, False),
+        (flat_chat_id, 0, True),
+    ]:
+        u_trav, c_trav = make_mock_update(
+            user_id=123 if not is_priv else 101,
+            chat_id=chat,
+            thread_id=thread,
+            text="/new Traversal --dir backend/../../outside",
+            args=["Traversal", "--dir", "backend/../../outside"],
+        )
+        if is_priv:
+            u_trav.effective_chat.type = "private"
+            u_trav.effective_chat.is_forum = False
+        else:
+            u_trav.effective_chat.type = "supergroup"
+            u_trav.effective_chat.is_forum = True
+
+        with (
+            patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+            patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+        ):
+            await commands.new_handler(u_trav, c_trav)
+            c_trav.bot.create_forum_topic.assert_not_called()
+            mock_drain.assert_not_called()
+            mock_delete.assert_not_called()
+            u_trav.message.reply_text.assert_called_once()
+            assert "Workspace binding rejected" in u_trav.message.reply_text.call_args[0][0]
+
+    # 8. Broken symlink and file target fail closed
+    broken_link = ws_root / "broken_link"
+    broken_link.symlink_to(ws_root / "missing_target")
+    u_brk, c_brk = make_mock_update(
+        user_id=123,
+        chat_id=supergroup_chat_id,
+        thread_id=supergroup_thread_id,
+        text="/new Broken --dir broken_link",
+        args=["Broken", "--dir", "broken_link"],
+    )
+    u_brk.effective_chat.type = "supergroup"
+    u_brk.effective_chat.is_forum = True
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(u_brk, c_brk)
+        c_brk.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_not_called()
+        mock_delete.assert_not_called()
+        u_brk.message.reply_text.assert_called_once()
+        assert "Workspace binding rejected" in u_brk.message.reply_text.call_args[0][0]
+
+    regular_file = ws_root / "plain_file.txt"
+    regular_file.write_text("not a directory")
+    u_file, c_file = make_mock_update(
+        user_id=123,
+        chat_id=supergroup_chat_id,
+        thread_id=supergroup_thread_id,
+        text="/new FileTarget --dir plain_file.txt",
+        args=["FileTarget", "--dir", "plain_file.txt"],
+    )
+    u_file.effective_chat.type = "supergroup"
+    u_file.effective_chat.is_forum = True
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(u_file, c_file)
+        c_file.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_not_called()
+        mock_delete.assert_not_called()
+        u_file.message.reply_text.assert_called_once()
+        assert "Workspace binding rejected" in u_file.message.reply_text.call_args[0][0]
+
+    # Invariant verification: Entire state database preserved intact without any mutations
+    all_sg_topics = await db.list_topics(supergroup_chat_id, db_path=tmp_db_path)
+    all_flat_topics = await db.list_topics(flat_chat_id, db_path=tmp_db_path)
+    assert len(all_sg_topics) == 1
+    assert len(all_flat_topics) == 1
+
+    sg_final = all_sg_topics[0]
+    assert sg_final["thread_id"] == supergroup_thread_id
+    assert sg_final["topic_name"] == "Active Supergroup Session"
+    assert sg_final["conversation_id"] == "conv-keep"
+    assert sg_final["workspace_path"] == str(home_anchor)
+    assert sg_final["model"] == "gemini-2.5-pro"
+    assert sg_final["last_synced_step_index"] == 4
+
+    flat_final = all_flat_topics[0]
+    assert flat_final["thread_id"] == 0
+    assert flat_final["topic_name"] == "Active Flat Session"
+    assert flat_final["conversation_id"] == "conv-keep"
+    assert flat_final["workspace_path"] == str(home_anchor)
+    assert flat_final["model"] == "gemini-2.5-flash"
+    assert flat_final["last_synced_step_index"] == 5
+
 
 setattr(
     test_scenario_err_newdir_01_out_of_bounds_and_missing_dir_fail_closed,
