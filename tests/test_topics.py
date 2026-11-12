@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telegram import Chat, ForceReply, Message, Update, User
@@ -1525,3 +1526,203 @@ setattr(
     "EDGE-DESKTOP-01",
     True,
 )
+
+
+@pytest.mark.asyncio
+async def test_topic_created_handler_EDGE_NEWDIR_02_preserves_custom_workspace_path(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-NEWDIR-02] Late-arriving forum_topic_created preserves custom workspace_path under Opportunistic Placeholder Reconciliation."""
+    user_home = tmp_path / "home"
+    ws_root = user_home / "agy-workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    backend_dir = ws_root / "backend"
+    backend_dir.mkdir(parents=True, exist_ok=True)
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    thread_id = 77
+
+    # Part A: Pre-existing topic with authentic title registered via /new Feature X --dir backend
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        topic_name="Feature X",
+        workspace_path=str(backend_dir.resolve()),
+        conversation_id=None,
+        model=config.DEFAULT_MODEL,
+        last_synced_step_index=0,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        created_name="Feature X",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        await topics.topic_created_handler(update, context)
+
+        record = await db.get_topic(chat_id, thread_id, db_path=tmp_db_path)
+        assert record is not None
+        assert record["workspace_path"] == str(backend_dir.resolve())
+        assert record["workspace_path"] != str(home_anchor.resolve())
+        assert record["topic_name"] == "Feature X"
+        assert record["conversation_id"] is None
+        assert record["last_synced_step_index"] == 0
+
+        mock_deliver.assert_not_called()
+        context.bot.send_message.assert_not_called()
+
+    # Part B: Opportunistic placeholder reconciliation preserves custom workspace_path
+    thread_id_placeholder = 78
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id_placeholder,
+        topic_name=f"Topic-{thread_id_placeholder}",
+        workspace_path=str(backend_dir.resolve()),
+        conversation_id=None,
+        model=config.DEFAULT_MODEL,
+        last_synced_step_index=0,
+        db_path=tmp_db_path,
+    )
+
+    update_placeholder, context_placeholder = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id_placeholder,
+        created_name="Feature Reconciled",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver_placeholder:
+        await topics.topic_created_handler(update_placeholder, context_placeholder)
+
+        record = await db.get_topic(chat_id, thread_id_placeholder, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == "Feature Reconciled"
+        assert record["workspace_path"] == str(backend_dir.resolve())
+        assert record["workspace_path"] != str(home_anchor.resolve())
+        assert record["conversation_id"] is None
+        assert record["last_synced_step_index"] == 0
+        mock_deliver_placeholder.assert_not_called()
+        context_placeholder.bot.send_message.assert_not_called()
+
+    # Part C: Non-authentic name in forum_topic_created preserves placeholder and custom workspace_path
+    thread_id_non_authentic = 79
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id_non_authentic,
+        topic_name=f"Topic-{thread_id_non_authentic}",
+        workspace_path=str(backend_dir.resolve()),
+        conversation_id=None,
+        model=config.DEFAULT_MODEL,
+        last_synced_step_index=0,
+        db_path=tmp_db_path,
+    )
+
+    update_non_authentic, context_non_authentic = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id_non_authentic,
+        created_name="New Topic",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver_na:
+        await topics.topic_created_handler(update_non_authentic, context_non_authentic)
+
+        record = await db.get_topic(chat_id, thread_id_non_authentic, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == f"Topic-{thread_id_non_authentic}"
+        assert record["workspace_path"] == str(backend_dir.resolve())
+        assert record["workspace_path"] != str(home_anchor.resolve())
+        mock_deliver_na.assert_not_called()
+        context_non_authentic.bot.send_message.assert_not_called()
+
+    # Part D: Default session name preserved alongside custom workspace_path
+    thread_id_default_session = 80
+    default_session_name = f"{backend_dir.name} (New Session)"
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id_default_session,
+        topic_name=default_session_name,
+        workspace_path=str(backend_dir.resolve()),
+        conversation_id=None,
+        model=config.DEFAULT_MODEL,
+        last_synced_step_index=0,
+        db_path=tmp_db_path,
+    )
+
+    update_ds, context_ds = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id_default_session,
+        created_name=default_session_name,
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver_ds:
+        await topics.topic_created_handler(update_ds, context_ds)
+
+        record = await db.get_topic(chat_id, thread_id_default_session, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == default_session_name
+        assert record["workspace_path"] == str(backend_dir.resolve())
+        assert record["workspace_path"] != str(home_anchor.resolve())
+        mock_deliver_ds.assert_not_called()
+        context_ds.bot.send_message.assert_not_called()
+
+    # Part E: Existing conversation_id and step index preserved when forum_topic_created arrives late
+    thread_id_active = 81
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=thread_id_active,
+        topic_name="Active Custom Task",
+        workspace_path=str(backend_dir.resolve()),
+        conversation_id="conv-late-keep",
+        model="gemini-2.5-pro",
+        last_synced_step_index=9,
+        db_path=tmp_db_path,
+    )
+
+    update_active, context_active = make_mock_topic_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=thread_id_active,
+        created_name="Active Custom Task",
+    )
+
+    with patch("src.handlers.topics.deliver_text", new_callable=AsyncMock) as mock_deliver_active:
+        await topics.topic_created_handler(update_active, context_active)
+
+        record = await db.get_topic(chat_id, thread_id_active, db_path=tmp_db_path)
+        assert record is not None
+        assert record["topic_name"] == "Active Custom Task"
+        assert record["workspace_path"] == str(backend_dir.resolve())
+        assert record["conversation_id"] == "conv-late-keep"
+        assert record["last_synced_step_index"] == 9
+        mock_deliver_active.assert_not_called()
+        context_active.bot.send_message.assert_not_called()
+
+
+setattr(
+    test_topic_created_handler_EDGE_NEWDIR_02_preserves_custom_workspace_path,
+    "EDGE-NEWDIR-02",
+    True,
+)
+setattr(
+    test_topic_created_handler_EDGE_NEWDIR_02_preserves_custom_workspace_path,
+    "EDGE_NEWDIR_02",
+    True,
+)
+

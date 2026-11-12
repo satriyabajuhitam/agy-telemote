@@ -256,4 +256,9 @@ async def message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         config.logger.info(
             "Auto-registered topic %d for project %s", thread_id, config.PROJECT_DIR.name
         )
-    await get_intake().handle_message(msg, bot)
+    try:
+        await get_intake().handle_message(msg, bot)
+    except Exception as exc:
+        config.logger.error("Unhandled error during message intake: %s", exc)
+        await set_reaction(bot, chat_id, msg.message_id, None)
+        raise

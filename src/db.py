@@ -129,6 +129,7 @@ def _format_topic_row(row: Union[aiosqlite.Row, Dict[str, Any]]) -> Dict[str, An
         topic["effort"] = eff if eff in ("low", "medium", "high") else "medium"
     else:
         topic["effort"] = "medium"
+    topic["reasoning_effort"] = topic["effort"]
     return topic
 
 
@@ -153,7 +154,10 @@ async def save_topic(
     last_synced_step_index: Optional[int] = None,
     effort: Optional[str] = None,
     db_path: Optional[Path] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> None:
+    if effort is None and reasoning_effort is not None:
+        effort = reasoning_effort
     if workspace_path is not None:
         ws_str = str(workspace_path).strip()
         final_workspace = ws_str if (ws_str and ws_str != ".") else str(config.PROJECT_DIR)
@@ -281,9 +285,45 @@ async def update_workspace_path(
         """, (workspace_path, chat_id, thread_id))
         await conn.commit()
 
+async def bind_topic_workspace(
+    chat_id: int,
+    thread_id: int,
+    workspace_path: Union[str, Path],
+    db_path: Optional[Path] = None,
+) -> None:
+    """
+    Atomically bind a Topic to a workspace path.
+
+    Updates workspace_path, resets conversation_id to None, and resets
+    last_synced_step_index to 0. If the topic row already exists, preserves
+    existing topic_name, model, and effort. If the topic row does not exist,
+    inserts a new topic with canonical defaults.
+    """
+    ws_str = str(workspace_path).strip()
+    final_workspace = ws_str if (ws_str and ws_str != ".") else str(config.PROJECT_DIR)
+    if final_workspace.endswith("/") and final_workspace != "/":
+        final_workspace = final_workspace.rstrip("/")
+
+    default_topic_name = "General" if thread_id == 0 else f"Topic-{thread_id}"
+    default_model = getattr(config, "DEFAULT_MODEL", "gemini-3.8-flash")
+    default_effort = getattr(config, "DEFAULT_EFFORT", "medium")
+
+    async with get_db_connection(db_path) as conn:
+        await conn.execute("""
+            INSERT INTO topics (chat_id, thread_id, topic_name, workspace_path, conversation_id, model, last_synced_step_index, effort, updated_at)
+            VALUES (?, ?, ?, ?, NULL, ?, 0, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(chat_id, thread_id) DO UPDATE SET
+                workspace_path = excluded.workspace_path,
+                conversation_id = NULL,
+                last_synced_step_index = 0,
+                updated_at = CURRENT_TIMESTAMP
+        """, (chat_id, thread_id, default_topic_name, final_workspace, default_model, default_effort))
+        await conn.commit()
+
 async def sync_all_topics_workspace(
     new_workspace_path: Optional[Union[str, Path]] = None,
-    db_path: Optional[Path] = None
+    db_path: Optional[Path] = None,
+    lock_single_project: Optional[bool] = None,
 ) -> None:
     if new_workspace_path is not None:
         raw_str = str(new_workspace_path).strip()
@@ -294,21 +334,43 @@ async def sync_all_topics_workspace(
     if target_path.endswith("/") and target_path != "/":
         target_path = target_path.rstrip("/")
 
+    lock = bool(getattr(config, "LOCK_SINGLE_PROJECT", False)) if lock_single_project is None else bool(lock_single_project)
+
     async with get_db_connection(db_path) as conn:
-        await conn.execute("""
-            UPDATE topics
-            SET conversation_id = CASE
-                    WHEN workspace_path IS NULL OR rtrim(workspace_path, '/') != rtrim(?, '/') THEN NULL
-                    ELSE conversation_id
-                END,
-                last_synced_step_index = CASE
-                    WHEN workspace_path IS NULL OR rtrim(workspace_path, '/') != rtrim(?, '/') THEN 0
-                    ELSE last_synced_step_index
-                END,
-                workspace_path = ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE workspace_path IS NULL OR workspace_path != ?
-        """, (target_path, target_path, target_path, target_path))
+        if lock:
+            await conn.execute("""
+                UPDATE topics
+                SET conversation_id = CASE
+                        WHEN workspace_path IS NULL OR trim(workspace_path) = '' OR (CASE WHEN workspace_path = '/' THEN '/' ELSE rtrim(workspace_path, '/') END) != ? THEN NULL
+                        ELSE conversation_id
+                    END,
+                    last_synced_step_index = CASE
+                        WHEN workspace_path IS NULL OR trim(workspace_path) = '' OR (CASE WHEN workspace_path = '/' THEN '/' ELSE rtrim(workspace_path, '/') END) != ? THEN 0
+                        ELSE last_synced_step_index
+                    END,
+                    workspace_path = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE workspace_path IS NULL
+                   OR trim(workspace_path) = ''
+                   OR workspace_path != ?
+            """, (target_path, target_path, target_path, target_path))
+        else:
+            await conn.execute("""
+                UPDATE topics
+                SET workspace_path = ?,
+                    conversation_id = NULL,
+                    last_synced_step_index = 0,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE workspace_path IS NULL OR trim(workspace_path) = ''
+            """, (target_path,))
+            await conn.execute("""
+                UPDATE topics
+                SET workspace_path = rtrim(workspace_path, '/'),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE workspace_path IS NOT NULL
+                  AND length(workspace_path) > 1
+                  AND workspace_path LIKE '%/'
+            """)
         await conn.commit()
 
 async def list_topics(chat_id: int, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:

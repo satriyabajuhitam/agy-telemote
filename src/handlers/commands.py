@@ -1,8 +1,10 @@
 import asyncio
 from datetime import datetime, timezone, timedelta
 import math
+import os
 from pathlib import Path
 import re
+import shlex
 import sys
 import time
 from typing import Any
@@ -24,6 +26,12 @@ from .. import db
 from .. import agentapi
 from .. import projects
 from .. import stt
+from ..workspace import (
+    PendingBindTracker,
+    WorkspaceContainmentError,
+    get_allowed_containment_roots,
+    resolve_workspace_target,
+)
 from ..auth import check_auth
 from ..identity import parse_agent_profile
 from ..intake import (
@@ -51,11 +59,82 @@ _deleting_topics: set[tuple[int, int]] = set()
 switcher_api: Any = None
 
 
-def _get_project_display_info() -> tuple[str, str]:
+def _get_project_display_info(custom_path: Path | str | None = None) -> tuple[str, str]:
+    target = Path(custom_path) if custom_path is not None else config.PROJECT_DIR
     return (
-        config.PROJECT_DIR.name.replace("`", ""),
-        str(config.PROJECT_DIR).replace("`", ""),
+        target.name.replace("`", ""),
+        str(target).replace("`", ""),
     )
+
+
+def _parse_new_command_args(
+    arg_text: str,
+) -> tuple[str, str | None, bool, str | None]:
+    """Parse /new command arguments into (custom_title, dir_path, has_create, error_msg).
+
+    Supports:
+    - /new [title]
+    - /new [title] --dir <path>
+    - /new --dir <path> [title]
+    - /new [title] --dir=<path>
+    - /new [title] --dir <path> --create
+    - /new --create --dir <path> [title]
+    """
+    if not arg_text or not arg_text.strip():
+        return "", None, False, None
+
+    try:
+        tokens = shlex.split(arg_text)
+    except ValueError as e:
+        return "", None, False, f"Invalid command quoting syntax: {e}"
+
+    title_tokens: list[str] = []
+    dir_path: str | None = None
+    has_create = False
+    error: str | None = None
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--dir":
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
+                i += 1
+                val = tokens[i].strip()
+                if not val:
+                    if error is None:
+                        error = "Missing directory path for `--dir` flag."
+                elif dir_path is not None:
+                    if error is None:
+                        error = "Multiple `--dir` flags provided."
+                else:
+                    dir_path = val
+            else:
+                if error is None:
+                    error = "Missing directory path for `--dir` flag."
+        elif tok.startswith("--dir="):
+            val = tok.split("=", 1)[1].strip()
+            if not val:
+                if error is None:
+                    error = "Missing directory path for `--dir` flag."
+            elif dir_path is not None:
+                if error is None:
+                    error = "Multiple `--dir` flags provided."
+            else:
+                dir_path = val
+        elif tok == "--create":
+            has_create = True
+        elif tok.startswith("--"):
+            if error is None:
+                error = f"Unknown flag `{tok}`."
+        else:
+            title_tokens.append(tok)
+        i += 1
+
+    if error is None and has_create and dir_path is None:
+        error = "Flag `--create` requires `--dir <path>`."
+
+    title = " ".join(title_tokens).strip()
+    return title, dir_path, has_create, error
 
 
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -128,38 +207,109 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     chat_id = update.effective_chat.id if update.effective_chat else 0
     origin_thread = update.message.message_thread_id or 0
 
+    chat = update.effective_chat
+    chat_type = getattr(chat, "type", None)
+    is_threaded = is_threaded_mode(context.bot if context else None, chat)
+    is_flat_dm = chat_type == "private" and not is_threaded
+
+    arg_tokens: list[str] = list(context.args) if (context and context.args) else []
+    raw_message_text = (
+        (update.message.text or update.message.caption or "").strip() if update.message else ""
+    )
+    arg_text = ""
+    if raw_message_text:
+        parts = raw_message_text.split(maxsplit=1)
+        if len(parts) > 1:
+            arg_text = parts[1].strip()
+    if not arg_text and arg_tokens:
+        arg_text = " ".join(arg_tokens).strip()
+
+    custom_title, dir_arg, has_create, parse_err = _parse_new_command_args(arg_text)
+    if parse_err:
+        await safe_reply(
+            update.message,
+            f"⚠️ *Invalid `/new` Syntax*\n\n{parse_err}\n\n"
+            "Usage:\n"
+            "• `/new [title]` — Start a new Topic Session\n"
+            "• `/new [title] --dir <path>` — Start session bound to target directory\n"
+            "• `/new [title] --dir <path> --create` — Provision directory and start session",
+        )
+        return
+
     current_topic = await db.get_topic(chat_id, origin_thread)
     model = (
         current_topic.get("model", config.DEFAULT_MODEL) if current_topic else config.DEFAULT_MODEL
     )
 
-    args = context.args if context else None
-    if args:
-        custom_title = " ".join(args).strip()
-    elif update.message and (update.message.text or update.message.caption):
-        raw_text = update.message.text or update.message.caption or ""
-        parts = raw_text.split(maxsplit=1)
-        custom_title = parts[1].strip() if len(parts) > 1 else ""
+    if dir_arg:
+        if bool(getattr(config, "LOCK_SINGLE_PROJECT", False)):
+            project_name, project_path = _get_project_display_info()
+            msg = (
+                "ℹ️ *Single-Project Mode Active*\n"
+                "────────────────────────\n"
+                "All Sessions are automatically bound to Target Project:\n"
+                f"📁 `{project_name}` (`{project_path}`)\n\n"
+                "`--dir` is disabled while `LOCK_SINGLE_PROJECT` is active. Use `/new [title]` to start a new Topic Session!"
+            )
+            await safe_reply(update.message, msg)
+            return
+
+        try:
+            resolved_ws = resolve_workspace_target(dir_arg)
+        except WorkspaceContainmentError as e:
+            await safe_reply(update.message, f"❌ Workspace binding rejected: {e}")
+            return
+
+        if not resolved_ws.exists:
+            if has_create:
+                try:
+                    resolved_ws.path.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    try:
+                        os.chmod(resolved_ws.path, 0o755)
+                    except OSError:
+                        pass
+                except (PermissionError, OSError) as e:
+                    await safe_reply(
+                        update.message, f"❌ Failed to create directory `{resolved_ws.path}`: {e}"
+                    )
+                    return
+            else:
+                title_hint = f"{custom_title} " if custom_title else ""
+                await safe_reply(
+                    update.message,
+                    f"❌ Target directory `{resolved_ws.path}` does not exist. Use `--create` to create it automatically: `/new {title_hint}--dir {dir_arg} --create`",
+                )
+                return
+
+        target_project_path = str(resolved_ws.path)
     else:
-        custom_title = ""
+        if is_flat_dm and not bool(getattr(config, "LOCK_SINGLE_PROJECT", False)):
+            topic_0 = (
+                current_topic
+                if origin_thread == 0 and current_topic
+                else await db.get_topic(chat_id, 0)
+            )
+            ws_0 = topic_0.get("workspace_path") if topic_0 else None
+            if ws_0 and str(ws_0).strip() and str(ws_0).strip() != ".":
+                target_project_path = str(ws_0)
+            else:
+                target_project_path = str(config.PROJECT_DIR)
+        else:
+            target_project_path = str(config.PROJECT_DIR)
 
     action_tracker: PendingActionTracker | None = None
     if context is not None and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
         action_tracker = context.bot_data.get("action_tracker")
     tracker = action_tracker or PendingActionTracker
-    raw_title = custom_title if custom_title else f"{config.PROJECT_DIR.name} (New Session)"
+
+    target_project_name = Path(target_project_path).name
+    raw_title = custom_title if custom_title else f"{target_project_name} (New Session)"
     sanitized = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", raw_title)
     clean_title = " ".join(sanitized.split()).strip()
     default_name = truncate_topic_title(
-        " ".join(f"{config.PROJECT_DIR.name} (New Session)".replace("\n", " ").split())
+        " ".join(f"{target_project_name} (New Session)".replace("\n", " ").split())
     )
     topic_name = (truncate_topic_title(clean_title).strip() if clean_title else "") or default_name
-    target_project_path = str(config.PROJECT_DIR)
-
-    chat = update.effective_chat
-    chat_type = getattr(chat, "type", None)
-    is_threaded = is_threaded_mode(context.bot if context else None, chat)
-    is_flat_dm = chat_type == "private" and not is_threaded
 
     if is_flat_dm:
         await topic_queue.drain(0, chat_id=chat_id)
@@ -191,7 +341,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             last_synced_step_index=0,
         )
 
-        project_name, project_path = _get_project_display_info()
+        project_name, project_path = _get_project_display_info(target_project_path)
         safe_topic_name = topic_name.replace("`", "")
         status_msg = (
             f"🟢 Sesi baru dimulai: `{safe_topic_name}`\n"
@@ -246,7 +396,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 "⚠️ Invalid topic title. Active Session preserved; please retry with a valid title.",
             )
             return
-        if is_threaded:
+        if is_threaded or dir_arg:
             config.logger.warning(
                 "Telegram API error creating forum topic in chat %d: %s", chat_id, e
             )
@@ -263,7 +413,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         thread_id = origin_thread
         created_topic = False
     except Forbidden as e:
-        if is_threaded:
+        if is_threaded or dir_arg:
             config.logger.warning("Forbidden creating forum topic in chat %d: %s", chat_id, e)
             await safe_reply(
                 update.message,
@@ -285,7 +435,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
     except Exception as e:
-        if is_threaded:
+        if is_threaded or dir_arg:
             config.logger.error(
                 "Unexpected error creating forum topic in chat %d: %s", chat_id, e, exc_info=True
             )
@@ -325,7 +475,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
     safe_topic_name = topic_name.replace("`", "")
-    project_name, project_path = _get_project_display_info()
+    project_name, project_path = _get_project_display_info(target_project_path)
 
     if created_topic:
         welcome_msg = (
@@ -373,20 +523,486 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await safe_reply(update.message, status_msg)
 
 
+SYNTAX_BIND_GUIDANCE: str = (
+    "⚠️ *Invalid `/bind` Syntax*\n\n"
+    "Usage:\n"
+    "• `/bind` — Inspect active target project and containment roots\n"
+    "• `/bind <target>` — Bind topic to target directory\n"
+    "• `/bind <target> --create` — Create directory and bind topic"
+)
+
+ROOT_BIND_REJECTION_NOTICE: str = (
+    "⚠️ Target Project cannot be bound in the Supergroup Threaded Root (Tab 'All').\n"
+    "Please run `/bind` inside a specific Topic tab or use `/new <title> --dir <path>` to create a new Topic Session."
+)
+
+
 async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not check_auth(update) or not update.message:
         return
 
-    project_name, project_path = _get_project_display_info()
+    chat = update.effective_chat
+    chat_id = chat.id if chat else 0
+    thread_id = update.message.message_thread_id or 0
+    bot = context.bot if context else None
+    chat_type = getattr(chat, "type", None) if chat else None
 
-    msg = (
-        "ℹ️ *Single-Project Mode Active*\n"
-        "────────────────────────\n"
-        "All Sessions are automatically bound to Target Project:\n"
-        f"📁 `{project_name}` (`{project_path}`)\n\n"
-        "`/bind` is disabled. Use `/new [title]` to start a new Topic Session!"
+    bot_data_has_topics = False
+    if context and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+        bot_data_has_topics = bool(context.bot_data.get("has_topics_enabled", False))
+
+    if (
+        chat_type != "private"
+        and (is_threaded_mode(bot, chat) or bot_data_has_topics)
+        and thread_id == 0
+    ):
+        await safe_reply(update.message, ROOT_BIND_REJECTION_NOTICE)
+        return
+
+    if bool(getattr(config, "LOCK_SINGLE_PROJECT", False)):
+        project_name, project_path = _get_project_display_info()
+        msg = (
+            "ℹ️ *Single-Project Mode Active*\n"
+            "────────────────────────\n"
+            "All Sessions are automatically bound to Target Project:\n"
+            f"📁 `{project_name}` (`{project_path}`)\n\n"
+            "`/bind` is disabled. Use `/new [title]` to start a new Topic Session!"
+        )
+        await safe_reply(update.message, msg)
+        return
+
+    raw_text = update.message.text or update.message.caption or ""
+    parts = raw_text.strip().split(maxsplit=1)
+    arg_text = parts[1].strip() if len(parts) > 1 else ""
+    if not arg_text and context and context.args:
+        if any(a.strip() == "" for a in context.args):
+            await safe_reply(update.message, SYNTAX_BIND_GUIDANCE)
+            return
+        arg_text = " ".join(context.args).strip()
+
+    if not arg_text:
+        tokens: list[str] = []
+    else:
+        try:
+            tokens = shlex.split(arg_text)
+        except ValueError:
+            await safe_reply(update.message, SYNTAX_BIND_GUIDANCE)
+            return
+
+    if any(t.strip() == "" for t in tokens):
+        await safe_reply(update.message, SYNTAX_BIND_GUIDANCE)
+        return
+
+    if len(tokens) == 0:
+        topic = await db.get_topic(chat_id, thread_id)
+        raw_target_str = topic.get("workspace_path") if topic else None
+        active_target_str = str(raw_target_str) if raw_target_str else str(config.PROJECT_DIR)
+
+        try:
+            user_home = Path(getattr(config, "USER_HOME_DIR", Path.home())).resolve()
+            if active_target_str == "~" or active_target_str.startswith("~/"):
+                if active_target_str == "~":
+                    resolved_active = str(user_home)
+                else:
+                    resolved_active = str((user_home / active_target_str[2:]).resolve())
+            else:
+                resolved_active = str(Path(active_target_str).expanduser().resolve())
+        except Exception:
+            resolved_active = active_target_str
+
+        allowed_roots = get_allowed_containment_roots()
+        roots_lines = "\n".join(f"• `{r}`" for r in allowed_roots)
+
+        msg = (
+            "📁 *Topic Target Project Binding*\n"
+            "────────────────────────\n"
+            f"• Active Target Project: `{resolved_active}`\n"
+            f"• Home Anchor: `{config.PROJECT_DIR}`\n"
+            f"• Workspace Root: `{config.WORKSPACE_ROOT}`\n"
+            "• Allowed Containment Roots:\n"
+            f"{roots_lines}\n\n"
+            "💡 *Usage Examples:*\n"
+            "• `/bind <shorthand>` (e.g. `/bind backend`)\n"
+            "• `/bind ~/agy-workspaces/<subfolder>`\n"
+            "• `/bind <path> --create`"
+        )
+        await safe_reply(update.message, msg)
+        return
+
+    flags = [t for t in tokens if t.startswith("--")]
+    positional = [t for t in tokens if not t.startswith("--")]
+
+    for f in flags:
+        if f != "--create":
+            await safe_reply(update.message, SYNTAX_BIND_GUIDANCE)
+            return
+
+    if len(positional) != 1 or not positional[0].strip():
+        await safe_reply(update.message, SYNTAX_BIND_GUIDANCE)
+        return
+
+    raw_target = positional[0].strip()
+    has_create_flag = "--create" in flags
+
+    if (
+        topic_queue.is_active(thread_id, chat_id=chat_id)
+        or topic_queue.queue_size(thread_id, chat_id=chat_id) > 0
+    ):
+        await safe_reply(
+            update.message,
+            "⚠️ Cannot switch target project while a turn is actively running or queued in this topic. "
+            "Please wait for completion or send `/stop` first.",
+        )
+        return
+
+    try:
+        resolved_ws = resolve_workspace_target(raw_target)
+    except WorkspaceContainmentError as e:
+        await safe_reply(update.message, f"❌ Workspace binding rejected: {e}")
+        return
+
+    topic = await db.get_topic(chat_id, thread_id)
+    raw_current_path = topic.get("workspace_path") if topic else None
+    current_path_str = str(raw_current_path) if raw_current_path else str(config.PROJECT_DIR)
+    try:
+        user_home = Path(getattr(config, "USER_HOME_DIR", Path.home())).resolve()
+        if current_path_str == "~":
+            current_path_resolved = user_home
+        elif current_path_str.startswith("~/"):
+            current_path_resolved = (user_home / current_path_str[2:]).resolve()
+        else:
+            current_path_resolved = Path(current_path_str).expanduser().resolve()
+    except Exception:
+        current_path_resolved = Path(current_path_str)
+
+    if current_path_resolved == resolved_ws.path:
+        project_name = resolved_ws.path.name.replace("`", "")
+        await safe_reply(
+            update.message,
+            f"ℹ️ Topic is already bound to Target Project `{project_name}` (`{resolved_ws.path}`).",
+        )
+        return
+
+    if not resolved_ws.exists:
+        if has_create_flag:
+            try:
+                resolved_ws.path.mkdir(mode=0o755, parents=True, exist_ok=True)
+                try:
+                    os.chmod(resolved_ws.path, 0o755)
+                except OSError:
+                    pass
+            except OSError as e:
+                config.logger.warning("Failed to create directory %s: %s", resolved_ws.path, e)
+                await safe_reply(
+                    update.message, f"❌ Failed to create directory `{resolved_ws.path}`: {e}"
+                )
+                return
+        else:
+            user_id = update.effective_user.id if update.effective_user else 0
+            active_bind_tracker = PendingBindTracker
+            if (
+                context is not None
+                and hasattr(context, "bot_data")
+                and isinstance(context.bot_data, dict)
+            ):
+                injected_b_tracker = context.bot_data.get("pending_bind_tracker")
+                if injected_b_tracker is not None:
+                    active_bind_tracker = injected_b_tracker
+            pending_req = active_bind_tracker.register(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                user_id=user_id,
+                target_path=resolved_ws.path,
+            )
+            keyboard = [
+                [
+                    InlineKeyboardButton(
+                        "📁 Buat Folder & Bind",
+                        callback_data=f"bind_confirm:{pending_req.token}",
+                    ),
+                    InlineKeyboardButton(
+                        "❌ Batal",
+                        callback_data=f"bind_cancel:{pending_req.token}",
+                    ),
+                ]
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            gate_msg = (
+                "📁 *Target Directory Not Found*\n"
+                "────────────────────────\n"
+                f"Target project directory does not exist on disk:\n"
+                f"📁 `{resolved_ws.path}`\n\n"
+                "Do you want to create this directory and bind it to this Topic?"
+            )
+            await safe_reply(update.message, gate_msg, reply_markup=reply_markup)
+            return
+
+    await db.bind_topic_workspace(
+        chat_id=chat_id,
+        thread_id=thread_id,
+        workspace_path=str(resolved_ws.path),
     )
-    await safe_reply(update.message, msg)
+    PendingDirectiveTracker.clear_pending(chat_id, thread_id)
+
+    project_name = resolved_ws.path.name.replace("`", "")
+    project_path = str(resolved_ws.path).replace("`", "")
+    confirm_msg = (
+        f"✅ Bound Topic to Target Project `{project_name}`!\n"
+        f"• Path: `{project_path}`\n"
+        "• Session trajectory has been reset."
+    )
+    await safe_reply(update.message, confirm_msg)
+
+
+async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    data = query.data
+    if not (data.startswith("bind_confirm:") or data.startswith("bind_cancel:")):
+        return
+
+    if not check_auth(update):
+        try:
+            await query.answer("Akses ditolak: Anda tidak memiliki izin.", show_alert=True)
+        except Exception as e:
+            config.logger.warning("Failed to answer unauthorized callback query: %s", e)
+        return
+
+    parts = data.split(":")
+    if len(parts) != 2:
+        try:
+            await query.answer("Token tidak valid.", show_alert=True)
+        except Exception as e:
+            config.logger.warning("Failed to answer invalid token callback: %s", e)
+        return
+
+    action = parts[0]
+    token = parts[1].strip()
+    if not token or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        try:
+            await query.answer("Token tidak valid.", show_alert=True)
+        except Exception as e:
+            config.logger.warning("Failed to answer invalid token callback: %s", e)
+        return
+
+    active_tracker = PendingBindTracker
+    active_topic_queue = topic_queue
+
+    bot_data: dict[str, Any] | None = None
+    if context is not None:
+        if hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+            bot_data = context.bot_data
+        elif hasattr(context, "application") and getattr(context, "application", None) is not None:
+            app_bot_data = getattr(context.application, "bot_data", None)
+            if isinstance(app_bot_data, dict):
+                bot_data = app_bot_data
+
+    if isinstance(bot_data, dict):
+        injected_tracker = bot_data.get("pending_bind_tracker")
+        if injected_tracker is not None:
+            active_tracker = injected_tracker
+        injected_tq = bot_data.get("topic_queue")
+        if injected_tq is not None:
+            active_topic_queue = injected_tq
+
+    pending_req = active_tracker.get(token)
+    if not pending_req:
+        if active_tracker.is_consumed(token):
+            try:
+                await query.answer(
+                    "Permintaan sudah diproses atau kedaluwarsa.",
+                    show_alert=True,
+                )
+            except Exception as e:
+                config.logger.warning("Failed to answer already processed callback: %s", e)
+            return
+        try:
+            await query.answer(
+                "Permintaan konfirmasi tidak ditemukan atau telah kedaluwarsa. Silakan jalankan /bind kembali.",
+                show_alert=True,
+            )
+        except Exception as e:
+            config.logger.warning("Failed to answer expired callback: %s", e)
+        return
+
+    effective_user = update.effective_user
+    user_id = effective_user.id if effective_user else 0
+    effective_chat = update.effective_chat
+    chat_id = effective_chat.id if effective_chat else 0
+    raw_thread_id = getattr(query.message, "message_thread_id", 0) if query.message else 0
+    try:
+        thread_id = int(raw_thread_id or 0)
+    except (ValueError, TypeError):
+        thread_id = 0
+
+    if user_id != pending_req.user_id:
+        try:
+            await query.answer(
+                "Akses ditolak: Hanya inisiator perintah yang dapat mengonfirmasi.",
+                show_alert=True,
+            )
+        except Exception as e:
+            config.logger.warning("Failed to answer user mismatch callback: %s", e)
+        return
+
+    if (
+        chat_id != pending_req.chat_id
+        or thread_id != pending_req.thread_id
+        or query.message is None
+    ):
+        try:
+            await query.answer(
+                "Akses ditolak: Permintaan tidak sesuai dengan topik ini.",
+                show_alert=True,
+            )
+        except Exception as e:
+            config.logger.warning("Failed to answer topic mismatch callback: %s", e)
+        return
+
+    if action == "bind_cancel":
+        active_tracker.consume(token)
+        try:
+            await query.answer("Pembuatan direktori dibatalkan.")
+        except Exception as e:
+            config.logger.warning("Failed to answer cancel callback query: %s", e)
+        if query.message:
+            try:
+                await query.edit_message_text("❌ Pembuatan direktori dan binding dibatalkan.")
+            except Exception as e:
+                config.logger.warning("Failed to edit cancel message: %s", e)
+        return
+
+    if bool(getattr(config, "LOCK_SINGLE_PROJECT", False)):
+        active_tracker.consume(token)
+        try:
+            await query.answer("Single-Project Mode aktif. /bind dinonaktifkan.", show_alert=True)
+        except Exception as e:
+            config.logger.warning("Failed to answer locked callback query: %s", e)
+        if query.message:
+            try:
+                project_name, project_path = _get_project_display_info()
+                msg = (
+                    "ℹ️ *Single-Project Mode Active*\n"
+                    "────────────────────────\n"
+                    "All Sessions are automatically bound to Target Project:\n"
+                    f"📁 `{project_name}` (`{project_path}`)\n\n"
+                    "`/bind` is disabled. Use `/new [title]` to start a new Topic Session!"
+                )
+                try:
+                    await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN)
+                except Exception:
+                    await query.edit_message_text(msg)
+            except Exception as e:
+                config.logger.warning("Failed to edit locked message: %s", e)
+        return
+
+    is_busy = False
+    target_thread_id = int(pending_req.thread_id or 0)
+    target_chat_id = int(pending_req.chat_id or 0)
+    if active_topic_queue is not None:
+        try:
+            if hasattr(active_topic_queue, "is_topic_busy") and callable(
+                active_topic_queue.is_topic_busy
+            ):
+                is_busy = bool(
+                    active_topic_queue.is_topic_busy(target_thread_id, chat_id=target_chat_id)
+                )
+            elif hasattr(active_topic_queue, "is_active") and callable(
+                active_topic_queue.is_active
+            ):
+                q_size = 0
+                if hasattr(active_topic_queue, "queue_size") and callable(
+                    active_topic_queue.queue_size
+                ):
+                    q_size = int(
+                        active_topic_queue.queue_size(target_thread_id, chat_id=target_chat_id)
+                    )
+                is_busy = bool(
+                    active_topic_queue.is_active(target_thread_id, chat_id=target_chat_id)
+                    or q_size > 0
+                )
+        except Exception as e:
+            config.logger.warning("Failed to check topic queue busy status: %s", e)
+            is_busy = False
+
+    if is_busy:
+        try:
+            await query.answer(
+                "⚠️ Cannot switch target project while a turn is actively running or queued in this topic.",
+                show_alert=True,
+            )
+        except Exception as e:
+            config.logger.warning("Failed to answer active turn callback: %s", e)
+        return
+
+    consumed_req = active_tracker.consume(token)
+    if not consumed_req:
+        try:
+            await query.answer(
+                "Permintaan sudah diproses atau kedaluwarsa.",
+                show_alert=True,
+            )
+        except Exception as e:
+            config.logger.warning("Failed to answer already processed callback: %s", e)
+        return
+
+    try:
+        resolved_ws = resolve_workspace_target(consumed_req.target_path)
+    except WorkspaceContainmentError as e:
+        try:
+            await query.answer(f"❌ Workspace binding rejected: {e}", show_alert=True)
+        except Exception as ans_err:
+            config.logger.warning("Failed to answer containment rejection: %s", ans_err)
+        return
+
+    try:
+        resolved_ws.path.mkdir(mode=0o755, parents=True, exist_ok=True)
+        try:
+            os.chmod(resolved_ws.path, 0o755)
+        except OSError:
+            pass
+    except OSError as e:
+        config.logger.warning("Failed to create directory %s: %s", resolved_ws.path, e)
+        try:
+            await query.answer(f"❌ Failed to create directory: {e}", show_alert=True)
+        except Exception as ans_err:
+            config.logger.warning("Failed to answer mkdir failure: %s", ans_err)
+        if query.message:
+            try:
+                await query.edit_message_text(f"❌ Failed to create directory: {e}")
+            except Exception as edit_err:
+                config.logger.warning("Failed to edit confirmation message on error: %s", edit_err)
+        return
+
+    await db.bind_topic_workspace(
+        chat_id=consumed_req.chat_id,
+        thread_id=consumed_req.thread_id,
+        workspace_path=str(resolved_ws.path),
+    )
+    PendingDirectiveTracker.clear_pending(consumed_req.chat_id, consumed_req.thread_id)
+
+    project_name = resolved_ws.path.name.replace("`", "")
+    project_path = str(resolved_ws.path).replace("`", "")
+    confirm_msg = (
+        f"✅ Bound Topic to Target Project `{project_name}`!\n"
+        f"• Path: `{project_path}`\n"
+        "• Session trajectory has been reset."
+    )
+    if query.message:
+        try:
+            await query.edit_message_text(confirm_msg, parse_mode=ParseMode.MARKDOWN)
+        except Exception:
+            try:
+                await query.edit_message_text(confirm_msg)
+            except Exception as edit_exc:
+                config.logger.warning("Failed to edit confirmation message: %s", edit_exc)
+
+    try:
+        await query.answer("✅ Direktori dibuat & di-bind!")
+    except Exception as ans_exc:
+        config.logger.warning("Failed to answer callback query: %s", ans_exc)
 
 
 async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -434,12 +1050,20 @@ async def model_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     # Tampilkan inline buttons
     keyboard = [
         [
-            InlineKeyboardButton("⚡ Gemini 3.8 Flash", callback_data="model_select:gemini-3.8-flash"),
-            InlineKeyboardButton("🎭 Claude Sonnet 4.6", callback_data="model_select:claude-sonnet-4-6"),
+            InlineKeyboardButton(
+                "⚡ Gemini 3.8 Flash", callback_data="model_select:gemini-3.8-flash"
+            ),
+            InlineKeyboardButton(
+                "🎭 Claude Sonnet 4.6", callback_data="model_select:claude-sonnet-4-6"
+            ),
         ],
         [
-            InlineKeyboardButton("🧠 Claude Opus 4.6", callback_data="model_select:claude-opus-4-6-thinking"),
-            InlineKeyboardButton("🌐 GPT-OSS 120B", callback_data="model_select:gpt-oss-120b-medium"),
+            InlineKeyboardButton(
+                "🧠 Claude Opus 4.6", callback_data="model_select:claude-opus-4-6-thinking"
+            ),
+            InlineKeyboardButton(
+                "🌐 GPT-OSS 120B", callback_data="model_select:gpt-oss-120b-medium"
+            ),
         ],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
@@ -629,7 +1253,9 @@ async def effort_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         try:
             await query.answer("⚠️ Failed to save reasoning effort setting.", show_alert=True)
         except (NetworkError, TimedOut, TelegramError) as net_err:
-            config.logger.warning("Telegram error answering failed effort callback query: %s", net_err)
+            config.logger.warning(
+                "Telegram error answering failed effort callback query: %s", net_err
+            )
         return
 
     try:
@@ -922,14 +1548,22 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.effective_chat.id if update.effective_chat else 0
     thread_id = update.message.message_thread_id or 0
 
-    project_name, project_path = _get_project_display_info()
+    topic = await db.get_topic(chat_id, thread_id) if thread_id >= 0 else None
+    bound_path_raw = topic.get("workspace_path") if topic else None
+    if bound_path_raw:
+        target_dir = Path(str(bound_path_raw))
+    else:
+        target_dir = config.PROJECT_DIR
+
+    project_name = target_dir.name.replace("`", "")
+    project_path = str(target_dir).replace("`", "")
+
     try:
-        project_id = str(projects.get_or_create_project_id(config.PROJECT_DIR)).replace("`", "")
+        project_id = str(projects.get_or_create_project_id(target_dir)).replace("`", "")
     except Exception as e:
         config.logger.warning("Could not obtain project ID for status: %s", e)
         project_id = "unknown"
 
-    topic = await db.get_topic(chat_id, thread_id) if thread_id >= 0 else None
     raw_topic_name = (
         topic.get("topic_name", "General")
         if topic
@@ -951,7 +1585,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     cpu_pct = psutil.cpu_percent(interval=None)
     mem = psutil.virtual_memory()
     try:
-        disk_target = str(config.PROJECT_DIR) if config.PROJECT_DIR.exists() else "/"
+        disk_target = str(target_dir) if target_dir.exists() else "/"
         disk = psutil.disk_usage(disk_target)
         disk_free_gb = disk.free // (1024**3)
         disk_percent = disk.percent
@@ -974,11 +1608,33 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     stt_loaded = stt.is_model_loaded()
     stt_status = "Ready in RAM 🟢" if stt_loaded else "Idle / Standby 💤"
 
-    profile = parse_agent_profile(config.PROJECT_DIR)
+    profile = parse_agent_profile(target_dir)
     safe_profile_name = profile.name.replace("`", "")
     safe_profile_source = profile.source.replace("`", "")
     profile_archetype_line = (
         f"• Archetype: `{profile.archetype.replace('`', '')}`\n" if profile.archetype else ""
+    )
+
+    home_anchor_note = ""
+    try:
+        target_dir_resolved = target_dir.resolve()
+        home_anchor_resolved = config.PROJECT_DIR.resolve()
+        if target_dir_resolved != home_anchor_resolved:
+            home_anchor_note = f"• Home Anchor: `{config.PROJECT_DIR}`\n"
+    except Exception:
+        pass
+
+    missing_dir_warning = ""
+    if not target_dir.exists():
+        missing_dir_warning = "⚠️ *Warning:* Bound workspace directory does not exist on disk!\n"
+
+    target_project_section = (
+        "📁 *Active Target Project:*\n"
+        f"• Target Project: `{project_name}`\n"
+        f"• Path: `{project_path}`\n"
+        f"{home_anchor_note}"
+        f"• Project ID: `{project_id}`\n"
+        + (f"{missing_dir_warning}\n" if missing_dir_warning else "\n")
     )
 
     msg = (
@@ -988,10 +1644,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"• Persona: `{safe_profile_name}`\n"
         f"{profile_archetype_line}"
         f"• Identity Source: `{safe_profile_source}`\n\n"
-        "📁 *Active Target Project:*\n"
-        f"• Target Project: `{project_name}`\n"
-        f"• Path: `{project_path}`\n"
-        f"• Project ID: `{project_id}`\n\n"
+        f"{target_project_section}"
         "💬 *Active Session:*\n"
         f"• Thread: {thread_label}\n"
         f"• AI Model: `{topic_model}` (`{cli_model}`)\n"
@@ -1033,7 +1686,9 @@ async def title_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             bot = None
     if bot is None and update.message is not None:
         try:
-            bot = getattr(update.message, "get_bot", lambda: None)() or getattr(update.message, "_bot", None)
+            bot = getattr(update.message, "get_bot", lambda: None)() or getattr(
+                update.message, "_bot", None
+            )
         except Exception:
             bot = None
 
@@ -1267,7 +1922,9 @@ def _format_countdown_display(
         clean_str = reset_val.strip()
         if "t" in clean_str.lower():
             try:
-                dt = datetime.fromisoformat(clean_str.replace("Z", "+00:00")).astimezone(timezone.utc)
+                dt = datetime.fromisoformat(clean_str.replace("Z", "+00:00")).astimezone(
+                    timezone.utc
+                )
                 delta = dt.timestamp() - curr
                 if delta <= 0:
                     return "expired"
@@ -1345,6 +2002,7 @@ async def quota_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if effective_api is None:
         try:
             import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+
             effective_api = switcher_api
         except ImportError:
             try:
@@ -1356,6 +2014,7 @@ async def quota_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     if p.is_dir() and str(p) not in sys.path:
                         sys.path.insert(0, str(p))
                 import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+
                 effective_api = switcher_api
             except ImportError:
                 await safe_reply(
@@ -1461,6 +2120,7 @@ async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if effective_api is None:
         try:
             import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+
             effective_api = switcher_api
         except ImportError:
             try:
@@ -1472,6 +2132,7 @@ async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     if p.is_dir() and str(p) not in sys.path:
                         sys.path.insert(0, str(p))
                 import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+
                 effective_api = switcher_api
             except ImportError:
                 await safe_reply(
@@ -1516,7 +2177,11 @@ async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             config.logger.warning("Error calling switcher_api.get_accounts: %s", exc)
             api_error = True
 
-    if not account_names and hasattr(effective_api, "list_accounts") and callable(effective_api.list_accounts):
+    if (
+        not account_names
+        and hasattr(effective_api, "list_accounts")
+        and callable(effective_api.list_accounts)
+    ):
         try:
             listed = effective_api.list_accounts()
             if isinstance(listed, dict):
@@ -1530,7 +2195,9 @@ async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                             account_names.append(n)
                         if item.get("is_active") and n:
                             active_account = n
-                    elif isinstance(item, str) and item.strip() and item.strip() not in account_names:
+                    elif (
+                        isinstance(item, str) and item.strip() and item.strip() not in account_names
+                    ):
                         account_names.append(item.strip())
             elif isinstance(listed, (list, tuple)):
                 for item in listed:
@@ -1548,7 +2215,11 @@ async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             config.logger.warning("Error calling switcher_api.list_accounts: %s", exc)
             api_error = True
 
-    if not account_names and hasattr(effective_api, "get_fleet_quota_summary") and callable(effective_api.get_fleet_quota_summary):
+    if (
+        not account_names
+        and hasattr(effective_api, "get_fleet_quota_summary")
+        and callable(effective_api.get_fleet_quota_summary)
+    ):
         try:
             summary = effective_api.get_fleet_quota_summary(model="all")
             if summary:
@@ -1577,7 +2248,11 @@ async def switch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             config.logger.warning("Error calling switcher_api.get_fleet_quota_summary: %s", exc)
             api_error = True
 
-    if active_account is None and hasattr(effective_api, "get_active_account") and callable(effective_api.get_active_account):
+    if (
+        active_account is None
+        and hasattr(effective_api, "get_active_account")
+        and callable(effective_api.get_active_account)
+    ):
         try:
             active_info = effective_api.get_active_account()
             if hasattr(active_info, "name") and active_info.name:
@@ -1647,7 +2322,11 @@ def _get_active_account_name(api_instance: Any) -> str | None:
                 if isinstance(acc_info.name, str) and acc_info.name.strip():
                     return acc_info.name.strip()
                 mock_name = getattr(acc_info, "_mock_name", None)
-                if isinstance(mock_name, str) and mock_name not in ("mock", "get_active_account()", "") and "." not in mock_name:
+                if (
+                    isinstance(mock_name, str)
+                    and mock_name not in ("mock", "get_active_account()", "")
+                    and "." not in mock_name
+                ):
                     return mock_name
             if isinstance(acc_info, dict) and isinstance(acc_info.get("name"), str):
                 return acc_info["name"].strip()
@@ -1671,20 +2350,36 @@ def _get_active_account_name(api_instance: Any) -> str | None:
             res_accounts = api_instance.get_accounts()
             if isinstance(res_accounts, (list, tuple)):
                 for item in res_accounts:
-                    if getattr(item, "is_active", False) and hasattr(item, "name") and isinstance(item.name, str):
+                    if (
+                        getattr(item, "is_active", False)
+                        and hasattr(item, "name")
+                        and isinstance(item.name, str)
+                    ):
                         return item.name.strip()
-                    if isinstance(item, dict) and item.get("is_active") and isinstance(item.get("name"), str):
+                    if (
+                        isinstance(item, dict)
+                        and item.get("is_active")
+                        and isinstance(item.get("name"), str)
+                    ):
                         return item["name"].strip()
         except Exception as exc:
             config.logger.debug("Failed to get active account name via get_accounts: %s", exc)
 
-    if hasattr(api_instance, "get_fleet_quota_summary") and callable(api_instance.get_fleet_quota_summary):
+    if hasattr(api_instance, "get_fleet_quota_summary") and callable(
+        api_instance.get_fleet_quota_summary
+    ):
         try:
             summary = api_instance.get_fleet_quota_summary(model="all")
-            if summary and hasattr(summary, "active_account") and isinstance(summary.active_account, str):
+            if (
+                summary
+                and hasattr(summary, "active_account")
+                and isinstance(summary.active_account, str)
+            ):
                 return summary.active_account.strip()
         except Exception as exc:
-            config.logger.debug("Failed to get active account name via get_fleet_quota_summary: %s", exc)
+            config.logger.debug(
+                "Failed to get active account name via get_fleet_quota_summary: %s", exc
+            )
 
     return None
 
@@ -1722,6 +2417,7 @@ async def switch_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     if effective_api is None:
         try:
             import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+
             effective_api = switcher_api
         except ImportError:
             try:
@@ -1733,6 +2429,7 @@ async def switch_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                     if p.is_dir() and str(p) not in sys.path:
                         sys.path.insert(0, str(p))
                 import agy_switcher.api as switcher_api  # type: ignore[import-untyped,import-not-found]
+
                 effective_api = switcher_api
             except ImportError:
                 effective_api = None
@@ -1768,7 +2465,9 @@ async def switch_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             try:
                 await query.answer("Akun sudah aktif")
             except Exception as answer_exc:
-                config.logger.debug("Failed to answer idempotent switch callback query: %s", answer_exc)
+                config.logger.debug(
+                    "Failed to answer idempotent switch callback query: %s", answer_exc
+                )
             return
 
         try:
@@ -1782,7 +2481,9 @@ async def switch_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             is_not_found = False
             if AccountNotFoundError is not None and isinstance(exc, AccountNotFoundError):
                 is_not_found = True
-            elif exc.__class__.__name__ == "AccountNotFoundError" or "not found" in str(exc).lower():
+            elif (
+                exc.__class__.__name__ == "AccountNotFoundError" or "not found" in str(exc).lower()
+            ):
                 is_not_found = True
 
             if is_not_found:
@@ -1831,7 +2532,3 @@ async def switch_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 # Command aliases for authorization gating and router naming compatibility
 quota_command_handler = quota_handler
 switch_command_handler = switch_handler
-
-
-
-

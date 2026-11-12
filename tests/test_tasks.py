@@ -1,5 +1,6 @@
 import asyncio
 import collections
+import os
 from pathlib import Path
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock
@@ -1221,6 +1222,7 @@ async def test_topic_queue_target_project_boundary_containment(monkeypatch, tmp_
     from src import config, db
 
     monkeypatch.setattr(config, "PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", True)
 
     recorded_sessions = []
     recorded_cwds = []
@@ -2379,4 +2381,736 @@ async def test_topic_queue_status_asymmetric_idle_occupancy_tie_breaking():
     status_sg = queue_sg.status(42)
     assert status_sg.chat_id == -1001234567890
     assert status_sg.queued_count == 2
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_err_bind_03_queued_turn_prior_to_execution():
+    """[ERR-BIND-03]: TopicQueue correctly reports queue_size=1 and is_active=False prior to subprocess execution."""
+    import time
+
+    queue = TopicQueue(max_concurrent=1)
+    prompt = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=42,
+        user_message_id=99,
+        prompt="queued turn prior to execution",
+        files=(),
+    )
+    turn = QueuedTurn(prompt=prompt, enqueued_at=time.time(), initial_position=1)
+    q = queue._get_or_create_queue((-1001, 42))
+    await q.put(turn)
+
+    # Prior to worker consumer task or subprocess execution
+    assert queue.is_active(42, chat_id=-1001) is False
+    assert queue.queue_size(42, chat_id=-1001) == 1
+
+    # Verify status snapshot
+    st = queue.status(42, chat_id=-1001)
+    assert st.is_active is False
+    assert st.queued_count == 1
+    assert st.chat_id == -1001
+
+    # Verify combined boolean condition used by bind_handler mid-turn guard
+    assert (queue.is_active(42, chat_id=-1001) or queue.queue_size(42, chat_id=-1001) > 0) is True
+
+    # Queue remains untouched
+    assert queue.queue_size(42, chat_id=-1001) == 1
+
+
+setattr(test_topic_queue_err_bind_03_queued_turn_prior_to_execution, "ERR-BIND-03", True)
+setattr(test_topic_queue_err_bind_03_queued_turn_prior_to_execution, "ERR_BIND_03", True)
+
+
+@pytest.mark.asyncio
+async def test_topic_queue_mid_turn_guard_isolation_EDGE_BIND_02():
+    """[EDGE-BIND-02]: TopicQueue provides per-topic mid-turn guard isolation between active/queued topics and idle topics."""
+    queue = TopicQueue(max_concurrent=2)
+
+    # Topic A: (-1001, 42) has an active running turn
+    mock_task_42 = MagicMock(spec=asyncio.Task)
+    mock_task_42.done.return_value = False
+    queue._active_tasks[(-1001, 42)] = mock_task_42
+
+    # Topic B: (-1001, 43) is completely idle
+    assert queue.is_active(42, chat_id=-1001) is True
+    assert queue.is_active(43, chat_id=-1001) is False
+    assert queue.queue_size(42, chat_id=-1001) == 0
+    assert queue.queue_size(43, chat_id=-1001) == 0
+
+    # Topic A: task finishes, but a new turn is queued in buffer
+    queue._active_tasks.pop((-1001, 42), None)
+    q_42 = _TopicQueueBuffer()
+    await q_42.put(MagicMock(spec=QueuedTurn))
+    queue._queues[(-1001, 42)] = q_42
+
+    assert queue.is_active(42, chat_id=-1001) is False
+    assert queue.queue_size(42, chat_id=-1001) == 1
+    assert queue.is_active(43, chat_id=-1001) is False
+    assert queue.queue_size(43, chat_id=-1001) == 0
+
+    # Topic A active turn also recognized via _active_turns
+    queue._queues.pop((-1001, 42), None)
+    mock_turn = MagicMock(spec=QueuedTurn)
+    queue._active_turns[(-1001, 42)] = mock_turn
+
+    assert queue.is_active(42, chat_id=-1001) is True
+    assert queue.is_active(43, chat_id=-1001) is False
+
+
+setattr(
+    test_topic_queue_mid_turn_guard_isolation_EDGE_BIND_02,
+    "EDGE-BIND-02",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_turn_bind_01_bound_topic_executes_in_target_project_with_matching_project_id(
+    tmp_path, monkeypatch
+):
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    marketing_dir = ws_root / "marketing"
+    marketing_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+    )
+
+    spawned_calls = []
+
+    async def fake_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99999
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        lines = [
+            b'{"event": "result", "result": {"response": "Marketing turn done", "status": "SUCCESS"}}\n',
+        ]
+
+        async def readline():
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+
+        async def stderr_read(n=4096):
+            return b""
+
+        proc.stderr.read = AsyncMock(side_effect=stderr_read)
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=fake_launcher)
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    prompt = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=42,
+        user_message_id=10,
+        prompt="Execute marketing task",
+        files=(),
+    )
+
+    await queue.dispatch(prompt)
+    await queue.join(42, chat_id=-1001)
+
+    assert len(spawned_calls) == 1
+    call = spawned_calls[0]
+    cmd = call["cmd"]
+    kwargs = call["kwargs"]
+
+    expected_marketing_path = str(marketing_dir.resolve())
+    expected_home_path = str(home_dir.resolve())
+
+    # [TURN-BIND-01]: cwd MUST be set to the resolved marketing directory, NOT Home Anchor
+    assert kwargs.get("cwd") == expected_marketing_path
+    assert kwargs.get("cwd") != expected_home_path
+
+    # Subprocess cmd MUST have --add-dir and --project resolved for marketing
+    assert "--add-dir" in cmd
+    add_dir_idx = cmd.index("--add-dir")
+    assert cmd[add_dir_idx + 1] == expected_marketing_path
+
+    expected_project_id = projects.get_or_create_project_id(expected_marketing_path)
+    home_project_id = projects.get_or_create_project_id(expected_home_path)
+    assert expected_project_id != home_project_id
+
+    assert "--project" in cmd
+    project_idx = cmd.index("--project")
+    assert cmd[project_idx + 1] == expected_project_id
+
+    # ANTIGRAVITY_PROJECT_ID in env MUST match marketing project ID
+    assert kwargs.get("env") is not None
+    assert kwargs["env"].get("ANTIGRAVITY_PROJECT_ID") == expected_project_id
+
+
+@pytest.mark.asyncio
+async def test_turn_bind_02_allowed_workspace_roots_executes_without_fallback(
+    tmp_path, monkeypatch
+):
+    from src import config, db
+    from src.turn_runner import TurnRunner, InMemoryProgressSink
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+
+    allowed_root = tmp_path / "var_www"
+    client_dir = allowed_root / "client-a"
+    client_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (allowed_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=43,
+        topic_name="Client A",
+        workspace_path=str(client_dir),
+    )
+
+    spawned_calls = []
+
+    async def fake_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99998
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        lines = [
+            b'{"event": "result", "result": {"response": "Client-a turn done", "status": "SUCCESS"}}\n',
+        ]
+
+        async def readline():
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+
+        async def stderr_read(n=4096):
+            return b""
+
+        proc.stderr.read = AsyncMock(side_effect=stderr_read)
+
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=fake_launcher)
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    prompt = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=43,
+        user_message_id=11,
+        prompt="Execute client-a task",
+        files=(),
+    )
+
+    await queue.dispatch(prompt)
+    await queue.join(43, chat_id=-1001)
+
+    assert len(spawned_calls) == 1
+    call = spawned_calls[0]
+    kwargs = call["kwargs"]
+
+    expected_client_path = str(client_dir.resolve())
+    expected_home_path = str(home_dir.resolve())
+
+    # [TURN-BIND-02]: TopicQueue MUST NOT clamp or fall back to PROJECT_DIR
+    assert kwargs.get("cwd") == expected_client_path
+    assert kwargs.get("cwd") != expected_home_path
+
+
+@pytest.mark.asyncio
+async def test_edge_turn_bind_01_unbound_topic_executes_in_home_anchor(
+    tmp_path, monkeypatch
+):
+    """[EDGE-TURN-BIND-01]: Unbound topic or topic bound to PROJECT_DIR runs inside Home Anchor PROJECT_DIR."""
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    # Topic 50 has workspace_path=None (unbound)
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=50,
+        topic_name="Unbound Topic",
+        workspace_path=None,
+    )
+    # Topic 51 explicitly bound to PROJECT_DIR
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=51,
+        topic_name="Default Bound Topic",
+        workspace_path=str(home_dir),
+    )
+
+    spawned_calls = []
+
+    async def fake_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99991
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        lines = [
+            b'{"event": "result", "result": {"response": "Home anchor turn done", "status": "SUCCESS"}}\n',
+        ]
+
+        async def readline():
+            if lines:
+                return lines.pop(0)
+            return b""
+
+        proc.stdout.readline = AsyncMock(side_effect=readline)
+        proc.stderr.read = AsyncMock(side_effect=lambda n=4096: b"")
+        transport_mock = AsyncMock()
+        transport_mock.is_closing = lambda: False
+        transport_mock.close = lambda: None
+        proc._transport = transport_mock
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=fake_launcher)
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        sink_factory=lambda p, s, sm: InMemoryProgressSink(),
+    )
+
+    # Test unbound topic 50
+    prompt50 = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=50,
+        user_message_id=20,
+        prompt="Execute unbound task",
+        files=(),
+    )
+    await queue.dispatch(prompt50)
+    await queue.join(50, chat_id=-1001)
+
+    assert len(spawned_calls) == 1
+    assert spawned_calls[0]["kwargs"].get("cwd") == str(home_dir.resolve())
+
+    # Test explicit PROJECT_DIR topic 51
+    prompt51 = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=51,
+        user_message_id=21,
+        prompt="Execute default task",
+        files=(),
+    )
+    await queue.dispatch(prompt51)
+    await queue.join(51, chat_id=-1001)
+
+    assert len(spawned_calls) == 2
+    assert spawned_calls[1]["kwargs"].get("cwd") == str(home_dir.resolve())
+
+
+@pytest.mark.asyncio
+async def test_err_turn_bind_01_deleted_bound_directory_fails_closed(
+    tmp_path, monkeypatch
+):
+    """[ERR-TURN-BIND-01]: Externally deleted bound directory fails closed without falling back to PROJECT_DIR or recreating folder."""
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    marketing_dir = ws_root / "marketing"
+    # Ensure marketing_dir does NOT exist on disk (deleted externally)
+    if marketing_dir.exists():
+        marketing_dir.rmdir()
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+    )
+
+    spawned_calls = []
+
+    async def fake_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99994
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=fake_launcher)
+    captured_sink = InMemoryProgressSink()
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        sink_factory=lambda p, s, sm: captured_sink,
+    )
+
+    mock_bot = AsyncMock()
+    prompt = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=42,
+        user_message_id=99,
+        prompt="Execute marketing task",
+        files=(),
+        bot=mock_bot,
+    )
+
+    await queue.dispatch(prompt)
+    await queue.join(42, chat_id=-1001)
+
+    # 1. TurnRunner MUST NOT spawn subprocess / agy
+    assert len(spawned_calls) == 0
+
+    # 2. Folder MUST NOT be recreated on disk
+    assert not marketing_dir.exists()
+
+    # 3. sink.on_error MUST be called with actionable message naming missing path and suggesting /bind <path> --create or /bind default
+    assert len(captured_sink.errors) >= 1
+    err_text = captured_sink.errors[0]
+    assert "marketing" in err_text
+    assert "/bind" in err_text
+    assert "--create" in err_text
+    assert "/bind default" in err_text
+
+    # 4. Reaction on prompt.user_message_id MUST be cleared (reaction=None or reaction=[])
+    assert mock_bot.set_message_reaction.called
+    rx_call = mock_bot.set_message_reaction.call_args
+    assert rx_call.kwargs.get("reaction") in (None, []) or rx_call.args[2] in (None, [])
+
+
+@pytest.mark.asyncio
+async def test_err_turn_bind_01_file_replaced_bound_directory_fails_closed(
+    tmp_path, monkeypatch
+):
+    """[ERR-TURN-BIND-01]: Bound directory replaced by a regular file fails closed without falling back or recreating folder."""
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    marketing_file = ws_root / "marketing"
+    # Replace directory with regular file
+    marketing_file.write_text("I am a file, not a directory")
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_file),
+    )
+
+    spawned_calls = []
+
+    async def fake_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99994
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=fake_launcher)
+    captured_sink = InMemoryProgressSink()
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        sink_factory=lambda p, s, sm: captured_sink,
+    )
+
+    mock_bot = AsyncMock()
+    prompt = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=42,
+        user_message_id=99,
+        prompt="Execute marketing task",
+        files=(),
+        bot=mock_bot,
+    )
+
+    await queue.dispatch(prompt)
+    await queue.join(42, chat_id=-1001)
+
+    # 1. Subprocess MUST NOT be spawned
+    assert len(spawned_calls) == 0
+
+    # 2. File MUST NOT be overwritten or turned into directory
+    assert marketing_file.is_file()
+
+    # 3. sink.on_error MUST be called
+    assert len(captured_sink.errors) >= 1
+    err_text = captured_sink.errors[0]
+    assert "marketing" in err_text
+    assert "/bind" in err_text
+    assert "--create" in err_text
+    assert "/bind default" in err_text
+
+    # 4. Reaction cleared
+    assert mock_bot.set_message_reaction.called
+
+
+@pytest.mark.asyncio
+async def test_err_turn_bind_02_symlink_escape_fails_closed_in_topic_queue(
+    tmp_path, monkeypatch
+):
+    """[ERR-TURN-BIND-02]: TopicQueue fails closed on symlink containment escape, clears reaction, does not crash."""
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+
+    outside_dir = tmp_path / "escaped_outside"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    escaped_symlink = ws_root / "escaped_topic"
+    escaped_symlink.symlink_to(outside_dir)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Escaped Queue",
+        workspace_path=str(escaped_symlink),
+    )
+
+    spawned_calls = []
+
+    async def fake_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99997
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=fake_launcher)
+    captured_sink = InMemoryProgressSink()
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        sink_factory=lambda p, s, sm: captured_sink,
+    )
+
+    mock_bot = AsyncMock()
+    prompt = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=42,
+        user_message_id=101,
+        prompt="Execute escaped turn",
+        files=(),
+        bot=mock_bot,
+    )
+
+    await queue.dispatch(prompt)
+    await queue.join(42, chat_id=-1001)
+
+    # 1. agy MUST NOT be spawned
+    assert len(spawned_calls) == 0
+
+    # 2. sink.on_error MUST be called
+    assert len(captured_sink.errors) >= 1
+    assert "escap" in captured_sink.errors[0].lower() or "containment" in captured_sink.errors[0].lower()
+
+    # 3. Reaction on user message MUST be cleared
+    assert mock_bot.set_message_reaction.called
+    rx_call = mock_bot.set_message_reaction.call_args
+    assert rx_call.kwargs.get("reaction") in (None, []) or rx_call.args[2] in (None, [])
+
+    # 4. Queue consumer did not crash and queue is not busy
+    assert not queue.is_topic_busy(42, chat_id=-1001)
+
+
+@pytest.mark.asyncio
+async def test_err_turn_bind_02_permission_error_fails_closed_in_topic_queue(
+    tmp_path, monkeypatch
+):
+    """[ERR-TURN-BIND-02]: TopicQueue fails closed on PermissionError, clears reaction, does not crash."""
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+
+    unreadable_dir = ws_root / "unreadable_topic"
+    unreadable_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=45,
+        topic_name="Unreadable Queue",
+        workspace_path=str(unreadable_dir),
+    )
+
+    orig_access = os.access
+
+    def fake_access(path, mode, *args, **kwargs):
+        if str(unreadable_dir) in str(path) and (mode & (os.R_OK | os.X_OK)):
+            return False
+        return orig_access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "access", fake_access)
+
+    spawned_calls = []
+
+    async def fake_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99998
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=fake_launcher)
+    captured_sink = InMemoryProgressSink()
+    queue = TopicQueue(
+        max_concurrent=1,
+        turn_runner=runner,
+        sink_factory=lambda p, s, sm: captured_sink,
+    )
+
+    mock_bot = AsyncMock()
+    prompt = IngestedPrompt(
+        chat_id=-1001,
+        thread_id=45,
+        user_message_id=102,
+        prompt="Execute unreadable turn",
+        files=(),
+        bot=mock_bot,
+    )
+
+    await queue.dispatch(prompt)
+    await queue.join(45, chat_id=-1001)
+
+    # 1. agy MUST NOT be spawned
+    assert len(spawned_calls) == 0
+
+    # 2. sink.on_error MUST be called
+    assert len(captured_sink.errors) >= 1
+    assert "permission" in captured_sink.errors[0].lower()
+
+    # 3. Reaction cleared
+    assert mock_bot.set_message_reaction.called
+
+    # 4. Queue consumer did not crash
+    assert not queue.is_topic_busy(45, chat_id=-1001)
+
+
+
+
 

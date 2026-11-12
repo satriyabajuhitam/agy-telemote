@@ -530,89 +530,93 @@ def test_edge_path_01_home_anchor_encapsulation_and_manage_py_tilde_expansion(mo
     monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
     monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
 
-    # 1. Test src/config.py Home Anchor encapsulation when PROJECT_DIR has tilde and DB_PATH is unset
-    monkeypatch.setenv("PROJECT_DIR", "~/agy-workspaces/default")
-    monkeypatch.delenv("DB_PATH", raising=False)
-    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
-    importlib.reload(config)
+    try:
+        # 1. Test src/config.py Home Anchor encapsulation when PROJECT_DIR has tilde and DB_PATH is unset
+        monkeypatch.setenv("PROJECT_DIR", "~/agy-workspaces/default")
+        monkeypatch.delenv("DB_PATH", raising=False)
+        monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+        importlib.reload(config)
 
-    assert config.PROJECT_DIR == (fake_home / "agy-workspaces" / "default").resolve()
-    assert config.GATEWAY_DIR == config.PROJECT_DIR / ".gateway"
-    assert config.DB_PATH == config.GATEWAY_DIR / "state.db"
-    assert config.UPLOADS_DIR == config.GATEWAY_DIR / "uploads"
+        assert config.PROJECT_DIR == (fake_home / "agy-workspaces" / "default").resolve()
+        assert config.GATEWAY_DIR == config.PROJECT_DIR / ".gateway"
+        assert config.DB_PATH == config.GATEWAY_DIR / "state.db"
+        assert config.UPLOADS_DIR == config.GATEWAY_DIR / "uploads"
 
-    # Deprecated config.DEFAULT_WORKSPACE_ROOT must emit DeprecationWarning and return PROJECT_DIR.parent
-    with warnings.catch_warnings(record=True) as recorded_warnings:
-        warnings.simplefilter("always")
-        legacy_ws = config.DEFAULT_WORKSPACE_ROOT
-        assert legacy_ws == config.PROJECT_DIR.parent
-        assert any(
-            issubclass(w.category, DeprecationWarning)
-            and "DEFAULT_WORKSPACE_ROOT is deprecated" in str(w.message)
-            for w in recorded_warnings
+        # Deprecated config.DEFAULT_WORKSPACE_ROOT must emit DeprecationWarning and return PROJECT_DIR.parent
+        with warnings.catch_warnings(record=True) as recorded_warnings:
+            warnings.simplefilter("always")
+            legacy_ws = config.DEFAULT_WORKSPACE_ROOT
+            assert legacy_ws == config.PROJECT_DIR.parent
+            assert any(
+                issubclass(w.category, DeprecationWarning)
+                and "DEFAULT_WORKSPACE_ROOT is deprecated" in str(w.message)
+                for w in recorded_warnings
+            )
+
+        # 2. Test src/config.py when DB_PATH is explicitly set with tilde
+        monkeypatch.setenv("DB_PATH", "~/agy-workspaces/default/.gateway/state.db")
+        importlib.reload(config)
+        assert config.DB_PATH == (fake_home / "agy-workspaces" / "default" / ".gateway" / "state.db").resolve()
+        assert "~" not in str(config.DB_PATH)
+
+        # 3. Test manage.py _get_agent_db_path tilde expansion with explicit DB_PATH
+        env_dir = fake_home / ".config" / "agy-telemote"
+        env_dir.mkdir(parents=True, exist_ok=True)
+        agent_env_file = env_dir / "test-agent.env"
+        agent_env_file.write_text(
+            'AGY_AGENT="test-agent"\n'
+            'DB_PATH="~/custom-agent/.gateway/state.db"\n',
+            encoding="utf-8",
         )
 
-    # 2. Test src/config.py when DB_PATH is explicitly set with tilde
-    monkeypatch.setenv("DB_PATH", "~/agy-workspaces/default/.gateway/state.db")
-    importlib.reload(config)
-    assert config.DB_PATH == (fake_home / "agy-workspaces" / "default" / ".gateway" / "state.db").resolve()
-    assert "~" not in str(config.DB_PATH)
+        db_path = manage._get_agent_db_path(agent_env_file)
+        expected_db = (fake_home / "custom-agent" / ".gateway" / "state.db").resolve()
+        assert db_path == expected_db, f"Expected {expected_db}, got {db_path}"
 
-    # 3. Test manage.py _get_agent_db_path tilde expansion with explicit DB_PATH
-    env_dir = fake_home / ".config" / "agy-telemote"
-    env_dir.mkdir(parents=True, exist_ok=True)
-    agent_env_file = env_dir / "test-agent.env"
-    agent_env_file.write_text(
-        'AGY_AGENT="test-agent"\n'
-        'DB_PATH="~/custom-agent/.gateway/state.db"\n',
-        encoding="utf-8",
-    )
+        # 4. Test manage.py _get_agent_db_path tilde expansion with PROJECT_DIR
+        agent_env_file.write_text(
+            'AGY_AGENT="test-agent"\n'
+            'PROJECT_DIR="~/custom-agent"\n',
+            encoding="utf-8",
+        )
+        db_path_proj = manage._get_agent_db_path(agent_env_file)
+        assert db_path_proj == expected_db, f"Expected {expected_db}, got {db_path_proj}"
 
-    db_path = manage._get_agent_db_path(agent_env_file)
-    expected_db = (fake_home / "custom-agent" / ".gateway" / "state.db").resolve()
-    assert db_path == expected_db, f"Expected {expected_db}, got {db_path}"
+        # 5. Test manage.py _get_agent_db_path when PROJECT_DIR is omitted but WORKSPACE_ROOT is configured
+        agent_env_file.write_text(
+            'AGY_AGENT="test-agent"\n'
+            'WORKSPACE_ROOT="~/custom-root"\n',
+            encoding="utf-8",
+        )
+        db_path_ws = manage._get_agent_db_path(agent_env_file)
+        expected_ws_db = (fake_home / "custom-root" / "default" / ".gateway" / "state.db").resolve()
+        assert db_path_ws == expected_ws_db, f"Expected {expected_ws_db}, got {db_path_ws}"
 
-    # 4. Test manage.py _get_agent_db_path tilde expansion with PROJECT_DIR
-    agent_env_file.write_text(
-        'AGY_AGENT="test-agent"\n'
-        'PROJECT_DIR="~/custom-agent"\n',
-        encoding="utf-8",
-    )
-    db_path_proj = manage._get_agent_db_path(agent_env_file)
-    assert db_path_proj == expected_db, f"Expected {expected_db}, got {db_path_proj}"
+        # 6. Test manage.py cmd_update resolves (WORKSPACE_ROOT / "default") when PROJECT_DIR is omitted
+        import argparse
+        update_args = argparse.Namespace(slug="test-agent")
+        with patch("manage.apply_migrations", new_callable=AsyncMock) as mock_migrate, \
+             patch("manage.run_systemctl") as mock_systemctl, \
+             patch("manage.subprocess.run") as mock_subproc:
+            mock_systemctl.return_value.returncode = 0
+            mock_subproc.return_value.returncode = 0
+            res = manage.cmd_update(update_args)
+            assert res == 0
+            mock_migrate.assert_awaited_once_with(expected_ws_db)
 
-    # 5. Test manage.py _get_agent_db_path when PROJECT_DIR is omitted but WORKSPACE_ROOT is configured
-    agent_env_file.write_text(
-        'AGY_AGENT="test-agent"\n'
-        'WORKSPACE_ROOT="~/custom-root"\n',
-        encoding="utf-8",
-    )
-    db_path_ws = manage._get_agent_db_path(agent_env_file)
-    expected_ws_db = (fake_home / "custom-root" / "default" / ".gateway" / "state.db").resolve()
-    assert db_path_ws == expected_ws_db, f"Expected {expected_ws_db}, got {db_path_ws}"
-
-    # 6. Test manage.py cmd_update resolves (WORKSPACE_ROOT / "default") when PROJECT_DIR is omitted
-    import argparse
-    update_args = argparse.Namespace(slug="test-agent")
-    with patch("manage.apply_migrations", new_callable=AsyncMock) as mock_migrate, \
-         patch("manage.run_systemctl") as mock_systemctl, \
-         patch("manage.subprocess.run") as mock_subproc:
-        mock_systemctl.return_value.returncode = 0
-        mock_subproc.return_value.returncode = 0
-        res = manage.cmd_update(update_args)
-        assert res == 0
-        mock_migrate.assert_awaited_once_with(expected_ws_db)
-
-    # 7. Test manage.py cmd_teardown expands ~/ against user home directory
-    teardown_args = argparse.Namespace(
-        slug="test-agent",
-        project_dir=None,
-        purge_data=False,
-    )
-    with patch("manage.is_systemd_available", return_value=False), \
-         patch("manage.verify_no_runner_processes", return_value=True):
-        res_td = manage.cmd_teardown(teardown_args)
-        assert res_td == 0
+        # 7. Test manage.py cmd_teardown expands ~/ against user home directory
+        teardown_args = argparse.Namespace(
+            slug="test-agent",
+            project_dir=None,
+            purge_data=False,
+        )
+        with patch("manage.is_systemd_available", return_value=False), \
+             patch("manage.verify_no_runner_processes", return_value=True):
+            res_td = manage.cmd_teardown(teardown_args)
+            assert res_td == 0
+    finally:
+        monkeypatch.undo()
+        importlib.reload(config)
 
 
 def test_readme_configuration_reference_doc_03():

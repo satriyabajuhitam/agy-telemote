@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -20,6 +21,14 @@ from src.turn_runner import (
     resolve_and_validate_artifact_path,
 )
 
+
+@pytest.fixture(autouse=True)
+def _allow_test_workspaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src import config
+    roots = list(config.ALLOWED_WORKSPACE_ROOTS)
+    if tmp_path.parent not in roots:
+        roots.append(tmp_path.parent)
+        monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", tuple(roots))
 
 
 def test_progress_sink_protocol_conformance():
@@ -67,7 +76,7 @@ def mock_process_factory():
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_basic_execution_and_stream(mock_process_factory):
+async def test_turn_runner_basic_execution_and_stream(mock_process_factory, tmp_path):
     sink = InMemoryProgressSink()
 
     stream = [
@@ -78,11 +87,14 @@ async def test_turn_runner_basic_execution_and_stream(mock_process_factory):
     ]
     runner = TurnRunner(process_launcher=mock_process_factory(stream))
 
+    test_ws = tmp_path / "test_ws"
+    test_ws.mkdir()
+
     session = TurnSession(
         chat_id=123,
         thread_id=456,
         conversation_id="conv-1",
-        workspace_path="/tmp/test_ws",
+        workspace_path=str(test_ws),
         model="flash",
     )
 
@@ -101,7 +113,7 @@ async def test_turn_runner_basic_execution_and_stream(mock_process_factory):
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_periodic_heartbeats(mock_process_factory):
+async def test_turn_runner_periodic_heartbeats(mock_process_factory, tmp_path):
     sink = InMemoryProgressSink()
 
     async def slow_launcher(*args, **kwargs):
@@ -136,7 +148,9 @@ async def test_turn_runner_periodic_heartbeats(mock_process_factory):
 
 
     runner = TurnRunner(heartbeat_interval=0.05, process_launcher=slow_launcher)
-    session = TurnSession(chat_id=1, thread_id=2, workspace_path="/tmp/test_ws")
+    test_ws = tmp_path / "test_ws"
+    test_ws.mkdir()
+    session = TurnSession(chat_id=1, thread_id=2, workspace_path=str(test_ws))
 
     await runner.run_turn(prompt="Long task", session=session, sink=sink)
 
@@ -335,7 +349,7 @@ async def test_turn_runner_exception_forwards_to_sink_on_error(mock_process_fact
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_dict_session_compatibility(mock_process_factory):
+async def test_turn_runner_dict_session_compatibility(mock_process_factory, tmp_path):
     sink = InMemoryProgressSink()
 
     stream = [
@@ -343,11 +357,13 @@ async def test_turn_runner_dict_session_compatibility(mock_process_factory):
     ]
 
     runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    dict_ws = tmp_path / "dict_ws"
+    dict_ws.mkdir()
     raw_session = {
         "chat_id": 99,
         "thread_id": 88,
         "conversation_id": "dict-conv",
-        "workspace_path": "/tmp/dict_ws",
+        "workspace_path": str(dict_ws),
         "model": "pro",
     }
 
@@ -5881,6 +5897,519 @@ async def test_post_reset_recovery_and_concurrent_debounce(tmp_path: Path, caplo
             assert "(seen 2x)" in recs[0].content
         finally:
             store_flows.close()
+
+
+@pytest.mark.asyncio
+async def test_turn_bind_01_turn_runner_resolves_bound_topic_from_db_without_defaulting(
+    tmp_path, monkeypatch, mock_process_factory
+):
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink, TurnSession
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    marketing_dir = ws_root / "marketing"
+    marketing_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+    )
+
+    spawned_calls = []
+    stream = [
+        b'{"event": "result", "result": {"response": "Direct TurnRunner done", "status": "SUCCESS"}}\n',
+    ]
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        return await base_launcher(*cmd, **kwargs)
+
+    runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
+    sess = TurnSession(chat_id=-1001, thread_id=42, workspace_path=None)
+    sink = InMemoryProgressSink()
+
+    res = await runner.run_turn(prompt="Direct test", session=sess, sink=sink)
+    assert res.is_error is False
+
+    assert len(spawned_calls) == 1
+    call = spawned_calls[0]
+    cmd = call["cmd"]
+    kwargs = call["kwargs"]
+
+    expected_marketing_path = str(marketing_dir.resolve())
+    expected_home_path = str(home_dir.resolve())
+
+    assert kwargs.get("cwd") == expected_marketing_path
+    assert kwargs.get("cwd") != expected_home_path
+
+    assert "--add-dir" in cmd
+    assert cmd[cmd.index("--add-dir") + 1] == expected_marketing_path
+
+    expected_project_id = projects.get_or_create_project_id(expected_marketing_path)
+    assert cmd[cmd.index("--project") + 1] == expected_project_id
+    assert kwargs["env"]["ANTIGRAVITY_PROJECT_ID"] == expected_project_id
+
+
+@pytest.mark.asyncio
+async def test_turn_bind_02_turn_runner_allowed_workspace_roots_without_fallback(
+    tmp_path, monkeypatch, mock_process_factory
+):
+    from src import config, db
+    from src.turn_runner import TurnRunner, InMemoryProgressSink, TurnSession
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+
+    allowed_root = tmp_path / "var_www"
+    client_dir = allowed_root / "client-a"
+    client_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (allowed_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=43,
+        topic_name="Client A",
+        workspace_path=str(client_dir),
+    )
+
+    spawned_calls = []
+    stream = [
+        b'{"event": "result", "result": {"response": "Direct TurnRunner client done", "status": "SUCCESS"}}\n',
+    ]
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        return await base_launcher(*cmd, **kwargs)
+
+    runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
+    sess = TurnSession(chat_id=-1001, thread_id=43, workspace_path=None)
+    sink = InMemoryProgressSink()
+
+    res = await runner.run_turn(prompt="Direct client test", session=sess, sink=sink)
+    assert res.is_error is False
+
+    assert len(spawned_calls) == 1
+    call = spawned_calls[0]
+    kwargs = call["kwargs"]
+
+    expected_client_path = str(client_dir.resolve())
+    expected_home_path = str(home_dir.resolve())
+
+    assert kwargs.get("cwd") == expected_client_path
+    assert kwargs.get("cwd") != expected_home_path
+
+
+@pytest.mark.asyncio
+async def test_edge_turn_bind_01_turn_runner_home_anchor_fallback(
+    tmp_path, monkeypatch, mock_process_factory
+):
+    """[EDGE-TURN-BIND-01]: TurnRunner executes inside config.PROJECT_DIR when workspace_path is None or PROJECT_DIR."""
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink, TurnSession
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    # Topic in DB has workspace_path=None
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=50,
+        topic_name="Unbound Topic",
+        workspace_path=None,
+    )
+
+    spawned_calls = []
+    stream = [
+        b'{"event": "result", "result": {"response": "Home anchor done", "status": "SUCCESS"}}\n',
+    ]
+    base_launcher = mock_process_factory(stream)
+
+    async def capturing_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        return await base_launcher(*cmd, **kwargs)
+
+    runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
+    sess = TurnSession(chat_id=-1001, thread_id=50, workspace_path=None)
+    sink = InMemoryProgressSink()
+
+    res = await runner.run_turn(prompt="Unbound turn test", session=sess, sink=sink)
+    assert res.is_error is False
+
+    assert len(spawned_calls) == 1
+    expected_home_path = str(home_dir.resolve())
+    assert spawned_calls[0]["kwargs"].get("cwd") == expected_home_path
+
+
+@pytest.mark.asyncio
+async def test_err_turn_bind_01_turn_runner_deleted_directory_fails_closed(
+    tmp_path, monkeypatch, mock_process_factory
+):
+    """[ERR-TURN-BIND-01]: TurnRunner fails closed when bound directory does not exist, without falling back or recreating."""
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink, TurnSession
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    marketing_dir = ws_root / "marketing"
+    # Ensure marketing_dir does NOT exist
+    if marketing_dir.exists():
+        marketing_dir.rmdir()
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+    )
+
+    spawned_calls = []
+
+    async def capturing_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99992
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
+    sess = TurnSession(chat_id=-1001, thread_id=42, workspace_path=str(marketing_dir))
+    sink = InMemoryProgressSink()
+
+    res = await runner.run_turn(prompt="Marketing turn", session=sess, sink=sink)
+
+    # 1. TurnResult must be error
+    assert res.is_error is True
+
+    # 2. No process spawned
+    assert len(spawned_calls) == 0
+
+    # 3. Directory not recreated
+    assert not marketing_dir.exists()
+
+    # 4. sink.on_error called with actionable message
+    assert len(sink.errors) >= 1
+    err_text = sink.errors[0]
+    assert "marketing" in err_text
+    assert "/bind" in err_text
+    assert "--create" in err_text
+    assert "/bind default" in err_text
+
+
+@pytest.mark.asyncio
+async def test_err_turn_bind_01_turn_runner_file_replaced_directory_fails_closed(
+    tmp_path, monkeypatch, mock_process_factory
+):
+    """[ERR-TURN-BIND-01]: TurnRunner fails closed when bound directory was replaced by a file."""
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink, TurnSession
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    marketing_file = ws_root / "marketing"
+    marketing_file.write_text("regular file")
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_file),
+    )
+
+    spawned_calls = []
+
+    async def capturing_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99993
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
+    sess = TurnSession(chat_id=-1001, thread_id=42, workspace_path=str(marketing_file))
+    sink = InMemoryProgressSink()
+
+    res = await runner.run_turn(prompt="Marketing turn", session=sess, sink=sink)
+
+    assert res.is_error is True
+    assert len(spawned_calls) == 0
+    assert marketing_file.is_file()
+    assert len(sink.errors) >= 1
+    err_text = sink.errors[0]
+    assert "marketing" in err_text
+    assert "/bind" in err_text
+    assert "--create" in err_text
+    assert "/bind default" in err_text
+
+
+@pytest.mark.asyncio
+async def test_err_turn_bind_02_symlink_escape_fails_closed_in_turn_runner(
+    tmp_path, monkeypatch, caplog
+):
+    """[ERR-TURN-BIND-02]: TurnRunner rejects symlink escaping containment fail-closed, logs security alert, returns failed result, and invokes sink.on_error."""
+    import logging
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink, TurnSession
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+
+    # Outside target (e.g. /etc or tmp outside containment)
+    outside_dir = tmp_path / "outside_containment"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    escaped_symlink = ws_root / "escaped_link"
+    escaped_symlink.symlink_to(outside_dir)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Escaped",
+        workspace_path=str(escaped_symlink),
+    )
+
+    spawned_calls = []
+
+    async def capturing_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99994
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
+    sess = TurnSession(chat_id=-1001, thread_id=42, workspace_path=str(escaped_symlink))
+    sink = InMemoryProgressSink()
+
+    with caplog.at_level(logging.ERROR):
+        res = await runner.run_turn(prompt="Escape turn", session=sess, sink=sink)
+
+    assert res.is_error is True
+    assert len(spawned_calls) == 0
+    assert len(sink.errors) >= 1
+    assert "escap" in sink.errors[0].lower() or "containment" in sink.errors[0].lower()
+    assert any("security alert" in r.message.lower() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_err_turn_bind_02_root_removed_from_allowed_roots_fails_closed(
+    tmp_path, monkeypatch, caplog
+):
+    """[ERR-TURN-BIND-02]: TurnRunner rejects topic whose root was removed from ALLOWED_WORKSPACE_ROOTS fail-closed."""
+    import logging
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink, TurnSession
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+
+    client_root = tmp_path / "var_www"
+    client_dir = client_root / "client-a"
+    client_dir.mkdir(parents=True, exist_ok=True)
+
+    # Initially ALLOWED_WORKSPACE_ROOTS included client_root, but now removed
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=43,
+        topic_name="Removed Root",
+        workspace_path=str(client_dir),
+    )
+
+    spawned_calls = []
+
+    async def capturing_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99995
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
+    sess = TurnSession(chat_id=-1001, thread_id=43, workspace_path=str(client_dir))
+    sink = InMemoryProgressSink()
+
+    with caplog.at_level(logging.ERROR):
+        res = await runner.run_turn(prompt="Removed root turn", session=sess, sink=sink)
+
+    assert res.is_error is True
+    assert len(spawned_calls) == 0
+    assert len(sink.errors) >= 1
+    assert any("security alert" in r.message.lower() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_err_turn_bind_02_permission_error_fails_closed_in_turn_runner(
+    tmp_path, monkeypatch, caplog
+):
+    """[ERR-TURN-BIND-02]: TurnRunner rejects directory lacking read/execute permissions fail-closed."""
+    import logging
+    from src import config, db, projects
+    from src.turn_runner import TurnRunner, InMemoryProgressSink, TurnSession
+
+    db_file = tmp_path / "test_gateway.db"
+    monkeypatch.setattr(config, "DB_PATH", db_file)
+    await db.init_db(db_file)
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    home_dir = ws_root / "default"
+    home_dir.mkdir(parents=True, exist_ok=True)
+
+    unreadable_dir = ws_root / "restricted"
+    unreadable_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_dir)
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    projects.clear_project_cache()
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=44,
+        topic_name="Restricted",
+        workspace_path=str(unreadable_dir),
+    )
+
+    # Simulate PermissionError on the directory
+    orig_access = os.access
+
+    def fake_access(path, mode, *args, **kwargs):
+        if str(unreadable_dir) in str(path) and (mode & (os.R_OK | os.X_OK)):
+            return False
+        return orig_access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "access", fake_access)
+
+    spawned_calls = []
+
+    async def capturing_launcher(*cmd, **kwargs):
+        spawned_calls.append({"cmd": list(cmd), "kwargs": kwargs})
+        proc = AsyncMock()
+        proc.pid = 99996
+        proc.returncode = 0
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.readline = AsyncMock(return_value=b"")
+        proc.stderr.read = AsyncMock(return_value=b"")
+        proc._transport = AsyncMock()
+        proc._transport.is_closing = lambda: False
+        return proc
+
+    runner = TurnRunner(db_path=db_file, process_launcher=capturing_launcher)
+    sess = TurnSession(chat_id=-1001, thread_id=44, workspace_path=str(unreadable_dir))
+    sink = InMemoryProgressSink()
+
+    with caplog.at_level(logging.ERROR):
+        res = await runner.run_turn(prompt="Restricted turn", session=sess, sink=sink)
+
+    assert res.is_error is True
+    assert len(spawned_calls) == 0
+    assert len(sink.errors) >= 1
+    assert "permission" in sink.errors[0].lower()
+    assert any("security alert" in r.message.lower() or "permission" in r.message.lower() for r in caplog.records)
+
+
+
 
 
 

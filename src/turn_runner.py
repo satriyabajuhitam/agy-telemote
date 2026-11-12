@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import datetime
+import errno
 import inspect
 import json
 import logging
@@ -1095,7 +1096,7 @@ class TurnRunner:
         effective_sink: ProgressSink = sink if sink is not None else InMemoryProgressSink()
         sink = effective_sink
 
-        workspace = str(cwd or sess.workspace_path or config.PROJECT_DIR)
+        raw_workspace = str(cwd or sess.workspace_path or "").strip()
         selected_model = model or sess.model or config.DEFAULT_MODEL
         raw_cid = getattr(sess, "conversation_id", None)
         current_conv_id = (
@@ -1113,16 +1114,21 @@ class TurnRunner:
         else:
             raw_effort = None
 
-        if not raw_effort and sess.chat_id is not None:
+        if (not raw_effort or not raw_workspace) and sess.chat_id is not None:
             try:
                 topic_rec = await db.get_topic(
                     sess.chat_id, sess.thread_id, db_path=self.db_path
                 )
                 if topic_rec:
-                    raw_effort = topic_rec.get("effort")
+                    if not raw_effort:
+                        raw_effort = topic_rec.get("effort")
+                    if not raw_workspace:
+                        raw_ws = topic_rec.get("workspace_path")
+                        if raw_ws:
+                            raw_workspace = str(raw_ws).strip()
             except Exception as e:
                 logger.warning(
-                    "Database error fetching topic effort for chat %s thread %s: %s",
+                    "Database error fetching topic record for chat %s thread %s: %s",
                     sess.chat_id,
                     sess.thread_id,
                     e,
@@ -1140,12 +1146,149 @@ class TurnRunner:
 
         sess.effort = selected_effort
 
+        project_root = Path(config.PROJECT_DIR).resolve()
+        target_dir: Optional[Path] = None
+        containment_err: Optional[str] = None
+        permission_err: Optional[str] = None
+        missing_err: Optional[str] = None
+
+        if raw_workspace.startswith("file://"):
+            raw_workspace = raw_workspace[7:]
+
+        raw_ws_cand: Optional[Path] = None
+        if raw_workspace:
+            try:
+                raw_ws_cand = Path(raw_workspace).resolve()
+            except PermissionError as exc:
+                permission_err = str(exc)
+            except Exception:
+                raw_ws_cand = None
+
+        if not raw_workspace or (raw_ws_cand is not None and raw_ws_cand == project_root):
+            # [EDGE-TURN-BIND-01]: Default Home Anchor or unbound Topic continues executing inside PROJECT_DIR
+            target_dir = project_root
+            workspace = str(project_root)
+        elif raw_ws_cand is not None and raw_ws_cand.exists() and not raw_ws_cand.is_dir():
+            # [ERR-TURN-BIND-01]: Bound directory replaced by regular file
+            missing_err = (
+                f"Bound workspace directory '{raw_ws_cand}' does not exist or is not a directory. "
+                f"Use '/bind {raw_workspace} --create' to create it, or '/bind default' to reset to default workspace."
+            )
+        elif getattr(config, "LOCK_SINGLE_PROJECT", False):
+            if raw_ws_cand is not None and raw_ws_cand.is_dir() and (
+                raw_ws_cand == project_root or raw_ws_cand.is_relative_to(project_root)
+            ):
+                target_dir = raw_ws_cand
+                workspace = str(target_dir)
+            else:
+                workspace = str(project_root)
+                target_dir = project_root
+        else:
+            from .workspace import resolve_workspace_target, WorkspaceContainmentError
+
+            try:
+                resolved_ws = resolve_workspace_target(raw_workspace)
+                target_dir = resolved_ws.path
+                workspace = str(target_dir)
+                if not target_dir.exists() or not target_dir.is_dir():
+                    missing_err = (
+                        f"Bound workspace directory '{target_dir}' does not exist or is not a directory. "
+                        f"Use '/bind {raw_workspace} --create' to create it, or '/bind default' to reset to default workspace."
+                    )
+            except WorkspaceContainmentError as exc:
+                if "is not a directory" in str(exc).lower():
+                    missing_err = (
+                        f"Bound workspace directory '{raw_workspace}' does not exist or is not a directory. "
+                        f"Use '/bind {raw_workspace} --create' to create it, or '/bind default' to reset to default workspace."
+                    )
+                else:
+                    containment_err = str(exc)
+            except PermissionError as exc:
+                permission_err = str(exc)
+            except Exception as exc:
+                containment_err = str(exc)
+
+        if containment_err is None and permission_err is None and missing_err is None and target_dir is not None:
+            try:
+                if not os.access(target_dir, os.R_OK | os.X_OK):
+                    permission_err = f"Lacks directory read/execute permissions: {target_dir}"
+                else:
+                    with os.scandir(target_dir):
+                        pass
+            except PermissionError as exc:
+                permission_err = str(exc)
+            except OSError as exc:
+                if getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM):
+                    permission_err = str(exc)
+
+        async def _safe_clear_sink_reaction() -> None:
+            bot = getattr(sink, "bot", None)
+            chat_id = getattr(sink, "chat_id", None)
+            user_msg_id = getattr(sink, "user_message_id", None)
+            if bot is not None and chat_id is not None and user_msg_id is not None:
+                with contextlib.suppress(Exception):
+                    from .presentation import set_reaction
+                    await set_reaction(bot, chat_id, user_msg_id, None)
+
+        if containment_err is not None:
+            err_msg = f"Security rejection: workspace path '{raw_workspace}' escaped containment: {containment_err}"
+            logger.error(
+                "Security alert: topic workspace containment violation for chat %s thread %s: %s",
+                sess.chat_id,
+                sess.thread_id,
+                containment_err,
+            )
+            if not suppress_sink_terminal and hasattr(sink, "on_error"):
+                await sink.on_error(err_msg)
+            await _safe_clear_sink_reaction()
+            return TurnResult(
+                conversation_id=sess.conversation_id,
+                final_text=err_msg,
+                artifacts=[],
+                last_synced_step_index=sess.last_synced_step_index,
+                is_error=True,
+            )
+
+        if permission_err is not None:
+            err_msg = f"Permission error accessing workspace directory '{raw_workspace}': {permission_err}"
+            logger.error(
+                "Security alert: topic workspace lacks directory read/execute permissions for chat %s thread %s: %s",
+                sess.chat_id,
+                sess.thread_id,
+                permission_err,
+            )
+            if not suppress_sink_terminal and hasattr(sink, "on_error"):
+                await sink.on_error(err_msg)
+            await _safe_clear_sink_reaction()
+            return TurnResult(
+                conversation_id=sess.conversation_id,
+                final_text=err_msg,
+                artifacts=[],
+                last_synced_step_index=sess.last_synced_step_index,
+                is_error=True,
+            )
+
+        if missing_err is not None:
+            logger.error("Workspace directory invalid or missing for turn: %s", missing_err)
+            if not suppress_sink_terminal and hasattr(sink, "on_error"):
+                await sink.on_error(missing_err)
+            await _safe_clear_sink_reaction()
+            return TurnResult(
+                conversation_id=sess.conversation_id,
+                final_text=missing_err,
+                artifacts=[],
+                last_synced_step_index=sess.last_synced_step_index,
+                is_error=True,
+            )
+
         cwd_str = workspace
         if cwd_str.startswith("file://"):
             cwd_str = cwd_str[7:]
         target_dir = Path(cwd_str).resolve()
-        target_dir.mkdir(parents=True, exist_ok=True)
+        if target_dir == project_root or target_dir.exists():
+            target_dir.mkdir(parents=True, exist_ok=True)
         working_dir = str(target_dir)
+        sess.workspace_path = working_dir
 
         await sink.on_heartbeat()
 

@@ -79,10 +79,15 @@ async def post_init(application: Application) -> None:
         config.logger.warning("Failed to introspect bot capabilities during post_init: %s", e)
 
     config.logger.info("Registering bot commands menu to Telegram...")
+    lock_single_project = bool(getattr(config, "LOCK_SINGLE_PROJECT", False))
     commands_list = [
         BotCommand("start", "Introduction & assistant capability summary"),
         BotCommand("help", "Operational guide and command reference"),
         BotCommand("new", "Start a new Topic Session for this Target Project"),
+    ]
+    if not lock_single_project:
+        commands_list.append(BotCommand("bind", "Bind this topic to a target project workspace"))
+    commands_list.extend([
         BotCommand("model", "Select AI model (Gemini / Claude / GPT-OSS)"),
         BotCommand("effort", "Configure AI reasoning effort (low, medium, high)"),
         BotCommand("clear", "Reset active Session trajectory in this topic"),
@@ -99,7 +104,7 @@ async def post_init(application: Application) -> None:
         BotCommand("grill_me", "Interactive interview to refine requirements"),
         BotCommand("teamwork", "Execute task with parallel subagents"),
         BotCommand("learn", "Persist project-specific conventions"),
-    ]
+    ])
     try:
         await application.bot.set_my_commands(commands_list)
         config.logger.info("Bot commands successfully registered.")
@@ -282,6 +287,11 @@ def build_application(token: Optional[str] = None) -> Application:
 
     # Callback Query Handlers
     app.add_handler(CallbackQueryHandler(commands.model_callback_handler, pattern=r"^model_select:"))
+    app.add_handler(
+        CallbackQueryHandler(
+            commands.bind_callback_handler, pattern=r"^bind_(confirm|cancel):"
+        )
+    )
     app.add_handler(
         CallbackQueryHandler(
             commands.delete_callback_handler, pattern=r"^delete_(confirm|cancel):"

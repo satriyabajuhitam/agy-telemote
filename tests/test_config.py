@@ -196,9 +196,10 @@ def test_edge_path_02_project_dir_precedence_over_workspace_root(tmp_path, monke
         assert config.PROJECT_DIR == expected_proj
         assert config.PROJECT_DIR != (Path("/srv/agy-workspaces") / "default").resolve()
     finally:
-        monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
-        monkeypatch.delenv("AGY_ENV_FILE", raising=False)
-        monkeypatch.delenv("PROJECT_DIR", raising=False)
+        import os
+        os.environ.pop("PROJECT_DIR", None)
+        os.environ.pop("WORKSPACE_ROOT", None)
+        os.environ.pop("AGY_ENV_FILE", None)
         importlib.reload(config)
 
 
@@ -468,8 +469,9 @@ def test_resolve_env_file_standalone_fallback(tmp_path):
 
 def test_agent_env_file_reload_integration(tmp_path, monkeypatch):
     import importlib
+    import os
 
-    # Set up ~/.config/agy-telemote/<agent>.env in isolated tmp_path
+    orig_home = os.getenv("HOME")
     agent_name = "testbot"
     user_env_file = tmp_path / ".config" / "agy-telemote" / f"{agent_name}.env"
     user_env_file.parent.mkdir(parents=True, exist_ok=True)
@@ -493,7 +495,10 @@ def test_agent_env_file_reload_integration(tmp_path, monkeypatch):
         monkeypatch.delenv("AGY_AGENT", raising=False)
         monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
         monkeypatch.delenv("DEFAULT_MODEL", raising=False)
-        monkeypatch.delenv("HOME", raising=False)
+        if orig_home is not None:
+            monkeypatch.setenv("HOME", orig_home)
+        else:
+            monkeypatch.delenv("HOME", raising=False)
         importlib.reload(config)
 
 

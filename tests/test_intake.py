@@ -3,6 +3,7 @@ import concurrent.futures
 import logging
 from pathlib import Path
 import threading
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 import xml.etree.ElementTree as ET
 import pytest
@@ -228,6 +229,7 @@ async def test_message_intake_single_document(tmp_path: Path):
     await intake.handle_message(msg, bot=bot)
 
     on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     expected_path = (uploads_dir / "architecture.md").resolve()
     assert prompt.chat_id == 200
@@ -278,6 +280,7 @@ async def test_message_intake_single_photo(tmp_path: Path):
     await intake.handle_message(msg, bot=bot)
 
     on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     expected_path = (uploads_dir / "photo_p_large_99.jpg").resolve()
     expected_photo_envelope = (
@@ -638,6 +641,7 @@ async def test_message_intake_voice_safe_presentation_decoupling(tmp_path: Path,
     await intake.handle_message(msg, bot=bot)
 
     on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     expected_envelope = (
         '<context source="telegram" sender="unknown" chat_type="private" '
@@ -2356,6 +2360,7 @@ async def test_message_intake_handle_message_env_02_single_document_envelope_syn
     await intake.handle_message(msg, bot=bot)
 
     on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     expected_path = (uploads_dir / "schema.sql").resolve()
     expected_envelope = (
@@ -2403,6 +2408,7 @@ async def test_message_intake_handle_message_env_02_single_photo_envelope_synthe
     await intake.handle_message(msg, bot=bot)
 
     on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     expected_path = (uploads_dir / "photo_photo_mock_205.jpg").resolve()
     expected_envelope = (
@@ -2450,6 +2456,7 @@ async def test_message_intake_handle_message_cfg_02_opt_out_single_media(tmp_pat
     await intake.handle_message(msg, bot=bot)
 
     on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     expected_path = (uploads_dir / "test.txt").resolve()
     assert "<context" not in prompt.prompt
@@ -2500,6 +2507,7 @@ async def test_message_intake_handle_message_env_03_voice_transcription_envelope
     await intake.handle_message(msg, bot=bot)
 
     on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     expected_envelope = (
         '<context source="telegram" sender="@carol" chat_type="supergroup" '
@@ -2822,6 +2830,7 @@ async def test_message_intake_voice_cfg_03_opt_out(tmp_path: Path, monkeypatch):
     await intake.handle_message(msg, bot=bot)
 
     on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     assert "<context" not in prompt.prompt
     assert prompt.prompt == "transcribed without metadata"
@@ -7548,6 +7557,1099 @@ setattr(
     "EDGE-DESKTOP-02",
     True,
 )
+
+
+@pytest.mark.asyncio
+async def test_message_intake_UPLOAD_01_document_photo_and_album_bound_target_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src import config, db
+
+    home_anchor = tmp_path / "home_anchor"
+    home_anchor.mkdir(parents=True)
+    home_uploads = home_anchor / ".gateway" / "uploads"
+    home_uploads.mkdir(parents=True)
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(parents=True)
+    marketing_dir = workspace_root / "marketing"
+    marketing_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    db_path = home_anchor / ".gateway" / "state.db"
+    await db.init_db(db_path)
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+        db_path=db_path,
+    )
+
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=home_uploads,
+        on_ingested=on_ingested,
+        db_path=db_path,
+    )
+
+    marketing_uploads = (marketing_dir / ".gateway" / "uploads").resolve()
+
+    # 1. Single Document upload
+    doc = MagicMock()
+    doc.file_id = "doc_file_id_42"
+    doc.file_name = "report.pdf"
+
+    msg_doc = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=101,
+        text=None,
+        caption="Q3 Marketing Report",
+        document=doc,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+    )
+
+    async def fake_doc_download(custom_path: Path) -> None:
+        custom_path.write_text("%PDF-1.4 report content", encoding="utf-8")
+
+    doc_file = MagicMock()
+    doc_file.download_to_drive = AsyncMock(side_effect=fake_doc_download)
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=doc_file)
+
+    await intake.handle_message(msg_doc, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
+    prompt_doc: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_doc_path = (marketing_uploads / "report.pdf").resolve()
+    assert prompt_doc.chat_id == -1001
+    assert prompt_doc.thread_id == 42
+    assert prompt_doc.files == (expected_doc_path,)
+    assert expected_doc_path.exists()
+    assert expected_doc_path.is_relative_to(marketing_uploads)
+    # Check directory permissions (0700)
+    assert marketing_uploads.stat().st_mode & 0o777 == 0o700
+    # PROJECT_DIR uploads directory must not contain the file
+    assert not (home_uploads / "report.pdf").exists()
+    assert list(home_uploads.glob("*.pdf")) == []
+
+    # Verify marketing_dir/.gitignore contains .gateway/
+    gitignore_path = marketing_dir / ".gitignore"
+    assert gitignore_path.exists()
+    assert ".gateway/" in gitignore_path.read_text(encoding="utf-8")
+
+    on_ingested.reset_mock()
+
+    # 2. Single Photo upload
+    photo_obj = MagicMock(file_id="photo_p42")
+    msg_photo = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=102,
+        text=None,
+        caption="Ad visual",
+        document=None,
+        photo=[photo_obj],
+        voice=None,
+        media_group_id=None,
+    )
+
+    async def fake_photo_download(custom_path: Path) -> None:
+        custom_path.write_bytes(b"\xff\xd8\xff\xe0mockjpeg")
+
+    photo_file = MagicMock()
+    photo_file.download_to_drive = AsyncMock(side_effect=fake_photo_download)
+    bot.get_file = AsyncMock(return_value=photo_file)
+
+    await intake.handle_message(msg_photo, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
+    prompt_photo: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_photo_path = (marketing_uploads / "photo_photo_p42.jpg").resolve()
+    assert prompt_photo.files == (expected_photo_path,)
+    assert expected_photo_path.exists()
+    assert expected_photo_path.is_relative_to(marketing_uploads)
+    assert not (home_uploads / "photo_photo_p42.jpg").exists()
+
+    on_ingested.reset_mock()
+
+    # 3. Multi-part album upload
+    p1 = MagicMock(file_id="album_p1")
+    p2 = MagicMock(file_id="album_p2")
+    msg_album1 = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=103,
+        text=None,
+        caption="Album caption",
+        document=None,
+        photo=[p1],
+        voice=None,
+        media_group_id="mg_mkt_42",
+    )
+    msg_album2 = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=104,
+        text=None,
+        caption=None,
+        document=None,
+        photo=[p2],
+        voice=None,
+        media_group_id="mg_mkt_42",
+    )
+
+    async def fake_album_download(custom_path: Path) -> None:
+        custom_path.write_bytes(b"album_photo_bytes")
+
+    f1 = MagicMock(download_to_drive=AsyncMock(side_effect=fake_album_download))
+    f2 = MagicMock(download_to_drive=AsyncMock(side_effect=fake_album_download))
+
+    async def get_file_dispatch(fid: str) -> MagicMock:
+        if fid == "album_p1":
+            return f1
+        return f2
+
+    bot.get_file = AsyncMock(side_effect=get_file_dispatch)
+
+    await intake.handle_message(msg_album1, bot=bot)
+    await intake.handle_message(msg_album2, bot=bot)
+
+    # Flush the album debouncer
+    key = "-1001:mg_mkt_42"
+    assert key in intake.album_debouncer.buffers
+    await intake.album_debouncer._flush_buffer(key)
+
+    on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
+    prompt_album: IngestedPrompt = on_ingested.await_args[0][0]
+    assert len(prompt_album.files) == 2
+    for file_path in prompt_album.files:
+        assert file_path.exists()
+        assert file_path.is_relative_to(marketing_uploads)
+        assert not file_path.is_relative_to(home_uploads)
+
+    # Home uploads must remain clean of topic 42 files
+    for item in home_uploads.iterdir():
+        assert item.name == ".gitignore" or item.name not in [p.name for p in prompt_album.files]
+
+
+@pytest.mark.asyncio
+async def test_message_intake_UPLOAD_02_voice_note_bound_target_project_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src import config, db
+
+    home_anchor = tmp_path / "home_anchor"
+    home_anchor.mkdir(parents=True)
+    home_uploads = home_anchor / ".gateway" / "uploads"
+    home_uploads.mkdir(parents=True)
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(parents=True)
+    marketing_dir = workspace_root / "marketing"
+    marketing_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    monkeypatch.setattr(config, "ENABLE_VOICE", True)
+
+    db_path = home_anchor / ".gateway" / "state.db"
+    await db.init_db(db_path)
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+        db_path=db_path,
+    )
+
+    marketing_uploads = (marketing_dir / ".gateway" / "uploads").resolve()
+
+    observed_audio_path: Path | None = None
+    file_existed_during_transcription = False
+
+    async def fake_transcriber(audio_path: Path) -> str:
+        nonlocal observed_audio_path, file_existed_during_transcription
+        observed_audio_path = audio_path
+        file_existed_during_transcription = audio_path.exists()
+        return "Transcribed voice command for marketing"
+
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=home_uploads,
+        on_ingested=on_ingested,
+        transcriber=fake_transcriber,
+        db_path=db_path,
+    )
+
+    voice_obj = MagicMock(file_id="voice_fid_99")
+    status_msg = MagicMock(edit_text=AsyncMock())
+    msg_voice = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=202,
+        text=None,
+        caption=None,
+        document=None,
+        photo=None,
+        voice=voice_obj,
+        media_group_id=None,
+        reply_text=AsyncMock(return_value=status_msg),
+    )
+
+    async def fake_voice_download(custom_path: Path) -> None:
+        custom_path.write_bytes(b"mock_ogg_voice_content")
+
+    v_file = MagicMock(download_to_drive=AsyncMock(side_effect=fake_voice_download))
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=v_file)
+
+    await intake.handle_message(msg_voice, bot=bot)
+
+    # 1. Voice downloaded to marketing uploads
+    expected_voice_path = (marketing_uploads / "voice_voice_fid_99.oga").resolve()
+    assert observed_audio_path == expected_voice_path
+    assert file_existed_during_transcription is True
+    assert observed_audio_path.is_relative_to(marketing_uploads)
+    assert not observed_audio_path.is_relative_to(home_uploads)
+
+    # 2. File unlinked post-transcription without leaving orphaned files
+    assert not expected_voice_path.exists()
+    assert list(marketing_uploads.glob("voice_*")) == []
+    assert list(home_uploads.glob("voice_*")) == []
+
+    # 3. Prompt dispatched to on_ingested with transcribed text and empty files tuple
+    on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    assert prompt.chat_id == -1001
+    assert prompt.thread_id == 42
+    assert "Transcribed voice command for marketing" in prompt.prompt
+    assert prompt.files == ()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_UPLOAD_01_lock_single_project_routes_to_home_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src import config, db
+
+    home_anchor = tmp_path / "home_anchor"
+    home_anchor.mkdir(parents=True)
+    home_uploads = home_anchor / ".gateway" / "uploads"
+    home_uploads.mkdir(parents=True)
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(parents=True)
+    marketing_dir = workspace_root / "marketing"
+    marketing_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", True)
+
+    db_path = home_anchor / ".gateway" / "state.db"
+    await db.init_db(db_path)
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+        db_path=db_path,
+    )
+
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=home_uploads,
+        on_ingested=on_ingested,
+        db_path=db_path,
+    )
+
+    doc = MagicMock(file_id="doc_lock_test", file_name="notes.txt")
+    msg = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=301,
+        text=None,
+        caption="Locked test",
+        document=doc,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+    )
+
+    async def fake_download(custom_path: Path) -> None:
+        custom_path.write_text("hello", encoding="utf-8")
+
+    doc_file = MagicMock(download_to_drive=AsyncMock(side_effect=fake_download))
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=doc_file)
+
+    await intake.handle_message(msg, bot=bot)
+
+    on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_path = (home_uploads / "notes.txt").resolve()
+    assert prompt.files == (expected_path,)
+    assert expected_path.exists()
+    assert not (marketing_dir / ".gateway" / "uploads").exists()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_UPLOAD_01_missing_bound_target_directory_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src import config, db
+
+    home_anchor = tmp_path / "home_anchor"
+    home_anchor.mkdir(parents=True)
+    home_uploads = home_anchor / ".gateway" / "uploads"
+    home_uploads.mkdir(parents=True)
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(parents=True)
+    # Target directory is NOT created on disk
+    deleted_dir = workspace_root / "deleted_project"
+
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    db_path = home_anchor / ".gateway" / "state.db"
+    await db.init_db(db_path)
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Deleted Topic",
+        workspace_path=str(deleted_dir),
+        db_path=db_path,
+    )
+
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=home_uploads,
+        on_ingested=on_ingested,
+        db_path=db_path,
+    )
+
+    # Calling resolve_topic_storage directly must raise FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        await intake.resolve_topic_storage(-1001, 42)
+
+    # Missing directory must NOT be created
+    assert not deleted_dir.exists()
+
+    # When handling a message, it fails closed with an error notice and does not write to home anchor
+    msg = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=302,
+        text=None,
+        caption="Upload to deleted",
+        document=MagicMock(file_id="doc_del", file_name="file.txt"),
+        photo=None,
+        voice=None,
+        media_group_id=None,
+        reply_text=AsyncMock(),
+    )
+
+    await intake.handle_message(msg, bot=MagicMock())
+
+    # User received error notice
+    msg.reply_text.assert_awaited_once()
+    assert "inaccessible or invalid" in msg.reply_text.call_args[0][0]
+
+    # No prompt ingested and home uploads remain completely empty
+    on_ingested.assert_not_called()
+    assert not (deleted_dir).exists()
+    assert list(home_uploads.glob("file.txt")) == []
+
+
+@pytest.mark.asyncio
+async def test_message_intake_UPLOAD_02_voice_cleanup_on_transcription_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src import config, db
+
+    home_anchor = tmp_path / "home_anchor"
+    home_anchor.mkdir(parents=True)
+    home_uploads = home_anchor / ".gateway" / "uploads"
+    home_uploads.mkdir(parents=True)
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(parents=True)
+    marketing_dir = workspace_root / "marketing"
+    marketing_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    monkeypatch.setattr(config, "ENABLE_VOICE", True)
+
+    db_path = home_anchor / ".gateway" / "state.db"
+    await db.init_db(db_path)
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+        db_path=db_path,
+    )
+
+    marketing_uploads = (marketing_dir / ".gateway" / "uploads").resolve()
+
+    async def failing_transcriber(audio_path: Path) -> str:
+        assert audio_path.exists()
+        raise RuntimeError("STT Engine Crashed")
+
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=home_uploads,
+        on_ingested=on_ingested,
+        transcriber=failing_transcriber,
+        db_path=db_path,
+    )
+
+    voice_obj = MagicMock(file_id="voice_fail_42")
+    status_msg = MagicMock(edit_text=AsyncMock())
+    msg_voice = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=402,
+        text=None,
+        caption=None,
+        document=None,
+        photo=None,
+        voice=voice_obj,
+        media_group_id=None,
+        reply_text=AsyncMock(return_value=status_msg),
+    )
+
+    async def fake_voice_download(custom_path: Path) -> None:
+        custom_path.write_bytes(b"mock_ogg_voice_content")
+
+    v_file = MagicMock(download_to_drive=AsyncMock(side_effect=fake_voice_download))
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=v_file)
+
+    await intake.handle_message(msg_voice, bot=bot)
+
+    # Voice file must be unlinked despite transcription failure
+    assert list(marketing_uploads.glob("voice_*")) == []
+    assert list(home_uploads.glob("voice_*")) == []
+    # Status bubble updated with error
+    status_msg.edit_text.assert_awaited_once()
+    assert "Failed to transcribe audio" in status_msg.edit_text.call_args[0][0]
+    on_ingested.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_message_intake_EDGE_UPLOAD_01_concurrent_multi_part_albums_and_documents_across_topics_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-UPLOAD-01] Concurrent multi-part albums and documents across differently bound Topics do not bleed."""
+    from src import config, db
+
+    home_anchor = tmp_path / "home_anchor"
+    home_anchor.mkdir(parents=True)
+    home_uploads = home_anchor / ".gateway" / "uploads"
+    home_uploads.mkdir(parents=True)
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(parents=True)
+    marketing_dir = workspace_root / "marketing"
+    marketing_dir.mkdir(parents=True)
+    backend_dir = workspace_root / "backend"
+    backend_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    db_path = home_anchor / ".gateway" / "state.db"
+    await db.init_db(db_path)
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+        db_path=db_path,
+    )
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=43,
+        topic_name="Backend",
+        workspace_path=str(backend_dir),
+        db_path=db_path,
+    )
+
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=home_uploads,
+        on_ingested=on_ingested,
+        db_path=db_path,
+        debounce_window=0.6,
+    )
+
+    marketing_uploads = (marketing_dir / ".gateway" / "uploads").resolve()
+    backend_uploads = (backend_dir / ".gateway" / "uploads").resolve()
+
+    # Topic 42 Album messages
+    doc_mkt = MagicMock(file_id="doc_mkt_plan", file_name="plan.pdf")
+    msg_mkt_album_1 = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=201,
+        text=None,
+        caption="Marketing Album Part 1",
+        document=doc_mkt,
+        photo=None,
+        voice=None,
+        media_group_id="mg_mkt",
+    )
+    photo_mkt = MagicMock(file_id="photo_mkt_img")
+    msg_mkt_album_2 = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=202,
+        text=None,
+        caption=None,
+        document=None,
+        photo=[photo_mkt],
+        voice=None,
+        media_group_id="mg_mkt",
+    )
+
+    # Topic 42 Standalone Document
+    doc_mkt_single = MagicMock(file_id="doc_mkt_notes", file_name="standalone_mkt.txt")
+    msg_mkt_single = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=203,
+        text=None,
+        caption="Marketing notes",
+        document=doc_mkt_single,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+    )
+
+    # Topic 43 Album messages
+    doc_be = MagicMock(file_id="doc_be_schema", file_name="schema.sql")
+    msg_be_album_1 = MagicMock(
+        chat_id=-1001,
+        message_thread_id=43,
+        message_id=301,
+        text=None,
+        caption="Backend Album Part 1",
+        document=doc_be,
+        photo=None,
+        voice=None,
+        media_group_id="mg_be",
+    )
+    photo_be = MagicMock(file_id="photo_be_img")
+    msg_be_album_2 = MagicMock(
+        chat_id=-1001,
+        message_thread_id=43,
+        message_id=302,
+        text=None,
+        caption=None,
+        document=None,
+        photo=[photo_be],
+        voice=None,
+        media_group_id="mg_be",
+    )
+
+    # Topic 43 Standalone Document
+    doc_be_single = MagicMock(file_id="doc_be_conf", file_name="standalone_be.json")
+    msg_be_single = MagicMock(
+        chat_id=-1001,
+        message_thread_id=43,
+        message_id=303,
+        text=None,
+        caption="Backend config",
+        document=doc_be_single,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+    )
+
+    # Fake bot downloader dispatch
+    async def fake_download(custom_path: Path) -> None:
+        custom_path.write_text(f"content of {custom_path.name}", encoding="utf-8")
+
+    async def get_file_dispatch(file_id: str) -> MagicMock:
+        mock_file = MagicMock()
+        mock_file.download_to_drive = AsyncMock(side_effect=fake_download)
+        return mock_file
+
+    bot = MagicMock()
+    bot.get_file = AsyncMock(side_effect=get_file_dispatch)
+
+    # WHEN processed concurrently across topics
+    await asyncio.gather(
+        intake.handle_message(msg_mkt_album_1, bot=bot),
+        intake.handle_message(msg_be_album_1, bot=bot),
+        intake.handle_message(msg_mkt_album_2, bot=bot),
+        intake.handle_message(msg_be_album_2, bot=bot),
+        intake.handle_message(msg_mkt_single, bot=bot),
+        intake.handle_message(msg_be_single, bot=bot),
+    )
+
+    # Flush both album buffers
+    key_mkt = "-1001:mg_mkt"
+    key_be = "-1001:mg_be"
+    assert key_mkt in intake.album_debouncer.buffers
+    assert key_be in intake.album_debouncer.buffers
+
+    await intake.album_debouncer._flush_buffer(key_mkt)
+    await intake.album_debouncer._flush_buffer(key_be)
+
+    # Verify marketing directory content
+    mkt_files = {p.name for p in marketing_uploads.iterdir() if p.name != ".gitignore"}
+    assert "plan.pdf" in mkt_files
+    assert "photo_photo_mkt_img.jpg" in mkt_files
+    assert "standalone_mkt.txt" in mkt_files
+    # None of topic 43 files bleed into marketing
+    assert "schema.sql" not in mkt_files
+    assert "photo_photo_be_img.jpg" not in mkt_files
+    assert "standalone_be.json" not in mkt_files
+
+    # Verify backend directory content
+    be_files = {p.name for p in backend_uploads.iterdir() if p.name != ".gitignore"}
+    assert "schema.sql" in be_files
+    assert "photo_photo_be_img.jpg" in be_files
+    assert "standalone_be.json" in be_files
+    # None of topic 42 files bleed into backend
+    assert "plan.pdf" not in be_files
+    assert "photo_photo_mkt_img.jpg" not in be_files
+    assert "standalone_mkt.txt" not in be_files
+
+    # Verify home anchor uploads remain completely clean
+    home_files = {p.name for p in home_uploads.iterdir() if p.name != ".gitignore"}
+    assert home_files == set()
+
+    # Verify on_ingested calls have strict topic isolation
+    assert on_ingested.await_count >= 4
+    for call in on_ingested.await_args_list:
+        ingested: IngestedPrompt = call[0][0]
+        if ingested.thread_id == 42:
+            for file_path in ingested.files:
+                assert file_path.is_relative_to(marketing_uploads)
+                assert not file_path.is_relative_to(backend_uploads)
+                assert not file_path.is_relative_to(home_uploads)
+        elif ingested.thread_id == 43:
+            for file_path in ingested.files:
+                assert file_path.is_relative_to(backend_uploads)
+                assert not file_path.is_relative_to(marketing_uploads)
+                assert not file_path.is_relative_to(home_uploads)
+
+    # Verify .gitignore on both target projects
+    mkt_gi = marketing_dir / ".gitignore"
+    assert mkt_gi.exists()
+    assert ".gateway/" in mkt_gi.read_text(encoding="utf-8")
+
+    be_gi = backend_dir / ".gitignore"
+    assert be_gi.exists()
+    assert ".gateway/" in be_gi.read_text(encoding="utf-8")
+
+
+setattr(
+    test_message_intake_EDGE_UPLOAD_01_concurrent_multi_part_albums_and_documents_across_topics_isolation,
+    "EDGE-UPLOAD-01",
+    True,
+)
+setattr(
+    test_message_intake_EDGE_UPLOAD_01_concurrent_multi_part_albums_and_documents_across_topics_isolation,
+    "EDGE_UPLOAD_01",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_message_intake_ERR_UPLOAD_01_readonly_gitignore_warning_allows_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """[ERR-UPLOAD-01] Read-only .gitignore records warning log and document upload proceeds normally."""
+    import logging
+    from src import config, db
+
+    home_anchor = tmp_path / "home_anchor"
+    home_anchor.mkdir(parents=True)
+    home_uploads = home_anchor / ".gateway" / "uploads"
+    home_uploads.mkdir(parents=True)
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(parents=True)
+    marketing_dir = workspace_root / "marketing"
+    marketing_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    db_path = home_anchor / ".gateway" / "state.db"
+    await db.init_db(db_path)
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Marketing",
+        workspace_path=str(marketing_dir),
+        db_path=db_path,
+    )
+
+    on_ingested = AsyncMock()
+    intake = MessageIntake(
+        uploads_dir=home_uploads,
+        on_ingested=on_ingested,
+        db_path=db_path,
+    )
+
+    # Monkeypatch ensure_project_gateway_gitignore to raise PermissionError internally or fail write_text
+    orig_write = Path.write_text
+
+    def failing_write_text(self_path: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if self_path.name == ".gitignore" and self_path.parent == marketing_dir:
+            raise PermissionError("Permission denied: read-only .gitignore")
+        return orig_write(self_path, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing_write_text)
+
+    doc = MagicMock(file_id="doc_ro_1", file_name="report_ro.pdf")
+    msg_doc = MagicMock(
+        chat_id=-1001,
+        message_thread_id=42,
+        message_id=501,
+        text=None,
+        caption="Read-only test document",
+        document=doc,
+        photo=None,
+        voice=None,
+        media_group_id=None,
+    )
+
+    async def fake_doc_download(custom_path: Path) -> None:
+        custom_path.write_text("%PDF-1.4 content", encoding="utf-8")
+
+    doc_file = MagicMock(download_to_drive=AsyncMock(side_effect=fake_doc_download))
+    bot = MagicMock()
+    bot.get_file = AsyncMock(return_value=doc_file)
+
+    with caplog.at_level(logging.WARNING):
+        await intake.handle_message(msg_doc, bot=bot)
+
+    # Warning log was recorded on agy-telemote logger
+    assert "Failed to ensure .gateway/ in .gitignore" in caplog.text
+    assert "Permission denied" in caplog.text
+    assert any(
+        record.name == "agy-telemote"
+        and "Failed to ensure .gateway/ in .gitignore" in record.message
+        for record in caplog.records
+    )
+
+    # Upload succeeded despite gitignore warning
+    on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
+    prompt: IngestedPrompt = on_ingested.await_args[0][0]
+    expected_path = (marketing_dir / ".gateway" / "uploads" / "report_ro.pdf").resolve()
+    assert prompt.files == (expected_path,)
+    assert expected_path.exists()
+    assert expected_path.is_relative_to(marketing_dir / ".gateway" / "uploads")
+
+    # Also verify with a real filesystem read-only (chmod 0444) .gitignore without monkeypatching write_text
+    monkeypatch.undo()  # Revert write_text monkeypatch
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    real_ro_dir = workspace_root / "real_ro_project"
+    real_ro_dir.mkdir(parents=True)
+    real_gitignore = real_ro_dir / ".gitignore"
+    real_gitignore.write_text("# initial rules\n", encoding="utf-8")
+    real_gitignore.chmod(0o444)
+
+    try:
+        await db.save_topic(
+            chat_id=-1001,
+            thread_id=44,
+            topic_name="RealRO",
+            workspace_path=str(real_ro_dir),
+            db_path=db_path,
+        )
+
+        on_ingested.reset_mock()
+        caplog.clear()
+
+        doc_real = MagicMock(file_id="doc_real_ro", file_name="real_report.pdf")
+        msg_real = MagicMock(
+            chat_id=-1001,
+            message_thread_id=44,
+            message_id=502,
+            text=None,
+            caption="Real read-only chmod 0444 test",
+            document=doc_real,
+            photo=None,
+            voice=None,
+            media_group_id=None,
+        )
+
+        async def fake_real_download(custom_path: Path) -> None:
+            custom_path.write_text("%PDF-1.4 real", encoding="utf-8")
+
+        real_file = MagicMock(download_to_drive=AsyncMock(side_effect=fake_real_download))
+        bot.get_file = AsyncMock(return_value=real_file)
+
+        with caplog.at_level(logging.WARNING):
+            await intake.handle_message(msg_real, bot=bot)
+
+        # Warning log was recorded on agy-telemote logger
+        assert any(
+            record.name == "agy-telemote"
+            and "Failed to ensure .gateway/ in .gitignore" in record.message
+            for record in caplog.records
+        )
+        assert on_ingested.await_count == 1
+        assert on_ingested.await_args is not None
+        real_prompt: IngestedPrompt = on_ingested.await_args[0][0]
+        expected_real_path = (real_ro_dir / ".gateway" / "uploads" / "real_report.pdf").resolve()
+        assert real_prompt.files == (expected_real_path,)
+        assert expected_real_path.exists()
+    finally:
+        real_gitignore.chmod(0o644)
+
+
+setattr(
+    test_message_intake_ERR_UPLOAD_01_readonly_gitignore_warning_allows_upload,
+    "ERR-UPLOAD-01",
+    True,
+)
+setattr(
+    test_message_intake_ERR_UPLOAD_01_readonly_gitignore_warning_allows_upload,
+    "ERR_UPLOAD_01",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_message_intake_ERR_UPLOAD_02_deleted_or_unwritable_target_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ERR-UPLOAD-02] Externally deleted bound directory or unwritable uploads directory fails closed."""
+    from src import config, db
+    from src.handlers import messages
+
+    home_anchor = tmp_path / "home_anchor"
+    home_anchor.mkdir(parents=True)
+    home_uploads = home_anchor / ".gateway" / "uploads"
+    home_uploads.mkdir(parents=True)
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(parents=True)
+    marketing_dir = workspace_root / "marketing"
+    # Note: marketing_dir is NOT created on disk (simulating externally deleted target)
+
+    backend_dir = workspace_root / "backend"
+    backend_dir.mkdir(parents=True)
+    backend_uploads = backend_dir / ".gateway" / "uploads"
+    backend_uploads.mkdir(parents=True)
+    # Make uploads directory unwritable
+    backend_uploads.chmod(0o555)
+
+    try:
+        monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+        monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+        monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+        monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+        monkeypatch.setattr(config, "GATEWAY_DIR", home_anchor / ".gateway")
+
+        db_path = home_anchor / ".gateway" / "state.db"
+        monkeypatch.setattr(config, "DB_PATH", db_path)
+        await db.init_db(db_path)
+        await db.save_topic(
+            chat_id=-1001,
+            thread_id=42,
+            topic_name="Marketing",
+            workspace_path=str(marketing_dir),
+            db_path=db_path,
+        )
+        await db.save_topic(
+            chat_id=-1001,
+            thread_id=43,
+            topic_name="Backend",
+            workspace_path=str(backend_dir),
+            db_path=db_path,
+        )
+
+        on_ingested = AsyncMock()
+        intake = MessageIntake(
+            uploads_dir=home_uploads,
+            on_ingested=on_ingested,
+            db_path=db_path,
+        )
+
+        bot = MagicMock()
+        bot.set_message_reaction = AsyncMock()
+
+        # 1. Document upload to deleted target project (Topic 42)
+        doc_msg = MagicMock(
+            chat_id=-1001,
+            message_thread_id=42,
+            message_id=601,
+            text=None,
+            caption="Upload to deleted",
+            document=MagicMock(file_id="doc_del_1", file_name="invoice.pdf"),
+            photo=None,
+            voice=None,
+            media_group_id=None,
+            reply_text=AsyncMock(),
+        )
+        await intake.handle_message(doc_msg, bot=bot)
+        doc_msg.reply_text.assert_awaited_once()
+        assert "inaccessible or invalid" in doc_msg.reply_text.call_args[0][0]
+        bot.set_message_reaction.assert_awaited_with(chat_id=-1001, message_id=601, reaction=[])
+        assert not marketing_dir.exists()
+        assert list(home_uploads.glob("invoice.pdf")) == []
+        on_ingested.assert_not_called()
+
+        # 2. Photo upload to deleted target project (Topic 42)
+        bot.set_message_reaction.reset_mock()
+        photo_msg = MagicMock(
+            chat_id=-1001,
+            message_thread_id=42,
+            message_id=602,
+            text=None,
+            caption="Photo to deleted",
+            document=None,
+            photo=[MagicMock(file_id="photo_del_1")],
+            voice=None,
+            media_group_id=None,
+            reply_text=AsyncMock(),
+        )
+        await intake.handle_message(photo_msg, bot=bot)
+        photo_msg.reply_text.assert_awaited_once()
+        assert "inaccessible or invalid" in photo_msg.reply_text.call_args[0][0]
+        bot.set_message_reaction.assert_awaited_with(chat_id=-1001, message_id=602, reaction=[])
+        assert not marketing_dir.exists()
+        assert list(home_uploads.glob("photo_*.jpg")) == []
+        on_ingested.assert_not_called()
+
+        # 3. Voice note upload to deleted target project (Topic 42)
+        bot.set_message_reaction.reset_mock()
+        status_msg = MagicMock(edit_text=AsyncMock())
+        voice_msg = MagicMock(
+            chat_id=-1001,
+            message_thread_id=42,
+            message_id=603,
+            text=None,
+            caption=None,
+            document=None,
+            photo=None,
+            voice=MagicMock(file_id="voice_del_1"),
+            media_group_id=None,
+            reply_text=AsyncMock(return_value=status_msg),
+        )
+        await intake.handle_message(voice_msg, bot=bot)
+        status_msg.edit_text.assert_awaited_once()
+        assert "inaccessible or invalid" in status_msg.edit_text.call_args[0][0]
+        bot.set_message_reaction.assert_awaited_with(chat_id=-1001, message_id=603, reaction=[])
+        assert not marketing_dir.exists()
+        assert list(home_uploads.glob("voice_*.ogg")) == []
+        on_ingested.assert_not_called()
+
+        # 4. Unwritable uploads directory (Topic 43)
+        bot.set_message_reaction.reset_mock()
+        doc_unwritable = MagicMock(
+            chat_id=-1001,
+            message_thread_id=43,
+            message_id=604,
+            text=None,
+            caption="Upload to unwritable",
+            document=MagicMock(file_id="doc_ro_2", file_name="secret.pdf"),
+            photo=None,
+            voice=None,
+            media_group_id=None,
+            reply_text=AsyncMock(),
+        )
+        await intake.handle_message(doc_unwritable, bot=bot)
+        doc_unwritable.reply_text.assert_awaited_once()
+        assert "inaccessible or invalid" in doc_unwritable.reply_text.call_args[0][0]
+        bot.set_message_reaction.assert_awaited_with(chat_id=-1001, message_id=604, reaction=[])
+        assert list(home_uploads.glob("secret.pdf")) == []
+        assert list(backend_uploads.glob("secret.pdf")) == []
+        on_ingested.assert_not_called()
+
+        # 5. Through message_router flow
+        bot.set_message_reaction.reset_mock()
+        monkeypatch.setattr(config, "is_user_allowed", lambda uid: True)
+        monkeypatch.setattr(messages, "get_intake", lambda: intake)
+        update = MagicMock()
+        update.effective_chat.id = -1001
+        update.effective_chat.type = "supergroup"
+        update.effective_chat.is_forum = True
+        update.effective_user.id = 999
+        doc_msg_router = MagicMock(
+            chat_id=-1001,
+            message_thread_id=42,
+            message_id=605,
+            text=None,
+            caption="Router upload",
+            document=MagicMock(file_id="doc_del_2", file_name="plan.pdf"),
+            photo=None,
+            voice=None,
+            media_group_id=None,
+            reply_text=AsyncMock(),
+            forum_topic_created=False,
+            forum_topic_edited=False,
+            forum_topic_closed=False,
+        )
+        update.message = doc_msg_router
+        context = MagicMock(bot=bot)
+
+        await messages.message_router(update, context)
+        # Reaction was set to ⚡ and then cleared with []
+        reaction_calls = bot.set_message_reaction.call_args_list
+        assert len(reaction_calls) >= 2
+        # Initial was ⚡
+        assert reaction_calls[0][1]["reaction"][0].emoji == "⚡"
+        # Final was cleared
+        assert reaction_calls[-1][1]["reaction"] == []
+    finally:
+        backend_uploads.chmod(0o700)
+
+
+setattr(
+    test_message_intake_ERR_UPLOAD_02_deleted_or_unwritable_target_fails_closed,
+    "ERR-UPLOAD-02",
+    True,
+)
+setattr(
+    test_message_intake_ERR_UPLOAD_02_deleted_or_unwritable_target_fails_closed,
+    "ERR_UPLOAD_02",
+    True,
+)
+
+
+
+
 
 
 

@@ -556,15 +556,26 @@ class TopicQueue:
         raw_ws = topic.get("workspace_path", "") if topic else ""
         project_root = Path(config.PROJECT_DIR).resolve()
         workspace = str(project_root)
+
         if raw_ws:
             try:
-                ws_path = Path(raw_ws).resolve()
-                if ws_path.is_dir() and (
-                    ws_path == project_root or ws_path.is_relative_to(project_root)
-                ):
-                    workspace = str(ws_path)
+                candidate = Path(raw_ws).resolve()
             except Exception:
+                candidate = None
+
+            if candidate == project_root:
+                # [EDGE-TURN-BIND-01]: Default Home Anchor execution
                 workspace = str(project_root)
+            elif getattr(config, "LOCK_SINGLE_PROJECT", False):
+                if candidate is not None and candidate.is_dir() and (
+                    candidate == project_root or candidate.is_relative_to(project_root)
+                ):
+                    workspace = str(candidate)
+                else:
+                    workspace = str(project_root)
+            else:
+                workspace = str(raw_ws).strip()
+
         model = topic.get("model", config.DEFAULT_MODEL) if topic else config.DEFAULT_MODEL
         effort = (
             topic.get("effort")
@@ -711,6 +722,8 @@ class TopicQueue:
             task = self._active_tasks.get(key)
             if task and not task.done():
                 return True
+            if key in self._active_turns:
+                return True
         return False
 
     def queue_size(self, thread_id: int, chat_id: Optional[int] = None) -> int:
@@ -720,6 +733,10 @@ class TopicQueue:
             if q:
                 total += q.qsize()
         return total
+
+    def is_topic_busy(self, thread_id: int, chat_id: Optional[int] = None) -> bool:
+        """Return True if a turn is actively running or queued in the topic."""
+        return self.is_active(thread_id, chat_id=chat_id) or self.queue_size(thread_id, chat_id=chat_id) > 0
 
     def count(self) -> int:
         return sum(1 for t in self._active_tasks.values() if not t.done())
