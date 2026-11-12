@@ -1208,7 +1208,6 @@ class TurnRunner:
             except Exception as exc:
                 containment_err = str(exc)
 
-        # Check directory read and execute permissions if resolved without error
         if containment_err is None and permission_err is None and missing_err is None and target_dir is not None:
             try:
                 if not os.access(target_dir, os.R_OK | os.X_OK):

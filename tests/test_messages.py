@@ -669,6 +669,7 @@ async def test_process_agent_prompt_workspace_custom_vs_default(tmp_path, monkey
     monkeypatch.setattr(config, "PROJECT_DIR", default_dir)
     monkeypatch.setattr(config, "GATEWAY_DIR", default_dir / ".gateway")
     monkeypatch.setattr(config, "UPLOADS_DIR", default_dir / ".gateway" / "uploads")
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", True)
 
     recorded_cwds = []
 

@@ -22,6 +22,14 @@ from src.turn_runner import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _allow_test_workspaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src import config
+    roots = list(config.ALLOWED_WORKSPACE_ROOTS)
+    if tmp_path.parent not in roots:
+        roots.append(tmp_path.parent)
+        monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", tuple(roots))
+
 
 def test_progress_sink_protocol_conformance():
     sink = InMemoryProgressSink()

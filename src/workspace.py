@@ -5,7 +5,7 @@ from pathlib import Path
 import secrets
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 import unicodedata
 
 from src import config
@@ -58,6 +58,17 @@ class PendingBindRequest:
             object.__setattr__(self, "target_path", Path(self.target_path))
 
 
+class _DualTrackerMethod:
+    """Descriptor delegating to instance method when called on instance or to default tracker on class."""
+
+    def __init__(self, method_name: str) -> None:
+        self.method_name = method_name
+
+    def __get__(self, instance: Optional["PendingBindTracker"], owner: type["PendingBindTracker"]) -> Any:
+        target = instance if instance is not None else owner.get_default()
+        return getattr(target, self.method_name)
+
+
 class PendingBindTracker:
     """In-memory ephemeral tracker for missing-directory Confirmation Gates with 5-minute TTL."""
 
@@ -76,14 +87,6 @@ class PendingBindTracker:
         self._requests: dict[str, PendingBindRequest] = {}
         self._consumed_tokens: dict[str, float] = {}
         self._lock = threading.RLock()
-        self.register = self.register_request  # type: ignore[assignment]
-        self.get = self.get_request  # type: ignore[assignment]
-        self.consume = self.consume_request  # type: ignore[assignment]
-        self.remove = self.remove_request  # type: ignore[assignment]
-        self.clear = self.clear_requests  # type: ignore[assignment]
-        self.get_pending = self.get_pending_request  # type: ignore[assignment]
-        self.is_consumed = self.is_consumed_token  # type: ignore[assignment]
-        self.prune_expired = self.prune_expired_requests  # type: ignore[assignment]
 
     @classmethod
     def get_default(cls) -> "PendingBindTracker":
@@ -189,50 +192,14 @@ class PendingBindTracker:
             del self._consumed_tokens[t]
         return len(expired)
 
-    @classmethod
-    def register(
-        cls,
-        chat_id: int,
-        thread_id: int,
-        user_id: int,
-        target_path: Path | str,
-        token: Optional[str] = None,
-    ) -> PendingBindRequest:
-        return cls.get_default().register_request(
-            chat_id=chat_id,
-            thread_id=thread_id,
-            user_id=user_id,
-            target_path=target_path,
-            token=token,
-        )
-
-    @classmethod
-    def get(cls, token: str) -> Optional[PendingBindRequest]:
-        return cls.get_default().get_request(token)
-
-    @classmethod
-    def consume(cls, token: str) -> Optional[PendingBindRequest]:
-        return cls.get_default().consume_request(token)
-
-    @classmethod
-    def is_consumed(cls, token: str) -> bool:
-        return cls.get_default().is_consumed_token(token)
-
-    @classmethod
-    def remove(cls, token: str) -> Optional[PendingBindRequest]:
-        return cls.get_default().remove_request(token)
-
-    @classmethod
-    def clear(cls) -> None:
-        cls.get_default().clear_requests()
-
-    @classmethod
-    def prune_expired(cls) -> int:
-        return cls.get_default().prune_expired_requests()
-
-    @classmethod
-    def get_pending(cls, chat_id: int, thread_id: int) -> Optional[PendingBindRequest]:
-        return cls.get_default().get_pending_request(chat_id, thread_id)
+    register = _DualTrackerMethod("register_request")
+    get = _DualTrackerMethod("get_request")
+    consume = _DualTrackerMethod("consume_request")
+    is_consumed = _DualTrackerMethod("is_consumed_token")
+    remove = _DualTrackerMethod("remove_request")
+    clear = _DualTrackerMethod("clear_requests")
+    prune_expired = _DualTrackerMethod("prune_expired_requests")
+    get_pending = _DualTrackerMethod("get_pending_request")
 
 
 def _normalize_root(p: Path | str) -> Path:

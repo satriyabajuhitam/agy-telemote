@@ -898,7 +898,6 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
                 config.logger.warning("Failed to edit locked message: %s", e)
         return
 
-    # Mid-turn Start Guard: verify TopicQueue is not busy before consuming token or modifying state
     is_busy = False
     target_thread_id = int(pending_req.thread_id or 0)
     target_chat_id = int(pending_req.chat_id or 0)
@@ -938,7 +937,6 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
             config.logger.warning("Failed to answer active turn callback: %s", e)
         return
 
-    # Atomic single-use token consumption
     consumed_req = active_tracker.consume(token)
     if not consumed_req:
         try:
