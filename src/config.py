@@ -5,10 +5,34 @@ import types
 import warnings
 from pathlib import Path
 from typing import Optional
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
+
+logger = logging.getLogger("agy-telemote")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-USER_HOME_DIR = Path(os.getenv("HOME", str(Path.home())))
+
+
+def _resolve_user_home() -> Path:
+    raw_home = os.getenv("HOME")
+    if raw_home is not None and raw_home.strip():
+        try:
+            p = Path(raw_home.strip())
+            p.resolve()
+            return p
+        except (ValueError, RuntimeError) as e:
+            logger.warning(
+                "Invalid HOME environment variable %r: %s; falling back to Path.home()",
+                raw_home,
+                e,
+            )
+    try:
+        return Path.home()
+    except (ValueError, RuntimeError) as e:
+        logger.warning("Could not determine user home directory: %s; falling back to /", e)
+        return Path("/")
+
+
+USER_HOME_DIR = _resolve_user_home()
 AGY_AGENT = os.getenv("AGY_AGENT", "").strip()
 
 
@@ -26,8 +50,15 @@ def resolve_env_file(
     3. BASE_DIR / "environments" / f"{AGY_AGENT}.env" (if AGY_AGENT is set).
     4. BASE_DIR / ".env" (default / standalone fallback).
     """
-    b_dir = (base_dir if base_dir is not None else BASE_DIR).resolve()
-    h_dir = (home_dir if home_dir is not None else USER_HOME_DIR).resolve()
+    try:
+        b_dir = (base_dir if base_dir is not None else BASE_DIR).resolve()
+    except (ValueError, RuntimeError):
+        b_dir = BASE_DIR
+
+    try:
+        h_dir = (home_dir if home_dir is not None else USER_HOME_DIR).resolve()
+    except (ValueError, RuntimeError):
+        h_dir = USER_HOME_DIR
 
     # 1. Explicit CLI argument or explicit_file or AGY_ENV_FILE
     args = sys.argv[1:] if cli_args is None else cli_args
@@ -43,41 +74,82 @@ def resolve_env_file(
                 break
 
     if cli_env:
-        return Path(cli_env).expanduser().resolve()
+        try:
+            return Path(cli_env).expanduser().resolve()
+        except (ValueError, RuntimeError) as e:
+            logger.warning("Invalid CLI env file path %r: %s", cli_env, e)
+            return None
 
     if explicit_file:
-        return Path(explicit_file).expanduser().resolve()
+        try:
+            return Path(explicit_file).expanduser().resolve()
+        except (ValueError, RuntimeError) as e:
+            logger.warning("Invalid explicit env file path %r: %s", explicit_file, e)
+            return None
 
     env_var_file = os.getenv("AGY_ENV_FILE", "").strip()
     if env_var_file:
-        return Path(env_var_file).expanduser().resolve()
+        try:
+            return Path(env_var_file).expanduser().resolve()
+        except (ValueError, RuntimeError) as e:
+            logger.warning("Invalid AGY_ENV_FILE path %r: %s", env_var_file, e)
+            return None
 
     # 2 & 3. AGY_AGENT resolution
     agent_name = agent.strip() if agent is not None else os.getenv("AGY_AGENT", "").strip()
     if agent_name:
-        user_config_file = h_dir / ".config" / "agy-telemote" / f"{agent_name}.env"
-        if user_config_file.is_file():
-            return user_config_file.resolve()
+        try:
+            user_config_file = h_dir / ".config" / "agy-telemote" / f"{agent_name}.env"
+            if user_config_file.is_file():
+                return user_config_file.resolve()
+        except (ValueError, RuntimeError):
+            pass
 
-        agent_env_dir = b_dir / "environments" / f"{agent_name}.env"
-        if agent_env_dir.is_file():
-            return agent_env_dir.resolve()
+        try:
+            agent_env_dir = b_dir / "environments" / f"{agent_name}.env"
+            if agent_env_dir.is_file():
+                return agent_env_dir.resolve()
+        except (ValueError, RuntimeError):
+            pass
 
     # 4. Standalone / legacy fallback
-    default_env = b_dir / ".env"
-    if default_env.is_file():
-        return default_env.resolve()
+    try:
+        default_env = b_dir / ".env"
+        if default_env.is_file():
+            return default_env.resolve()
+    except (ValueError, RuntimeError):
+        pass
 
     return None
 
 
-# Load environment variables
-ENV_FILE = resolve_env_file()
+def _load_environment() -> Optional[Path]:
+    default_env = (BASE_DIR / ".env").resolve() if (BASE_DIR / ".env").is_file() else None
+    resolved_env = resolve_env_file()
+
+    initial_environ_keys = set(os.environ.keys())
+
+    if default_env and default_env.is_file():
+        load_dotenv(default_env, override=False)
+
+    if resolved_env and resolved_env.is_file():
+        if default_env and resolved_env.resolve() == default_env:
+            pass
+        else:
+            file_values = dotenv_values(resolved_env)
+            for key, val in file_values.items():
+                if key not in initial_environ_keys and val is not None:
+                    os.environ[key] = val
+        return resolved_env
+    elif default_env:
+        return default_env
+    else:
+        load_dotenv()
+        return None
+
+
+ENV_FILE = _load_environment()
 env_file = ENV_FILE
-if env_file and env_file.is_file():
-    load_dotenv(env_file)
-else:
-    load_dotenv()
 
 # Re-read AGY_AGENT in case it was loaded from the env file
 AGY_AGENT = os.getenv("AGY_AGENT", "").strip()
@@ -91,28 +163,52 @@ for item in _raw_allowed.split(","):
     if item.isdigit() or (item.startswith("-") and item[1:].isdigit()):
         TELEGRAM_ALLOWED_USERS.add(int(item))
 
+
 def is_user_allowed(user_id: int) -> bool:
     if not TELEGRAM_ALLOWED_USERS:
         return False
     return user_id in TELEGRAM_ALLOWED_USERS
 
+
+def _expand_path_override(raw: Optional[str], fallback: Path, var_name: str = "") -> Path:
+    try:
+        resolved_fallback = fallback.resolve()
+    except (ValueError, RuntimeError):
+        resolved_fallback = fallback
+
+    if raw is None:
+        return resolved_fallback
+    cleaned = raw.strip()
+    if not cleaned:
+        return resolved_fallback
+    try:
+        if cleaned == "~":
+            return USER_HOME_DIR.resolve()
+        if cleaned.startswith("~/"):
+            return (USER_HOME_DIR / cleaned[2:]).resolve()
+        return Path(cleaned).expanduser().resolve()
+    except (ValueError, RuntimeError) as e:
+        logger.warning(
+            "Invalid path override %r for %s: %s; falling back to %s",
+            raw,
+            var_name or "path override",
+            e,
+            resolved_fallback,
+        )
+        return resolved_fallback
+
+
 # Antigravity Settings
-_default_ws_root = Path("/srv/agy-workspaces") if Path("/srv/agy-workspaces").is_dir() else (USER_HOME_DIR / "agy-workspaces")
-_raw_project_dir = os.getenv("PROJECT_DIR", "").strip()
-PROJECT_DIR = Path(_raw_project_dir if _raw_project_dir else str(_default_ws_root / "default")).resolve()
-
-_raw_workspace_root = os.getenv("WORKSPACE_ROOT", "").strip()
-WORKSPACE_ROOT: Path = (
-    Path(_raw_workspace_root).expanduser().resolve()
-    if _raw_workspace_root
-    else _default_ws_root.resolve()
+WORKSPACE_ROOT: Path = _expand_path_override(
+    os.getenv("WORKSPACE_ROOT"),
+    (USER_HOME_DIR / "agy-workspaces").resolve(),
+    var_name="WORKSPACE_ROOT",
 )
-
-_raw_allowed_roots = os.getenv("ALLOWED_WORKSPACE_ROOTS", "").strip()
-ALLOWED_WORKSPACE_ROOTS: tuple[Path, ...] = tuple(
-    Path(p.strip()).expanduser().resolve()
-    for p in _raw_allowed_roots.split(",")
-    if p.strip()
+_default_ws_root: Path = WORKSPACE_ROOT
+PROJECT_DIR: Path = _expand_path_override(
+    os.getenv("PROJECT_DIR"),
+    (WORKSPACE_ROOT / "default").resolve(),
+    var_name="PROJECT_DIR",
 )
 
 PRIMARY_MODELS = [
@@ -170,7 +266,11 @@ ENABLE_VOICE = os.getenv("ENABLE_VOICE", "true").strip().lower() in ("true", "1"
 
 # Gateway State
 GATEWAY_DIR = PROJECT_DIR / ".gateway"
-DB_PATH = Path(os.getenv("DB_PATH", str(GATEWAY_DIR / "state.db")))
+_raw_db_path = os.getenv("DB_PATH")
+if _raw_db_path is not None and _raw_db_path.strip():
+    DB_PATH = _expand_path_override(_raw_db_path, GATEWAY_DIR / "state.db", var_name="DB_PATH")
+else:
+    DB_PATH = GATEWAY_DIR / "state.db"
 UPLOADS_DIR = GATEWAY_DIR / "uploads"
 
 # Logging
@@ -237,14 +337,156 @@ LOCK_SINGLE_PROJECT: bool = _parse_bool_env(
 )
 
 
+DANGEROUS_SYSTEM_PATHS: set[Path] = {
+    Path("/"),
+    Path("/etc"),
+    Path("/usr"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/sys"),
+    Path("/proc"),
+    Path("/dev"),
+    Path("/boot"),
+    Path("/root"),
+    Path("/var"),
+}
+if os.name == "nt":
+    _sys_root = os.environ.get("SystemRoot", "C:\\Windows")
+    if _sys_root:
+        DANGEROUS_SYSTEM_PATHS.add(Path(_sys_root))
+
+PROTECTED_SYSTEM_ROOTS: set[Path] = {
+    Path("/etc"),
+    Path("/usr"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/sys"),
+    Path("/proc"),
+    Path("/dev"),
+    Path("/boot"),
+    Path("/root"),
+}
+if os.name == "nt":
+    _sys_root = os.environ.get("SystemRoot", "C:\\Windows")
+    if _sys_root:
+        PROTECTED_SYSTEM_ROOTS.add(Path(_sys_root))
+
+
+def is_dangerous_system_path(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except (OSError, ValueError, RuntimeError):
+        resolved = path
+    if resolved == Path(resolved.anchor):
+        return True
+    if resolved in DANGEROUS_SYSTEM_PATHS or path in DANGEROUS_SYSTEM_PATHS:
+        return True
+    for dangerous in DANGEROUS_SYSTEM_PATHS:
+        try:
+            if dangerous.exists() and resolved == dangerous.resolve():
+                return True
+        except (OSError, ValueError, RuntimeError):
+            pass
+    for root in PROTECTED_SYSTEM_ROOTS:
+        try:
+            resolved_root = root.resolve() if root.exists() else root
+            if resolved == resolved_root or resolved.is_relative_to(resolved_root):
+                return True
+            if path == root or path.is_relative_to(root):
+                return True
+        except (OSError, ValueError, RuntimeError):
+            pass
+    return False
+
+
+def _parse_allowed_workspace_roots(raw_value: Optional[object]) -> tuple[Path, ...]:
+    if not raw_value:
+        return ()
+    if not isinstance(raw_value, str):
+        logger.warning(
+            "Invalid ALLOWED_WORKSPACE_ROOTS value %r; defaulting to empty tuple ()",
+            raw_value,
+        )
+        return ()
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for item in raw_value.split(","):
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        if "\x00" in cleaned:
+            logger.warning(
+                "Ignoring malformed entry in ALLOWED_WORKSPACE_ROOTS (contains null byte): %r",
+                cleaned,
+            )
+            continue
+        try:
+            if cleaned == "~":
+                candidate = USER_HOME_DIR
+            elif cleaned.startswith("~/"):
+                candidate = USER_HOME_DIR / cleaned[2:]
+            elif cleaned.startswith("~"):
+                candidate = Path(cleaned).expanduser()
+                if str(candidate).startswith("~"):
+                    logger.warning(
+                        "Ignoring unresolvable user home entry %r in ALLOWED_WORKSPACE_ROOTS",
+                        cleaned,
+                    )
+                    continue
+            else:
+                candidate = Path(cleaned)
+        except (ValueError, RuntimeError, KeyError, OSError) as e:
+            logger.warning(
+                "Ignoring malformed or unresolvable entry %r in ALLOWED_WORKSPACE_ROOTS: %s",
+                cleaned,
+                e,
+            )
+            continue
+
+        try:
+            resolved = candidate.resolve()
+        except (ValueError, RuntimeError, OSError) as e:
+            logger.warning(
+                "Ignoring unresolvable entry %r in ALLOWED_WORKSPACE_ROOTS: %s",
+                cleaned,
+                e,
+            )
+            continue
+
+        if is_dangerous_system_path(candidate) or is_dangerous_system_path(resolved):
+            logger.warning(
+                "Ignoring dangerous or protected system root %r in ALLOWED_WORKSPACE_ROOTS",
+                cleaned,
+            )
+            continue
+
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return tuple(roots)
+
+
+ALLOWED_WORKSPACE_ROOTS: tuple[Path, ...] = _parse_allowed_workspace_roots(
+    os.getenv("ALLOWED_WORKSPACE_ROOTS")
+)
+
+
 class _ConfigModule(types.ModuleType):
     @property
     def DEFAULT_WORKSPACE_ROOT(self) -> Path:
-        warnings.warn("DEFAULT_WORKSPACE_ROOT is deprecated and will be removed in Phase 3", DeprecationWarning, stacklevel=2)
+        warnings.warn(
+            "DEFAULT_WORKSPACE_ROOT is deprecated and will be removed in Phase 3",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         val = self.__dict__.get("_custom_DEFAULT_WORKSPACE_ROOT")
-        if val is not None:
-            return Path(val)
-        return PROJECT_DIR.parent if PROJECT_DIR.parent.name else _default_ws_root
+        if isinstance(val, Path):
+            return val
+        return PROJECT_DIR.parent if PROJECT_DIR.parent.name else WORKSPACE_ROOT
 
     @DEFAULT_WORKSPACE_ROOT.setter
     def DEFAULT_WORKSPACE_ROOT(self, value: Path) -> None:
@@ -256,10 +498,14 @@ class _ConfigModule(types.ModuleType):
 
     @property
     def NO_PROJECT_ID(self) -> str:
-        warnings.warn("NO_PROJECT_ID is deprecated and will be removed in Phase 2", DeprecationWarning, stacklevel=2)
+        warnings.warn(
+            "NO_PROJECT_ID is deprecated and will be removed in Phase 2",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         val = self.__dict__.get("_custom_NO_PROJECT_ID")
-        if val is not None:
-            return str(val)
+        if isinstance(val, str):
+            return val
         return "outside-of-project"
 
     @NO_PROJECT_ID.setter
@@ -269,5 +515,6 @@ class _ConfigModule(types.ModuleType):
     @NO_PROJECT_ID.deleter
     def NO_PROJECT_ID(self) -> None:
         self.__dict__.pop("_custom_NO_PROJECT_ID", None)
+
 
 sys.modules[__name__].__class__ = _ConfigModule

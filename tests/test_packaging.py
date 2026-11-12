@@ -411,7 +411,7 @@ def test_plugin_manifest_structure():
     )
 
 
-def test_plugin_rules_definition():
+def test_plugin_rules_definition_plug_02():
     """[PLUG-02] Assert assets/plugin-template/rules/AGENTS.md defines operational invariants."""
     rules_path = REPO_ROOT / "assets" / "plugin-template" / "rules" / "AGENTS.md"
     assert rules_path.is_file(), f"rules/AGENTS.md missing at {rules_path}"
@@ -420,26 +420,87 @@ def test_plugin_rules_definition():
     assert len(content.strip()) > 0, "rules/AGENTS.md must not be empty"
 
     content_lower = content.lower()
-    # 1. Single-Project Mode
-    assert "single-project mode" in content_lower or "single project mode" in content_lower, (
-        "rules/AGENTS.md must define Single-Project Mode rules"
+    # 1. Home Anchor and PROJECT_DIR storing .gateway/state.db and .env
+    assert "home anchor" in content_lower, "rules/AGENTS.md must define PROJECT_DIR as Home Anchor"
+    assert "PROJECT_DIR" in content, "rules/AGENTS.md must reference PROJECT_DIR"
+    assert ".gateway/state.db" in content, "rules/AGENTS.md must reference .gateway/state.db in Home Anchor"
+    assert ".env" in content, "rules/AGENTS.md must reference .env in Home Anchor"
+
+    # 2. Per-Topic Binding Override containment
+    assert "WORKSPACE_ROOT" in content, "rules/AGENTS.md must reference WORKSPACE_ROOT"
+    assert "ALLOWED_WORKSPACE_ROOTS" in content, "rules/AGENTS.md must reference ALLOWED_WORKSPACE_ROOTS"
+    assert "topic binding" in content_lower or "binding override" in content_lower, (
+        "rules/AGENTS.md must define Per-Topic Binding Overrides"
     )
-    # 2. Topic thread boundary awareness
+
+    # 3. Per-project upload isolation
+    assert ".gateway/uploads" in content, "rules/AGENTS.md must reference .gateway/uploads"
+    assert "upload" in content_lower, "rules/AGENTS.md must define upload isolation"
+
+    # 4. Optional strict Single-Project Mode via LOCK_SINGLE_PROJECT=true
+    assert "LOCK_SINGLE_PROJECT" in content, "rules/AGENTS.md must reference LOCK_SINGLE_PROJECT"
+    assert "single-project mode" in content_lower or "single project mode" in content_lower, (
+        "rules/AGENTS.md must document Single-Project Mode"
+    )
+
+    # 5. Shared Host Engine isolation
+    assert "shared host engine" in content_lower, "rules/AGENTS.md must define Shared Host Engine isolation"
+
+    # 6. Topic thread boundary awareness
     assert (
         "topic thread" in content_lower
         or "thread boundary" in content_lower
         or ("topic" in content_lower and "thread" in content_lower)
     ), "rules/AGENTS.md must define topic thread boundary awareness"
-    # 3. Fail-closed allowed user checking
+
+    # 7. Fail-closed allowed user checking
     assert (
         "fail-closed" in content_lower or "fail closed" in content_lower
-    ) and "allowed user" in content_lower, (
-        "rules/AGENTS.md must define fail-closed allowed user checking"
+    ) and "ALLOWED_USERS" in content, (
+        "rules/AGENTS.md must define fail-closed allowed user checking with ALLOWED_USERS"
     )
-    # 4. Background turn timeout handling
+
+    # 8. Background turn timeout handling
     assert "timeout" in content_lower and (
         "turn" in content_lower or "background" in content_lower
     ), "rules/AGENTS.md must define background turn timeout handling"
+
+
+# Backwards compatibility alias
+test_plugin_rules_definition = test_plugin_rules_definition_plug_02
+
+
+def test_plugin_rules_policy_compliance_err_plug_01():
+    """[ERR-PLUG-01] Operational rules reject unconditional single-project lock and preserve fail-closed invariants."""
+    rules_path = REPO_ROOT / "assets" / "plugin-template" / "rules" / "AGENTS.md"
+    assert rules_path.is_file(), f"rules/AGENTS.md missing at {rules_path}"
+
+    content = rules_path.read_text(encoding="utf-8")
+    content_lower = content.lower()
+
+    # Must NOT unconditionally require all topics to lock to PROJECT_DIR without acknowledging Topic Bindings and LOCK_SINGLE_PROJECT
+    assert "lock_single_project" in content_lower, (
+        "rules/AGENTS.md must acknowledge LOCK_SINGLE_PROJECT for strict single-project mode"
+    )
+    assert "topic binding" in content_lower or "binding override" in content_lower or "/bind" in content, (
+        "rules/AGENTS.md must acknowledge Topic Bindings rather than locking all topics unconditionally"
+    )
+
+    # Must retain explicit fail-closed allowed user checking
+    assert "fail-closed" in content_lower or "fail closed" in content_lower, (
+        "rules/AGENTS.md must retain explicit fail-closed security posture"
+    )
+    assert "ALLOWED_USERS" in content, (
+        "rules/AGENTS.md must retain ALLOWED_USERS checking"
+    )
+
+    # Must retain prohibition against tampering with Shared Host Engine
+    assert "shared host engine" in content_lower, (
+        "rules/AGENTS.md must retain Shared Host Engine isolation"
+    )
+    assert "tamper" in content_lower or "modify" in content_lower, (
+        "rules/AGENTS.md must prohibit modifying or tampering with shared host engine"
+    )
 
 
 def test_plugin_ops_skill_discovery():
@@ -1003,4 +1064,124 @@ def test_readme_config_doc_03():
     assert "retry" in troubleshooting_section.lower() or "timeout" in troubleshooting_section.lower(), (
         "Troubleshooting must include network retry/timeout tuning recipe"
     )
+
+
+# --- Ticket 09: Setup Wizard Non-Root Onboarding Defaults [WIZ-05] ---
+
+def test_wiz_05_install_sh_copies_env_example_mode_0600_when_env_absent(tmp_path):
+    """[WIZ-05] install.sh copies .env.example with mode 0600 when .env is absent."""
+    install_script = REPO_ROOT / "install.sh"
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    (fake_repo / "requirements.txt").touch()
+    (fake_repo / ".env.example").write_text(
+        'WORKSPACE_ROOT="~/agy-workspaces"\nPROJECT_DIR="~/agy-workspaces/default"\n'
+    )
+
+    run_cmd = f". {install_script} && setup_env {fake_repo}/.env {fake_repo}/.env.example"
+    res = subprocess.run(
+        ["bash", "-c", run_cmd],
+        cwd=fake_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    created_env = fake_repo / ".env"
+    assert created_env.is_file()
+    assert stat.S_IMODE(created_env.stat().st_mode) == 0o600
+    content = created_env.read_text()
+    assert 'WORKSPACE_ROOT="~/agy-workspaces"' in content
+    assert 'PROJECT_DIR="~/agy-workspaces/default"' in content
+
+
+def test_wiz_05_install_sh_warning_guidance_references_home_default_not_srv(tmp_path):
+    """[WIZ-05] install.sh warns referencing ~/agy-workspaces/default and NOT /srv/agy-workspaces/tele-space."""
+    install_script = REPO_ROOT / "install.sh"
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    (fake_repo / "requirements.txt").touch()
+    (fake_repo / ".env.example").write_text(
+        'WORKSPACE_ROOT="~/agy-workspaces"\nPROJECT_DIR="~/agy-workspaces/default"\n'
+    )
+    # Existing .env lacking PROJECT_DIR
+    (fake_repo / ".env").write_text('TELEGRAM_BOT_TOKEN="sample"\n')
+
+    run_cmd = f". {install_script} && setup_env {fake_repo}/.env {fake_repo}/.env.example"
+    res = subprocess.run(
+        ["bash", "-c", run_cmd],
+        cwd=fake_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    combined_output = f"{res.stdout}\n{res.stderr}"
+    assert "~/agy-workspaces/default" in combined_output
+    assert "/srv/agy-workspaces" not in combined_output
+    assert "/srv/agy-workspaces/tele-space" not in combined_output
+
+
+def test_wiz_05_install_sh_tolerates_loginctl_unavailability_without_sudo():
+    """[WIZ-05] install.sh registers user systemd units and tolerates loginctl enable-linger unavailability without sudo."""
+    install_content = (REPO_ROOT / "install.sh").read_text()
+    # Must register user-scoped units
+    assert "~/.config/systemd/user/" in install_content
+    # Must tolerate loginctl enable-linger without failing
+    assert "loginctl enable-linger" in install_content
+    assert "|| true" in install_content
+    # Must not invoke sudo for linger or service registration
+    assert "sudo systemctl" not in install_content
+    assert "sudo loginctl" not in install_content
+
+
+def test_edge_wiz_01_install_sh_preserves_existing_env_and_enforces_0600(tmp_path):
+    """[EDGE-WIZ-01] install.sh preserves pre-existing .env contents untouched and enforces 0600 permissions."""
+    install_script = REPO_ROOT / "install.sh"
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    (fake_repo / "requirements.txt").touch()
+    (fake_repo / ".env.example").write_text(
+        'WORKSPACE_ROOT="~/agy-workspaces"\nPROJECT_DIR="~/agy-workspaces/default"\nTELEGRAM_BOT_TOKEN="example_token"\n'
+    )
+
+    custom_env_content = (
+        "# Custom developer setup\n"
+        'WORKSPACE_ROOT="/srv/agy-workspaces/custom"\n'
+        'PROJECT_DIR="/srv/agy-workspaces/custom/tele-space"\n'
+        'TELEGRAM_BOT_TOKEN="secret_token_12345"\n'
+        'TELEGRAM_ALLOWED_USERS="987654321"\n'
+    )
+    env_file = fake_repo / ".env"
+    env_file.write_text(custom_env_content)
+    # Pre-condition: Set loose permissions
+    env_file.chmod(0o644)
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o644
+
+    run_cmd = f". {install_script} && setup_env {env_file} {fake_repo}/.env.example"
+    res = subprocess.run(
+        ["bash", "-c", run_cmd],
+        cwd=fake_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    assert "File " in res.stdout and "sudah ada" in res.stdout
+    # Must enforce 0600 permissions
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    # Must preserve exact pre-existing content untouched
+    assert env_file.read_text() == custom_env_content
+
+    # Also verify default invocation without positional args: setup_env
+    env_file.chmod(0o666)
+    run_cmd_default = f". {install_script} && setup_env"
+    res_default = subprocess.run(
+        ["bash", "-c", run_cmd_default],
+        cwd=fake_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert res_default.returncode == 0
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert env_file.read_text() == custom_env_content
+
+
 

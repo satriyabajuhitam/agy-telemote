@@ -8479,8 +8479,10 @@ async def test_message_intake_ERR_UPLOAD_02_deleted_or_unwritable_target_fails_c
         monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
         monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
         monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+        monkeypatch.setattr(config, "GATEWAY_DIR", home_anchor / ".gateway")
 
         db_path = home_anchor / ".gateway" / "state.db"
+        monkeypatch.setattr(config, "DB_PATH", db_path)
         await db.init_db(db_path)
         await db.save_topic(
             chat_id=-1001,

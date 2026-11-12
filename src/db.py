@@ -77,6 +77,11 @@ def ensure_gateway_directory(project_dir: Path):
 
     gateway_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     uploads_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(gateway_dir, 0o700)
+        os.chmod(uploads_dir, 0o700)
+    except OSError:
+        pass
 
     gitignore_path = project_dir / ".gitignore"
     ignores = []
