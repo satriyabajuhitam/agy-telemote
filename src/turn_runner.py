@@ -1146,38 +1146,57 @@ class TurnRunner:
         sess.effort = selected_effort
 
         project_root = Path(config.PROJECT_DIR).resolve()
-        if getattr(config, "LOCK_SINGLE_PROJECT", False):
-            if raw_workspace:
-                try:
-                    ws_path = Path(raw_workspace).resolve()
-                    if ws_path.is_dir() and (
-                        ws_path == project_root or ws_path.is_relative_to(project_root)
-                    ):
-                        workspace = str(ws_path)
-                    else:
-                        workspace = str(project_root)
-                except Exception:
-                    workspace = str(project_root)
+        raw_ws_cand: Optional[Path] = None
+        if raw_workspace:
+            try:
+                raw_ws_cand = Path(raw_workspace).resolve()
+            except Exception:
+                raw_ws_cand = None
+
+        if not raw_workspace or raw_ws_cand == project_root:
+            # [EDGE-TURN-BIND-01]: Default Home Anchor or unbound Topic continues executing inside PROJECT_DIR
+            workspace = str(project_root)
+            target_dir = project_root
+        elif getattr(config, "LOCK_SINGLE_PROJECT", False):
+            if raw_ws_cand is not None and raw_ws_cand.is_dir() and (
+                raw_ws_cand == project_root or raw_ws_cand.is_relative_to(project_root)
+            ):
+                target_dir = raw_ws_cand
+                workspace = str(target_dir)
             else:
                 workspace = str(project_root)
+                target_dir = project_root
         else:
-            if raw_workspace:
-                try:
-                    from .workspace import resolve_workspace_target
-                    resolved_ws = resolve_workspace_target(raw_workspace)
-                    if resolved_ws.path.is_dir():
-                        workspace = str(resolved_ws.path)
-                    else:
-                        workspace = str(resolved_ws.path) if Path(raw_workspace).resolve().exists() else str(project_root)
-                except Exception:
-                    workspace = str(Path(raw_workspace).resolve())
-            else:
-                workspace = str(project_root)
+            try:
+                from .workspace import resolve_workspace_target
+                resolved_ws = resolve_workspace_target(raw_workspace)
+                target_dir = resolved_ws.path
+                workspace = str(target_dir)
+            except Exception:
+                target_dir = raw_ws_cand if raw_ws_cand is not None else Path(raw_workspace)
+                workspace = str(target_dir)
 
         cwd_str = workspace
         if cwd_str.startswith("file://"):
             cwd_str = cwd_str[7:]
         target_dir = Path(cwd_str).resolve()
+
+        if target_dir != project_root and not target_dir.is_dir():
+            err_msg = (
+                f"Bound workspace directory '{target_dir}' does not exist or is not a directory. "
+                f"Use '/bind {raw_workspace} --create' to create it, or '/bind default' to reset to default workspace."
+            )
+            logger.error("Workspace directory invalid or missing for turn: %s", err_msg)
+            if not suppress_sink_terminal and hasattr(sink, "on_error"):
+                await sink.on_error(err_msg)
+            return TurnResult(
+                conversation_id=sess.conversation_id,
+                final_text=err_msg,
+                artifacts=[],
+                last_synced_step_index=sess.last_synced_step_index,
+                is_error=True,
+            )
+
         if target_dir == project_root or target_dir.exists():
             target_dir.mkdir(parents=True, exist_ok=True)
         working_dir = str(target_dir)
