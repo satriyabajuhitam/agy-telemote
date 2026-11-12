@@ -1156,14 +1156,13 @@ class TurnRunner:
             raw_workspace = raw_workspace[7:]
 
         raw_ws_cand: Optional[Path] = None
-        resolve_exc: Optional[Exception] = None
         if raw_workspace:
             try:
                 raw_ws_cand = Path(raw_workspace).resolve()
             except PermissionError as exc:
-                resolve_exc = exc
-            except Exception as exc:
-                resolve_exc = exc
+                permission_err = str(exc)
+            except Exception:
+                raw_ws_cand = None
 
         if not raw_workspace or (raw_ws_cand is not None and raw_ws_cand == project_root):
             # [EDGE-TURN-BIND-01]: Default Home Anchor or unbound Topic continues executing inside PROJECT_DIR
