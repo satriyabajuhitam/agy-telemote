@@ -10,7 +10,7 @@ import unicodedata
 
 from src import config
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("agy-telemote")
 
 PROTECTED_SYSTEM_ROOTS = frozenset(
     {

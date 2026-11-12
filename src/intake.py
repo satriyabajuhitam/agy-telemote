@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import functools
 import html
 import logging
+import os
 from pathlib import Path
 import re
 import threading
@@ -29,7 +30,7 @@ from typing import (
 from telegram import ForceReply
 
 from . import config, db, stt, workspace
-from .presentation import sync_topic_title, truncate_topic_title
+from .presentation import set_reaction, sync_topic_title, truncate_topic_title
 
 logger = logging.getLogger(__name__)
 
@@ -1180,6 +1181,8 @@ class AlbumDebouncer:
                         "⚠️ Target project workspace is inaccessible or invalid.",
                     )
                     buf.failed_count += 1
+                    active_bot = tg_bot or buf.bot
+                    await set_reaction(active_bot, chat_id, user_message_id, None)
                     return
             else:
                 buf.storage = self.storage
@@ -1456,6 +1459,9 @@ class MessageIntake:
             except OSError:
                 pass
 
+        if uploads_dir.exists() and not os.access(uploads_dir, os.W_OK):
+            raise PermissionError(f"Uploads directory is not writable: {uploads_dir}")
+
         workspace.ensure_project_gateway_gitignore(target_project)
 
         resolved_uploads = uploads_dir.resolve()
@@ -1692,6 +1698,7 @@ class MessageIntake:
                         await self._safe_edit_text(status_msg, error_msg)
                     else:
                         await self._safe_reply_text(message, error_msg)
+                    await set_reaction(tg_bot, chat_id, user_message_id, None)
                     return
 
                 voice_path = storage.get_voice_path(voice_file_id)
@@ -1789,6 +1796,7 @@ class MessageIntake:
                     message,
                     "⚠️ Target project workspace is inaccessible or invalid.",
                 )
+                await set_reaction(tg_bot, chat_id, user_message_id, None)
                 return
 
             try:
@@ -1826,6 +1834,7 @@ class MessageIntake:
                     message,
                     "⚠️ Target project workspace is inaccessible or invalid.",
                 )
+                await set_reaction(tg_bot, chat_id, user_message_id, None)
                 return
 
             target_path = storage.get_photo_path(photo.file_id)

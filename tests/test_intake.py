@@ -3,6 +3,7 @@ import concurrent.futures
 import logging
 from pathlib import Path
 import threading
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 import xml.etree.ElementTree as ET
 import pytest
@@ -8325,10 +8326,10 @@ async def test_message_intake_ERR_UPLOAD_01_readonly_gitignore_warning_allows_up
     # Monkeypatch ensure_project_gateway_gitignore to raise PermissionError internally or fail write_text
     orig_write = Path.write_text
 
-    def failing_write_text(self_path: Path, *args: object, **kwargs: object) -> int:
+    def failing_write_text(self_path: Path, data: str, *args: Any, **kwargs: Any) -> int:
         if self_path.name == ".gitignore" and self_path.parent == marketing_dir:
             raise PermissionError("Permission denied: read-only .gitignore")
-        return orig_write(self_path, *args, **kwargs)
+        return orig_write(self_path, data, *args, **kwargs)
 
     monkeypatch.setattr(Path, "write_text", failing_write_text)
 
@@ -8355,17 +8356,85 @@ async def test_message_intake_ERR_UPLOAD_01_readonly_gitignore_warning_allows_up
     with caplog.at_level(logging.WARNING):
         await intake.handle_message(msg_doc, bot=bot)
 
-    # Warning log was recorded
+    # Warning log was recorded on agy-telemote logger
     assert "Failed to ensure .gateway/ in .gitignore" in caplog.text
     assert "Permission denied" in caplog.text
+    assert any(
+        record.name == "agy-telemote"
+        and "Failed to ensure .gateway/ in .gitignore" in record.message
+        for record in caplog.records
+    )
 
     # Upload succeeded despite gitignore warning
     on_ingested.assert_awaited_once()
+    assert on_ingested.await_args is not None
     prompt: IngestedPrompt = on_ingested.await_args[0][0]
     expected_path = (marketing_dir / ".gateway" / "uploads" / "report_ro.pdf").resolve()
     assert prompt.files == (expected_path,)
     assert expected_path.exists()
     assert expected_path.is_relative_to(marketing_dir / ".gateway" / "uploads")
+
+    # Also verify with a real filesystem read-only (chmod 0444) .gitignore without monkeypatching write_text
+    monkeypatch.undo()  # Revert write_text monkeypatch
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+    real_ro_dir = workspace_root / "real_ro_project"
+    real_ro_dir.mkdir(parents=True)
+    real_gitignore = real_ro_dir / ".gitignore"
+    real_gitignore.write_text("# initial rules\n", encoding="utf-8")
+    real_gitignore.chmod(0o444)
+
+    try:
+        await db.save_topic(
+            chat_id=-1001,
+            thread_id=44,
+            topic_name="RealRO",
+            workspace_path=str(real_ro_dir),
+            db_path=db_path,
+        )
+
+        on_ingested.reset_mock()
+        caplog.clear()
+
+        doc_real = MagicMock(file_id="doc_real_ro", file_name="real_report.pdf")
+        msg_real = MagicMock(
+            chat_id=-1001,
+            message_thread_id=44,
+            message_id=502,
+            text=None,
+            caption="Real read-only chmod 0444 test",
+            document=doc_real,
+            photo=None,
+            voice=None,
+            media_group_id=None,
+        )
+
+        async def fake_real_download(custom_path: Path) -> None:
+            custom_path.write_text("%PDF-1.4 real", encoding="utf-8")
+
+        real_file = MagicMock(download_to_drive=AsyncMock(side_effect=fake_real_download))
+        bot.get_file = AsyncMock(return_value=real_file)
+
+        with caplog.at_level(logging.WARNING):
+            await intake.handle_message(msg_real, bot=bot)
+
+        # Warning log was recorded on agy-telemote logger
+        assert any(
+            record.name == "agy-telemote"
+            and "Failed to ensure .gateway/ in .gitignore" in record.message
+            for record in caplog.records
+        )
+        assert on_ingested.await_count == 1
+        assert on_ingested.await_args is not None
+        real_prompt: IngestedPrompt = on_ingested.await_args[0][0]
+        expected_real_path = (real_ro_dir / ".gateway" / "uploads" / "real_report.pdf").resolve()
+        assert real_prompt.files == (expected_real_path,)
+        assert expected_real_path.exists()
+    finally:
+        real_gitignore.chmod(0o644)
 
 
 setattr(
@@ -8378,6 +8447,204 @@ setattr(
     "ERR_UPLOAD_01",
     True,
 )
+
+
+@pytest.mark.asyncio
+async def test_message_intake_ERR_UPLOAD_02_deleted_or_unwritable_target_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ERR-UPLOAD-02] Externally deleted bound directory or unwritable uploads directory fails closed."""
+    from src import config, db
+    from src.handlers import messages
+
+    home_anchor = tmp_path / "home_anchor"
+    home_anchor.mkdir(parents=True)
+    home_uploads = home_anchor / ".gateway" / "uploads"
+    home_uploads.mkdir(parents=True)
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(parents=True)
+    marketing_dir = workspace_root / "marketing"
+    # Note: marketing_dir is NOT created on disk (simulating externally deleted target)
+
+    backend_dir = workspace_root / "backend"
+    backend_dir.mkdir(parents=True)
+    backend_uploads = backend_dir / ".gateway" / "uploads"
+    backend_uploads.mkdir(parents=True)
+    # Make uploads directory unwritable
+    backend_uploads.chmod(0o555)
+
+    try:
+        monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+        monkeypatch.setattr(config, "WORKSPACE_ROOT", workspace_root)
+        monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (workspace_root,))
+        monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+
+        db_path = home_anchor / ".gateway" / "state.db"
+        await db.init_db(db_path)
+        await db.save_topic(
+            chat_id=-1001,
+            thread_id=42,
+            topic_name="Marketing",
+            workspace_path=str(marketing_dir),
+            db_path=db_path,
+        )
+        await db.save_topic(
+            chat_id=-1001,
+            thread_id=43,
+            topic_name="Backend",
+            workspace_path=str(backend_dir),
+            db_path=db_path,
+        )
+
+        on_ingested = AsyncMock()
+        intake = MessageIntake(
+            uploads_dir=home_uploads,
+            on_ingested=on_ingested,
+            db_path=db_path,
+        )
+
+        bot = MagicMock()
+        bot.set_message_reaction = AsyncMock()
+
+        # 1. Document upload to deleted target project (Topic 42)
+        doc_msg = MagicMock(
+            chat_id=-1001,
+            message_thread_id=42,
+            message_id=601,
+            text=None,
+            caption="Upload to deleted",
+            document=MagicMock(file_id="doc_del_1", file_name="invoice.pdf"),
+            photo=None,
+            voice=None,
+            media_group_id=None,
+            reply_text=AsyncMock(),
+        )
+        await intake.handle_message(doc_msg, bot=bot)
+        doc_msg.reply_text.assert_awaited_once()
+        assert "inaccessible or invalid" in doc_msg.reply_text.call_args[0][0]
+        bot.set_message_reaction.assert_awaited_with(chat_id=-1001, message_id=601, reaction=[])
+        assert not marketing_dir.exists()
+        assert list(home_uploads.glob("invoice.pdf")) == []
+        on_ingested.assert_not_called()
+
+        # 2. Photo upload to deleted target project (Topic 42)
+        bot.set_message_reaction.reset_mock()
+        photo_msg = MagicMock(
+            chat_id=-1001,
+            message_thread_id=42,
+            message_id=602,
+            text=None,
+            caption="Photo to deleted",
+            document=None,
+            photo=[MagicMock(file_id="photo_del_1")],
+            voice=None,
+            media_group_id=None,
+            reply_text=AsyncMock(),
+        )
+        await intake.handle_message(photo_msg, bot=bot)
+        photo_msg.reply_text.assert_awaited_once()
+        assert "inaccessible or invalid" in photo_msg.reply_text.call_args[0][0]
+        bot.set_message_reaction.assert_awaited_with(chat_id=-1001, message_id=602, reaction=[])
+        assert not marketing_dir.exists()
+        assert list(home_uploads.glob("photo_*.jpg")) == []
+        on_ingested.assert_not_called()
+
+        # 3. Voice note upload to deleted target project (Topic 42)
+        bot.set_message_reaction.reset_mock()
+        status_msg = MagicMock(edit_text=AsyncMock())
+        voice_msg = MagicMock(
+            chat_id=-1001,
+            message_thread_id=42,
+            message_id=603,
+            text=None,
+            caption=None,
+            document=None,
+            photo=None,
+            voice=MagicMock(file_id="voice_del_1"),
+            media_group_id=None,
+            reply_text=AsyncMock(return_value=status_msg),
+        )
+        await intake.handle_message(voice_msg, bot=bot)
+        status_msg.edit_text.assert_awaited_once()
+        assert "inaccessible or invalid" in status_msg.edit_text.call_args[0][0]
+        bot.set_message_reaction.assert_awaited_with(chat_id=-1001, message_id=603, reaction=[])
+        assert not marketing_dir.exists()
+        assert list(home_uploads.glob("voice_*.ogg")) == []
+        on_ingested.assert_not_called()
+
+        # 4. Unwritable uploads directory (Topic 43)
+        bot.set_message_reaction.reset_mock()
+        doc_unwritable = MagicMock(
+            chat_id=-1001,
+            message_thread_id=43,
+            message_id=604,
+            text=None,
+            caption="Upload to unwritable",
+            document=MagicMock(file_id="doc_ro_2", file_name="secret.pdf"),
+            photo=None,
+            voice=None,
+            media_group_id=None,
+            reply_text=AsyncMock(),
+        )
+        await intake.handle_message(doc_unwritable, bot=bot)
+        doc_unwritable.reply_text.assert_awaited_once()
+        assert "inaccessible or invalid" in doc_unwritable.reply_text.call_args[0][0]
+        bot.set_message_reaction.assert_awaited_with(chat_id=-1001, message_id=604, reaction=[])
+        assert list(home_uploads.glob("secret.pdf")) == []
+        assert list(backend_uploads.glob("secret.pdf")) == []
+        on_ingested.assert_not_called()
+
+        # 5. Through message_router flow
+        bot.set_message_reaction.reset_mock()
+        monkeypatch.setattr(config, "is_user_allowed", lambda uid: True)
+        monkeypatch.setattr(messages, "get_intake", lambda: intake)
+        update = MagicMock()
+        update.effective_chat.id = -1001
+        update.effective_chat.type = "supergroup"
+        update.effective_chat.is_forum = True
+        update.effective_user.id = 999
+        doc_msg_router = MagicMock(
+            chat_id=-1001,
+            message_thread_id=42,
+            message_id=605,
+            text=None,
+            caption="Router upload",
+            document=MagicMock(file_id="doc_del_2", file_name="plan.pdf"),
+            photo=None,
+            voice=None,
+            media_group_id=None,
+            reply_text=AsyncMock(),
+            forum_topic_created=False,
+            forum_topic_edited=False,
+            forum_topic_closed=False,
+        )
+        update.message = doc_msg_router
+        context = MagicMock(bot=bot)
+
+        await messages.message_router(update, context)
+        # Reaction was set to ⚡ and then cleared with []
+        reaction_calls = bot.set_message_reaction.call_args_list
+        assert len(reaction_calls) >= 2
+        # Initial was ⚡
+        assert reaction_calls[0][1]["reaction"][0].emoji == "⚡"
+        # Final was cleared
+        assert reaction_calls[-1][1]["reaction"] == []
+    finally:
+        backend_uploads.chmod(0o700)
+
+
+setattr(
+    test_message_intake_ERR_UPLOAD_02_deleted_or_unwritable_target_fails_closed,
+    "ERR-UPLOAD-02",
+    True,
+)
+setattr(
+    test_message_intake_ERR_UPLOAD_02_deleted_or_unwritable_target_fails_closed,
+    "ERR_UPLOAD_02",
+    True,
+)
+
 
 
 
