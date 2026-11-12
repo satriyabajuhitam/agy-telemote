@@ -66,11 +66,11 @@ def test_readme_single_project_overhaul():
         "README.md must not reference DEFAULT_WORKSPACE_ROOT"
     )
 
-    # Legacy commands must be pruned from active table
+    # Legacy commands must be pruned from active table, while restored /bind is documented
     assert "- `/new [title]`:" in content
+    assert "- `/bind`:" in content
     assert "- `/status`:" in content
     assert "- `/create`:" not in content
-    assert "- `/bind`:" not in content
     assert "- `/list`:" not in content
 
     # Legacy commands note has been removed from README
@@ -642,6 +642,7 @@ def test_readme_configuration_reference_doc_03():
         "PROJECT_DIR",
         "ALLOWED_WORKSPACE_ROOTS",
         "LOCK_SINGLE_PROJECT",
+        "ALLOW_DM_TOPICS",
         "DEFAULT_MODEL",
         "MAX_CONCURRENT_AGENTS",
         "STT_IDLE_TTL",

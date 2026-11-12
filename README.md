@@ -96,7 +96,7 @@ Before launching the Gateway, obtain your credentials and verify host requiremen
    - Open Telegram and message [@userinfobot](https://t.me/userinfobot).
    - Send `/start` to retrieve your numeric user ID (e.g., `123456789`).
    > [!IMPORTANT]
-   > **Do NOT enter your @username** (e.g., `@johndoe`). The Gateway enforces strict fail-closed security and requires numeric IDs (or negative numeric IDs for Supergroups). Entering an `@username` will cause the Gateway to silently drop all incoming messages!
+   > **Do NOT enter your @username** (e.g., `@johndoe`). The Gateway enforces strict fail-closed security and requires numeric User IDs (authorizing each sender in both DMs and Supergroups). Entering an `@username` will cause the Gateway to silently drop all incoming messages!
 
 3. **Google Antigravity CLI (`agy`):**
    - Ensure the Google Antigravity CLI executable is installed and available in your shell:
@@ -362,40 +362,56 @@ The `attach` command:
 | Feature | Threaded 1-on-1 DM (Recommended) | Flat 1-on-1 DM (Fallback) | Supergroup with Topics |
 |---|---|---|---|
 | **Chat Type** | Direct chat with bot | Direct chat with bot | Private Supergroup with bot as Admin |
-| **Prerequisite** | Threaded Mode enabled in `@BotFather` | Default out-of-the-box | Supergroup with Topics enabled |
+| **Prerequisite** | `Threaded Mode` in `@BotFather` **+** `ALLOW_DM_TOPICS=true` in `.env` | Default (`ALLOW_DM_TOPICS=false`) | Supergroup with Topics enabled & Bot as Admin |
 | **Session Model** | Multi-Topic Parallel Sessions | Single Continuous Session | Multi-Topic Parallel Sessions |
 | **Topic Tabs** | Native Telegram topic tabs | Single chat timeline | Native Telegram topic tabs |
-| **Starting New Tasks** | `/new [title]` or Telegram "New Topic" button | `/new [title]` resets Session context | `/new [title]` or Telegram "New Topic" button |
+| **Starting New Tasks** | `/new [title]`, `/new [title] --dir <path>`, or Telegram "New Topic" | `/new [title]` or `/new [title] --dir <path>` resets Session | `/new [title]`, `/new [title] --dir <path>`, or Telegram "New Topic" |
 | **Context Isolation** | Independent Session per Topic | One active context at a time | Independent Session per Topic |
-| **Target Project** | Bound to `PROJECT_DIR` | Bound to `PROJECT_DIR` | Bound to `PROJECT_DIR` |
+| **Target Project** | Bound to `PROJECT_DIR` (or per-topic override via `/bind` / `--dir`) | Bound to `PROJECT_DIR` (or switched via `/bind` / `--dir`) | Bound to `PROJECT_DIR` (or per-topic override via `/bind` / `--dir`) |
 
 #### 1. Threaded 1-on-1 DM (Recommended)
 With **Telegram Bot API 9.3 & 9.4**, Telegram introduced native forum topic tabs directly inside 1-on-1 private direct messages when **Threaded Mode** is enabled for the bot.
 
-- **Enabling Threaded Mode in [@BotFather](https://t.me/BotFather):**
+- **Step 1 — Enable Threaded Mode in [@BotFather](https://t.me/BotFather):**
   1. Open [@BotFather](https://t.me/BotFather) in Telegram.
   2. Open the BotFather Mini App (or send `/mybots` → Select your bot → **Bot Settings**).
   3. Navigate to **Threaded Mode** and select **Enabled**.
   4. Navigate to **Allow users to create topics** and toggle it to **Enabled** (required for the client "New Topic" button).
-- **Topic Lifecycle:** Tap Telegram's native **"New Topic"** button or send `/new <title>` to spawn an isolated Topic session.
-- **Independent Task Threads:** Each Topic maintains isolated Session trajectory, model configuration, and turn queues while operating on `PROJECT_DIR` (or its bound topic workspace).
+- **Step 2 — Enable Opt-In Flag in `.env`:**
+  ```dotenv
+  TELEGRAM_ALLOWED_USERS="123456789"
+  ALLOW_DM_TOPICS="true"
+  ```
+  > [!IMPORTANT]
+  > Both `@BotFather` **Threaded Mode** and `ALLOW_DM_TOPICS="true"` in `.env` are required. If `ALLOW_DM_TOPICS` is unset or `false` (the default), private DMs stay in Flat DM fallback mode even when Threaded Mode is enabled in BotFather. Restart the Gateway after changing `.env`.
+- **Topic Lifecycle & Workspace Binding:** Tap Telegram's native **"New Topic"** button or send `/new <title>` (or `/new <title> --dir <project>`) to spawn an isolated Topic session. Run `/bind <project>` inside any Topic tab to bind that specific thread to another workspace under `WORKSPACE_ROOT` (unless `LOCK_SINGLE_PROJECT=true`).
 - **Topic Deletion:** Use `/delete` inside any topic to delete the thread from Telegram and permanently purge its session state from SQLite.
 
 #### 2. Flat 1-on-1 DM (Single Continuous Session Fallback)
-If Threaded Mode is disabled in `@BotFather`, the Gateway gracefully falls back to flat DM mode:
+Out of the box (`ALLOW_DM_TOPICS=false`, or when Threaded Mode is disabled in `@BotFather`), the Gateway runs private DMs in flat DM mode:
+- **Setup:** Only `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USERS="<your_numeric_user_id>"` are required in `.env`.
 - Interaction operates as a **single continuous Session** within your Target Project.
-- The `/new [title]` command cleanly resets the active Session context in-place (clearing active trajectory while preserving all Target Project files).
-- Commands like `/clear` reset session context, and `/model` switches the active model tier.
+- The `/new [title]` command cleanly resets the active Session context in-place (clearing active trajectory while preserving all Target Project files). Using `/new [title] --dir <path>` or `/bind <path>` switches the active DM Target Project and resets the trajectory for the new workspace.
+- Commands like `/clear` reset session context, `/model` switches the active model tier, and `/effort` adjusts reasoning effort.
 - Running `/delete` in flat DM mode provides friendly guidance directing to `/clear`, as flat chats cannot be deleted via Bot API.
 
 #### 3. Supergroup with Topics (Multi-Topic Parallel Sessions)
-For collaborative teams or shared group environments:
-- Create a **Private Supergroup** in Telegram.
-- Enable **Topics** in Group Settings (*Group Info → Edit → Topics → Toggle On*).
-- Add your bot to the Supergroup and promote it to **Administrator** with "Manage Topics" permission.
-- Create new Topics directly using Telegram's native **"New Topic"** button or via `/new <title>`.
-- Each Topic functions as an independent task thread with its own isolated Session trajectory, model tier, and queue, while operating on `PROJECT_DIR` (or a bound topic workspace under `WORKSPACE_ROOT`).
-- To authorize group interactions, include both your numeric user ID and the Supergroup ID (negative number, e.g. `-1001234567890`) in `TELEGRAM_ALLOWED_USERS`.
+For collaborative teams, desktop/mobile shared views, or multi-topic project workflows:
+- **Step 1 — Create and Configure the Supergroup in Telegram:**
+  1. Create a **Private Group** in Telegram.
+  2. Enable **Topics** in Group Settings (*Group Info → Edit → Topics → Toggle On*), which upgrades the group to a Forum Supergroup.
+  3. Add your bot to the Supergroup and promote it to **Administrator** with **Manage Topics** permission.
+     - *Why Admin?* Being an Administrator grants topic creation/renaming/deletion permissions and lets the bot receive regular text messages in the group. (If you ever run a bot without Admin rights in a standard group, you must disable Group Privacy in `@BotFather` via `/setprivacy` → **Disable**).
+- **Step 2 — Authorize Users in `.env`:**
+  ```dotenv
+  # Comma-separated numeric User IDs of every member allowed to interact in the group or DM
+  TELEGRAM_ALLOWED_USERS="123456789,987654321"
+  ```
+  - The Gateway authorizes incoming updates by matching the **sender's numeric User ID** (`effective_user.id`) against `TELEGRAM_ALLOWED_USERS`. *(Only include a negative chat/channel ID like `-1001234567890` if posting as an anonymous group admin or linked channel).*
+- **Step 3 — Using Topics & Workspace Binding:**
+  - Create new Topics directly using Telegram's native **"New Topic"** button or via `/new <title>` (optionally `/new <title> --dir <path>` or `--create`).
+  - Each Topic maintains an independent Session trajectory, model tier, and queue while operating on `PROJECT_DIR` (or its bound topic workspace under `WORKSPACE_ROOT`).
+  - **Root / General Tab (`Overview / All`)**: In Forum Supergroups, normal prompts and `/bind` are rejected in the top-level Overview/General root tab to avoid mixing threads. Always open a specific Topic tab or run `/new [title]` first.
 
 ---
 
@@ -415,12 +431,19 @@ When strict Single-Project Mode is enabled via `LOCK_SINGLE_PROJECT=true` (or wh
 #### ⚙️ Gateway & Session Management
 - `/start`: Display bot welcome status, active Target Project details, and quick links.
 - `/help`: Detailed operational guide and command reference.
-- `/new [title]`: Start a new Topic session for this Target Project (or reset active Session in 1-on-1 DM).
+- `/new [title]`: Start a new Topic session for this Target Project (or reset active Session in Flat 1-on-1 DM).
+  - `/new [title] --dir <path>`: Start a Topic session bound to a specific workspace directory (shorthand relative to `WORKSPACE_ROOT`, `~/...`, or path inside `ALLOWED_WORKSPACE_ROOTS`).
+  - `/new [title] --dir <path> --create`: Create the target directory if missing, bind it, and start the Topic session.
+- `/bind`: Inspect the active Target Project, Home Anchor, and allowed containment roots for the current Topic or Flat DM (hidden/disabled when `LOCK_SINGLE_PROJECT=true`).
+  - `/bind <target>`: Bind the current Topic (or Flat DM) to an existing workspace directory (prompts for confirmation if the directory does not exist yet).
+  - `/bind <target> --create`: Provision a missing workspace directory under `WORKSPACE_ROOT` and bind immediately.
 - `/model`: Select model tier (`flash_lite`, `flash`, `pro`) via interactive buttons.
+- `/effort`: Configure reasoning effort (`low`, `medium`, `high`).
+- `/title <name>`: Rename the current forum topic and synchronize its Session title.
 - `/clear`: Reset active Session trajectory for the active Topic.
 - `/stop`: Cancel currently active agent Turn or flush Topic Queue.
 - `/status`: Comprehensive live dashboard monitoring:
-  - **Target Project & Directory**: Project folder name, absolute `PROJECT_DIR` path, and resolved Antigravity Project ID.
+  - **Target Project & Directory**: Project folder name, active bound path, `PROJECT_DIR` Home Anchor, and resolved Antigravity Project ID.
   - **Session & AI Model**: Topic ID/title, active model & CLI-mapped model tier, Conversation ID, and last synced step index.
   - **Host Resources & Voice Transcriber**: CPU usage (%), RAM usage (MB / %), free disk space (GB), active & queued background tasks, and Voice Transcriber memory state (`Loaded (active in RAM)` / `Idle (unloaded)`).
 - `/delete`: Delete the current Topic and permanently purge Session memory from the State Database.
@@ -576,11 +599,12 @@ To completely remove `agy-telemote` and all associated system artifacts from you
 | Variable | Default | Description |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | *Required* | Telegram Bot API token from `@BotFather`. |
-| `TELEGRAM_ALLOWED_USERS` | *Required* | Comma-separated allowed numeric Telegram user IDs and negative Supergroup IDs (fail-closed security). |
+| `TELEGRAM_ALLOWED_USERS` | *Required* | Comma-separated allowed numeric Telegram user IDs (fail-closed authorization across DMs and Supergroups). |
 | `WORKSPACE_ROOT` | `~/agy-workspaces` | Deterministic root directory hosting target projects and per-topic workspace bindings. |
 | `PROJECT_DIR` | `~/agy-workspaces/default` | Default Target Project and Home Anchor hosting `.gateway/state.db` (locked strictly only when `LOCK_SINGLE_PROJECT=true`). |
 | `ALLOWED_WORKSPACE_ROOTS` | *Empty* | Comma-separated allowed workspace root directories outside `WORKSPACE_ROOT`. |
 | `LOCK_SINGLE_PROJECT` | `false` | When `true`, locks the agent strictly to `PROJECT_DIR` and disallows per-topic workspace binding overrides. |
+| `ALLOW_DM_TOPICS` | `false` | When `true`, enables Threaded 1-on-1 DM topic tabs when `Threaded Mode` is also enabled in `@BotFather`. |
 | `DEFAULT_MODEL` | `flash` | Default model tier (`flash_lite`, `flash`, `pro`). |
 | `MAX_CONCURRENT_AGENTS` | `2` | Maximum concurrent agent execution turns across all topics. |
 | `AGY_AGENT` | *None* | Active agent instance slug/name used in multi-agent fleet deployments and systemd service names (`agy-telemote@<slug>`). |
@@ -601,9 +625,13 @@ To completely remove `agy-telemote` and all associated system artifacts from you
 
 ### Troubleshooting & FAQ
 
-#### 1. Bot is silent or non-responsive after sending messages
-- **Cause:** Non-numeric Telegram User ID in `TELEGRAM_ALLOWED_USERS`. The Gateway enforces strict fail-closed security. If you entered your `@username` (e.g. `@johndoe`) instead of your numeric ID, the Gateway filters it out and silently ignores all messages.
-- **Fix:** Message [@userinfobot](https://t.me/userinfobot) on Telegram to get your numeric ID (e.g. `123456789`). Update `TELEGRAM_ALLOWED_USERS="123456789"` in `.env` (or `environments/<slug>.env`) and restart the Gateway. For Supergroups, add both your numeric user ID and the negative Supergroup ID (e.g. `123456789, -1001234567890`).
+#### 1. Bot is silent or non-responsive in DM or Supergroup
+- **Cause A (Unauthorized User ID):** Non-numeric Telegram User ID (such as `@username`) or missing sender ID in `TELEGRAM_ALLOWED_USERS`. The Gateway enforces strict fail-closed security on `effective_user.id`.
+  - **Fix:** Message [@userinfobot](https://t.me/userinfobot) on Telegram to get your numeric User ID (e.g. `123456789`). Update `TELEGRAM_ALLOWED_USERS="123456789"` (comma-separated if multiple users) in `.env` (or `environments/<slug>.env`) and restart the Gateway.
+- **Cause B (Group Privacy / Missing Admin in Supergroup):** In groups, Telegram bots with Group Privacy enabled cannot see normal text messages unless they are promoted to Administrator.
+  - **Fix:** Promote the bot to **Administrator** with **Manage Topics** permission in the Supergroup (recommended), or disable Group Privacy in `@BotFather` (`/setprivacy` → **Disable**).
+- **Cause C (Threaded DM not activating):** `Threaded Mode` was enabled in `@BotFather`, but `ALLOW_DM_TOPICS="true"` is missing in `.env`.
+  - **Fix:** Add `ALLOW_DM_TOPICS="true"` to `.env` and restart the Gateway.
 
 #### 2. Voice notes fail to transcribe
 - **Cause:** Missing system `ffmpeg` binary or missing voice extra package.
