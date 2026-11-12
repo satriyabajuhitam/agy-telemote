@@ -74,6 +74,7 @@ class PendingBindTracker:
         self.ttl = ttl
         self.clock_fn = clock_fn
         self._requests: dict[str, PendingBindRequest] = {}
+        self._consumed_tokens: dict[str, float] = {}
         self._lock = threading.RLock()
         self.register = self.register_request  # type: ignore[assignment]
         self.get = self.get_request  # type: ignore[assignment]
@@ -81,6 +82,8 @@ class PendingBindTracker:
         self.remove = self.remove_request  # type: ignore[assignment]
         self.clear = self.clear_requests  # type: ignore[assignment]
         self.get_pending = self.get_pending_request  # type: ignore[assignment]
+        self.is_consumed = self.is_consumed_token  # type: ignore[assignment]
+        self.prune_expired = self.prune_expired_requests  # type: ignore[assignment]
 
     @classmethod
     def get_default(cls) -> "PendingBindTracker":
@@ -139,7 +142,18 @@ class PendingBindTracker:
                 return None
             if (self.clock_fn() - req.created_at) > self.ttl:
                 return None
+            self._consumed_tokens[token] = self.clock_fn()
             return req
+
+    def is_consumed_token(self, token: str) -> bool:
+        with self._lock:
+            ts = self._consumed_tokens.get(token)
+            if ts is None:
+                return False
+            if (self.clock_fn() - ts) > self.ttl:
+                del self._consumed_tokens[token]
+                return False
+            return True
 
     def remove_request(self, token: str) -> Optional[PendingBindRequest]:
         with self._lock:
@@ -148,6 +162,7 @@ class PendingBindTracker:
     def clear_requests(self) -> None:
         with self._lock:
             self._requests.clear()
+            self._consumed_tokens.clear()
 
     def get_pending_request(self, chat_id: int, thread_id: int) -> Optional[PendingBindRequest]:
         with self._lock:
@@ -160,7 +175,7 @@ class PendingBindTracker:
                     return req
             return None
 
-    def prune_expired(self) -> int:
+    def prune_expired_requests(self) -> int:
         with self._lock:
             return self._prune_expired_locked()
 
@@ -169,6 +184,9 @@ class PendingBindTracker:
         expired = [t for t, r in self._requests.items() if (now - r.created_at) > self.ttl]
         for t in expired:
             del self._requests[t]
+        expired_consumed = [t for t, ts in self._consumed_tokens.items() if (now - ts) > self.ttl]
+        for t in expired_consumed:
+            del self._consumed_tokens[t]
         return len(expired)
 
     @classmethod
@@ -197,12 +215,20 @@ class PendingBindTracker:
         return cls.get_default().consume_request(token)
 
     @classmethod
+    def is_consumed(cls, token: str) -> bool:
+        return cls.get_default().is_consumed_token(token)
+
+    @classmethod
     def remove(cls, token: str) -> Optional[PendingBindRequest]:
         return cls.get_default().remove_request(token)
 
     @classmethod
     def clear(cls) -> None:
         cls.get_default().clear_requests()
+
+    @classmethod
+    def prune_expired(cls) -> int:
+        return cls.get_default().prune_expired_requests()
 
     @classmethod
     def get_pending(cls, chat_id: int, thread_id: int) -> Optional[PendingBindRequest]:
@@ -490,7 +516,10 @@ def ensure_project_gateway_gitignore(target_project: Path | str) -> None:
         lines = [line.strip() for line in content.splitlines()]
 
         ignored_patterns = {".gateway", ".gateway/", "/.gateway", "/.gateway/"}
-        if any(line in ignored_patterns for line in lines):
+        if any(
+            line in ignored_patterns or line.split("#", 1)[0].strip() in ignored_patterns
+            for line in lines
+        ):
             return
 
         if not content:

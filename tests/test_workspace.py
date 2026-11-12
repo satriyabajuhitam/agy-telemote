@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import socket
+from typing import Optional
 import unicodedata
 
 import pytest
@@ -10,6 +11,7 @@ from src.workspace import (
     PendingBindTracker,
     ResolvedWorkspace,
     WorkspaceContainmentError,
+    ensure_project_gateway_gitignore,
     get_allowed_containment_roots,
     is_workspace_contained,
     resolve_workspace_target,
@@ -765,4 +767,200 @@ def test_pending_bind_tracker_remove_and_clear(tmp_path: Path) -> None:
     PendingBindTracker.register(-1001, 31, 111, target)
     PendingBindTracker.clear()
     assert PendingBindTracker.get_pending(-1001, 31) is None
+
+
+def test_pending_bind_tracker_edge_gate_02_concurrent_consumption_thread_safety(tmp_path: Path) -> None:
+    """[EDGE-GATE-02] Concurrent consumption of the same token across threads executes atomically once."""
+    import concurrent.futures
+
+    PendingBindTracker.clear()
+    target = tmp_path / "concurrent-proj"
+    req = PendingBindTracker.register(
+        chat_id=-1001,
+        thread_id=55,
+        user_id=123,
+        target_path=target,
+    )
+
+    results: list[Optional[PendingBindRequest]] = []
+
+    def consume_worker() -> Optional[PendingBindRequest]:
+        return PendingBindTracker.consume(req.token)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+        futures = [executor.submit(consume_worker) for _ in range(20)]
+        for f in concurrent.futures.as_completed(futures):
+            results.append(f.result())
+
+    successful_consumes = [r for r in results if r is not None]
+    failed_consumes = [r for r in results if r is None]
+
+    # Exactly ONE thread successfully consumed the token
+    assert len(successful_consumes) == 1
+    assert successful_consumes[0] == req
+    assert len(failed_consumes) == 19
+
+    # Token is marked as consumed
+    assert PendingBindTracker.is_consumed(req.token) is True
+    # Further consume and get return None
+    assert PendingBindTracker.consume(req.token) is None
+    assert PendingBindTracker.get(req.token) is None
+
+
+setattr(test_pending_bind_tracker_edge_gate_02_concurrent_consumption_thread_safety, "EDGE-GATE-02", True)
+setattr(test_pending_bind_tracker_edge_gate_02_concurrent_consumption_thread_safety, "EDGE_GATE_02", True)
+
+
+def test_pending_bind_tracker_edge_gate_03_ttl_expiration_purges_memory(tmp_path: Path) -> None:
+    """[EDGE-GATE-03] Tokens exceeding 5-minute TTL are rejected, purged from memory, and not marked consumed."""
+    current_time = 1000.0
+
+    def fake_clock() -> float:
+        return current_time
+
+    tracker = PendingBindTracker(ttl=300.0, clock_fn=fake_clock)
+    target = tmp_path / "expiring-gate-proj"
+    req = tracker.register(
+        chat_id=-1001,
+        thread_id=55,
+        user_id=123,
+        target_path=target,
+    )
+
+    # Within 300s TTL (e.g. at T0 + 299s), token remains active
+    current_time = 1299.0
+    assert tracker.get(req.token) is not None
+    assert tracker.is_consumed(req.token) is False
+
+    # Exceeding TTL: at T0 + 301s
+    current_time = 1301.0
+    # Token must be evaluated as expired and purged from memory
+    assert tracker.get(req.token) is None
+    # Underlying dictionary must no longer hold the token
+    assert req.token not in tracker._requests
+    # consume returns None
+    assert tracker.consume(req.token) is None
+    # Expired token was not successfully consumed
+    assert tracker.is_consumed(req.token) is False
+
+
+setattr(test_pending_bind_tracker_edge_gate_03_ttl_expiration_purges_memory, "EDGE-GATE-03", True)
+setattr(test_pending_bind_tracker_edge_gate_03_ttl_expiration_purges_memory, "EDGE_GATE_03", True)
+
+
+def test_ensure_project_gateway_gitignore_UPLOAD_03_case_a_creates_gitignore_when_missing(
+    tmp_path: Path,
+) -> None:
+    """[UPLOAD-03] Case (a): Bound Target Project without .gitignore creates .gitignore containing '.gateway/\n'."""
+    proj = tmp_path / "proj_a"
+    proj.mkdir()
+    gitignore_file = proj / ".gitignore"
+    assert not gitignore_file.exists()
+
+    ensure_project_gateway_gitignore(proj)
+
+    assert gitignore_file.exists()
+    assert gitignore_file.read_text(encoding="utf-8") == ".gateway/\n"
+
+
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_case_a_creates_gitignore_when_missing, "UPLOAD-03", True)
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_case_a_creates_gitignore_when_missing, "UPLOAD_03", True)
+
+
+def test_ensure_project_gateway_gitignore_UPLOAD_03_case_b_preserves_rules_without_trailing_newline(
+    tmp_path: Path,
+) -> None:
+    """[UPLOAD-03] Case (b): Preserves existing rules without trailing newline and appends '.gateway/\n' cleanly."""
+    proj = tmp_path / "proj_b"
+    proj.mkdir()
+    gitignore_file = proj / ".gitignore"
+
+    # Sub-case: no trailing newline
+    gitignore_file.write_text("node_modules/\n.env", encoding="utf-8")
+    ensure_project_gateway_gitignore(proj)
+
+    expected = "node_modules/\n.env\n.gateway/\n"
+    assert gitignore_file.read_text(encoding="utf-8") == expected
+
+    # Sub-case: with trailing newline
+    proj_b2 = tmp_path / "proj_b2"
+    proj_b2.mkdir()
+    gi_b2 = proj_b2 / ".gitignore"
+    gi_b2.write_text("node_modules/\n.env\n", encoding="utf-8")
+    ensure_project_gateway_gitignore(proj_b2)
+    assert gi_b2.read_text(encoding="utf-8") == expected
+
+    # Sub-case: empty file
+    proj_b3 = tmp_path / "proj_b3"
+    proj_b3.mkdir()
+    gi_b3 = proj_b3 / ".gitignore"
+    gi_b3.write_text("", encoding="utf-8")
+    ensure_project_gateway_gitignore(proj_b3)
+    assert gi_b3.read_text(encoding="utf-8") == ".gateway/\n"
+
+
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_case_b_preserves_rules_without_trailing_newline, "UPLOAD-03", True)
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_case_b_preserves_rules_without_trailing_newline, "UPLOAD_03", True)
+
+
+@pytest.mark.parametrize(
+    "existing_content",
+    [
+        ".gateway/\n",
+        ".gateway\n",
+        "/.gateway/\n",
+        "/.gateway\n",
+        "node_modules/\n.gateway/\n.env\n",
+        "# Ignored dirs\n.gateway/ # local gateway storage\n",
+        "dist/\n  .gateway/  \n",
+    ],
+)
+def test_ensure_project_gateway_gitignore_UPLOAD_03_case_c_already_ignored_byte_for_byte_unchanged(
+    tmp_path: Path, existing_content: str
+) -> None:
+    """[UPLOAD-03] Case (c): Existing .gitignore already ignoring .gateway is left byte-for-byte unchanged."""
+    proj = tmp_path / "proj_c"
+    proj.mkdir()
+    gitignore_file = proj / ".gitignore"
+    gitignore_file.write_text(existing_content, encoding="utf-8")
+    expected_bytes = gitignore_file.read_bytes()
+
+    ensure_project_gateway_gitignore(proj)
+
+    # Must be byte-for-byte identical without extra lines or duplicate entries
+    assert gitignore_file.read_bytes() == expected_bytes
+
+
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_case_c_already_ignored_byte_for_byte_unchanged, "UPLOAD-03", True)
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_case_c_already_ignored_byte_for_byte_unchanged, "UPLOAD_03", True)
+
+
+def test_ensure_project_gateway_gitignore_UPLOAD_03_permission_error_logs_warning_without_raising(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """[UPLOAD-03] PermissionError / OSError on write logs warning and does not raise."""
+    import logging
+
+    proj = tmp_path / "proj_err"
+    proj.mkdir()
+    gitignore_file = proj / ".gitignore"
+    gitignore_file.write_text("existing_rule\n", encoding="utf-8")
+
+    def failing_write_text(*args: object, **kwargs: object) -> None:
+        raise PermissionError("Permission denied: .gitignore is read-only")
+
+    monkeypatch.setattr(Path, "write_text", failing_write_text)
+
+    with caplog.at_level(logging.WARNING):
+        ensure_project_gateway_gitignore(proj)
+
+    assert "Failed to ensure .gateway/ in .gitignore" in caplog.text
+    assert "Permission denied" in caplog.text
+    # Should not raise exception
+
+
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_permission_error_logs_warning_without_raising, "UPLOAD-03", True)
+setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_permission_error_logs_warning_without_raising, "UPLOAD_03", True)
+
+
 
