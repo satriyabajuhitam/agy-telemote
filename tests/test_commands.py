@@ -12027,3 +12027,907 @@ async def test_scenario_newdir_02_flat_dm_new_with_dir_flag(
 
 setattr(test_scenario_newdir_02_flat_dm_new_with_dir_flag, "NEWDIR-02", True)
 setattr(test_scenario_newdir_02_flat_dm_new_with_dir_flag, "NEWDIR_02", True)
+
+
+@pytest.mark.asyncio
+async def test_scenario_newdir_03_create_flag_provisions_dir_before_topic_creation(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[NEWDIR-03] /new --dir with --create provisions new contained directory with mode 0755 before topic creation or flat reset."""
+    import os
+    import stat
+
+    user_home = tmp_path / "home"
+    ws_root = user_home / "agy-workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    new_service_dir = ws_root / "new-service"
+    team_proto_dir = ws_root / "team" / "proto"
+    fresh_app_dir = ws_root / "fresh-app"
+
+    assert not new_service_dir.exists()
+    assert not team_proto_dir.exists()
+    assert not fresh_app_dir.exists()
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", False)
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+
+    old_umask = os.umask(0o027)
+    try:
+        # 1. Forum Supergroup: /new Microservice --dir new-service --create
+        update_1, context_1 = make_mock_update(
+            user_id=123,
+            chat_id=chat_id,
+            thread_id=0,
+            text="/new Microservice --dir new-service --create",
+            args=["Microservice", "--dir", "new-service", "--create"],
+        )
+        update_1.effective_chat.type = "supergroup"
+        update_1.effective_chat.is_forum = True
+
+        mock_topic_1 = MagicMock()
+        mock_topic_1.message_thread_id = 801
+        context_1.bot.create_forum_topic = AsyncMock(return_value=mock_topic_1)
+
+        with patch("src.handlers.commands.deliver_text", new_callable=AsyncMock) as mock_deliver_1:
+            await commands.new_handler(update_1, context_1)
+
+            # Directory must be created on disk with mode 0755 before topic creation
+            assert new_service_dir.exists()
+            assert new_service_dir.is_dir()
+            mode_1 = stat.S_IMODE(new_service_dir.stat().st_mode)
+            assert oct(mode_1) == oct(0o755)
+
+            context_1.bot.create_forum_topic.assert_awaited_once_with(
+                chat_id=chat_id, name="Microservice"
+            )
+            topic_1 = await db.get_topic(chat_id, 801, db_path=tmp_db_path)
+            assert topic_1 is not None
+            assert topic_1["topic_name"] == "Microservice"
+            assert topic_1["workspace_path"] == str(new_service_dir.resolve())
+            assert topic_1["conversation_id"] is None
+            assert topic_1["last_synced_step_index"] == 0
+
+            mock_deliver_1.assert_awaited_once()
+            welcome_text_1 = mock_deliver_1.call_args[0][3]
+            assert "Microservice" in welcome_text_1
+            assert "new-service" in welcome_text_1
+            assert str(new_service_dir.resolve()) in welcome_text_1
+
+        # 2. Forum Supergroup: /new --create --dir team/proto Prototype (alternative flag order)
+        update_2, context_2 = make_mock_update(
+            user_id=123,
+            chat_id=chat_id,
+            thread_id=50,
+            text="/new --create --dir team/proto Prototype",
+            args=["--create", "--dir", "team/proto", "Prototype"],
+        )
+        update_2.effective_chat.type = "supergroup"
+        update_2.effective_chat.is_forum = True
+
+        mock_topic_2 = MagicMock()
+        mock_topic_2.message_thread_id = 802
+        context_2.bot.create_forum_topic = AsyncMock(return_value=mock_topic_2)
+
+        with patch("src.handlers.commands.deliver_text", new_callable=AsyncMock) as mock_deliver_2:
+            await commands.new_handler(update_2, context_2)
+
+            assert team_proto_dir.exists()
+            assert team_proto_dir.is_dir()
+            mode_2 = stat.S_IMODE(team_proto_dir.stat().st_mode)
+            assert oct(mode_2) == oct(0o755)
+
+            context_2.bot.create_forum_topic.assert_awaited_once_with(
+                chat_id=chat_id, name="Prototype"
+            )
+            topic_2 = await db.get_topic(chat_id, 802, db_path=tmp_db_path)
+            assert topic_2 is not None
+            assert topic_2["topic_name"] == "Prototype"
+            assert topic_2["workspace_path"] == str(team_proto_dir.resolve())
+            assert topic_2["conversation_id"] is None
+            assert topic_2["last_synced_step_index"] == 0
+
+            mock_deliver_2.assert_awaited_once()
+            welcome_text_2 = mock_deliver_2.call_args[0][3]
+            assert "Prototype" in welcome_text_2
+            assert "proto" in welcome_text_2
+            assert str(team_proto_dir.resolve()) in welcome_text_2
+
+        # 3. Flat DM: /new --dir=fresh-app --create Standalone App
+        dm_chat_id = 123
+        await db.save_topic(
+            chat_id=dm_chat_id,
+            thread_id=0,
+            topic_name="Previous Session",
+            workspace_path=str(home_anchor),
+            conversation_id="conv-old-dm",
+            model="gemini-2.5-flash",
+            last_synced_step_index=4,
+            db_path=tmp_db_path,
+        )
+
+        update_3, context_3 = make_mock_update(
+            user_id=123,
+            chat_id=dm_chat_id,
+            thread_id=0,
+            text="/new --dir=fresh-app --create Standalone App",
+            args=["--dir=fresh-app", "--create", "Standalone", "App"],
+        )
+        update_3.effective_chat.type = "private"
+        update_3.effective_chat.is_forum = False
+
+        with (
+            patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete_3,
+            patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain_3,
+        ):
+            await commands.new_handler(update_3, context_3)
+
+            assert fresh_app_dir.exists()
+            assert fresh_app_dir.is_dir()
+            mode_3 = stat.S_IMODE(fresh_app_dir.stat().st_mode)
+            assert oct(mode_3) == oct(0o755)
+
+            context_3.bot.create_forum_topic.assert_not_called()
+            mock_drain_3.assert_awaited_once_with(0, chat_id=dm_chat_id)
+            mock_delete_3.assert_awaited_once_with("conv-old-dm")
+
+            topic_3 = await db.get_topic(dm_chat_id, 0, db_path=tmp_db_path)
+            assert topic_3 is not None
+            assert topic_3["topic_name"] == "Standalone App"
+            assert topic_3["workspace_path"] == str(fresh_app_dir.resolve())
+            assert topic_3["conversation_id"] is None
+            assert topic_3["last_synced_step_index"] == 0
+    finally:
+        os.umask(old_umask)
+
+
+setattr(
+    test_scenario_newdir_03_create_flag_provisions_dir_before_topic_creation,
+    "NEWDIR-03",
+    True,
+)
+setattr(
+    test_scenario_newdir_03_create_flag_provisions_dir_before_topic_creation,
+    "NEWDIR_03",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_scenario_edge_newdir_01_dir_without_title_and_flat_dm_preservation(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-NEWDIR-01] /new --dir without title derives topic title with ForceReply and Flat DM preserves existing custom binding."""
+    from telegram import ForceReply
+    from src.intake import PendingActionTracker, PENDING_TITLE_RENAME
+
+    user_home = tmp_path / "home"
+    ws_root = user_home / "agy-workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+
+    marketing_dir = ws_root / "marketing"
+    marketing_dir.mkdir(parents=True, exist_ok=True)
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {101, 102, 123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", False)
+    await db.init_db(tmp_db_path)
+
+    action_tracker = PendingActionTracker()
+
+    # Part A: Supergroup invocation /new --dir marketing without title
+    chat_id = -1001234567890
+    update_1, context_1 = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=0,
+        text="/new --dir marketing",
+        args=["--dir", "marketing"],
+    )
+    update_1.effective_chat.type = "supergroup"
+    update_1.effective_chat.is_forum = True
+    context_1.bot_data = {"action_tracker": action_tracker}
+
+    mock_topic_1 = MagicMock()
+    mock_topic_1.message_thread_id = 901
+    context_1.bot.create_forum_topic = AsyncMock(return_value=mock_topic_1)
+    context_1.bot.send_message = AsyncMock()
+
+    with patch("src.handlers.commands.deliver_text", new_callable=AsyncMock) as mock_deliver_1:
+        await commands.new_handler(update_1, context_1)
+
+        # Supergroup topic name defaults cleanly to "marketing (New Session)"
+        context_1.bot.create_forum_topic.assert_awaited_once_with(
+            chat_id=chat_id, name="marketing (New Session)"
+        )
+        topic_1 = await db.get_topic(chat_id, 901, db_path=tmp_db_path)
+        assert topic_1 is not None
+        assert topic_1["topic_name"] == "marketing (New Session)"
+        assert topic_1["workspace_path"] == str(marketing_dir.resolve())
+        assert topic_1["conversation_id"] is None
+        assert topic_1["last_synced_step_index"] == 0
+
+        # Triggers ForceReply for custom title
+        context_1.bot.send_message.assert_awaited_once()
+        call_kwargs = context_1.bot.send_message.call_args[1]
+        assert call_kwargs.get("chat_id") == chat_id
+        assert call_kwargs.get("message_thread_id") == 901
+        assert isinstance(call_kwargs.get("reply_markup"), ForceReply)
+        assert action_tracker.get_pending(chat_id, 901) == PENDING_TITLE_RENAME
+
+        mock_deliver_1.assert_awaited_once()
+        welcome_text_1 = mock_deliver_1.call_args[0][3]
+        assert "marketing (New Session)" in welcome_text_1
+        assert "marketing" in welcome_text_1
+        assert str(marketing_dir.resolve()) in welcome_text_1
+
+    # Part B: Flat DM user already bound to marketing sends /new Next Campaign (no --dir)
+    flat_chat_id = 101
+    await db.save_topic(
+        chat_id=flat_chat_id,
+        thread_id=0,
+        topic_name="Old Campaign",
+        workspace_path=str(marketing_dir.resolve()),
+        conversation_id="conv-marketing-prev",
+        model="gemini-2.5-flash",
+        last_synced_step_index=7,
+        db_path=tmp_db_path,
+    )
+
+    update_2, context_2 = make_mock_update(
+        user_id=101,
+        chat_id=flat_chat_id,
+        thread_id=0,
+        text="/new Next Campaign",
+        args=["Next", "Campaign"],
+    )
+    update_2.effective_chat.type = "private"
+    update_2.effective_chat.is_forum = False
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete_2,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain_2,
+    ):
+        await commands.new_handler(update_2, context_2)
+
+        # Forum topic MUST NOT be created in Flat DM
+        context_2.bot.create_forum_topic.assert_not_called()
+
+        # Drains turns and cleans old conversation
+        mock_drain_2.assert_awaited_once_with(0, chat_id=flat_chat_id)
+        mock_delete_2.assert_awaited_once_with("conv-marketing-prev")
+
+        # Flat DM session refresh MUST preserve existing custom workspace_path
+        topic_2 = await db.get_topic(flat_chat_id, 0, db_path=tmp_db_path)
+        assert topic_2 is not None
+        assert topic_2["topic_name"] == "Next Campaign"
+        assert topic_2["workspace_path"] == str(marketing_dir.resolve())
+        assert topic_2["conversation_id"] is None
+        assert topic_2["last_synced_step_index"] == 0
+        assert topic_2["model"] == "gemini-2.5-flash"
+
+        update_2.message.reply_text.assert_called_once()
+        reply_text_2 = update_2.message.reply_text.call_args[0][0]
+        assert "Next Campaign" in reply_text_2
+        assert "marketing" in reply_text_2
+
+    # Part C: Flat DM bare /new without title and without --dir preserves custom binding
+    flat_chat_id_3 = 102
+    await db.save_topic(
+        chat_id=flat_chat_id_3,
+        thread_id=0,
+        topic_name="Brand Launch",
+        workspace_path=str(marketing_dir.resolve()),
+        conversation_id="conv-brand",
+        model="gemini-2.5-pro",
+        last_synced_step_index=3,
+        db_path=tmp_db_path,
+    )
+
+    update_3, context_3 = make_mock_update(
+        user_id=102,
+        chat_id=flat_chat_id_3,
+        thread_id=0,
+        text="/new",
+        args=[],
+    )
+    update_3.effective_chat.type = "private"
+    update_3.effective_chat.is_forum = False
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock),
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock),
+    ):
+        await commands.new_handler(update_3, context_3)
+
+        topic_3 = await db.get_topic(flat_chat_id_3, 0, db_path=tmp_db_path)
+        assert topic_3 is not None
+        assert topic_3["topic_name"] == "marketing (New Session)"
+        assert topic_3["workspace_path"] == str(marketing_dir.resolve())
+        assert topic_3["conversation_id"] is None
+        assert topic_3["last_synced_step_index"] == 0
+        assert topic_3["model"] == "gemini-2.5-pro"
+
+
+setattr(
+    test_scenario_edge_newdir_01_dir_without_title_and_flat_dm_preservation,
+    "EDGE-NEWDIR-01",
+    True,
+)
+setattr(
+    test_scenario_edge_newdir_01_dir_without_title_and_flat_dm_preservation,
+    "EDGE_NEWDIR_01",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_scenario_err_newdir_01_out_of_bounds_and_missing_dir_fail_closed(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ERR-NEWDIR-01] Out-of-bounds --dir or missing directory without --create fails closed without orphaned topics or session loss."""
+    user_home = tmp_path / "home"
+    ws_root = user_home / "agy-workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {101, 123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", False)
+    await db.init_db(tmp_db_path)
+
+    supergroup_chat_id = -1001234567890
+    supergroup_thread_id = 50
+    await db.save_topic(
+        chat_id=supergroup_chat_id,
+        thread_id=supergroup_thread_id,
+        topic_name="Active Supergroup Session",
+        workspace_path=str(home_anchor),
+        conversation_id="conv-keep",
+        model="gemini-2.5-pro",
+        last_synced_step_index=4,
+        db_path=tmp_db_path,
+    )
+
+    flat_chat_id = 101
+    await db.save_topic(
+        chat_id=flat_chat_id,
+        thread_id=0,
+        topic_name="Active Flat Session",
+        workspace_path=str(home_anchor),
+        conversation_id="conv-keep",
+        model="gemini-2.5-flash",
+        last_synced_step_index=5,
+        db_path=tmp_db_path,
+    )
+
+    # 1. Supergroup out-of-bounds: /new Bad Task --dir ../../etc
+    update_sg_oob, context_sg_oob = make_mock_update(
+        user_id=123,
+        chat_id=supergroup_chat_id,
+        thread_id=supergroup_thread_id,
+        text="/new Bad Task --dir ../../etc",
+        args=["Bad", "Task", "--dir", "../../etc"],
+    )
+    update_sg_oob.effective_chat.type = "supergroup"
+    update_sg_oob.effective_chat.is_forum = True
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(update_sg_oob, context_sg_oob)
+
+        context_sg_oob.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_not_called()
+        mock_delete.assert_not_called()
+
+        topic_sg = await db.get_topic(supergroup_chat_id, supergroup_thread_id, db_path=tmp_db_path)
+        assert topic_sg is not None
+        assert topic_sg["conversation_id"] == "conv-keep"
+
+        update_sg_oob.message.reply_text.assert_called_once()
+        reply_oob = update_sg_oob.message.reply_text.call_args[0][0]
+        assert "Workspace binding rejected" in reply_oob
+
+    # Supergroup out-of-bounds: /new Fail --dir /etc
+    update_sg_etc, context_sg_etc = make_mock_update(
+        user_id=123,
+        chat_id=supergroup_chat_id,
+        thread_id=supergroup_thread_id,
+        text="/new Fail --dir /etc",
+        args=["Fail", "--dir", "/etc"],
+    )
+    update_sg_etc.effective_chat.type = "supergroup"
+    update_sg_etc.effective_chat.is_forum = True
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(update_sg_etc, context_sg_etc)
+
+        context_sg_etc.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_not_called()
+        mock_delete.assert_not_called()
+
+        topic_sg = await db.get_topic(supergroup_chat_id, supergroup_thread_id, db_path=tmp_db_path)
+        assert topic_sg is not None
+        assert topic_sg["conversation_id"] == "conv-keep"
+
+        update_sg_etc.message.reply_text.assert_called_once()
+        reply_etc = update_sg_etc.message.reply_text.call_args[0][0]
+        assert "Workspace binding rejected" in reply_etc
+
+    # 2. Supergroup missing directory without --create: /new Typo Task --dir missing-dir
+    missing_dir = ws_root / "missing-dir"
+    assert not missing_dir.exists()
+
+    update_sg_missing, context_sg_missing = make_mock_update(
+        user_id=123,
+        chat_id=supergroup_chat_id,
+        thread_id=supergroup_thread_id,
+        text="/new Typo Task --dir missing-dir",
+        args=["Typo", "Task", "--dir", "missing-dir"],
+    )
+    update_sg_missing.effective_chat.type = "supergroup"
+    update_sg_missing.effective_chat.is_forum = True
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(update_sg_missing, context_sg_missing)
+
+        context_sg_missing.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_not_called()
+        mock_delete.assert_not_called()
+
+        assert not missing_dir.exists()
+
+        topic_sg = await db.get_topic(supergroup_chat_id, supergroup_thread_id, db_path=tmp_db_path)
+        assert topic_sg is not None
+        assert topic_sg["conversation_id"] == "conv-keep"
+
+        update_sg_missing.message.reply_text.assert_called_once()
+        reply_missing = update_sg_missing.message.reply_text.call_args[0][0]
+        assert "does not exist" in reply_missing
+        assert "--create" in reply_missing
+        assert "/new Typo Task --dir missing-dir --create" in reply_missing
+
+    # 3. Flat DM out-of-bounds: /new Bad Task --dir ../../etc
+    update_flat_oob, context_flat_oob = make_mock_update(
+        user_id=101,
+        chat_id=flat_chat_id,
+        thread_id=0,
+        text="/new Bad Task --dir ../../etc",
+        args=["Bad", "Task", "--dir", "../../etc"],
+    )
+    update_flat_oob.effective_chat.type = "private"
+    update_flat_oob.effective_chat.is_forum = False
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(update_flat_oob, context_flat_oob)
+
+        context_flat_oob.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_not_called()
+        mock_delete.assert_not_called()
+
+        topic_flat = await db.get_topic(flat_chat_id, 0, db_path=tmp_db_path)
+        assert topic_flat is not None
+        assert topic_flat["conversation_id"] == "conv-keep"
+
+        update_flat_oob.message.reply_text.assert_called_once()
+        reply_flat_oob = update_flat_oob.message.reply_text.call_args[0][0]
+        assert "Workspace binding rejected" in reply_flat_oob
+
+    # 4. Flat DM missing directory without --create: /new Typo Task --dir missing-dir
+    update_flat_missing, context_flat_missing = make_mock_update(
+        user_id=101,
+        chat_id=flat_chat_id,
+        thread_id=0,
+        text="/new Typo Task --dir missing-dir",
+        args=["Typo", "Task", "--dir", "missing-dir"],
+    )
+    update_flat_missing.effective_chat.type = "private"
+    update_flat_missing.effective_chat.is_forum = False
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(update_flat_missing, context_flat_missing)
+
+        context_flat_missing.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_not_called()
+        mock_delete.assert_not_called()
+
+        assert not missing_dir.exists()
+
+        topic_flat = await db.get_topic(flat_chat_id, 0, db_path=tmp_db_path)
+        assert topic_flat is not None
+        assert topic_flat["conversation_id"] == "conv-keep"
+
+        update_flat_missing.message.reply_text.assert_called_once()
+        reply_flat_missing = update_flat_missing.message.reply_text.call_args[0][0]
+        assert "does not exist" in reply_flat_missing
+        assert "--create" in reply_flat_missing
+        assert "/new Typo Task --dir missing-dir --create" in reply_flat_missing
+
+
+setattr(
+    test_scenario_err_newdir_01_out_of_bounds_and_missing_dir_fail_closed,
+    "ERR-NEWDIR-01",
+    True,
+)
+setattr(
+    test_scenario_err_newdir_01_out_of_bounds_and_missing_dir_fail_closed,
+    "ERR_NEWDIR_01",
+    True,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cmd_text,cmd_args,is_forum,lock_single",
+    [
+        ("/new Task --dir", ["Task", "--dir"], True, False),
+        ("/new --dir=", ["--dir="], True, False),
+        ('/new Task --dir ""', ["Task", "--dir", ""], True, False),
+        ('/new Task --dir "   "', ["Task", "--dir", "   "], True, False),
+        ("/new Task --dir a --dir b", ["Task", "--dir", "a", "--dir", "b"], True, False),
+        ("/new Task --create", ["Task", "--create"], True, False),
+        ("/new Task --dir --create", ["Task", "--dir", "--create"], True, False),
+        ("/new Task --dir backend", ["Task", "--dir", "backend"], True, True),
+        ("/new Task --dir backend", ["Task", "--dir", "backend"], False, True),
+    ],
+)
+async def test_scenario_err_newdir_02_malformed_flags_and_lock_single_project(
+    cmd_text: str,
+    cmd_args: list[str],
+    is_forum: bool,
+    lock_single: bool,
+    tmp_db_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[ERR-NEWDIR-02] Malformed /new --dir flags or LOCK_SINGLE_PROJECT=True fail closed cleanly."""
+    user_home = tmp_path / "home"
+    ws_root = user_home / "agy-workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    backend_dir = ws_root / "backend"
+    backend_dir.mkdir(parents=True, exist_ok=True)
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", lock_single)
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", False)
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890 if is_forum else 123
+    origin_thread = 42 if is_forum else 0
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=origin_thread,
+        topic_name="Existing Task",
+        workspace_path=str(home_anchor),
+        conversation_id="conv-keep",
+        model="gemini-2.5-flash",
+        last_synced_step_index=5,
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=origin_thread,
+        text=cmd_text,
+        args=cmd_args,
+    )
+    if is_forum:
+        update.effective_chat.type = "supergroup"
+        update.effective_chat.is_forum = True
+    else:
+        update.effective_chat.type = "private"
+        update.effective_chat.is_forum = False
+
+    context.bot.create_forum_topic = AsyncMock()
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain,
+    ):
+        await commands.new_handler(update, context)
+
+        context.bot.create_forum_topic.assert_not_called()
+        mock_drain.assert_not_called()
+        mock_delete.assert_not_called()
+
+        update.message.reply_text.assert_called_once()
+        reply_text = update.message.reply_text.call_args[0][0]
+        if lock_single:
+            assert "Single-Project Mode Active" in reply_text
+            assert "`--dir` is disabled" in reply_text
+        else:
+            assert "⚠️ *Invalid `/new` Syntax*" in reply_text
+
+        topic = await db.get_topic(chat_id, origin_thread, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["topic_name"] == "Existing Task"
+        assert topic["conversation_id"] == "conv-keep"
+        assert topic["last_synced_step_index"] == 5
+
+        all_topics = await db.list_topics(chat_id, db_path=tmp_db_path)
+        assert len(all_topics) == 1
+
+
+setattr(
+    test_scenario_err_newdir_02_malformed_flags_and_lock_single_project,
+    "ERR-NEWDIR-02",
+    True,
+)
+setattr(
+    test_scenario_err_newdir_02_malformed_flags_and_lock_single_project,
+    "ERR_NEWDIR_02",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_scenario_err_newdir_03_permission_error_and_telegram_create_topic_failure(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ERR-NEWDIR-03] PermissionError during /new --dir --create or Telegram create_forum_topic failure preserves clean state."""
+    user_home = tmp_path / "home"
+    ws_root = user_home / "agy-workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    backend_dir = ws_root / "backend"
+    backend_dir.mkdir(parents=True, exist_ok=True)
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", ws_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", False)
+    await db.init_db(tmp_db_path)
+
+    chat_id = -1001234567890
+    origin_thread = 50
+
+    await db.save_topic(
+        chat_id=chat_id,
+        thread_id=origin_thread,
+        topic_name="Existing Supergroup Task",
+        workspace_path=str(home_anchor),
+        conversation_id="conv-keep",
+        model="gemini-2.5-flash",
+        last_synced_step_index=3,
+        db_path=tmp_db_path,
+    )
+
+    # 1. PermissionError during Path.mkdir in Supergroup
+    update_1, context_1 = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=origin_thread,
+        text="/new Task --dir blocked --create",
+        args=["Task", "--dir", "blocked", "--create"],
+    )
+    update_1.effective_chat.type = "supergroup"
+    update_1.effective_chat.is_forum = True
+    context_1.bot.create_forum_topic = AsyncMock()
+
+    with (
+        patch.object(Path, "mkdir", side_effect=PermissionError("Permission denied: cannot write")),
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete_1,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain_1,
+    ):
+        await commands.new_handler(update_1, context_1)
+
+        context_1.bot.create_forum_topic.assert_not_called()
+        mock_drain_1.assert_not_called()
+        mock_delete_1.assert_not_called()
+
+        update_1.message.reply_text.assert_called_once()
+        reply_1 = update_1.message.reply_text.call_args[0][0]
+        assert "❌ Failed to create directory" in reply_1
+        assert "Permission denied" in reply_1
+
+        topic = await db.get_topic(chat_id, origin_thread, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["conversation_id"] == "conv-keep"
+        all_topics = await db.list_topics(chat_id, db_path=tmp_db_path)
+        assert len(all_topics) == 1
+
+    # 2. PermissionError during Path.mkdir in Flat DM
+    flat_chat_id = 123
+    await db.save_topic(
+        chat_id=flat_chat_id,
+        thread_id=0,
+        topic_name="Flat Task",
+        workspace_path=str(home_anchor),
+        conversation_id="conv-flat-keep",
+        model="gemini-2.5-flash",
+        last_synced_step_index=2,
+        db_path=tmp_db_path,
+    )
+
+    update_2, context_2 = make_mock_update(
+        user_id=123,
+        chat_id=flat_chat_id,
+        thread_id=0,
+        text="/new Task --dir blocked --create",
+        args=["Task", "--dir", "blocked", "--create"],
+    )
+    update_2.effective_chat.type = "private"
+    update_2.effective_chat.is_forum = False
+    context_2.bot.create_forum_topic = AsyncMock()
+
+    with (
+        patch.object(Path, "mkdir", side_effect=PermissionError("Permission denied")),
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete_2,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain_2,
+    ):
+        await commands.new_handler(update_2, context_2)
+
+        context_2.bot.create_forum_topic.assert_not_called()
+        mock_drain_2.assert_not_called()
+        mock_delete_2.assert_not_called()
+
+        update_2.message.reply_text.assert_called_once()
+        reply_2 = update_2.message.reply_text.call_args[0][0]
+        assert "❌ Failed to create directory" in reply_2
+
+        flat_topic = await db.get_topic(flat_chat_id, 0, db_path=tmp_db_path)
+        assert flat_topic is not None
+        assert flat_topic["conversation_id"] == "conv-flat-keep"
+
+    # 3. Telegram create_forum_topic raises BadRequest after --dir resolves
+    update_3, context_3 = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=origin_thread,
+        text="/new Task --dir backend",
+        args=["Task", "--dir", "backend"],
+    )
+    update_3.effective_chat.type = "supergroup"
+    update_3.effective_chat.is_forum = True
+    context_3.bot.create_forum_topic = AsyncMock(side_effect=BadRequest("Chat_admin_required"))
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete_3,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain_3,
+    ):
+        await commands.new_handler(update_3, context_3)
+
+        context_3.bot.create_forum_topic.assert_awaited_once_with(chat_id=chat_id, name="Task")
+        mock_drain_3.assert_not_called()
+        mock_delete_3.assert_not_called()
+
+        update_3.message.reply_text.assert_called_once()
+        reply_3 = update_3.message.reply_text.call_args[0][0]
+        assert "⚠️ Failed to create topic session" in reply_3
+
+        all_topics = await db.list_topics(chat_id, db_path=tmp_db_path)
+        assert len(all_topics) == 1
+        topic = await db.get_topic(chat_id, origin_thread, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["conversation_id"] == "conv-keep"
+
+    # 4. Telegram create_forum_topic raises NetworkError after --dir resolves
+    update_4, context_4 = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=origin_thread,
+        text="/new Task --dir backend",
+        args=["Task", "--dir", "backend"],
+    )
+    update_4.effective_chat.type = "supergroup"
+    update_4.effective_chat.is_forum = True
+    context_4.bot.create_forum_topic = AsyncMock(
+        side_effect=NetworkError("Connection reset by peer")
+    )
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete_4,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain_4,
+    ):
+        await commands.new_handler(update_4, context_4)
+
+        context_4.bot.create_forum_topic.assert_awaited_once_with(chat_id=chat_id, name="Task")
+        mock_drain_4.assert_not_called()
+        mock_delete_4.assert_not_called()
+
+        update_4.message.reply_text.assert_called_once()
+        reply_4 = update_4.message.reply_text.call_args[0][0]
+        assert "Network timeout communicating with Telegram" in reply_4
+        assert "Active Session preserved" in reply_4
+
+        all_topics = await db.list_topics(chat_id, db_path=tmp_db_path)
+        assert len(all_topics) == 1
+        topic = await db.get_topic(chat_id, origin_thread, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["conversation_id"] == "conv-keep"
+
+    # 5. Telegram create_forum_topic raises BadRequest when chat is not forum (is_threaded=False) but --dir resolves
+    update_5, context_5 = make_mock_update(
+        user_id=123,
+        chat_id=chat_id,
+        thread_id=origin_thread,
+        text="/new Task --dir backend",
+        args=["Task", "--dir", "backend"],
+    )
+    update_5.effective_chat.type = "supergroup"
+    update_5.effective_chat.is_forum = False
+    context_5.bot.create_forum_topic = AsyncMock(side_effect=BadRequest("Chat is not a forum"))
+
+    with (
+        patch("src.agentapi.delete_conversation", new_callable=AsyncMock) as mock_delete_5,
+        patch("src.tasks.topic_queue.drain", new_callable=AsyncMock) as mock_drain_5,
+    ):
+        await commands.new_handler(update_5, context_5)
+
+        context_5.bot.create_forum_topic.assert_awaited_once_with(chat_id=chat_id, name="Task")
+        mock_drain_5.assert_not_called()
+        mock_delete_5.assert_not_called()
+
+        update_5.message.reply_text.assert_called_once()
+        reply_5 = update_5.message.reply_text.call_args[0][0]
+        assert "⚠️ Failed to create topic session" in reply_5
+
+        all_topics = await db.list_topics(chat_id, db_path=tmp_db_path)
+        assert len(all_topics) == 1
+        topic = await db.get_topic(chat_id, origin_thread, db_path=tmp_db_path)
+        assert topic is not None
+        assert topic["conversation_id"] == "conv-keep"
+
+
+setattr(
+    test_scenario_err_newdir_03_permission_error_and_telegram_create_topic_failure,
+    "ERR-NEWDIR-03",
+    True,
+)
+setattr(
+    test_scenario_err_newdir_03_permission_error_and_telegram_create_topic_failure,
+    "ERR_NEWDIR_03",
+    True,
+)

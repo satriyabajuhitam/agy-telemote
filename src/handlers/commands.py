@@ -97,34 +97,40 @@ def _parse_new_command_args(
     while i < len(tokens):
         tok = tokens[i]
         if tok == "--dir":
-            if i + 1 < len(tokens):
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
                 i += 1
                 val = tokens[i].strip()
                 if not val:
-                    error = "Missing directory path for `--dir` flag."
+                    if error is None:
+                        error = "Missing directory path for `--dir` flag."
                 elif dir_path is not None:
-                    error = "Multiple `--dir` flags provided."
+                    if error is None:
+                        error = "Multiple `--dir` flags provided."
                 else:
                     dir_path = val
             else:
-                error = "Missing directory path for `--dir` flag."
+                if error is None:
+                    error = "Missing directory path for `--dir` flag."
         elif tok.startswith("--dir="):
             val = tok.split("=", 1)[1].strip()
             if not val:
-                error = "Missing directory path for `--dir` flag."
+                if error is None:
+                    error = "Missing directory path for `--dir` flag."
             elif dir_path is not None:
-                error = "Multiple `--dir` flags provided."
+                if error is None:
+                    error = "Multiple `--dir` flags provided."
             else:
                 dir_path = val
         elif tok == "--create":
             has_create = True
         elif tok.startswith("--"):
-            error = f"Unknown flag `{tok}`."
+            if error is None:
+                error = f"Unknown flag `{tok}`."
         else:
             title_tokens.append(tok)
         i += 1
 
-    if has_create and dir_path is None:
+    if error is None and has_create and dir_path is None:
         error = "Flag `--create` requires `--dir <path>`."
 
     title = " ".join(title_tokens).strip()
@@ -257,7 +263,11 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if not resolved_ws.exists:
             if has_create:
                 try:
-                    resolved_ws.path.mkdir(parents=True, exist_ok=True)
+                    resolved_ws.path.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    try:
+                        os.chmod(resolved_ws.path, 0o755)
+                    except OSError:
+                        pass
                 except (PermissionError, OSError) as e:
                     await safe_reply(
                         update.message, f"❌ Failed to create directory `{resolved_ws.path}`: {e}"
@@ -386,7 +396,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 "⚠️ Invalid topic title. Active Session preserved; please retry with a valid title.",
             )
             return
-        if is_threaded:
+        if is_threaded or dir_arg:
             config.logger.warning(
                 "Telegram API error creating forum topic in chat %d: %s", chat_id, e
             )
@@ -403,7 +413,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         thread_id = origin_thread
         created_topic = False
     except Forbidden as e:
-        if is_threaded:
+        if is_threaded or dir_arg:
             config.logger.warning("Forbidden creating forum topic in chat %d: %s", chat_id, e)
             await safe_reply(
                 update.message,
@@ -425,7 +435,7 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
     except Exception as e:
-        if is_threaded:
+        if is_threaded or dir_arg:
             config.logger.error(
                 "Unexpected error creating forum topic in chat %d: %s", chat_id, e, exc_info=True
             )
@@ -690,7 +700,11 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         else:
             user_id = update.effective_user.id if update.effective_user else 0
             active_bind_tracker = PendingBindTracker
-            if context is not None and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+            if (
+                context is not None
+                and hasattr(context, "bot_data")
+                and isinstance(context.bot_data, dict)
+            ):
                 injected_b_tracker = context.bot_data.get("pending_bind_tracker")
                 if injected_b_tracker is not None:
                     active_bind_tracker = injected_b_tracker
@@ -833,7 +847,11 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
             config.logger.warning("Failed to answer user mismatch callback: %s", e)
         return
 
-    if chat_id != pending_req.chat_id or thread_id != pending_req.thread_id or query.message is None:
+    if (
+        chat_id != pending_req.chat_id
+        or thread_id != pending_req.thread_id
+        or query.message is None
+    ):
         try:
             await query.answer(
                 "Akses ditolak: Permintaan tidak sesuai dengan topik ini.",
@@ -886,14 +904,22 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     target_chat_id = int(pending_req.chat_id or 0)
     if active_topic_queue is not None:
         try:
-            if hasattr(active_topic_queue, "is_topic_busy") and callable(active_topic_queue.is_topic_busy):
+            if hasattr(active_topic_queue, "is_topic_busy") and callable(
+                active_topic_queue.is_topic_busy
+            ):
                 is_busy = bool(
                     active_topic_queue.is_topic_busy(target_thread_id, chat_id=target_chat_id)
                 )
-            elif hasattr(active_topic_queue, "is_active") and callable(active_topic_queue.is_active):
+            elif hasattr(active_topic_queue, "is_active") and callable(
+                active_topic_queue.is_active
+            ):
                 q_size = 0
-                if hasattr(active_topic_queue, "queue_size") and callable(active_topic_queue.queue_size):
-                    q_size = int(active_topic_queue.queue_size(target_thread_id, chat_id=target_chat_id))
+                if hasattr(active_topic_queue, "queue_size") and callable(
+                    active_topic_queue.queue_size
+                ):
+                    q_size = int(
+                        active_topic_queue.queue_size(target_thread_id, chat_id=target_chat_id)
+                    )
                 is_busy = bool(
                     active_topic_queue.is_active(target_thread_id, chat_id=target_chat_id)
                     or q_size > 0
