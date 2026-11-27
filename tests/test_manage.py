@@ -6456,6 +6456,409 @@ def test_err_dr_ln_01_doctor_blank_and_malformed_paths_fail_closed_and_subproces
     assert "Error: Invalid slug" in bad_res.stdout
 
 
+# --- Ticket 05: Host-Stored .env Lifecycle Hardening (update, teardown, systemd) ---
+
+
+@pytest.mark.parametrize("env_location", ["user_config", "repo_env"])
+def test_life_ln_01_systemd_template_and_update_resolve_host_env(
+    env_location, tmp_path, monkeypatch
+):
+    """[LIFE-LN-01] ensure_systemd_template includes both EnvironmentFile paths and update migrates/restarts from host .env without local .env."""
+    import sqlite3
+
+    repo_dir, home_dir = _setup_attach_repo_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(manage.config, "BASE_DIR", repo_dir)
+    (repo_dir / "requirements.txt").write_text("httpx>=0.28.0\n", encoding="utf-8")
+    (repo_dir / "migrations").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "migrations" / "001_initial.sql").write_text(
+        "CREATE TABLE assistant_state (id INTEGER PRIMARY KEY);\n",
+        encoding="utf-8",
+    )
+
+    real_template = Path(manage.__file__).resolve().parent / "systemd" / "agy-telemote@.service"
+    systemd_src = repo_dir / "systemd"
+    systemd_src.mkdir(parents=True, exist_ok=True)
+    (systemd_src / "agy-telemote@.service").write_text(
+        real_template.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    assert not (maya_dir / ".env").exists()
+
+    if env_location == "user_config":
+        host_env = home_dir / ".config" / "agy-telemote" / "maya.env"
+    else:
+        host_env = repo_dir / "environments" / "maya.env"
+    _write_host_env_for_doctor(
+        host_env,
+        f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={maya_dir}\nLOCK_SINGLE_PROJECT=true\n",
+    )
+
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    executed_cmds: list[list[str]] = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        executed_cmds.append(list(cmd))
+        proc = MagicMock()
+        proc.returncode = 0
+        return proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    unit_path = manage.ensure_systemd_template(repo_dir, reload_daemon=True)
+    assert unit_path == home_dir / ".config" / "systemd" / "user" / "agy-telemote@.service"
+    assert unit_path.is_file()
+    unit_text = unit_path.read_text(encoding="utf-8")
+    repo_env_line = f"EnvironmentFile=-{repo_dir.resolve()}/environments/%I.env"
+    user_env_line = "EnvironmentFile=-%h/.config/agy-telemote/%I.env"
+    assert repo_env_line in unit_text
+    assert user_env_line in unit_text
+    assert unit_text.index(repo_env_line) < unit_text.index(user_env_line)
+    assert ["systemctl", "--user", "daemon-reload"] in executed_cmds
+
+    executed_cmds.clear()
+    with patch("sys.argv", ["manage.py", "update", "--slug", "maya"]):
+        ret = manage.main()
+    assert ret == 0
+
+    assert [sys.executable, "-m", "pip", "install", "--upgrade", "-r", "requirements.txt"] in executed_cmds
+    assert ["systemctl", "--user", "restart", "agy-telemote@maya"] in executed_cmds
+    assert not (maya_dir / ".env").exists()
+
+    state_db = maya_dir / ".gateway" / "state.db"
+    assert state_db.is_file()
+    with sqlite3.connect(state_db) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
+        assert cursor.fetchone() is not None
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='assistant_state'")
+        assert cursor.fetchone() is not None
+
+
+@pytest.mark.parametrize("env_location", ["user_config", "repo_env"])
+def test_edge_life_ln_01_teardown_host_env_preserves_assistant_identity_and_hub_files(
+    env_location, tmp_path, monkeypatch
+):
+    """[EDGE-LIFE-LN-01] Teardown removes plugin bundle, .gateway data, and host .env while leaving identity and hub sibling files intact."""
+    repo_dir, home_dir = _setup_attach_repo_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    exchange_dir = hub_dir / "exchange"
+    exchange_dir.mkdir(parents=True, exist_ok=True)
+    brief_file = exchange_dir / "brief.md"
+    brief_file.write_text("# Brief\nKeep me.\n", encoding="utf-8")
+
+    user_md = hub_dir / "shared" / "USER.md"
+    agents_md = maya_dir / "AGENTS.md"
+    id_rule = maya_dir / ".agents" / "rules" / "01-identity.md"
+    soul_rule = maya_dir / ".agents" / "rules" / "02-soul.md"
+    agents_before = agents_md.read_text(encoding="utf-8")
+    id_before = id_rule.read_text(encoding="utf-8")
+    soul_before = soul_rule.read_text(encoding="utf-8")
+    user_before = user_md.read_text(encoding="utf-8")
+    brief_before = brief_file.read_text(encoding="utf-8")
+
+    plugin_dir = maya_dir / ".agents" / "plugins" / "agy-telemote"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n', encoding="utf-8")
+
+    gw_dir = maya_dir / ".gateway"
+    gw_dir.mkdir(parents=True, exist_ok=True)
+    (gw_dir / "state.db").write_text("db", encoding="utf-8")
+    (gw_dir / "state.db-wal").write_text("wal", encoding="utf-8")
+    (gw_dir / "state.db-shm").write_text("shm", encoding="utf-8")
+    uploads_dir = gw_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    (uploads_dir / "note.txt").write_text("artifact", encoding="utf-8")
+
+    if env_location == "user_config":
+        host_env = home_dir / ".config" / "agy-telemote" / "maya.env"
+    else:
+        host_env = repo_dir / "environments" / "maya.env"
+    _write_host_env_for_doctor(
+        host_env,
+        f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={maya_dir}\n",
+    )
+    assert not (maya_dir / ".env").exists()
+
+    executed_cmds: list[list[str]] = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        executed_cmds.append(list(cmd))
+        proc = MagicMock()
+        proc.returncode = 0
+        return proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    with patch("psutil.process_iter", return_value=[]):
+        with patch("sys.argv", ["manage.py", "teardown", "maya", "--non-interactive", "--purge-data"]):
+            ret = manage.main()
+
+    assert ret == 0
+    assert ["systemctl", "--user", "stop", "agy-telemote@maya"] in executed_cmds
+    assert ["systemctl", "--user", "disable", "agy-telemote@maya"] in executed_cmds
+    assert not plugin_dir.exists()
+    assert not (gw_dir / "state.db").exists()
+    assert not (gw_dir / "state.db-wal").exists()
+    assert not (gw_dir / "state.db-shm").exists()
+    assert not uploads_dir.exists()
+    assert not host_env.exists()
+    assert not (maya_dir / ".env").exists()
+
+    assert agents_md.read_text(encoding="utf-8") == agents_before
+    assert id_rule.read_text(encoding="utf-8") == id_before
+    assert soul_rule.read_text(encoding="utf-8") == soul_before
+    assert user_md.read_text(encoding="utf-8") == user_before
+    assert brief_file.read_text(encoding="utf-8") == brief_before
+
+
+def test_edge_life_ln_01_teardown_without_purge_preserves_gateway_state_and_identity(
+    tmp_path, monkeypatch
+):
+    """[EDGE-LIFE-LN-01] Teardown without --purge-data removes plugin bundle and host .env while keeping .gateway state, identity, and hub files."""
+    repo_dir, home_dir = _setup_attach_repo_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    exchange_dir = hub_dir / "exchange"
+    exchange_dir.mkdir(parents=True, exist_ok=True)
+    brief_file = exchange_dir / "brief.md"
+    brief_file.write_text("# Brief\nKeep me.\n", encoding="utf-8")
+
+    plugin_dir = maya_dir / ".agents" / "plugins" / "agy-telemote"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n', encoding="utf-8")
+
+    gw_dir = maya_dir / ".gateway"
+    gw_dir.mkdir(parents=True, exist_ok=True)
+    state_db = gw_dir / "state.db"
+    state_db.write_text("db", encoding="utf-8")
+    upload_file = gw_dir / "uploads" / "note.txt"
+    upload_file.parent.mkdir(parents=True, exist_ok=True)
+    upload_file.write_text("artifact", encoding="utf-8")
+
+    host_env = home_dir / ".config" / "agy-telemote" / "maya.env"
+    _write_host_env_for_doctor(host_env, f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={maya_dir}\n")
+
+    with patch("psutil.process_iter", return_value=[]):
+        with patch("sys.argv", ["manage.py", "teardown", "maya", "--non-interactive"]):
+            ret = manage.main()
+
+    assert ret == 0
+    assert not plugin_dir.exists()
+    assert not host_env.exists()
+    assert state_db.is_file()
+    assert upload_file.is_file()
+    assert (maya_dir / "AGENTS.md").is_file()
+    assert (maya_dir / ".agents" / "rules" / "01-identity.md").is_file()
+    assert (maya_dir / ".agents" / "rules" / "02-soul.md").is_file()
+    assert (hub_dir / "shared" / "USER.md").is_file()
+    assert brief_file.is_file()
+
+
+def test_err_life_ln_01_update_and_teardown_fail_closed_on_missing_env_or_reserved_hub_dir(
+    tmp_path, monkeypatch, capsys
+):
+    """[ERR-LIFE-LN-01] Missing host .env or Reserved Hub Directory PROJECT_DIR fails closed with exit 1 without creating .gateway/ or running migrations."""
+    repo_dir, home_dir = _setup_attach_repo_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(manage.config, "BASE_DIR", repo_dir)
+    (repo_dir / "requirements.txt").write_text("httpx>=0.28.0\n", encoding="utf-8")
+
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    shared_dir = hub_dir / "shared"
+    exchange_dir = hub_dir / "exchange"
+    exchange_dir.mkdir(parents=True, exist_ok=True)
+    alias_shared = hub_dir / "alias-shared"
+    alias_shared.symlink_to(shared_dir, target_is_directory=True)
+    external_target = tmp_path / "external_exchange_target"
+    external_target.mkdir(parents=True, exist_ok=True)
+    symlink_hub = tmp_path / "hub_sym"
+    _scaffold_assistant_project(symlink_hub, "maya")
+    sym_exchange = symlink_hub / "exchange"
+    sym_exchange.symlink_to(external_target, target_is_directory=True)
+
+    migrated_dbs: list[object] = []
+
+    async def fake_apply_migrations(db_path=None):
+        migrated_dbs.append(db_path)
+
+    monkeypatch.setattr(manage, "apply_migrations", fake_apply_migrations)
+    executed_cmds: list[list[str]] = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        executed_cmds.append(list(cmd))
+        proc = MagicMock()
+        proc.returncode = 0
+        return proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    # 1. Missing host .env (--slug ghost)
+    with patch("sys.argv", ["manage.py", "update", "--slug", "ghost"]):
+        with pytest.raises(SystemExit) as exc_ghost:
+            manage.main()
+        assert exc_ghost.value.code == 1
+    ghost_out = capsys.readouterr()
+    assert "ghost" in (ghost_out.out + ghost_out.err)
+    assert migrated_dbs == []
+    assert not any("systemctl" in cmd for cmd in executed_cmds)
+
+    # 2. Reserved Hub Directory targets (shared/, exchange/, symlink alias, tilde path, DB_PATH)
+    hub_under_home = home_dir / "hub_tilde"
+    _scaffold_assistant_project(hub_under_home, "maya")
+    for bad_slug, env_body in [
+        ("bad-hub", f"PROJECT_DIR={shared_dir}\n"),
+        ("bad-shared-sub", f"PROJECT_DIR={shared_dir / 'knowledge'}\n"),
+        ("bad-exchange", f"PROJECT_DIR={exchange_dir}\n"),
+        ("bad-exchange-sub", f"PROJECT_DIR={exchange_dir / 'nested'}\n"),
+        ("bad-alias", f"PROJECT_DIR={alias_shared}\n"),
+        ("bad-sym-exchange", f"PROJECT_DIR={sym_exchange}\n"),
+        ("bad-traversal", f"PROJECT_DIR={maya_dir / '..' / 'shared'}\n"),
+        ("bad-tilde", "PROJECT_DIR=~/hub_tilde/shared\n"),
+        ("bad-ws", f"WORKSPACE_ROOT={shared_dir}\n"),
+        ("bad-db", f"DB_PATH={shared_dir / '.gateway' / 'state.db'}\n"),
+    ]:
+        bad_env = home_dir / ".config" / "agy-telemote" / f"{bad_slug}.env"
+        _write_host_env_for_doctor(bad_env, env_body)
+        executed_cmds.clear()
+
+        with patch("sys.argv", ["manage.py", "update", "--slug", bad_slug]):
+            with pytest.raises(SystemExit) as exc_bad:
+                manage.main()
+            assert exc_bad.value.code == 1
+
+        bad_out = capsys.readouterr()
+        assert "Reserved Hub Directory" in (bad_out.out + bad_out.err)
+        assert not (shared_dir / ".gateway").exists()
+        assert not (exchange_dir / ".gateway").exists()
+        assert not (external_target / ".gateway").exists()
+        assert not (hub_under_home / "shared" / ".gateway").exists()
+        assert migrated_dbs == []
+        assert not any("systemctl" in cmd for cmd in executed_cmds)
+
+        # Teardown also refuses to target a Reserved Hub Directory via PROJECT_DIR
+        if "PROJECT_DIR=" in env_body or "WORKSPACE_ROOT=" in env_body:
+            with patch("sys.argv", ["manage.py", "teardown", bad_slug, "--non-interactive", "--purge-data"]):
+                with pytest.raises(SystemExit) as exc_td:
+                    manage.main()
+                assert exc_td.value.code == 1
+            td_out = capsys.readouterr()
+            assert "Reserved Hub Directory" in (td_out.out + td_out.err)
+            assert (shared_dir / "USER.md").is_file()
+            assert bad_env.is_file()
+        bad_env.unlink()
+
+    # 3. Multi-agent update without --slug rejects discovered Reserved Hub Directory
+    multi_bad_env = repo_dir / "environments" / "bad-discovered.env"
+    _write_host_env_for_doctor(multi_bad_env, f"PROJECT_DIR={shared_dir}\n")
+    with patch("sys.argv", ["manage.py", "update"]):
+        with pytest.raises(SystemExit) as exc_multi:
+            manage.main()
+        assert exc_multi.value.code == 1
+    multi_out = capsys.readouterr()
+    assert "Reserved Hub Directory" in (multi_out.out + multi_out.err)
+    assert not (shared_dir / ".gateway").exists()
+    assert migrated_dbs == []
+
+
+@pytest.mark.parametrize("failure_mode", ["missing_systemctl", "nonzero_exit"])
+def test_err_life_ln_02_update_systemctl_failure_leaves_config_and_identity_untouched(
+    failure_mode, tmp_path, monkeypatch, capsys
+):
+    """[ERR-LIFE-LN-02] Missing systemctl or non-zero restart exit fails cleanly without mutating host .env or assistant identity."""
+    repo_dir, home_dir = _setup_attach_repo_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(manage.config, "BASE_DIR", repo_dir)
+    (repo_dir / "requirements.txt").write_text("httpx>=0.28.0\n", encoding="utf-8")
+    (repo_dir / "migrations").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "migrations" / "001_initial.sql").write_text(
+        "CREATE TABLE assistant_state (id INTEGER PRIMARY KEY);\n",
+        encoding="utf-8",
+    )
+
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    agents_md = maya_dir / "AGENTS.md"
+    id_rule = maya_dir / ".agents" / "rules" / "01-identity.md"
+    soul_rule = maya_dir / ".agents" / "rules" / "02-soul.md"
+    agents_before = agents_md.read_text(encoding="utf-8")
+    id_before = id_rule.read_text(encoding="utf-8")
+    soul_before = soul_rule.read_text(encoding="utf-8")
+
+    host_env = home_dir / ".config" / "agy-telemote" / "maya.env"
+    env_content = f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={maya_dir}\nLOCK_SINGLE_PROJECT=true\n"
+    _write_host_env_for_doctor(host_env, env_content, mode=0o600)
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        if "systemctl" in cmd:
+            if failure_mode == "missing_systemctl":
+                raise FileNotFoundError("systemctl not found")
+            proc = MagicMock()
+            proc.returncode = 1
+            return proc
+        proc = MagicMock()
+        proc.returncode = 0
+        return proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    with patch("sys.argv", ["manage.py", "update", "--slug", "maya"]):
+        with pytest.raises(SystemExit) as exc_upd:
+            manage.main()
+        assert exc_upd.value.code == 1
+
+    out = capsys.readouterr()
+    assert "Error" in (out.out + out.err)
+    assert (maya_dir / ".gateway" / "state.db").is_file()
+    assert host_env.is_file()
+    assert host_env.read_text(encoding="utf-8") == env_content
+    if os.name != "nt":
+        assert stat.S_IMODE(host_env.stat().st_mode) == 0o600
+    assert not (maya_dir / ".env").exists()
+    assert agents_md.read_text(encoding="utf-8") == agents_before
+    assert id_rule.read_text(encoding="utf-8") == id_before
+    assert soul_rule.read_text(encoding="utf-8") == soul_before
+
+
+def test_err_life_ln_01_update_file_project_dir_and_teardown_empty_project_dir_fail_cleanly(
+    tmp_path, monkeypatch, capsys
+):
+    """Non-directory PROJECT_DIR on update and blank --project-dir on teardown fail cleanly with exit code 1."""
+    repo_dir, home_dir = _setup_attach_repo_env(tmp_path, monkeypatch)
+    (repo_dir / "requirements.txt").write_text("httpx>=0.28.0\n", encoding="utf-8")
+
+    not_a_dir = tmp_path / "not_a_dir.txt"
+    not_a_dir.write_text("file", encoding="utf-8")
+    bad_env = home_dir / ".config" / "agy-telemote" / "file-proj.env"
+    _write_host_env_for_doctor(bad_env, f"PROJECT_DIR={not_a_dir}\n")
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        proc = MagicMock()
+        proc.returncode = 0
+        return proc
+
+    monkeypatch.setattr(manage.subprocess, "run", fake_subprocess_run)
+
+    with patch("sys.argv", ["manage.py", "update", "--slug", "file-proj"]):
+        with pytest.raises(SystemExit) as exc_upd:
+            manage.main()
+        assert exc_upd.value.code == 1
+    assert "Error" in (capsys.readouterr().out)
+
+    with patch("sys.argv", ["manage.py", "teardown", "file-proj", "--non-interactive", "--project-dir", ""]):
+        with pytest.raises(SystemExit) as exc_td:
+            manage.main()
+        assert exc_td.value.code == 1
+    assert "Error: Invalid Target Project path" in capsys.readouterr().out
+
+
+
 
 
 
