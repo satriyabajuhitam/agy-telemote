@@ -6048,6 +6048,415 @@ def test_err_wiz_ln_02_conflicting_lock_flags_and_unavailable_systemctl(
     assert "LOCK_SINGLE_PROJECT=true" in maya2_env.read_text(encoding="utf-8")
 
 
+# --- Ticket 04: Read-Only manage.py doctor Audit Subcommand & Passive IDE Reminder ---
+
+
+def _write_host_env_for_doctor(
+    env_path: Path,
+    content: str,
+    *,
+    mode: int = 0o600,
+) -> Path:
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text(content, encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(env_path, mode)
+    return env_path
+
+
+def test_dr_ln_01_doctor_healthy_assistant_and_project_dir_override(tmp_path, monkeypatch, capsys):
+    """[DR-LN-01] Healthy assistant resolves PROJECT_DIR (or WORKSPACE_ROOT/default or --project-dir ~/...) and prints [PASS] with exit 0 and zero disk mutations."""
+    assert "cmd_doctor" in manage.__all__
+    assert callable(manage.cmd_doctor)
+
+    _, home_dir = _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    gitignore_path = maya_dir / ".gitignore"
+    gitignore_text = ".gateway/\n.env\n"
+    gitignore_path.write_text(gitignore_text, encoding="utf-8")
+
+    host_env = _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "maya.env",
+        f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={maya_dir}\nLOCK_SINGLE_PROJECT=true\n",
+        mode=0o600,
+    )
+    host_env_before = host_env.read_bytes()
+
+    for argv in (["manage.py", "doctor", "maya"], ["manage.py", "doctor", "maya", "--strict"]):
+        with patch("sys.argv", argv):
+            assert manage.main() == 0
+        out = capsys.readouterr().out
+        assert "[PASS]" in out
+        assert "[WARN]" not in out
+        assert "[FAIL]" not in out
+        assert "[INFO]" not in out
+        assert "host_env_permissions" in out
+        assert "gitignore_hygiene" in out
+        assert "no_local_env" in out
+
+    assert not (maya_dir / ".env").exists()
+    assert gitignore_path.read_text(encoding="utf-8") == gitignore_text
+    assert host_env.read_bytes() == host_env_before
+
+    # WORKSPACE_ROOT / "default" fallback when PROJECT_DIR is absent
+    ws_root = tmp_path / "ws-root"
+    ws_default = _scaffold_assistant_project(ws_root, "default")
+    (ws_default / ".gitignore").write_text(".gateway/\n.env\n", encoding="utf-8")
+    _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "wsbot.env",
+        f"TELEGRAM_BOT_TOKEN=123:ABC\nWORKSPACE_ROOT={ws_root}\n",
+        mode=0o600,
+    )
+    with patch("sys.argv", ["manage.py", "doctor", "wsbot", "--strict"]):
+        assert manage.main() == 0
+    ws_out = capsys.readouterr().out
+    assert str(ws_default.resolve()) in ws_out
+    assert "[PASS]" in ws_out
+    assert "[FAIL]" not in ws_out
+
+    # --project-dir override with ~/ expansion
+    override_hub = home_dir / "custom-hub"
+    override_proj = _scaffold_assistant_project(override_hub, "override-maya")
+    (override_proj / ".gitignore").write_text(".gateway/\n.env\n", encoding="utf-8")
+    with patch(
+        "sys.argv",
+        ["manage.py", "doctor", "maya", "--project-dir", "~/custom-hub/override-maya", "--strict"],
+    ):
+        assert manage.main() == 0
+    override_out = capsys.readouterr().out
+    assert str(override_proj.resolve()) in override_out
+    assert "[PASS]" in override_out
+    assert "[FAIL]" not in override_out
+
+
+def test_dr_ln_02_doctor_passive_ide_permission_grants_info_reminder(tmp_path, monkeypatch, capsys):
+    """[DR-LN-02] Surfaces passive [INFO] Desktop IDE permissionGrants reminder when shared/knowledge or exchange exists without mutating IDE JSON."""
+    _, home_dir = _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    (maya_dir / ".gitignore").write_text(".gateway/\n.env\n", encoding="utf-8")
+    (hub_dir / "shared" / "knowledge").mkdir(parents=True, exist_ok=True)
+    (hub_dir / "exchange").mkdir(parents=True, exist_ok=True)
+
+    ide_projects_dir = home_dir / ".gemini" / "config" / "projects"
+    ide_projects_dir.mkdir(parents=True, exist_ok=True)
+    ide_json = ide_projects_dir / "abc.json"
+    original_ide_bytes = b'{"workspace": "/tmp/other"}\n'
+    ide_json.write_bytes(original_ide_bytes)
+
+    _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "maya.env",
+        f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={maya_dir}\n",
+        mode=0o600,
+    )
+
+    for argv in (["manage.py", "doctor", "maya"], ["manage.py", "doctor", "maya", "--strict"]):
+        with patch("sys.argv", argv):
+            assert manage.main() == 0
+        out = capsys.readouterr().out
+        assert "[INFO]" in out
+        assert "permissionGrants" in out
+        assert "shared/knowledge" in out
+        assert "exchange" in out
+        assert "[WARN]" not in out
+        assert "[FAIL]" not in out
+        assert ide_json.read_bytes() == original_ide_bytes
+
+
+def test_edge_dr_ln_01_doctor_non_strict_warns_while_strict_fails(tmp_path, monkeypatch, capsys):
+    """[EDGE-DR-LN-01] Non-strict prints [WARN] and exits 0; --strict prints [FAIL] and exits 1."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya", with_soul=False)
+    (maya_dir / ".gitignore").write_text(".gateway/\n.env\n", encoding="utf-8")
+    (maya_dir / ".agents" / "rules.json").write_text('{"legacy": true}\n', encoding="utf-8")
+
+    _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "maya.env",
+        f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={maya_dir}\n",
+        mode=0o600,
+    )
+
+    with patch("sys.argv", ["manage.py", "doctor", "maya"]):
+        assert manage.main() == 0
+    warn_out = capsys.readouterr().out
+    assert "[WARN]" in warn_out
+    assert "[FAIL]" not in warn_out
+    assert "02-soul.md" in warn_out
+    assert "rules.json" in warn_out
+
+    with patch("sys.argv", ["manage.py", "doctor", "maya", "--strict"]):
+        with pytest.raises(SystemExit) as exc:
+            manage.main()
+        assert exc.value.code == 1
+    fail_out = capsys.readouterr().out
+    assert "[FAIL]" in fail_out
+    assert "02-soul.md" in fail_out
+    assert "rules.json" in fail_out
+
+
+def test_edge_dr_ln_02_doctor_secret_hygiene_flags_all_three_hazards_read_only(tmp_path, monkeypatch, capsys):
+    """[EDGE-DR-LN-02] Flags loose 0644 host .env, accidental local .env, and missing .env in .gitignore without mutating disk."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    gitignore_path = maya_dir / ".gitignore"
+    gitignore_path.write_text(".gateway/\n", encoding="utf-8")
+
+    local_env = maya_dir / ".env"
+    local_env.write_text("SECRET=leak\n", encoding="utf-8")
+
+    host_env = _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "maya.env",
+        f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={maya_dir}\n",
+        mode=0o644,
+    )
+
+    with patch("sys.argv", ["manage.py", "doctor", "maya"]):
+        assert manage.main() == 0
+    out = capsys.readouterr().out
+    assert "[WARN] host_env_permissions:" in out
+    assert "[WARN] no_local_env:" in out
+    assert "[WARN] gitignore_hygiene:" in out
+
+    assert local_env.is_file()
+    assert local_env.read_text(encoding="utf-8") == "SECRET=leak\n"
+    assert gitignore_path.read_text(encoding="utf-8") == ".gateway/\n"
+    if os.name != "nt":
+        assert stat.S_IMODE(host_env.stat().st_mode) == 0o644
+
+
+def test_err_dr_ln_01_doctor_fail_closed_validation(tmp_path, monkeypatch, capsys):
+    """[ERR-DR-LN-01] Invalid slug, unknown slug, protected path, Reserved Hub Directory, and missing Target Project fail closed with exit 1."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    shared_dir = hub_dir / "shared"
+    exchange_dir = hub_dir / "exchange"
+    exchange_dir.mkdir(parents=True, exist_ok=True)
+    alias_shared = tmp_path / "alias-shared"
+    alias_shared.symlink_to(shared_dir, target_is_directory=True)
+    missing_dir = tmp_path / "missing-project"
+
+    _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "maya.env",
+        f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={maya_dir}\n",
+        mode=0o600,
+    )
+    _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "etc-bot.env",
+        "TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR=/etc\n",
+        mode=0o600,
+    )
+    _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "shared-bot.env",
+        f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={shared_dir}\n",
+        mode=0o600,
+    )
+
+    audit_calls: list[Path] = []
+    real_audit = manage.audit_assistant_workspace
+
+    def spy_audit(*args, **kwargs):
+        audit_calls.append(Path(args[0]))
+        return real_audit(*args, **kwargs)
+
+    monkeypatch.setattr(manage, "audit_assistant_workspace", spy_audit)
+
+    bad_invocations = [
+        ["manage.py", "doctor", "bad/slug"],
+        ["manage.py", "doctor", "unknown-slug"],
+        ["manage.py", "doctor", "maya", "--project-dir", "/etc"],
+        ["manage.py", "doctor", "etc-bot"],
+        ["manage.py", "doctor", "maya", "--project-dir", str(shared_dir)],
+        ["manage.py", "doctor", "maya", "--project-dir", str(exchange_dir)],
+        ["manage.py", "doctor", "maya", "--project-dir", str(alias_shared)],
+        ["manage.py", "doctor", "shared-bot"],
+        ["manage.py", "doctor", "maya", "--project-dir", str(missing_dir)],
+    ]
+
+    for argv in bad_invocations:
+        with patch("sys.argv", argv):
+            with pytest.raises(SystemExit) as exc:
+                manage.main()
+            assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "Error:" in out
+        assert "Assistant Audit:" not in out
+
+    assert audit_calls == []
+    assert not missing_dir.exists()
+
+
+def test_err_dr_ln_02_doctor_degrades_safely_on_unreadable_rule_broken_include_and_corrupt_skills(
+    tmp_path, monkeypatch, capsys
+):
+    """[ERR-DR-LN-02] Degrades safely on PermissionError rule, broken @[...] include, and corrupt skills.json while reporting all checks."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    (maya_dir / ".gitignore").write_text(".gateway/\n.env\n", encoding="utf-8")
+
+    identity_rule = maya_dir / ".agents" / "rules" / "01-identity.md"
+    (maya_dir / "AGENTS.md").write_text(
+        f"# maya\n@[User]({(tmp_path / 'missing' / 'USER.md').resolve()})\n",
+        encoding="utf-8",
+    )
+    (maya_dir / ".agents" / "skills.json").write_text("{corrupt", encoding="utf-8")
+
+    _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "maya.env",
+        f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={maya_dir}\n",
+        mode=0o600,
+    )
+
+    use_chmod = os.name != "nt" and getattr(os, "geteuid", lambda: 1)() != 0
+    if use_chmod:
+        os.chmod(identity_rule, 0o000)
+    else:
+        orig_read_text = Path.read_text
+
+        def guarded_read_text(
+            self: Path,
+            encoding: str | None = None,
+            errors: str | None = None,
+            newline: str | None = None,
+        ) -> str:
+            if self == identity_rule:
+                raise PermissionError(f"Permission denied: '{self}'")
+            return orig_read_text(self, encoding=encoding, errors=errors, newline=newline)
+
+        monkeypatch.setattr(Path, "read_text", guarded_read_text)
+    try:
+        with patch("sys.argv", ["manage.py", "doctor", "maya"]):
+            assert manage.main() == 0
+        warn_out = capsys.readouterr().out
+        assert "[WARN] agents_md_and_user_include:" in warn_out
+        assert "[WARN] identity_and_soul_rules:" in warn_out
+        assert "[WARN] optional_skills_json:" in warn_out
+        assert "[PASS] git_boundary:" in warn_out
+        assert "[PASS] host_env_permissions:" in warn_out
+
+        with patch("sys.argv", ["manage.py", "doctor", "maya", "--strict"]):
+            with pytest.raises(SystemExit) as exc:
+                manage.main()
+            assert exc.value.code == 1
+        fail_out = capsys.readouterr().out
+        assert "[FAIL] agents_md_and_user_include:" in fail_out
+        assert "[FAIL] identity_and_soul_rules:" in fail_out
+        assert "[FAIL] optional_skills_json:" in fail_out
+        assert "[PASS] git_boundary:" in fail_out
+    finally:
+        if use_chmod and identity_rule.exists():
+            os.chmod(identity_rule, 0o644)
+
+
+def test_err_dr_ln_01_doctor_blank_and_malformed_paths_fail_closed_and_subprocess_cli(
+    tmp_path, monkeypatch, capsys
+):
+    """[ERR-DR-LN-01] Blank/malformed PROJECT_DIR, unknown tilde user, and real subprocess CLI invocations fail closed or exit 0 cleanly."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    (maya_dir / ".gitignore").write_text(".gateway/\n.env\n", encoding="utf-8")
+
+    _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "maya.env",
+        f"TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR={maya_dir}\n",
+        mode=0o600,
+    )
+    _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "blank-bot.env",
+        "TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR=   \n",
+        mode=0o600,
+    )
+    _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "badtilde-bot.env",
+        "TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR=~nonexistent_user_xyz_999/proj\n",
+        mode=0o600,
+    )
+    _write_host_env_for_doctor(
+        manage.get_default_env_dir() / "nullbyte-bot.env",
+        "TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR=/tmp/bad\\0path\n",
+        mode=0o600,
+    )
+
+    for argv in (
+        ["manage.py", "doctor", "blank-bot"],
+        ["manage.py", "doctor", "maya", "--project-dir", "   "],
+        ["manage.py", "doctor", "badtilde-bot"],
+        ["manage.py", "doctor", "maya", "--project-dir", "~nonexistent_user_xyz_999/proj"],
+        ["manage.py", "doctor", "maya", "--project-dir", "/tmp/bad\x00path"],
+    ):
+        with patch("sys.argv", argv):
+            with pytest.raises(SystemExit) as exc:
+                manage.main()
+            assert exc.value.code == 1
+        assert "Error:" in capsys.readouterr().out
+
+    # Real external subprocess CLI verification using isolated HOME config
+    sub_home = tmp_path / "sub-home"
+    sub_hub = sub_home / "assistants"
+    sub_maya = _scaffold_assistant_project(sub_hub, "submaya")
+    (sub_maya / ".gitignore").write_text(".gateway/\n.env\n", encoding="utf-8")
+    unique_slug = f"doctor-subproc-{os.getpid()}"
+    sub_env_file = sub_home / ".config" / "agy-telemote" / f"{unique_slug}.env"
+    _write_host_env_for_doctor(
+        sub_env_file,
+        "TELEGRAM_BOT_TOKEN=123:ABC\nPROJECT_DIR=~/assistants/submaya\n",
+        mode=0o600,
+    )
+
+    sub_env = os.environ.copy()
+    sub_env["HOME"] = str(sub_home)
+    manage_script = str(Path(manage.__file__).resolve())
+
+    ok_res = subprocess.run(
+        [sys.executable, manage_script, "doctor", unique_slug, "--strict"],
+        capture_output=True,
+        text=True,
+        env=sub_env,
+        timeout=15.0,
+    )
+    assert ok_res.returncode == 0
+    assert "[PASS]" in ok_res.stdout
+    assert "[FAIL]" not in ok_res.stdout
+
+    # Mutate workspace to trigger warning vs --strict failure via subprocess
+    (sub_maya / ".agents" / "rules" / "02-soul.md").unlink()
+    warn_res = subprocess.run(
+        [sys.executable, manage_script, "doctor", unique_slug],
+        capture_output=True,
+        text=True,
+        env=sub_env,
+        timeout=15.0,
+    )
+    assert warn_res.returncode == 0
+    assert "[WARN] identity_and_soul_rules:" in warn_res.stdout
+
+    fail_res = subprocess.run(
+        [sys.executable, manage_script, "doctor", unique_slug, "--strict"],
+        capture_output=True,
+        text=True,
+        env=sub_env,
+        timeout=15.0,
+    )
+    assert fail_res.returncode == 1
+    assert "[FAIL] identity_and_soul_rules:" in fail_res.stdout
+
+    bad_res = subprocess.run(
+        [sys.executable, manage_script, "doctor", "bad/slug"],
+        capture_output=True,
+        text=True,
+        env=sub_env,
+        timeout=15.0,
+    )
+    assert bad_res.returncode == 1
+    assert "Error: Invalid slug" in bad_res.stdout
+
+
+
 
 
 

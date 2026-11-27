@@ -46,6 +46,7 @@ __all__ = [
     "get_default_project_dir",
     "cmd_new",
     "cmd_attach",
+    "cmd_doctor",
     "cmd_run",
     "cmd_list",
     "cmd_lifecycle",
@@ -1321,6 +1322,123 @@ def cmd_attach(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_doctor_target_paths(
+    raw_project_dir: object,
+    host_env_file: Path,
+) -> tuple[Path, Path] | None:
+    """Resolve (resolved_path, unresolved_path) from --project-dir or host .env config."""
+    if raw_project_dir is not None:
+        if not isinstance(raw_project_dir, str) or not raw_project_dir.strip():
+            print("Error: '--project-dir' must be a non-empty directory path.")
+            return None
+        cleaned = raw_project_dir.strip()
+        if "\x00" in cleaned:
+            print("Error: '--project-dir' contains invalid null bytes.")
+            return None
+        try:
+            return _expand_manage_path(cleaned), _expand_unres_manage_path(cleaned)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: Invalid '--project-dir' path '{cleaned}': {exc}")
+            return None
+
+    try:
+        env_vars = dotenv.dotenv_values(host_env_file)
+    except (PermissionError, OSError, UnicodeDecodeError) as exc:
+        print(f"Error: Unable to read host configuration '{host_env_file}': {exc}")
+        return None
+
+    raw_project = env_vars.get("PROJECT_DIR")
+    if isinstance(raw_project, str) and raw_project.strip():
+        cleaned = raw_project.strip()
+        if "\x00" in cleaned:
+            print(f"Error: Host configuration '{host_env_file}' has invalid PROJECT_DIR containing null bytes.")
+            return None
+        try:
+            return _expand_manage_path(cleaned), _expand_unres_manage_path(cleaned)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: Invalid PROJECT_DIR '{cleaned}' in '{host_env_file}': {exc}")
+            return None
+
+    raw_workspace_root = env_vars.get("WORKSPACE_ROOT")
+    if isinstance(raw_workspace_root, str) and raw_workspace_root.strip():
+        ws_cleaned = raw_workspace_root.strip()
+        if "\x00" in ws_cleaned:
+            print(f"Error: Host configuration '{host_env_file}' has invalid WORKSPACE_ROOT containing null bytes.")
+            return None
+        try:
+            return (
+                (_expand_manage_path(ws_cleaned) / "default").resolve(),
+                _expand_unres_manage_path(ws_cleaned) / "default",
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: Invalid WORKSPACE_ROOT '{ws_cleaned}' in '{host_env_file}': {exc}")
+            return None
+
+    print(
+        f"Error: Host configuration '{host_env_file}' does not define PROJECT_DIR or WORKSPACE_ROOT. "
+        "Specify '--project-dir <path>' explicitly."
+    )
+    return None
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Run read-only Lightweight Native compatibility and secret-hygiene audit for an agent."""
+    raw_slug: object = getattr(args, "slug", None)
+    if not isinstance(raw_slug, str) or not validate_slug(raw_slug):
+        print(f"Error: Invalid slug '{raw_slug}'. Must match ^[a-zA-Z0-9_-]+$")
+        return 1
+
+    host_env_file = find_agent_config(raw_slug)
+    if host_env_file is None:
+        print(f"Error: Host configuration for agent '{raw_slug}' not found.")
+        return 1
+
+    resolved_paths = _resolve_doctor_target_paths(
+        getattr(args, "project_dir", None),
+        host_env_file,
+    )
+    if resolved_paths is None:
+        return 1
+    target_path, unres_target_path = resolved_paths
+
+    if is_dangerous_system_path(target_path) or is_dangerous_system_path(unres_target_path):
+        print(f"Error: Target Project directory '{target_path}' is a protected system directory.")
+        return 1
+
+    if is_reserved_hub_directory(target_path) or is_reserved_hub_directory(unres_target_path):
+        print(
+            f"Error: Target Project directory '{target_path}' is a Reserved Hub Directory "
+            "inside an Assistant Hub and cannot be audited as an assistant workspace."
+        )
+        return 1
+
+    try:
+        exists = target_path.exists()
+        is_dir = target_path.is_dir() if exists else False
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Error: Cannot access Target Project directory '{target_path}': {exc}")
+        return 1
+
+    if not exists:
+        print(f"Error: Target Project directory '{target_path}' does not exist.")
+        return 1
+
+    if not is_dir:
+        print(f"Error: Target Project directory '{target_path}' is not a directory.")
+        return 1
+
+    strict_flag = _get_bool_arg(args, "strict", False)
+    report = audit_assistant_workspace(
+        target_path,
+        host_env_file=host_env_file,
+        check_secret_hygiene=True,
+    )
+    print(format_audit_report(report, strict=strict_flag))
+    if strict_flag and report.has_failures:
+        return 1
+    return 0
+
+
 def cmd_list(args):
     agents = {}
 
@@ -1934,6 +2052,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_teardown.add_argument("--purge-data", action="store_true", help="Permanently purge .gateway/state.db and uploaded artifacts")
     p_teardown.add_argument("--project-dir", help="Target Project Directory (inferred from config if omitted)", default=None)
     p_teardown.set_defaults(func=cmd_teardown)
+
+    p_doctor = subparsers.add_parser("doctor", help="Audit an assistant workspace without mutating disk")
+    p_doctor.add_argument("slug", help="Agent slug")
+    p_doctor.add_argument(
+        "--strict",
+        action="store_true",
+        help="Emit [FAIL] diagnostics and exit with code 1 if any audit check fails",
+    )
+    p_doctor.add_argument(
+        "--project-dir",
+        default=None,
+        help="Target Project Directory override (expands ~/; defaults to host config PROJECT_DIR)",
+    )
+    p_doctor.set_defaults(func=cmd_doctor)
 
     p_run = subparsers.add_parser("run", help="Run an agent in the foreground")
     p_run.add_argument("slug", help="Agent slug")
