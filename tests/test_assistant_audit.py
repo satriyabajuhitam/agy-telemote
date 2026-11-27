@@ -480,3 +480,26 @@ def test_additional_edge_cases_worktree_git_single_pass_gitignore_and_target_loo
     loop_report = audit_assistant_workspace(loop_target_a)
     assert loop_report.has_failures is True
 
+
+def test_shared_gitignore_token_parser_and_frontmatter_splitter() -> None:
+    """Verify shared parse_gitignore_tokens and split_yaml_frontmatter helpers handle comments and edge cases."""
+    from src.assistant_audit import parse_gitignore_tokens
+    from src.identity import split_yaml_frontmatter
+
+    tokens = parse_gitignore_tokens(
+        "# full-line comment\n"
+        "   \n"
+        "  /.gateway/  # inline comment\n"
+        ".env* # wildcard env rule\n"
+        "# .env\n"
+    )
+    assert tokens == {"/.gateway/", ".env*"}
+
+    assert split_yaml_frontmatter("plain body\n") == (None, "plain body\n")
+    assert split_yaml_frontmatter("---\ntrigger: always_on\n") == (None, None)
+    assert split_yaml_frontmatter("\ufeff---\ntrigger: always_on\n---\nbody\n") == (
+        ["trigger: always_on"],
+        "body",
+    )
+
+

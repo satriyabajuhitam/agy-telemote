@@ -6858,6 +6858,48 @@ def test_err_life_ln_01_update_file_project_dir_and_teardown_empty_project_dir_f
     assert "Error: Invalid Target Project path" in capsys.readouterr().out
 
 
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True))
+@patch("manage.run_systemctl")
+def test_refactored_gitignore_tokens_and_attach_legacy_env_warning(
+    mock_systemctl, mock_token, tmp_path, monkeypatch, capsys
+):
+    """ensure_project_gitignore reuses shared comment-aware parsing and cmd_attach warns on legacy local .env."""
+    proj = tmp_path / "gitignore-proj"
+    proj.mkdir()
+    gitignore = proj / ".gitignore"
+    initial = "# ignore gateway and env\n/.gateway # inline comment\n**/.env* # wildcard\n"
+    gitignore.write_text(initial, encoding="utf-8")
+
+    manage.ensure_project_gitignore(proj)
+    assert gitignore.read_text(encoding="utf-8") == initial
+
+    repo_dir, home_dir = _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    legacy_env = maya_dir / ".env"
+    legacy_env.write_text("TELEGRAM_BOT_TOKEN=legacy:token\n", encoding="utf-8")
+    mock_systemctl.return_value = MagicMock(returncode=0)
+
+    args = MagicMock()
+    args.target_dir = str(maya_dir)
+    args.slug = "maya"
+    args.token = "123:ABC"
+    args.allowed_users = "123"
+    args.model = "flash"
+    args.assistant = True
+    args.strict = False
+    args.lock_single_project = None
+    args.overwrite = True
+    args.create_project_dir = False
+
+    ret = manage.cmd_attach(args)
+    assert ret == 0
+    out = capsys.readouterr().out
+    assert f"Legacy local secret file detected at '{legacy_env}'" in out
+    host_env = manage.get_default_env_dir() / "maya.env"
+    assert "LOCK_SINGLE_PROJECT=true" in host_env.read_text(encoding="utf-8")
+
+
 
 
 

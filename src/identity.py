@@ -121,8 +121,14 @@ def _match_kv_line(line: str) -> Optional[tuple[str, str]]:
     return None
 
 
-def _strip_yaml_frontmatter_body(content: str) -> Optional[str]:
-    """Strips leading YAML frontmatter; returns None if frontmatter is unclosed."""
+def split_yaml_frontmatter(content: str) -> tuple[Optional[list[str]], Optional[str]]:
+    """Split optional leading YAML frontmatter lines from body.
+
+    Returns:
+        (None, None) if opening '---' is unclosed,
+        (None, cleaned_content) if no leading '---' is present,
+        (frontmatter_lines, body_text) when valid closed frontmatter is found.
+    """
     cleaned = content.lstrip("\ufeff")
     lines = cleaned.splitlines()
     start_idx = 0
@@ -135,9 +141,15 @@ def _strip_yaml_frontmatter_body(content: str) -> Optional[str]:
                 closing_idx = idx
                 break
         if closing_idx is None:
-            return None
-        return "\n".join(lines[closing_idx + 1 :])
-    return cleaned
+            return None, None
+        return lines[start_idx + 1 : closing_idx], "\n".join(lines[closing_idx + 1 :])
+    return None, cleaned
+
+
+def _strip_yaml_frontmatter_body(content: str) -> Optional[str]:
+    """Strips leading YAML frontmatter; returns None if frontmatter is unclosed."""
+    _, body = split_yaml_frontmatter(content)
+    return body
 
 
 def _parse_identity_rule(content: str) -> Optional[_ParsedIdentity]:
@@ -454,7 +466,7 @@ def parse_agent_profile(target_project: Path | str) -> AgentProfile:
     )
 
 
-_INCLUDE_PATTERN: re.Pattern[str] = re.compile(r"@\[([^\]]+)\]\(([^)]+)\)")
+INCLUDE_PATTERN: re.Pattern[str] = re.compile(r"@\[([^\]]+)\]\(([^)]+)\)")
 
 
 def _safe_is_file(path: Path) -> bool:
@@ -497,7 +509,7 @@ def _parse_agents_includes(project_path: Path) -> tuple[ContextIncludeStatus, ..
         return ()
 
     results: list[ContextIncludeStatus] = []
-    for match in _INCLUDE_PATTERN.finditer(content):
+    for match in INCLUDE_PATTERN.finditer(content):
         label = match.group(1).strip()
         raw_path = match.group(2).strip()
         if label and raw_path:

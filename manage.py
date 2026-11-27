@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import errno
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 import os
 import re
@@ -11,13 +12,17 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Protocol, TypeGuard
 
 # Ensure src is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src.assistant_audit import (
+    ENV_GITIGNORE_PATTERNS,
+    GATEWAY_GITIGNORE_PATTERNS,
     audit_assistant_workspace,
     format_audit_report,
     is_lightweight_native_assistant,
+    parse_gitignore_tokens,
 )
 from src.db import apply_migrations, ensure_gateway_directory
 from src.config import BASE_DIR, USER_HOME_DIR
@@ -603,7 +608,7 @@ def get_service_status(slug: str) -> str:
         return "inactive"
 
 
-def validate_slug(slug: str | None) -> bool:
+def validate_slug(slug: object) -> TypeGuard[str]:
     if not slug or not isinstance(slug, str):
         return False
     return bool(SLUG_REGEX.match(slug))
@@ -659,6 +664,17 @@ def _run_assistant_audit_or_exit(target_path: Path, *, strict: bool) -> None:
         print(format_audit_report(audit_report, strict=strict))
     if strict and audit_report.has_failures:
         sys.exit(1)
+
+
+def _warn_legacy_assistant_local_env(project_path: Path) -> None:
+    """Warn when an assistant workspace still contains a legacy local .env file."""
+    local_env_file = project_path / ".env"
+    if local_env_file.is_file() or local_env_file.is_symlink():
+        print(
+            f"[WARN] Legacy local secret file detected at '{local_env_file}'. "
+            "Assistant workspaces store secrets exclusively in host configuration; "
+            f"please remove '{local_env_file}' manually."
+        )
 
 
 def _resolve_lock_single_project_line(
@@ -892,13 +908,7 @@ def cmd_new(args: argparse.Namespace) -> int:
 
     if is_assistant:
         _run_assistant_audit_or_exit(proj_path, strict=strict_flag)
-        local_env_file = proj_path / ".env"
-        if local_env_file.is_file() or local_env_file.is_symlink():
-            print(
-                f"[WARN] Legacy local secret file detected at '{local_env_file}'. "
-                "Assistant workspaces store secrets exclusively in host configuration; "
-                f"please remove '{local_env_file}' manually."
-            )
+        _warn_legacy_assistant_local_env(proj_path)
 
     try:
         ensure_gateway_directory(proj_path)
@@ -972,37 +982,11 @@ def _init_gateway_assets(project_dir: Path) -> None:
             gateway_gitignore.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-_GATEWAY_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
-    {
-        ".gateway",
-        ".gateway/",
-        "/.gateway",
-        "/.gateway/",
-        "**/.gateway",
-        "**/.gateway/",
-        ".gateway/*",
-        "/.gateway/*",
-        "**/.gateway/*",
-    }
-)
-
-_ENV_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
-    {
-        ".env",
-        "/.env",
-        "**/.env",
-        ".env*",
-        "/.env*",
-        "**/.env*",
-    }
-)
-
-
 def _is_gitignore_entry_covered(entry: str, tokens: set[str]) -> bool:
-    if entry in _GATEWAY_GITIGNORE_PATTERNS:
-        return any(tok in _GATEWAY_GITIGNORE_PATTERNS for tok in tokens)
-    if entry in _ENV_GITIGNORE_PATTERNS:
-        return any(tok in _ENV_GITIGNORE_PATTERNS for tok in tokens)
+    if entry in GATEWAY_GITIGNORE_PATTERNS:
+        return any(tok in GATEWAY_GITIGNORE_PATTERNS for tok in tokens)
+    if entry in ENV_GITIGNORE_PATTERNS:
+        return any(tok in ENV_GITIGNORE_PATTERNS for tok in tokens)
     stripped = entry.rstrip("/")
     return entry in tokens or stripped in tokens or f"{stripped}/" in tokens
 
@@ -1024,11 +1008,7 @@ def ensure_project_gitignore(
             )
             return
 
-    tokens = {
-        line.split("#", 1)[0].strip()
-        for line in existing_content.splitlines()
-        if line.split("#", 1)[0].strip()
-    }
+    tokens = parse_gitignore_tokens(existing_content)
     missing: list[str] = []
     for entry in entries:
         if entry not in missing and not _is_gitignore_entry_covered(entry, tokens):
@@ -1177,18 +1157,8 @@ def cmd_attach(args: argparse.Namespace) -> int:
             existing_env = {}
 
     if is_assistant:
-        audit_report = audit_assistant_workspace(target_path)
-        if audit_report.has_failures or audit_report.has_warnings:
-            print(format_audit_report(audit_report, strict=strict_flag))
-        if strict_flag and audit_report.has_failures:
-            sys.exit(1)
-
-    if is_assistant and (target_env_file.is_file() or target_env_file.is_symlink()):
-        print(
-            f"[WARN] Legacy local secret file detected at '{target_env_file}'. "
-            "Assistant workspaces store secrets exclusively in host configuration; "
-            f"please remove '{target_env_file}' manually."
-        )
+        _run_assistant_audit_or_exit(target_path, strict=strict_flag)
+        _warn_legacy_assistant_local_env(target_path)
 
     template_dir = BASE_DIR / "assets" / "plugin-template"
     if not template_dir.is_dir():
@@ -1269,17 +1239,9 @@ def cmd_attach(args: argparse.Namespace) -> int:
         print(err)
         sys.exit(1)
 
-    if lock_single_project_arg is not None:
-        lock_single_project_value: bool | None = lock_single_project_arg
-    elif is_assistant:
-        lock_single_project_value = True
-    else:
-        lock_single_project_value = None
-
-    lock_line = (
-        f"LOCK_SINGLE_PROJECT={'true' if lock_single_project_value else 'false'}\n"
-        if lock_single_project_value is not None
-        else ""
+    lock_line = _resolve_lock_single_project_line(
+        lock_single_project_arg,
+        is_assistant=is_assistant,
     )
     env_content = (
         f"TELEGRAM_BOT_TOKEN={token}\n"
@@ -1878,6 +1840,17 @@ def _is_matching_runner_process(
     return False
 
 
+class _RunnerProcessProtocol(Protocol):
+    @property
+    def pid(self) -> int: ...
+
+    def children(self, recursive: bool = False) -> Sequence["_RunnerProcessProtocol"]: ...
+
+    def terminate(self) -> None: ...
+
+    def kill(self) -> None: ...
+
+
 def verify_no_runner_processes(
     slug: str,
     project_dir: Path | None = None,
@@ -1889,7 +1862,7 @@ def verify_no_runner_processes(
         return True
 
     current_pid = os.getpid()
-    matching_procs: list[object] = []
+    matching_procs: list[_RunnerProcessProtocol] = []
 
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
@@ -1899,8 +1872,8 @@ def verify_no_runner_processes(
             continue
 
     if matching_procs:
-        seen_pids = set()
-        all_to_terminate = []
+        seen_pids: set[int | None] = set()
+        all_to_terminate: list[_RunnerProcessProtocol] = []
         for p in matching_procs:
             try:
                 children = p.children(recursive=True)

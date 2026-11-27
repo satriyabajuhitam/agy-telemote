@@ -8,7 +8,12 @@ import stat
 from typing import Literal, Optional
 import unicodedata
 
-from src.identity import ContextIncludeStatus, inspect_assistant_context
+from src.identity import (
+    INCLUDE_PATTERN,
+    ContextIncludeStatus,
+    inspect_assistant_context,
+    split_yaml_frontmatter,
+)
 from src.workspace import is_assistant_hub, is_reserved_hub_directory
 
 __all__ = [
@@ -35,9 +40,7 @@ FORBIDDEN_PARENT_ENTRIES: tuple[str, ...] = (
 
 AuditStatus = Literal["pass", "info", "warn", "fail"]
 
-_INCLUDE_PATTERN: re.Pattern[str] = re.compile(r"@\[([^\]]+)\]\(([^)]+)\)")
-
-_GATEWAY_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
+GATEWAY_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
     {
         ".gateway",
         ".gateway/",
@@ -51,7 +54,7 @@ _GATEWAY_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
     }
 )
 
-_ENV_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
+ENV_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
     {
         ".env",
         "/.env",
@@ -61,6 +64,15 @@ _ENV_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
         "**/.env*",
     }
 )
+
+
+def parse_gitignore_tokens(content: str) -> set[str]:
+    """Extract non-empty, comment-stripped rule tokens from .gitignore content."""
+    return {
+        stripped
+        for line in content.splitlines()
+        if (stripped := line.split("#", 1)[0].strip())
+    }
 
 
 @dataclass(frozen=True)
@@ -351,26 +363,14 @@ def _parse_frontmatter(
     content: str,
 ) -> tuple[Optional[dict[str, str]], Optional[str], Optional[str]]:
     """Extract leading YAML frontmatter key-values and body text without external dependencies."""
-    cleaned = content.lstrip("\ufeff")
-    lines = cleaned.splitlines()
-    start_idx = 0
-    while start_idx < len(lines) and not lines[start_idx].strip():
-        start_idx += 1
-
-    if start_idx >= len(lines) or lines[start_idx].strip() != "---":
+    fm_lines, body = split_yaml_frontmatter(content)
+    if body is None:
+        return None, None, "has unclosed YAML frontmatter (missing closing '---')"
+    if fm_lines is None:
         return None, None, "lacks YAML frontmatter"
 
-    closing_idx: Optional[int] = None
-    for idx in range(start_idx + 1, len(lines)):
-        if lines[idx].strip() == "---":
-            closing_idx = idx
-            break
-
-    if closing_idx is None:
-        return None, None, "has unclosed YAML frontmatter (missing closing '---')"
-
     kv: dict[str, str] = {}
-    for raw_line in lines[start_idx + 1 : closing_idx]:
+    for raw_line in fm_lines:
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#") or ":" not in stripped:
             continue
@@ -378,8 +378,7 @@ def _parse_frontmatter(
         clean_val = val.split("#", 1)[0].strip().strip("'\"")
         kv[key.strip()] = clean_val
 
-    body = "\n".join(lines[closing_idx + 1 :]).strip()
-    return kv, body, None
+    return kv, body.strip(), None
 
 
 def _check_identity_and_soul_rules(target_path: Path) -> AuditCheckResult:
@@ -506,7 +505,7 @@ def _check_expanded_agents_budget(
             return match.group(0)
 
     # Single-pass regex substitution prevents recursive expansion of nested @[...] tokens.
-    expanded_text = _INCLUDE_PATTERN.sub(_expand_once, agents_content)
+    expanded_text = INCLUDE_PATTERN.sub(_expand_once, agents_content)
     expanded_bytes = len(expanded_text.encode("utf-8"))
 
     if expansion_errors:
@@ -635,13 +634,9 @@ def _check_gitignore_hygiene(target_path: Path) -> AuditCheckResult:
             detail=f"Cannot read {gitignore_path}: {exc}",
         )
 
-    tokens = {
-        line.split("#", 1)[0].strip()
-        for line in content.splitlines()
-        if line.split("#", 1)[0].strip()
-    }
-    has_gateway = any(tok in _GATEWAY_GITIGNORE_PATTERNS for tok in tokens)
-    has_env = any(tok in _ENV_GITIGNORE_PATTERNS for tok in tokens)
+    tokens = parse_gitignore_tokens(content)
+    has_gateway = any(tok in GATEWAY_GITIGNORE_PATTERNS for tok in tokens)
+    has_env = any(tok in ENV_GITIGNORE_PATTERNS for tok in tokens)
 
     missing: list[str] = []
     if not has_gateway:
