@@ -1365,5 +1365,19 @@ def test_readme_assistant_cli_doc_ln_01():
     assert seen_doctor, "README.md bash examples must include manage.py doctor <slug>"
 
 
+def test_ux02_install_sh_tier_routing_avoids_standalone_unit_on_tier3():
+    """[UX-02] install.sh separates Tier 2 standalone enablement from Tier 3 manage.py new/attach flows."""
+    install_content = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+    # Passing CLI arguments to install.sh routes directly to Tier 3 manage.py new without enabling standalone agy-telemote.service
+    assert 'if [ "$#" -gt 0 ]' in install_content
+    # Interactive mode prompts user choice rather than unconditionally launching manage.py new after enabling agy-telemote.service
+    assert "Tier 2" in install_content and "Tier 3" in install_content
+    # bash -n syntax remains valid
+    bash_path = shutil.which("bash") or "/bin/bash"
+    res = subprocess.run([bash_path, "-n", str(REPO_ROOT / "install.sh")], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
+
 
 

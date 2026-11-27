@@ -163,7 +163,7 @@ Use Tier 3 when you want **multiple independent Telegram bots** on one machine, 
      --model "pro" \
      --create-project-dir
    ```
-   *(Or run `python3 manage.py new researcher` without flags to answer interactively.)*
+   *(Or run `python3 manage.py new researcher` without flags to answer interactively. `manage.py` automatically uses `.venv/bin/python` when `.venv` exists, or you can run `source .venv/bin/activate` first.)*
 
    What `manage.py new` does automatically:
    - Validates the bot token via Telegram `getMe` and checks that allowed user IDs are strictly numeric.
@@ -348,7 +348,7 @@ python3 manage.py attach ~/agy-workspaces/my-app \
   --allowed-users "123456789"
 ```
 
-To attach a Lightweight Native personal assistant workspace (storing `.env` exclusively in `~/.config/agy-telemote/<slug>.env` or `environments/<slug>.env`, excluding Reserved Hub Directories `shared/` and `exchange/`, and defaulting `LOCK_SINGLE_PROJECT=true`):
+To attach a Lightweight Native personal assistant workspace (storing `.env` exclusively in `~/.config/agy-telemote/<slug>.env` or `environments/<slug>.env`, excluding Reserved Hub Directories `shared/` and `exchange/`, defaulting `LOCK_SINGLE_PROJECT=true`, and optionally enabling/starting `agy-telemote@<slug>` with `--start`):
 ```bash
 python3 manage.py attach ~/my-assistants/researcher \
   --slug researcher \
@@ -356,7 +356,8 @@ python3 manage.py attach ~/my-assistants/researcher \
   --allowed-users "123456789" \
   --assistant \
   --lock-single-project \
-  --strict
+  --strict \
+  --start
 ```
 
 ---

@@ -18,13 +18,41 @@ def isolated_brain(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def isolate_projects_environment(tmp_path, monkeypatch, request):
-    """Isolates the project config directory and cache for every test, preventing real filesystem pollution."""
+    """Isolates the project config directory, gateway DB, and cache for every test."""
+    import sqlite3
+
     from src import config, projects
     projects.clear_project_cache()
     if "test_config" not in request.node.nodeid:
         mock_home = tmp_path / "mock_user_home"
         (mock_home / ".gemini/config/projects").mkdir(parents=True, exist_ok=True)
         monkeypatch.setattr(config, "USER_HOME_DIR", mock_home)
+
+        gateway_dir = tmp_path / "mock_gateway"
+        uploads_dir = gateway_dir / "uploads"
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        db_file = gateway_dir / "state.db"
+
+        # Pre-seed an isolated schema so tests without explicit DB setup never hit host ~/agy-workspaces
+        migrations_dir = config.BASE_DIR / "migrations"
+        if migrations_dir.is_dir():
+            with sqlite3.connect(db_file) as conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS schema_migrations "
+                    "(version INTEGER PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+                )
+                for mig in sorted(migrations_dir.glob("*.sql")):
+                    version = int(mig.name.split("_")[0])
+                    conn.executescript(mig.read_text(encoding="utf-8"))
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)",
+                        (version,),
+                    )
+                conn.commit()
+
+        monkeypatch.setattr(config, "GATEWAY_DIR", gateway_dir)
+        monkeypatch.setattr(config, "UPLOADS_DIR", uploads_dir)
+        monkeypatch.setattr(config, "DB_PATH", db_file)
     yield
     projects.clear_project_cache()
 

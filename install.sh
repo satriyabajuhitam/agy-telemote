@@ -148,46 +148,83 @@ if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>
 fi
 
 if [ "$SYSTEMD_AVAILABLE" = true ]; then
-    echo "🔗 Mendaftarkan systemd user service..."
+    echo "🔗 Mendaftarkan template systemd user service..."
     mkdir -p ~/.config/systemd/user/
     cp systemd/agy-telemote.service ~/.config/systemd/user/
     sed -e "s|@REPO_DIR@|${REPO_DIR}|g" -e "s|@PYTHON_BIN@|${PYTHON_BIN}|g" systemd/agy-telemote@.service > ~/.config/systemd/user/agy-telemote@.service
     systemctl --user daemon-reload
-    systemctl --user enable agy-telemote.service
     if command -v loginctl >/dev/null 2>&1; then
         loginctl enable-linger "$USER" 2>/dev/null || true
     fi
-    echo "✅ Service systemd berhasil dipasang."
+    echo "✅ Template systemd user service terpasang."
 else
     echo "ℹ️  Lingkungan systemd user tidak aktif (e.g. Docker, container, atau non-systemd host)."
     echo "   File service disimpan di systemd/agy-telemote.service dan systemd/agy-telemote@.service."
 fi
 
-echo "=========================================================="
-echo "🎉 Instalasi Selesai!"
-echo ""
-echo "👉 Langkah Berikutnya:"
-echo "1. Edit konfigurasi bot: nano .env"
-echo "   (Pastikan TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, dan PROJECT_DIR sudah sesuai)"
-if [ "$SYSTEMD_AVAILABLE" = true ]; then
-    echo "2. Mulai bot (Systemd):"
-    echo "   - Standalone:   systemctl --user start agy-telemote"
-    echo "   - Multi-agent:  systemctl --user start agy-telemote@<agent-slug>"
-    echo "3. Cek log:"
-    echo "   - Standalone:   journalctl --user -u agy-telemote -f"
-    echo "   - Multi-agent:  journalctl --user -u agy-telemote@<agent-slug> -f"
-else
-    echo "2. Mulai bot secara langsung:"
-    echo "   source .venv/bin/activate && python -m src.bot"
-    echo "   (Atau gunakan Docker: docker compose up -d)"
-fi
-echo "=========================================================="
+enable_standalone_service() {
+    if [ "$SYSTEMD_AVAILABLE" = true ]; then
+        systemctl --user enable agy-telemote.service
+        echo "✅ Unit standalone agy-telemote.service diaktifkan."
+    fi
+}
 
-if [ -t 0 ]; then
-    echo "🧙 Memulai interactive setup wizard..."
+print_tier2_next_steps() {
+    echo "=========================================================="
+    echo "🎉 Instalasi Selesai (Tier 2 Standalone)!"
+    echo ""
+    echo "👉 Langkah Berikutnya:"
+    echo "1. Edit konfigurasi bot: nano .env"
+    echo "   (Pastikan TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, dan PROJECT_DIR sudah sesuai)"
+    if [ "$SYSTEMD_AVAILABLE" = true ]; then
+        echo "2. Mulai bot (Systemd): systemctl --user start agy-telemote"
+        echo "3. Cek log:             journalctl --user -u agy-telemote -f"
+    else
+        echo "2. Mulai bot secara langsung:"
+        echo "   source .venv/bin/activate && python -m src.bot"
+        echo "   (Atau gunakan Docker: docker compose up -d)"
+    fi
+    echo "=========================================================="
+}
+
+print_manual_tier3_next_steps() {
+    echo "=========================================================="
+    echo "🎉 Instalasi Dasar Selesai!"
+    echo ""
+    echo "👉 Langkah Berikutnya (Tier 3 Multi-Agent / Personal Assistant):"
+    echo "1. Buat instance baru:   ./.venv/bin/python manage.py new <slug>"
+    echo "   Atau attach workspace: ./.venv/bin/python manage.py attach <target_dir> --assistant --start"
+    echo "2. Cek status fleet:     ./.venv/bin/python manage.py list"
+    echo "=========================================================="
+}
+
+if [ "$#" -gt 0 ]; then
+    echo "🧙 Menjalankan setup Tier 3 via manage.py new..."
     ./.venv/bin/python manage.py new "$@"
-elif [ "$#" -gt 0 ]; then
-    ./.venv/bin/python manage.py new "$@"
+elif [ -t 0 ]; then
+    echo ""
+    echo "Pilih mode setup yang ingin digunakan:"
+    echo "  1) Tier 2 Standalone (1 bot utama via .env -> agy-telemote.service) [default]"
+    echo "  2) Tier 3 Multi-Agent / Personal Assistant (jalankan wizard manage.py new)"
+    echo "  3) Selesai (saya akan menjalankan manage.py new / manage.py attach manual)"
+    printf "Pilihan [1]: "
+    read -r setup_choice || setup_choice="1"
+    case "${setup_choice:-1}" in
+        2)
+            echo "🧙 Memulai interactive setup wizard (Tier 3)..."
+            ./.venv/bin/python manage.py new
+            ;;
+        3)
+            print_manual_tier3_next_steps
+            ;;
+        *)
+            enable_standalone_service
+            print_tier2_next_steps
+            ;;
+    esac
+else
+    enable_standalone_service
+    print_tier2_next_steps
 fi
 fi
 

@@ -1259,3 +1259,22 @@ def test_err_exch_02_parse_optional_dir_env_rejects_dangerous_null_and_foreign_t
         monkeypatch.delenv("ASSISTANT_HUB_ROOT", raising=False)
         importlib.reload(config)
 
+
+def test_httpx_logger_silenced_and_masks_bot_token_urls(caplog):
+    """[UX-LOG-01] httpx and httpcore loggers default to WARNING and mask /bot<token>/ URLs at all levels."""
+    import importlib
+    import logging
+
+    importlib.reload(config)
+    httpx_logger = logging.getLogger("httpx")
+    httpcore_logger = logging.getLogger("httpcore")
+    assert httpx_logger.getEffectiveLevel() >= logging.WARNING
+    assert httpcore_logger.getEffectiveLevel() >= logging.WARNING
+
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        httpx_logger.info(
+            'HTTP Request: POST https://api.telegram.org/bot123456:SECRET_TOKEN_XYZ/getMe "HTTP/1.1 200 OK"'
+        )
+    assert any("api.telegram.org/bot***...***/getMe" in rec.getMessage() for rec in caplog.records)
+    assert all("SECRET_TOKEN_XYZ" not in rec.getMessage() for rec in caplog.records)
+
