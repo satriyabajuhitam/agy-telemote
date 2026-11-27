@@ -1163,3 +1163,99 @@ def test_err_conf_root_02_dangerous_system_roots_symlinks_and_malformed_tokens_f
         finally:
             monkeypatch.delenv("ALLOWED_WORKSPACE_ROOTS", raising=False)
             importlib.reload(config)
+
+
+def test_parse_optional_dir_env_valid_paths_and_tilde_expansion(tmp_path, monkeypatch):
+    """Scenario [EXCH-01]/[EXCH-02]: parse_optional_dir_env parses valid paths, empty/None, and expands ~/ against USER_HOME_DIR."""
+    import importlib
+
+    assert config.parse_optional_dir_env(None, var_name="EXCHANGE_DIR") is None
+    assert config.parse_optional_dir_env("", var_name="EXCHANGE_DIR") is None
+    assert config.parse_optional_dir_env("   ", var_name="ASSISTANT_HUB_ROOT") is None
+
+    custom_dir = tmp_path / "hub" / "exchange"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    assert config.parse_optional_dir_env(str(custom_dir), var_name="EXCHANGE_DIR") == custom_dir.resolve()
+    assert config.parse_optional_dir_env(f"  {custom_dir}  ", var_name="EXCHANGE_DIR") == custom_dir.resolve()
+
+    assert config.parse_optional_dir_env("~", var_name="ASSISTANT_HUB_ROOT") == config.USER_HOME_DIR.resolve()
+    assert (
+        config.parse_optional_dir_env("~/my-assistants/exchange", var_name="EXCHANGE_DIR")
+        == (config.USER_HOME_DIR / "my-assistants" / "exchange").resolve()
+    )
+
+    hub_dir = tmp_path / "my-assistants"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("EXCHANGE_DIR", str(custom_dir))
+    monkeypatch.setenv("ASSISTANT_HUB_ROOT", str(hub_dir))
+    try:
+        importlib.reload(config)
+        assert config.EXCHANGE_DIR == custom_dir.resolve()
+        assert config.ASSISTANT_HUB_ROOT == hub_dir.resolve()
+    finally:
+        monkeypatch.delenv("EXCHANGE_DIR", raising=False)
+        monkeypatch.delenv("ASSISTANT_HUB_ROOT", raising=False)
+        importlib.reload(config)
+
+
+@pytest.mark.parametrize("_scenario", ["ERR-EXCH-02"])
+def test_err_exch_02_parse_optional_dir_env_rejects_dangerous_null_and_foreign_tilde(
+    _scenario, tmp_path, caplog, monkeypatch
+):
+    """Scenario [ERR-EXCH-02]: Dangerous system roots, null bytes, foreign/unresolvable tildes, and invalid types return None with warning."""
+    import importlib
+    import logging
+
+    symlink_to_etc = tmp_path / "link_to_etc"
+    try:
+        symlink_to_etc.symlink_to(Path("/etc"))
+    except OSError:
+        pytest.skip("Filesystem does not support symlinks")
+
+    invalid_inputs: list[object] = [
+        "/",
+        "/etc",
+        "/etc/systemd",
+        "/var",
+        "/root",
+        "/srv/hub/ex\x00change",
+        "~otheruser/exchange",
+        "~nonexistentuser/hub",
+        str(symlink_to_etc),
+        "~root/.ssh",
+        True,
+        12345,
+    ]
+
+    for bad_val in invalid_inputs:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+            result = config.parse_optional_dir_env(bad_val, var_name="EXCHANGE_DIR")
+        assert result is None, f"Expected None for {bad_val!r}"
+        assert any(
+            r.name == "agy-telemote"
+            and r.levelno >= logging.WARNING
+            and "EXCHANGE_DIR" in r.message
+            for r in caplog.records
+        ), f"Expected warning log for {bad_val!r}"
+
+    monkeypatch.setenv("EXCHANGE_DIR", "/etc")
+    monkeypatch.setenv("ASSISTANT_HUB_ROOT", "/root")
+    try:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="agy-telemote"):
+            importlib.reload(config)
+            assert config.EXCHANGE_DIR is None
+            assert config.ASSISTANT_HUB_ROOT is None
+            warnings = [
+                r
+                for r in caplog.records
+                if r.name == "agy-telemote" and r.levelno >= logging.WARNING
+            ]
+            assert any("EXCHANGE_DIR" in r.message for r in warnings)
+            assert any("ASSISTANT_HUB_ROOT" in r.message for r in warnings)
+    finally:
+        monkeypatch.delenv("EXCHANGE_DIR", raising=False)
+        monkeypatch.delenv("ASSISTANT_HUB_ROOT", raising=False)
+        importlib.reload(config)
+

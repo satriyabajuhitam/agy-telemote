@@ -475,6 +475,57 @@ ALLOWED_WORKSPACE_ROOTS: tuple[Path, ...] = _parse_allowed_workspace_roots(
 )
 
 
+def parse_optional_dir_env(
+    raw_value: Optional[object],
+    var_name: str = "",
+) -> Optional[Path]:
+    """Parse an optional directory environment variable with safe tilde and system-root guards."""
+    label = var_name or "optional directory"
+    if raw_value is None:
+        return None
+    if not isinstance(raw_value, str):
+        logger.warning("Invalid %s value %r (expected string); ignoring", label, raw_value)
+        return None
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return None
+    if "\x00" in cleaned:
+        logger.warning("Ignoring malformed %s (contains null byte): %r", label, cleaned)
+        return None
+
+    try:
+        if cleaned == "~":
+            candidate = USER_HOME_DIR
+        elif cleaned.startswith("~/"):
+            candidate = USER_HOME_DIR / cleaned[2:]
+        elif cleaned.startswith("~"):
+            # Reject foreign or unresolvable user tildes (~otheruser/...) fail-closed.
+            logger.warning("Ignoring foreign or unresolvable tilde entry %r in %s", cleaned, label)
+            return None
+        else:
+            candidate = Path(cleaned)
+        resolved = candidate.resolve()
+    except (ValueError, RuntimeError, OSError) as exc:
+        logger.warning("Ignoring unresolvable entry %r in %s: %s", cleaned, label, exc)
+        return None
+
+    if is_dangerous_system_path(candidate) or is_dangerous_system_path(resolved):
+        logger.warning("Ignoring dangerous or protected system root %r in %s", cleaned, label)
+        return None
+
+    return resolved
+
+
+EXCHANGE_DIR: Optional[Path] = parse_optional_dir_env(
+    os.getenv("EXCHANGE_DIR"),
+    var_name="EXCHANGE_DIR",
+)
+ASSISTANT_HUB_ROOT: Optional[Path] = parse_optional_dir_env(
+    os.getenv("ASSISTANT_HUB_ROOT"),
+    var_name="ASSISTANT_HUB_ROOT",
+)
+
+
 class _ConfigModule(types.ModuleType):
     @property
     def DEFAULT_WORKSPACE_ROOT(self) -> Path:

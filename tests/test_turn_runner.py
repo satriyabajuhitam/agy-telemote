@@ -18,6 +18,7 @@ from src.turn_runner import (
     TurnSession,
     TurnResult,
     calculate_max_retries,
+    is_deliverable_artifact,
     resolve_and_validate_artifact_path,
 )
 
@@ -6407,6 +6408,491 @@ async def test_err_turn_bind_02_permission_error_fails_closed_in_turn_runner(
     assert len(sink.errors) >= 1
     assert "permission" in sink.errors[0].lower()
     assert any("security alert" in r.message.lower() or "permission" in r.message.lower() for r in caplog.records)
+
+
+def test_exch_01_explicit_exchange_dir_authorizes_deliverable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scenario [EXCH-01]: Explicit config.EXCHANGE_DIR authorizes deliverable artifacts written to the Exchange Directory."""
+    from src import config
+
+    hub = tmp_path / "hub"
+    exchange = hub / "exchange"
+    exchange.mkdir(parents=True)
+    ws = hub / "researcher"
+    ws.mkdir(parents=True)
+
+    briefing = exchange / "briefing-2026.md"
+    briefing.write_text("# Briefing 2026\n", encoding="utf-8")
+
+    monkeypatch.setattr(config, "EXCHANGE_DIR", exchange)
+    resolved = resolve_and_validate_artifact_path(str(briefing), ws)
+    assert resolved == briefing.resolve()
+    assert is_deliverable_artifact(resolved) is True
+
+
+def test_exch_02_bounded_sibling_exchange_auto_discovery_for_verified_hub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario [EXCH-02]: Bounded sibling auto-discovery authorizes sibling exchange deliverables for verified Assistant Hubs."""
+    from src import config
+
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+
+    # Case A: verified via .agents/rules/03-handoff.md
+    hub_a = tmp_path / "hub_a"
+    writer_a = hub_a / "writer"
+    (writer_a / ".agents" / "rules").mkdir(parents=True)
+    (writer_a / ".agents" / "rules" / "03-handoff.md").write_text("# Handoff\n", encoding="utf-8")
+    exchange_a = hub_a / "exchange"
+    exchange_a.mkdir(parents=True)
+    draft_a = exchange_a / "newsletter-draft.pdf"
+    draft_a.write_bytes(b"%PDF-1.4\n")
+
+    resolved_a = resolve_and_validate_artifact_path(str(draft_a), writer_a)
+    assert resolved_a == draft_a.resolve()
+    assert is_deliverable_artifact(resolved_a) is True
+
+    # Case B: verified via ../shared/USER.md
+    hub_b = tmp_path / "hub_b"
+    writer_b = hub_b / "writer"
+    writer_b.mkdir(parents=True)
+    (hub_b / "shared").mkdir(parents=True)
+    (hub_b / "shared" / "USER.md").write_text("# User\n", encoding="utf-8")
+    exchange_b = hub_b / "exchange"
+    exchange_b.mkdir(parents=True)
+    draft_b = exchange_b / "newsletter-draft.pdf"
+    draft_b.write_bytes(b"%PDF-1.4\n")
+
+    resolved_b = resolve_and_validate_artifact_path(str(draft_b), writer_b)
+    assert resolved_b == draft_b.resolve()
+
+
+def test_edge_exch_01_non_hub_workspace_does_not_auto_discover_sibling_exchange(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Scenario [EDGE-EXCH-01]: Non-hub workspace with unrelated sibling exchange/ directory does NOT auto-discover exchange artifacts."""
+    import logging
+    from src import config
+
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+
+    repos = tmp_path / "repos"
+    ws = repos / "app-a"
+    ws.mkdir(parents=True)
+    unrelated_exchange = repos / "exchange"
+    unrelated_exchange.mkdir(parents=True)
+    report = unrelated_exchange / "report.md"
+    report.write_text("# Unrelated report\n", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        resolved = resolve_and_validate_artifact_path(str(report), ws)
+
+    assert resolved is None
+    assert any("Security warning" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_edge_exch_02_turn_runner_deduplicates_exchange_deliverables_and_rejects_mixed_unauthorized(
+    mock_process_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Scenario [EDGE-EXCH-02]: TurnRunner deduplicates concurrent exchange deliverables while rejecting mixed unauthorized paths."""
+    import logging
+    from src import config
+
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+
+    hub = tmp_path / "hub"
+    writer = hub / "writer"
+    writer.mkdir(parents=True)
+    (hub / "shared").mkdir(parents=True)
+    shared_user = hub / "shared" / "USER.md"
+    shared_user.write_text("# User secret\n", encoding="utf-8")
+    (hub / "finance").mkdir(parents=True)
+    finance_report = hub / "finance" / "report.md"
+    finance_report.write_text("# Finance report\n", encoding="utf-8")
+    (hub / "exchange").mkdir(parents=True)
+    briefing = hub / "exchange" / "briefing.md"
+    briefing.write_text("# Executive Briefing\n", encoding="utf-8")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file", "parameters": {"Path": str(briefing)}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "edit_file",
+                "tool_info": {"name": "edit_file", "parameters": {"TargetFile": "../exchange/briefing.md"}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file", "parameters": {"Path": str(shared_user)}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file", "parameters": {"Path": str(finance_report)}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Final response delivered", "status": "SUCCESS"}}\n',
+    ]
+
+    sink = InMemoryProgressSink()
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(writer))
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run_turn(prompt="Write briefing", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert result.final_text == "Final response delivered"
+    assert sink.completed_text == "Final response delivered"
+    assert len(sink.artifacts) == 1
+    assert sink.artifacts[0][0] == briefing.resolve()
+    security_warnings = [r.message for r in caplog.records if "Security warning" in r.message]
+    assert len(security_warnings) >= 2
+
+
+def test_err_exch_01_shared_sibling_and_exchange_symlink_escapes_rejected_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Scenario [ERR-EXCH-01]: Files inside shared/, sibling assistant directories, and symlink escapes from exchange/ are rejected fail-closed."""
+    import logging
+    from src import config
+
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+
+    hub = tmp_path / "hub"
+    writer = hub / "writer"
+    writer.mkdir(parents=True)
+    (hub / "shared" / "knowledge").mkdir(parents=True)
+    user_md = hub / "shared" / "USER.md"
+    user_md.write_text("# User\n", encoding="utf-8")
+    business_md = hub / "shared" / "BUSINESS.md"
+    business_md.write_text("# Business\n", encoding="utf-8")
+    pricing_md = hub / "shared" / "knowledge" / "pricing.md"
+    pricing_md.write_text("# Pricing\n", encoding="utf-8")
+    (hub / "finance").mkdir(parents=True)
+    finance_notes = hub / "finance" / "notes.md"
+    finance_notes.write_text("# Finance notes\n", encoding="utf-8")
+    exchange = hub / "exchange"
+    exchange.mkdir(parents=True)
+
+    leak_shared = exchange / "leak_shared.md"
+    leak_etc = exchange / "leak_etc.md"
+    try:
+        leak_shared.symlink_to(user_md)
+        leak_etc.symlink_to(Path("/etc/passwd"))
+    except OSError:
+        pytest.skip("Symlink creation not supported in this environment")
+
+    candidates = [
+        "../shared/USER.md",
+        str(business_md),
+        str(pricing_md),
+        str(finance_notes),
+        str(leak_shared),
+        str(leak_etc),
+    ]
+    for cand in candidates:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            assert resolve_and_validate_artifact_path(cand, writer) is None, f"Expected None for {cand}"
+        assert any("Security warning" in r.message for r in caplog.records), f"Missing security warning for {cand}"
+
+
+def test_err_exch_02_misconfigured_shared_or_symlinked_exchange_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Scenario [ERR-EXCH-02]: Misconfigured EXCHANGE_DIR pointing to shared/ or system roots, and symlinked exchange/ fail closed."""
+    import logging
+    from src import config
+
+    hub = tmp_path / "hub"
+    writer = hub / "writer"
+    writer.mkdir(parents=True)
+    (hub / "shared").mkdir(parents=True)
+    user_md = hub / "shared" / "USER.md"
+    user_md.write_text("# User\n", encoding="utf-8")
+
+    # 1. Explicit config.EXCHANGE_DIR misconfigured to hub/shared
+    monkeypatch.setattr(config, "EXCHANGE_DIR", hub / "shared")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert resolve_and_validate_artifact_path(str(user_md), writer) is None
+    assert any("Security warning" in r.message for r in caplog.records)
+
+    # 2. Explicit config.EXCHANGE_DIR misconfigured to /etc
+    monkeypatch.setattr(config, "EXCHANGE_DIR", Path("/etc"))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert resolve_and_validate_artifact_path("/etc/passwd", writer) is None
+    assert any("Security warning" in r.message for r in caplog.records)
+
+    # 3. Sibling exchange symlink pointing to shared/ or /etc
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+    exchange_symlink = hub / "exchange"
+    try:
+        exchange_symlink.symlink_to(hub / "shared")
+    except OSError:
+        pytest.skip("Symlink creation not supported in this environment")
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert resolve_and_validate_artifact_path(str(exchange_symlink / "USER.md"), writer) is None
+    assert any("Security warning" in r.message for r in caplog.records)
+
+    exchange_symlink.unlink()
+    exchange_symlink.symlink_to(Path("/etc"))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert resolve_and_validate_artifact_path(str(exchange_symlink / "passwd"), writer) is None
+    assert any("Security warning" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_err_exch_03_missing_empty_broken_symlink_or_unreadable_exchange_artifact_degrades_safely(
+    mock_process_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Scenario [ERR-EXCH-03]: Missing, 0-byte, broken-symlink, or unreadable Exchange Directory artifact degrades safely."""
+    import logging
+    from src import config
+
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+
+    hub = tmp_path / "hub"
+    writer = hub / "writer"
+    writer.mkdir(parents=True)
+    (hub / "shared").mkdir(parents=True)
+    (hub / "shared" / "USER.md").write_text("# User\n", encoding="utf-8")
+    exchange = hub / "exchange"
+    exchange.mkdir(parents=True)
+
+    missing_pdf = exchange / "missing_report.pdf"
+    empty_pdf = exchange / "empty_report.pdf"
+    empty_pdf.write_bytes(b"")
+    dangling_pdf = exchange / "dangling.pdf"
+    try:
+        dangling_pdf.symlink_to(exchange / "nonexistent_target.pdf")
+    except OSError:
+        pytest.skip("Symlink creation not supported in this environment")
+
+    locked_pdf = exchange / "locked_report.pdf"
+    locked_pdf.write_bytes(b"%PDF-1.4\ncontent")
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file", "parameters": {"Path": str(missing_pdf)}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file", "parameters": {"Path": str(empty_pdf)}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file", "parameters": {"Path": str(dangling_pdf)}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file", "parameters": {"Path": str(locked_pdf)}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Turn text delivered safely", "status": "SUCCESS"}}\n',
+    ]
+
+    mock_sink = AsyncMock(spec=ProgressSink)
+    mock_sink.on_artifact.side_effect = PermissionError("Permission denied reading artifact")
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=20, workspace_path=str(writer))
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run_turn(prompt="Deliver exchange PDFs", session=session, sink=mock_sink)
+
+    assert result.is_error is False
+    assert result.final_text == "Turn text delivered safely"
+    mock_sink.on_complete.assert_awaited_once()
+    assert mock_sink.on_complete.call_args.args[0] == "Turn text delivered safely"
+    warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("not found on disk" in m for m in warnings)
+    assert any("0-byte" in m for m in warnings)
+    assert any("Broken symbolic link" in m or "not found on disk" in m or "Security warning" in m for m in warnings)
+    assert any("Filesystem error delivering artifact" in m for m in warnings)
+
+    # Also verify PermissionError on Path.stat() degrades safely without crashing or suppressing text
+    stat_stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file", "parameters": {"Path": str(locked_pdf)}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "Stat error text delivered", "status": "SUCCESS"}}\n',
+    ]
+    stat_sink = InMemoryProgressSink()
+    stat_runner = TurnRunner(process_launcher=mock_process_factory(stat_stream))
+    stat_session = TurnSession(chat_id=10, thread_id=21, workspace_path=str(writer))
+
+    orig_stat = Path.stat
+
+    def _stat_perm_error(self_path: Path, *args: Any, **kwargs: Any) -> Any:
+        if self_path == locked_pdf.resolve():
+            raise PermissionError("Permission denied on stat")
+        return orig_stat(self_path, *args, **kwargs)
+
+    caplog.clear()
+    with patch.object(Path, "stat", _stat_perm_error):
+        with caplog.at_level(logging.WARNING):
+            stat_result = await stat_runner.run_turn(
+                prompt="Stat locked PDF", session=stat_session, sink=stat_sink
+            )
+
+    assert stat_result.is_error is False
+    assert stat_result.final_text == "Stat error text delivered"
+    assert stat_sink.completed_text == "Stat error text delivered"
+    assert stat_sink.artifacts == []
+    assert any("Filesystem error inspecting artifact" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_edge_exch_03_sibling_exchange_json_deliverable_and_relative_unauthorized_rejection(
+    mock_process_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Adversarial check: sibling auto-discovered exchange/ permits .json deliverables while rejecting relative ../shared/ and ../finance/ paths, nested shared/knowledge EXCHANGE_DIR, and exchange subdir symlink escapes."""
+    import logging
+    from src import config
+
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+
+    hub = tmp_path / "hub"
+    writer = hub / "writer"
+    (writer / ".agents" / "rules").mkdir(parents=True)
+    (writer / ".agents" / "rules" / "03-handoff.md").write_text("# Handoff\n", encoding="utf-8")
+    (hub / "shared" / "knowledge").mkdir(parents=True)
+    (hub / "shared" / "USER.md").write_text("# User\n", encoding="utf-8")
+    pricing_md = hub / "shared" / "knowledge" / "pricing.md"
+    pricing_md.write_text("# Pricing\n", encoding="utf-8")
+    (hub / "finance").mkdir(parents=True)
+    (hub / "finance" / "report.md").write_text("# Finance\n", encoding="utf-8")
+    exchange = hub / "exchange"
+    exchange.mkdir(parents=True)
+
+    summary_json = exchange / "summary.json"
+    summary_json.write_text('{"status": "ok"}\n', encoding="utf-8")
+
+    # Verify nested shared/knowledge EXCHANGE_DIR fails closed for both path resolution and is_deliverable_artifact
+    monkeypatch.setattr(config, "EXCHANGE_DIR", hub / "shared" / "knowledge")
+    assert resolve_and_validate_artifact_path(str(pricing_md), writer) is None
+    assert is_deliverable_artifact(hub / "shared" / "knowledge" / "leak.json") is False
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+
+    # Verify symlinked subdirectory inside exchange/ pointing to shared/ fails closed
+    subdir_escape = exchange / "sub_escape"
+    try:
+        subdir_escape.symlink_to(hub / "shared")
+    except OSError:
+        subdir_escape = None
+    if subdir_escape is not None:
+        assert resolve_and_validate_artifact_path(str(subdir_escape / "USER.md"), writer) is None
+
+    # Verify empty file:// URI fails closed
+    assert resolve_and_validate_artifact_path("file://", writer) is None
+
+    # Verify sibling auto-discovered exchange/ permits .json deliverable in TurnRunner while rejecting relative escapes
+    assert is_deliverable_artifact(summary_json, working_dir=writer) is True
+    assert is_deliverable_artifact(summary_json) is True
+
+    stream = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file", "parameters": {"Path": "../exchange/summary.json"}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file", "parameters": {"Path": "../shared/USER.md"}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file", "parameters": {"Path": "../finance/report.md"}},
+                "state": "DONE",
+            },
+        }).encode() + b"\n",
+        b'{"event": "result", "result": {"response": "JSON briefing ready", "status": "SUCCESS"}}\n',
+    ]
+
+    sink = InMemoryProgressSink()
+    runner = TurnRunner(process_launcher=mock_process_factory(stream))
+    session = TurnSession(chat_id=10, thread_id=22, workspace_path=str(writer))
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run_turn(prompt="Deliver JSON briefing", session=session, sink=sink)
+
+    assert result.is_error is False
+    assert result.final_text == "JSON briefing ready"
+    assert len(sink.artifacts) == 1
+    assert sink.artifacts[0][0] == summary_json.resolve()
+    assert len([r for r in caplog.records if "Security warning" in r.message]) >= 2
+
 
 
 
