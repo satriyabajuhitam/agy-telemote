@@ -4,7 +4,6 @@ Domain: topic-scoped-workspace-binding
 Status: ready-for-agent
 
 ## Context & Motivation
-
 Under [ADR-0003](docs/adr/0003-lock-gateway-to-single-project-mode.md), `agy-telemote` forced every Forum Supergroup Topic and 1-on-1 Flat DM Session onto a single directory (`PROJECT_DIR`), overwriting per-topic `workspace_path` columns during Gateway boot via `sync_all_topics_workspace()` and stubbing `/bind` out as disabled. That forced teams managing parallel projects (e.g., `default`, `marketing`, `backend`) from one Telegram Supergroup to spin up separate Gateway processes and bot tokens for every directory.
 
 To reconcile per-topic multi-project flexibility with the Home Anchor layout and zero-sudo defaults established in [ADR-0019](docs/adr/0019-topic-scoped-workspace-binding-and-deterministic-root.md) (complementing the deterministic root and configuration knobs specified in `.scratch/deterministic-public-root/spec.md`), this specification defines the runtime architecture for **Topic-Scoped Workspace Binding**:
@@ -15,17 +14,7 @@ To reconcile per-topic multi-project flexibility with the Home Anchor layout and
 4. **Mid-Turn Guard, Atomic Session Reset, Dual-Context Scope & `/new --dir`**: Enforce per-topic mid-turn isolation via `Topic Queue` (`src/tasks.py`), reset `conversation_id = None` and `last_synced_step_index = 0` on Target Project switches (while treating identical re-binds as idempotent no-ops), support `/bind` in both Supergroup Forum Topics (`thread_id > 0`) and 1-on-1 Flat DMs (`thread_id = 0`) while rejecting Forum Supergroup Threaded Roots, extend `/new` with `--dir <path>` (and `--create`), and fail closed in `Topic Queue` / `Subprocess Runner` if a bound Target Project becomes missing or inaccessible.
 5. **Per-Project Upload Isolation & `.gitignore` Hygiene**: Route incoming Telegram documents, photos, multi-part albums (`media_group_id`), and temporary voice assets for a Topic into `<Bound_Target_Project>/.gateway/uploads/` without cross-topic concurrency races, while automatically ensuring `.gateway/` is ignored in `<Bound_Target_Project>/.gitignore`.
 
-## Testing Seams
-
-- **Greenfield Workspace Containment & Binding Seam**: `src/workspace.py` (new public interface contract: `ResolvedWorkspace`, `WorkspaceContainmentError`, `PendingBindRequest`, `PendingBindTracker`, `get_allowed_containment_roots`, `is_workspace_contained`, `resolve_workspace_target`, `resolve_topic_uploads_dir`, `ensure_project_gateway_gitignore`)
-- **Configuration Seam**: `src/config.py` (`PROJECT_DIR`, `WORKSPACE_ROOT`, `ALLOWED_WORKSPACE_ROOTS`, `LOCK_SINGLE_PROJECT`, `USER_HOME_DIR`, `GATEWAY_DIR`, `DB_PATH`, `UPLOADS_DIR`, `TELEGRAM_ALLOWED_USERS`, `DEFAULT_MODEL`, `ALLOW_DM_TOPICS`)
-- **Persistence & Boot Lifecycle Seams**: `src/db.py` (`init_db`, `get_topic`, `save_topic`, `update_workspace_path`, `bind_topic_workspace`, `sync_all_topics_workspace`), `src/bot.py` (`post_init`, `build_application`)
-- **Telegram Command & Topic Seams**: `src/handlers/commands.py` (`bind_handler`, `bind_callback_handler`, `new_handler`, `status_handler`, `help_handler`), `src/handlers/messages.py` (`message_router`, `is_threaded_mode`, `get_intake`, `intake`), `src/handlers/topics.py` (`topic_created_handler`, `BOT_COMMAND_ALIASES`)
-- **Queue, Runner, Project & Intake Seams**: `src/tasks.py` (`TopicQueue`, `topic_queue`), `src/turn_runner.py` (`TurnRunner`, `TurnSession`, `TurnResult`), `src/projects.py` (`get_or_create_project_id`), `src/agentapi.py` (`get_antigravity_env`), `src/intake.py` (`MessageIntake`, `AlbumDebouncer`, `UploadStorage`, `PendingDirectiveTracker`, `IngestedPrompt`)
-- **Verification Test Suites**: `tests/test_workspace.py` (greenfield test suite to be created), `tests/test_db.py`, `tests/test_bot.py`, `tests/test_commands.py`, `tests/test_messages.py`, `tests/test_intake.py`, `tests/test_tasks.py`, `tests/test_projects.py`, `tests/test_turn_runner.py`
-
 ## Requirements
-
 ### Requirement: Home Anchor & Boot-Time Topic Binding Preservation
 The Gateway boot lifecycle (`src/bot.py`) and State Database module (`src/db.py`) MUST keep `PROJECT_DIR` as the Home Anchor hosting `.gateway/state.db` (`DB_PATH`) and MUST preserve existing non-empty Topic Bindings across Gateway restarts when `LOCK_SINGLE_PROJECT` is `False` (default). During `post_init`, `db.sync_all_topics_workspace()` MUST honor `LOCK_SINGLE_PROJECT`: when `False` (default), it MUST preserve all existing non-null, non-empty `workspace_path` values along with their `conversation_id`, `last_synced_step_index`, and `updated_at`, while backfilling only `NULL`, empty, or whitespace-only `workspace_path` rows to `str(config.PROJECT_DIR)` (resetting `conversation_id = None` and `last_synced_step_index = 0` on backfilled rows). When `LOCK_SINGLE_PROJECT` is `True`, `sync_all_topics_workspace()` MUST enforce strict ADR-0003 behavior by overwriting every Topic whose `workspace_path` differs from `PROJECT_DIR` (after trailing-slash normalization) to `str(config.PROJECT_DIR)` and resetting its `conversation_id` and `last_synced_step_index`. In `post_init`, `BotCommand("bind", ...)` MUST be registered in Telegram's command menu (`set_my_commands`) when `LOCK_SINGLE_PROJECT` is `False` and omitted from the menu when `LOCK_SINGLE_PROJECT` is `True`, while `build_application` MUST always register `CommandHandler("bind", ...)` and `CallbackQueryHandler(..., pattern=r"^bind_(confirm|cancel):")`.
 
@@ -65,7 +54,7 @@ The Gateway boot lifecycle (`src/bot.py`) and State Database module (`src/db.py`
 - AND `post_init` MUST NOT raise an unhandled exception aborting Gateway startup.
 
 ### Requirement: Strict Workspace Root Containment Jail & Shorthand Path Resolution
-The workspace resolution module (`src/workspace.py`) MUST resolve and validate candidate paths for `/bind` and `/new --dir` against a strict containment jail before any directory creation, Confirmation Gate prompt, or State Database mutation occurs. Relative shorthand inputs (such as `"marketing"` or nested `"team/app"`) MUST resolve beneath `config.WORKSPACE_ROOT`; tilde-prefixed inputs (`"~/..."`) MUST expand against `config.USER_HOME_DIR`; and absolute paths MUST resolve via `Path.resolve()` (realpath traversal resolution). Resolved paths MUST be accepted ONLY if they are NOT a dangerous or protected system path (`/` and `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/sys`, `/proc`, `/dev`, `/boot`, `/root`, `/var`, and descendants of protected system roots), are NOT `config.USER_HOME_DIR` itself, are NOT a regular file or broken symbolic link, and satisfy at least one containment rule: (a) a strict proper subdirectory beneath `config.WORKSPACE_ROOT.resolve()`, (b) equal to or beneath an allowed path in `config.ALLOWED_WORKSPACE_ROOTS`, or (c) exact equality with the Home Anchor `config.PROJECT_DIR.resolve()`. Any path containing null bytes, control characters, `".."` path segments, foreign user tilde (`~otheruser/...`), `"."` shorthand, escaping symbolic links, or out-of-bounds directories MUST raise `WorkspaceContainmentError`.
+The workspace resolution module (`src/workspace.py`) SHALL amend its containment jail with a **Contextual Guard for Reserved Hub Directories** and public Assistant Hub inspection helpers (`RESERVED_HUB_DIRECTORIES = frozenset({"shared", "exchange"})`, `HubAssistantEntry`, `is_assistant_hub`, `is_reserved_hub_directory`, and `list_hub_assistants`). A parent directory SHALL be structurally detected as an **Assistant Hub** when `(root / "shared" / "USER.md").is_file()` OR when it matches an explicitly configured `config.ASSISTANT_HUB_ROOT` (or the parent directory of an explicitly configured `config.EXCHANGE_DIR` whose basename is `"exchange"`). Within any detected Assistant Hub, `resolve_workspace_target` (covering both `/bind` and `/new --dir`) SHALL classify `shared/` and `exchange/` (including nested descendants such as `shared/knowledge` or `exchange/drafts` and symbolic link aliases resolving into them) as **Reserved Hub Directories** and fail closed with `WorkspaceContainmentError` before directory creation, Confirmation Gate prompts, or State Database mutations occur. Non-hub coding repositories named `shared` or `exchange` (where no sibling `shared/USER.md` marker or explicit hub root applies) SHALL remain unaffected and bindable under existing containment rules.
 
 #### Scenario: [JAIL-01] Shorthand single-segment and nested relative paths resolve inside WORKSPACE_ROOT
 - GIVEN `config.WORKSPACE_ROOT` configured as `~/agy-workspaces`
@@ -108,8 +97,40 @@ The workspace resolution module (`src/workspace.py`) MUST resolve and validate c
 - THEN `"escape"` and `"escape/sub"` MUST raise `WorkspaceContainmentError` because realpath escapes containment into `/etc`
 - AND `"dangling"` and `"README.md"` MUST raise `WorkspaceContainmentError` rejecting non-directory / broken link targets.
 
+#### Scenario: [HUB-JAIL-01] Structural Assistant Hub detection identifies hubs and lists valid assistants excluding Reserved Hub Directories
+- GIVEN an Assistant Hub at `config.WORKSPACE_ROOT` (`~/my-assistants`) containing `shared/USER.md`, `exchange/`, hidden directory `.git/`, regular file `README.md`, and two assistant directories `maya/` (`.agents/rules/01-identity.md` defining `🧭 Maya (Operations Strategist)`) and `dev-buddy/` (`.agents/rules/01-identity.md` defining `🛠️ Dev Buddy (Systems Engineer)`)
+- WHEN `is_assistant_hub(config.WORKSPACE_ROOT)` and `list_hub_assistants(config.WORKSPACE_ROOT)` are called
+- THEN `is_assistant_hub` MUST return `True`
+- AND `list_hub_assistants` MUST return deterministically sorted entries for `dev-buddy` and `maya` with resolved `AgentProfile` metadata
+- AND MUST strictly exclude `shared`, `exchange`, `.git`, and non-directory files.
+
+#### Scenario: [EDGE-HUB-JAIL-01] Non-hub coding repositories named shared or exchange remain bindable when no Assistant Hub marker exists
+- GIVEN `config.WORKSPACE_ROOT` at `~/coding-repos` containing `~/coding-repos/shared/` (without `shared/USER.md`) and `~/coding-repos/exchange/`
+- AND `config.ASSISTANT_HUB_ROOT` is `None` and `config.EXCHANGE_DIR` is `None`
+- WHEN `is_assistant_hub(config.WORKSPACE_ROOT)`, `resolve_workspace_target("shared")`, and `resolve_workspace_target("exchange")` are called
+- THEN `is_assistant_hub` MUST return `False`
+- AND both `resolve_workspace_target("shared")` and `resolve_workspace_target("exchange")` MUST pass containment validation normally.
+
+#### Scenario: [EDGE-HUB-JAIL-02] Explicit ASSISTANT_HUB_ROOT or EXCHANGE_DIR activates Assistant Hub guards even before shared/USER.md exists
+- GIVEN a hub directory `/srv/custom-hub` (configured via `config.ASSISTANT_HUB_ROOT=/srv/custom-hub` or via `config.EXCHANGE_DIR=/srv/custom-hub/exchange`) inside `config.ALLOWED_WORKSPACE_ROOTS` where `shared/USER.md` has not yet been created, plus a symlink `/srv/custom-hub/alias-exchange` pointing to `/srv/custom-hub/exchange`
+- WHEN `is_assistant_hub("/srv/custom-hub")` and `resolve_workspace_target` evaluate `"/srv/custom-hub/shared"`, `"/srv/custom-hub/exchange"`, and `"/srv/custom-hub/alias-exchange"`
+- THEN `is_assistant_hub("/srv/custom-hub")` MUST return `True`
+- AND all three Reserved Hub Directory targets MUST raise `WorkspaceContainmentError`.
+
+#### Scenario: [ERR-HUB-JAIL-01] Reserved Hub Directories, nested descendants, and symlink aliases inside an Assistant Hub raise WorkspaceContainmentError
+- GIVEN an Assistant Hub at `config.WORKSPACE_ROOT` containing `shared/USER.md`, `shared/knowledge/`, `exchange/drafts/`, and a symbolic link `~/my-assistants/alias-shared` pointing to `~/my-assistants/shared`
+- WHEN `resolve_workspace_target` evaluates `"shared"`, `"exchange"`, `"shared/knowledge"`, `"exchange/drafts"`, `"alias-shared"`, and `"~/my-assistants/shared"`
+- THEN EVERY input MUST raise `WorkspaceContainmentError` identifying the Reserved Hub Directory restriction
+- AND `is_workspace_contained` MUST return `False` for every such target.
+
+#### Scenario: [ERR-HUB-JAIL-02] Unreadable Assistant Hub directory, broken symlink child, or directory disappearing mid-scan degrades safely in list_hub_assistants
+- GIVEN an Assistant Hub directory where `Path.iterdir()` raises `PermissionError`, OR an Assistant Hub containing a broken symbolic link child or a subdirectory that disappears (`FileNotFoundError`) mid-scan alongside readable assistant directory `maya/`
+- WHEN `list_hub_assistants(hub_root)` executes
+- THEN broken symbolic links and mid-scan vanished entries MUST be skipped cleanly while `maya/` is still returned
+- AND a `PermissionError` / `OSError` scanning `hub_root` MUST be caught, logged as a warning, and return an empty list `[]` without crashing `/bind`.
+
 ### Requirement: Topic Binding Command (`/bind`), Inspection, Dual-Context Scope & Session Reset
-The Command Handler (`src/handlers/commands.py`) and State Database (`src/db.py`) MUST implement `/bind` to inspect or change the active Target Project for a Topic across both Forum Supergroup Topics (`thread_id > 0`) and 1-on-1 Flat DMs (`thread_id = 0` when `is_threaded_mode(...)` is `False`). Every `/bind` command call MUST verify `check_auth(update)` first and reject Forum Supergroup Threaded Roots (`is_threaded_mode(...)` is `True` and `thread_id == 0`) with an actionable notice directing the user to a Topic tab or `/new <title> --dir <path>`. When `config.LOCK_SINGLE_PROJECT` is `True`, `/bind` MUST fail closed with an informative Single-Project Mode notice without mutating `state.db`. When invoked without arguments in a valid Topic, `/bind` MUST read-only inspect and reply with the Topic's active Target Project, Home Anchor (`PROJECT_DIR`), `WORKSPACE_ROOT`, and `ALLOWED_WORKSPACE_ROOTS`. When invoked with a target path, `/bind` MUST reject execution while `topic_queue.is_active(thread_id, chat_id=chat_id)` or `topic_queue.queue_size(thread_id, chat_id=chat_id) > 0` (mid-turn guard). Switching to an existing contained directory distinct from the Topic's current `workspace_path` MUST atomically invoke `db.bind_topic_workspace(chat_id, thread_id, target_path)` to persist the new `workspace_path`, reset `conversation_id = None` and `last_synced_step_index = 0` in `state.db` (inserting a new row with `topic_name="General"` for `thread_id == 0` or `f"Topic-{thread_id}"` for `thread_id > 0`, `model=config.DEFAULT_MODEL`, and `effort=config.DEFAULT_EFFORT` if the Topic is not yet registered, or preserving `topic_name`, `model`, and `effort` if already registered), and clear any pending directive in `PendingDirectiveTracker` for `(chat_id, thread_id)`. Re-binding to the already active resolved Target Project MUST be an idempotent no-op preserving `conversation_id` and `last_synced_step_index`. In addition, `status_handler` (`/status`) and `help_handler` (`/help`) MUST reflect the Topic's active bound Target Project, `project_id`, and `Agent Profile` (`parse_agent_profile`), noting the Home Anchor when distinct and warning if the bound directory is missing on disk.
+The Command Handler (`src/handlers/commands.py`) SHALL extend `/bind`, `/start`, `/status`, and `/new` for **Assistant Hub** discovery and passive Lightweight Native **Agent Profile** presentation without introducing a separate slash command. When bare `/bind` (without arguments) executes in a valid Topic and `is_assistant_hub(config.WORKSPACE_ROOT)` is `True`, `bind_handler` SHALL append an **Available Assistants** section listing each assistant returned by `list_hub_assistants(config.WORKSPACE_ROOT)` formatted as `<slug> — <Emoji> <Name> (<Role>)` (omitting missing emoji or role cleanly) while excluding Reserved Hub Directories (`shared/`, `exchange/`) and hidden directories and leaving `state.db` unmodified; when `is_assistant_hub(config.WORKSPACE_ROOT)` is `False` (non-hub workspaces) or no assistants exist, bare `/bind` SHALL omit the assistant entries cleanly without crashing. `start_handler` (`/start`) SHALL resolve the active Topic's bound Target Project from `state.db` when `LOCK_SINGLE_PROJECT` is `False` (falling back safely to `config.PROJECT_DIR` when unbound, when `LOCK_SINGLE_PROJECT` is `True`, or if the State Database is unavailable/uninitialized), greet with `Emoji + Name (Role)` when available, and use role-neutral phrasing rather than coding-only copy (e.g., no `"coding instructions"`). `status_handler` (`/status`) SHALL display `Vibe` (when present), `Identity Source`, and a passive Lightweight Native context-layer diagnostic summary when applicable (`USER.md`, `BUSINESS.md`, `03-handoff.md`, `skills.json`, plus warnings for missing or broken `@[...]` includes). Confirmations emitted by `bind_handler`, `bind_callback_handler`, and `new_handler` welcome banners SHALL include the resolved `AgentProfile` (`Emoji + Name (Role)`) whenever `profile.source in ("identity_rule", "soul")`.
 
 #### Scenario: [BIND-01] Bare /bind inspects active Target Project, Home Anchor, and containment roots without DB mutation
 - GIVEN a Forum Supergroup Topic `(chat_id=-1001, thread_id=42)` bound to `"~/agy-workspaces/marketing"` and `config.ALLOWED_WORKSPACE_ROOTS = (Path("/var/www"),)`
@@ -169,6 +190,48 @@ The Command Handler (`src/handlers/commands.py`) and State Database (`src/db.py`
 - GIVEN Topic `(chat_id=-1001, thread_id=42)` where `topic_queue.is_active(42, chat_id=-1001)` is `False` but `topic_queue.queue_size(42, chat_id=-1001) == 1` (Turn waiting on concurrency semaphore)
 - WHEN an authorized user sends `/bind marketing` or `/bind new-proj --create` in Topic `42`
 - THEN the mid-turn guard MUST reject `/bind` without creating directories, resetting `conversation_id`, or updating `workspace_path`.
+
+#### Scenario: [HUB-BIND-01] Bare /bind in an Assistant Hub appends Available Assistants listing without DB mutation
+- GIVEN `config.WORKSPACE_ROOT` is a detected Assistant Hub (`shared/USER.md` present) containing assistant directories `maya` (`🧭 Maya (Operations Strategist)`) and `researcher` (`🔎 Atlas (Research Analyst)`), plus Reserved Hub Directories `shared/`, `exchange/`, and hidden `.git/`
+- AND `config.LOCK_SINGLE_PROJECT` is `False`
+- WHEN an authorized user runs bare `/bind` in Topic `(chat_id=-1001, thread_id=42)`
+- THEN the reply MUST display active Target Project, Home Anchor, Workspace Root, and Allowed Containment Roots AND append an **Available Assistants** section listing `maya` (`🧭 Maya (Operations Strategist)`) and `researcher` (`🔎 Atlas (Research Analyst)`)
+- AND MUST strictly omit `shared`, `exchange`, and `.git`
+- AND MUST NOT insert or mutate any row in `state.db`.
+
+#### Scenario: [HUB-BIND-02] Topic-scoped /start resolves bound Agent Profile with Emoji, Role, and role-neutral copy
+- GIVEN Forum Topic `(chat_id=-1001, thread_id=42)` bound in `state.db` to `${WORKSPACE_ROOT}/maya` whose `.agents/rules/01-identity.md` defines `Name: Maya`, `Role: Operations Strategist`, and `Emoji: 🧭`, distinct from `config.PROJECT_DIR`
+- WHEN an authorized user runs `/start` in Topic `42`
+- THEN `start_handler` MUST resolve `${WORKSPACE_ROOT}/maya` as the active Target Project (rather than `config.PROJECT_DIR`)
+- AND the greeting MUST include `🧭`, `Maya`, and `Operations Strategist` alongside Target Project `maya`
+- AND the reply copy MUST be role-neutral and MUST NOT contain coding-only phrasing such as `"coding instructions"`.
+
+#### Scenario: [HUB-BIND-03] /status surfaces Vibe, Identity Source, and passive Lightweight Native context diagnostics
+- GIVEN Topic `(chat_id=-1001, thread_id=42)` bound to `${WORKSPACE_ROOT}/maya` containing `01-identity.md` (`Vibe: Crisp & executive`), `02-soul.md`, `03-handoff.md`, valid `skills.json`, and `AGENTS.md` referencing existing `USER.md` and `BUSINESS.md`
+- WHEN an authorized user runs `/status` in Topic `42`
+- THEN the reply MUST display `Vibe` (`Crisp & executive`), `Identity Source` (`identity_rule`), and passive Lightweight Native context status for `USER.md`, `BUSINESS.md`, `03-handoff.md`, and `skills.json`.
+
+#### Scenario: [HUB-BIND-04] /bind confirmation and /new welcome banners include resolved Agent Profile for identity_rule and soul workspaces
+- GIVEN an existing assistant directory `${WORKSPACE_ROOT}/maya` with `01-identity.md` defining `🧭 Maya (Operations Strategist)` and `config.LOCK_SINGLE_PROJECT=False`
+- WHEN an authorized user executes `/bind maya` in Topic `42` and `/new Weekly Review --dir maya` in a Forum Supergroup (or 1-on-1 Flat DM)
+- THEN both the `/bind` confirmation and the `/new` welcome banner MUST include the resolved `AgentProfile` (`🧭 Maya (Operations Strategist)`) alongside Target Project `maya`.
+
+#### Scenario: [EDGE-HUB-BIND-01] Concurrent Topics bound to distinct assistants resolve isolated Agent Profiles on /start and /status without bleed
+- GIVEN Topic `42` bound to `${WORKSPACE_ROOT}/maya` (`🧭 Maya`), Topic `43` bound to `${WORKSPACE_ROOT}/atlas` (`🔎 Atlas`), and an unbound Topic `44` with no DB row
+- WHEN `/start` and `/status` are invoked across Topics `42`, `43`, and `44`
+- THEN Topic `42` MUST render `Maya`, Topic `43` MUST render `Atlas`, and Topic `44` MUST fall back to `config.PROJECT_DIR`'s `AgentProfile` without cross-topic state bleed or extraneous DB writes.
+
+#### Scenario: [EDGE-HUB-BIND-02] /start on Forum Supergroup Threaded Root, deleted bound directory, or unavailable State Database degrades gracefully
+- GIVEN (a) an authorized user invoking `/start` in a Forum Supergroup Threaded Root (`chat.is_forum=True`, `thread_id=0`), (b) Topic `42` bound in `state.db` to `${WORKSPACE_ROOT}/deleted-agent` which was subsequently removed from disk, and (c) an invocation where `db.get_topic` raises `sqlite3.OperationalError`
+- WHEN `commands.start_handler(update, context)` executes in each case
+- THEN case (a) and case (c) MUST fall back cleanly to `config.PROJECT_DIR`'s `AgentProfile` without raising an exception or mutating `state.db`
+- AND case (b) MUST deliver a role-neutral greeting using the formatted directory basename fallback (`Deleted Agent`) without crashing or recreating the deleted directory.
+
+#### Scenario: [ERR-HUB-BIND-01] /bind and /new --dir targeting Reserved Hub Directories fail closed and /status surfaces broken include warnings safely
+- GIVEN an Assistant Hub at `config.WORKSPACE_ROOT` containing `shared/USER.md` and Topic `42` bound to `${WORKSPACE_ROOT}/maya` whose `AGENTS.md` references a missing include `@[Business](/srv/hub/shared/MISSING_BUSINESS.md)`
+- WHEN an authorized user sends `/bind shared`, `/bind exchange`, `/new Review --dir shared`, or `/new Review --dir exchange`, and runs `/status` in Topic `42`
+- THEN `/bind shared`, `/bind exchange`, `/new Review --dir shared`, and `/new Review --dir exchange` MUST reply with a containment rejection error without creating directories, displaying a Confirmation Gate, creating a forum topic, or mutating `state.db`
+- AND `/status` MUST succeed and surface an explicit warning identifying the broken/missing include path without raising an unhandled exception.
 
 ### Requirement: Missing Directory Confirmation Gate & One-Step `--create` Provisioning
 When `/bind <path>` resolves to a valid contained path that does not yet exist on disk and `--create` is not passed, `commands.bind_handler` MUST NOT create the directory automatically; instead it MUST register an in-memory `PendingBindRequest` (5-minute / 300-second TTL) keyed by an opaque cryptographically random token in `PendingBindTracker` and reply with an interactive Confirmation Gate keyboard containing `[📁 Buat Folder & Bind]` (`callback_data="bind_confirm:<token>"`) and `[❌ Batal]` (`callback_data="bind_cancel:<token>"`), keeping `callback_data` strictly within Telegram's 64-byte UTF-8 limit. `commands.bind_callback_handler` MUST verify `check_auth(update)`, look up and validate the token's existence and 300-second TTL, verify matching `(chat_id, thread_id, user_id)` scoping, atomically consume the single-use token before mutation, re-verify `LOCK_SINGLE_PROJECT`, the `Topic Queue` mid-turn guard, and containment boundaries at callback execution time, create the directory via `mkdir(parents=True, exist_ok=True)`, and atomically bind the Topic and reset Session coordinates if the target changed. Clicking `[❌ Batal]` MUST consume the token and dismiss the prompt without filesystem or State Database side effects. When `--create` is passed explicitly (`/bind <path> --create` or `/bind --create <path>`), `bind_handler` MUST validate `LOCK_SINGLE_PROJECT`, Threaded Root guard, mid-turn guard, and containment jail first, then create the missing directory immediately and bind the Topic in one step.
@@ -378,3 +441,120 @@ The Intake module (`src/intake.py`), message router (`src/handlers/messages.py`)
 - THEN Intake / `message_router` MUST fail closed, notify the user with an actionable error message, and clear the `⚡` reaction
 - AND MUST NOT recreate `${WORKSPACE_ROOT}/marketing` on disk via `mkdir(parents=True)`
 - AND MUST NOT fall back to writing Topic `42`'s files into `PROJECT_DIR/.gateway/uploads/`.
+
+### Requirement: Lightweight Native Agent Profile & Passive Context Resolution
+The identity module (`src/identity.py`) MUST extend `AgentProfile` (preserving existing fields `name`, `archetype`, `source`, and `description` while adding optional fields `vibe: Optional[str] = None`, `emoji: Optional[str] = None`, and `core_domain: Optional[str] = None`) and resolve metadata passively in `parse_agent_profile(target_project)` under strict four-tier precedence: (1) `<target_project>/.agents/rules/01-identity.md` (`source="identity_rule"`), ignoring YAML frontmatter directives such as `trigger: always_on` as body metadata and extracting `Name`, `Role` (mapped to `archetype`), `Core Domain` (mapped to `core_domain`), `Vibe`, and `Emoji` from both `- **Key:** Value` and `- **Key**: Value` bullet formats; (2) `<target_project>/.agents/identity/SOUL.md` (`source="soul"`) as legacy fallback; (3) `<target_project>/AGENTS.md` (`source="agents_md"`); and (4) formatted Target Project directory basename (`source="directory"`). In addition, `src/identity.py` MUST expose a passive, zero-mutation helper `inspect_assistant_context(target_project)` returning an immutable `AssistantContextSummary` reporting Lightweight Native context layers (`AGENTS.md` `@[label](path)` includes with existence/validity checks, `02-soul.md`, `03-handoff.md`, `skills.json`, and detected `USER.md` / `BUSINESS.md` include status). Neither `parse_agent_profile` nor `inspect_assistant_context` may mutate files, inject prompts, or raise unhandled exceptions on missing, malformed, or unreadable files.
+
+#### Scenario: [ID-LN-01] 01-identity.md takes precedence over legacy SOUL.md and extracts all Lightweight Native fields
+- GIVEN a Target Project containing both `.agents/rules/01-identity.md` (with YAML frontmatter `trigger: always_on` and Markdown bullets `- **Name:** Maya`, `- **Role**: Operations Strategist`, `- **Core Domain:** Executive Operations`, `- **Vibe:** Crisp and proactive`, `- **Emoji:** 🧭`) and a legacy `.agents/identity/SOUL.md` defining `"Legacy Bot"`
+- WHEN `parse_agent_profile(target_project)` is called
+- THEN it MUST return an `AgentProfile` with `source == "identity_rule"`, `name == "Maya"`, `archetype == "Operations Strategist"`, `core_domain == "Executive Operations"`, `vibe == "Crisp and proactive"`, and `emoji == "🧭"`
+- AND MUST ignore YAML frontmatter `trigger: always_on` rather than misparsing it as identity metadata.
+
+#### Scenario: [ID-LN-02] Four-tier fallback chain preserves legacy SOUL.md, AGENTS.md, and directory basename resolution
+- GIVEN three Target Projects: (a) missing `01-identity.md` with valid `.agents/identity/SOUL.md` defining `"Brand Lead"`, (b) missing both identity files with valid `AGENTS.md` titled `# Finance Helper`, and (c) an empty directory named `travel-concierge`
+- WHEN `parse_agent_profile` inspects each Target Project
+- THEN project (a) MUST resolve with `source == "soul"` and `name == "Brand Lead"`, project (b) MUST resolve with `source == "agents_md"` and `name == "Finance Helper"`, and project (c) MUST resolve with `source == "directory"` and `name == "Travel Concierge"`
+- AND optional fields `vibe`, `emoji`, and `core_domain` MUST default to `None` while preserving full backward compatibility with `name`, `archetype`, `source`, and `description`.
+
+#### Scenario: [ID-LN-03] Passive Lightweight Native context inspection reports active layers and valid includes without disk mutation
+- GIVEN a Target Project with `AGENTS.md` declaring `@[User](/abs/hub/shared/USER.md)` and `@[Business](/abs/hub/shared/BUSINESS.md)` where both referenced files exist on disk, alongside `.agents/rules/02-soul.md`, `.agents/rules/03-handoff.md`, and valid JSON `.agents/skills.json`
+- WHEN `inspect_assistant_context(target_project)` executes
+- THEN the returned `AssistantContextSummary` MUST report `has_soul_rule == True`, `has_handoff_rule == True`, `has_skills_manifest == True`, valid include statuses for `USER.md` and `BUSINESS.md`, and zero broken-include warnings
+- AND MUST NOT create, modify, or touch any file in the Target Project or shared directory.
+
+#### Scenario: [EDGE-ID-LN-01] Frontmatter-only or empty 01-identity.md falls through cleanly to legacy SOUL.md
+- GIVEN a Target Project whose `.agents/rules/01-identity.md` contains only YAML frontmatter (`---\ntrigger: always_on\n---`) or whitespace with no extractable `Name`
+- AND a valid `.agents/identity/SOUL.md` defining `"Fallback Strategist"`
+- WHEN `parse_agent_profile(target_project)` is called
+- THEN it MUST fall through cleanly to `.agents/identity/SOUL.md` returning `source == "soul"` and `name == "Fallback Strategist"` without emitting `"trigger"` or empty strings as the profile name.
+
+#### Scenario: [EDGE-ID-LN-02] Malformed 01-identity.md frontmatter variants and blank Name degrade safely across profile and context inspection
+- GIVEN three Target Projects: (a) `.agents/rules/01-identity.md` with camelCase frontmatter (`---\ntrigger: alwaysOn\n---\n- **Name:** Maya`), (b) `.agents/rules/01-identity.md` with unclosed frontmatter (`---\ntrigger: always_on\n- **Role:** Analyst`) or blank `- **Name:**   ` alongside populated `Role`/`Vibe` and a valid `AGENTS.md` titled `# Backup Helper`, and (c) a Target Project whose `AGENTS.md` raises `PermissionError` when read
+- WHEN `parse_agent_profile` and `inspect_assistant_context` inspect each Target Project
+- THEN project (a) MUST resolve `source == "identity_rule"` and `name == "Maya"` while ignoring `trigger: alwaysOn`
+- AND project (b) MUST NOT emit an empty name or `"trigger"`, falling through cleanly to `AGENTS.md` (`source == "agents_md"`, `name == "Backup Helper"`)
+- AND project (c) MUST return a valid `AssistantContextSummary` with empty `includes` without raising an unhandled exception.
+
+#### Scenario: [ERR-ID-LN-01] Unreadable identity files, malformed skills.json, and broken @[label](path) includes degrade safely
+- GIVEN a Target Project where reading `.agents/rules/01-identity.md` raises `PermissionError`, `AGENTS.md` contains a broken include `@[User](/abs/missing/USER.md)`, and `.agents/skills.json` contains malformed JSON (`"{corrupt"`)
+- WHEN `parse_agent_profile(target_project)` and `inspect_assistant_context(target_project)` are called
+- THEN neither call MUST raise an unhandled exception
+- AND `parse_agent_profile` MUST fall back cleanly to the next readable tier (`SOUL.md`, `AGENTS.md`, or directory basename)
+- AND `inspect_assistant_context` MUST record a broken-include warning for `/abs/missing/USER.md` and flag `skills.json` as invalid while still reporting the remaining readable layers.
+
+### Requirement: Bounded Cross-Agent Exchange Artifact Forwarding
+The configuration module (`src/config.py`) MUST expose `parse_optional_dir_env(raw_value, var_name)` and parse optional `EXCHANGE_DIR` and `ASSISTANT_HUB_ROOT` environment variables, expanding `~` safely against `USER_HOME_DIR` and rejecting dangerous or protected system paths (`is_dangerous_system_path`), null bytes, foreign/unresolvable tildes, or unresolvable paths with a warning log (resolving invalid values to `None`). The Artifact Forwarder validator `resolve_and_validate_artifact_path(candidate, working_dir, allowed_dirs=None)` in `src/turn_runner.py` MUST authorize read-only deliverable Artifacts residing inside an **Exchange Directory** when EITHER: (a) `config.EXCHANGE_DIR` is explicitly configured (resolving to a safe directory outside protected system roots and outside any detected Assistant Hub's `shared/` directory) and the candidate's canonical `Path.resolve()` path is strictly contained beneath `config.EXCHANGE_DIR.resolve()`, OR (b) bounded sibling auto-discovery resolves `<working_dir.parent>/exchange` strictly when `working_dir` belongs to a verified Assistant Hub (`(working_dir / ".agents" / "rules" / "03-handoff.md").is_file()` OR `(working_dir.parent / "shared" / "USER.md").is_file()`) and `<working_dir.parent>/exchange` resolves to a safe existing directory outside protected system roots and outside `<working_dir.parent>/shared`. Any path traversal (`..`), escaping or broken symbolic link, symlinked `exchange` directory pointing into `shared/` or protected system roots, arbitrary sibling directory, or file inside `shared/` (`shared/USER.md`, `shared/BUSINESS.md`, `shared/knowledge/*`) MUST be rejected fail-closed returning `None` with a security warning log.
+
+#### Scenario: [EXCH-01] Explicit EXCHANGE_DIR authorizes deliverable artifacts written to the Exchange Directory
+- GIVEN `config.EXCHANGE_DIR` configured to a valid directory `/srv/hub/exchange` and a Turn executing in `working_dir="/srv/hub/researcher"`
+- AND a deliverable file `/srv/hub/exchange/briefing-2026.md` written during the Turn
+- WHEN `resolve_and_validate_artifact_path("/srv/hub/exchange/briefing-2026.md", working_dir)` is called
+- THEN it MUST return `Path("/srv/hub/exchange/briefing-2026.md").resolve()`
+- AND `is_deliverable_artifact` MUST permit forwarding the deliverable to the Telegram Topic.
+
+#### Scenario: [EXCH-02] Bounded sibling auto-discovery authorizes sibling exchange deliverables for verified Assistant Hub workspaces
+- GIVEN `config.EXCHANGE_DIR` is `None` and `working_dir` is `/srv/hub/writer` inside an Assistant Hub where EITHER `/srv/hub/writer/.agents/rules/03-handoff.md` OR `/srv/hub/shared/USER.md` exists on disk
+- AND `/srv/hub/exchange/newsletter-draft.pdf` exists inside the sibling `exchange/` directory
+- WHEN `resolve_and_validate_artifact_path("/srv/hub/exchange/newsletter-draft.pdf", working_dir)` is called
+- THEN bounded sibling auto-discovery MUST authorize `/srv/hub/exchange` and return `Path("/srv/hub/exchange/newsletter-draft.pdf").resolve()`.
+
+#### Scenario: [EDGE-EXCH-01] Non-hub workspace with unrelated sibling exchange directory does NOT auto-discover exchange artifacts
+- GIVEN `config.EXCHANGE_DIR` is `None` and `working_dir` is `/srv/repos/app-a` where NEITHER `/srv/repos/app-a/.agents/rules/03-handoff.md` NOR `/srv/repos/shared/USER.md` exists on disk
+- AND an unrelated sibling directory `/srv/repos/exchange/report.md` exists on disk
+- WHEN `resolve_and_validate_artifact_path("/srv/repos/exchange/report.md", working_dir)` is called
+- THEN it MUST reject the path, return `None`, and emit a security warning log because `working_dir` is not a verified Assistant Hub member.
+
+#### Scenario: [EDGE-EXCH-02] TurnRunner deduplicates concurrent exchange deliverables while rejecting mixed unauthorized paths in the same Turn
+- GIVEN a verified Assistant Hub at `/srv/hub` with `working_dir="/srv/hub/writer"`, an authorized deliverable `/srv/hub/exchange/briefing.md`, and unauthorized files `/srv/hub/shared/USER.md` and `/srv/hub/finance/report.md`
+- WHEN a single `TurnRunner.run_turn` stream emits `write_file`/`edit_file` events referencing `/srv/hub/exchange/briefing.md` twice alongside `/srv/hub/shared/USER.md` and `/srv/hub/finance/report.md`
+- THEN `sink.on_artifact` MUST be invoked exactly once for `/srv/hub/exchange/briefing.md` (idempotent deduplication)
+- AND `/srv/hub/shared/USER.md` and `/srv/hub/finance/report.md` MUST be rejected with security warning logs without disrupting delivery of the Turn's final text response.
+
+#### Scenario: [ERR-EXCH-01] Files inside shared/, sibling assistant directories, and symlink escapes from exchange/ are rejected fail-closed
+- GIVEN a verified Assistant Hub at `/srv/hub` containing `shared/USER.md`, `shared/BUSINESS.md`, `shared/knowledge/pricing.md`, sibling assistant `/srv/hub/finance/notes.md`, and a symbolic link `/srv/hub/exchange/leak.md` pointing to `/srv/hub/shared/USER.md` (or `/etc/passwd`)
+- WHEN `resolve_and_validate_artifact_path` evaluates `../shared/USER.md`, `/srv/hub/shared/BUSINESS.md`, `/srv/hub/shared/knowledge/pricing.md`, `/srv/hub/finance/notes.md`, and `/srv/hub/exchange/leak.md` for `working_dir="/srv/hub/writer"`
+- THEN EVERY candidate MUST be rejected returning `None` with a security warning log
+- AND NO file from `shared/` or sibling assistant workspaces MUST be forwarded.
+
+#### Scenario: [ERR-EXCH-02] Dangerous or malformed EXCHANGE_DIR / ASSISTANT_HUB_ROOT values and shared-pointing exchange configurations fail closed
+- GIVEN `EXCHANGE_DIR` and `ASSISTANT_HUB_ROOT` environment values set to `"/"`, `"/etc"`, `"/var"`, `"/root"`, or a string containing a null byte (`"/srv/hub/ex\x00change"`), OR `config.EXCHANGE_DIR` misconfigured to `/srv/hub/shared` inside a detected Assistant Hub, OR a sibling `/srv/hub/exchange` symlink pointing to `/srv/hub/shared` or `/etc`
+- WHEN `src/config.py` parses `EXCHANGE_DIR` and `ASSISTANT_HUB_ROOT` via `parse_optional_dir_env` and `resolve_and_validate_artifact_path` evaluates candidates under the misconfigured or symlinked exchange directory
+- THEN every invalid or dangerous env value MUST be rejected with a warning log on `config.logger` and evaluate to `None`
+- AND `resolve_and_validate_artifact_path` MUST fail closed returning `None` whenever the effective Exchange Directory resolves into `shared/` or a protected system root.
+
+#### Scenario: [ERR-EXCH-03] Missing, 0-byte, broken-symlink, or unreadable Exchange Directory artifact degrades safely during Turn forwarding
+- GIVEN an authorized Exchange Directory deliverable `/srv/hub/exchange/report.pdf` that is subsequently deleted before read, is 0 bytes, is a broken symbolic link (`/srv/hub/exchange/dangling.pdf`), or raises `PermissionError` on `stat()` / `sink.on_artifact`
+- WHEN `TurnRunner` attempts to forward the artifact
+- THEN the IO, broken-symlink, or permission failure MUST be caught and logged as a warning without crashing the Turn or suppressing delivery of the Turn's text response.
+
+### Requirement: Native Antigravity Project Resource Schema & Passive Permission Grants
+The project registry module (`src/projects.py`) MUST align newly created Antigravity project JSON records under `~/.gemini/config/projects/<uuid>.json` with Antigravity's native resource schema for Git-backed workspaces while preserving backward compatibility and passive permission grant hygiene. When `get_or_create_project_id(workspace_path)` creates a new project configuration for a workspace where `(path_resolved / ".git").exists()` (covering both `.git` directories and `.git` worktree/submodule files), it MUST emit `{"gitFolder": {"folderUri": "file://<resolved_path>"}}` inside `projectResources.resources`; for non-Git workspaces where `.git` does not exist, it MUST continue emitting `{"folderUri": "file://<resolved_path>"}`. When scanning existing `~/.gemini/config/projects/*.json` records, `get_or_create_project_id` MUST recognize both nested `{"gitFolder": {"folderUri": ...}}` and legacy flat `{"folderUri": ...}` entries (with trailing-slash normalization) and reuse the existing project ID without creating duplicates. `src/projects.py` MUST remain strictly passive with respect to `permissionGrants`: it MUST NEVER write, inject, or mutate `permissionGrants` entries for external directories (`shared/`, `shared/knowledge/`, `exchange/`) in new or pre-existing project JSON files.
+
+#### Scenario: [PROJ-LN-01] Git-backed assistant workspace registers with native gitFolder schema and no permissionGrants
+- GIVEN two new Git-backed Target Projects with no matching records in `~/.gemini/config/projects/`: (a) `/srv/hub/maya` containing a standard `.git/` directory, and (b) `/srv/hub/maya-wt` containing a `.git` worktree/submodule pointer file (`gitdir: /srv/hub/maya/.git/worktrees/maya-wt`)
+- WHEN `projects.get_or_create_project_id` is called for each workspace
+- THEN each MUST write a new `<uuid>.json` under `~/.gemini/config/projects/` with `projectResources.resources == [{"gitFolder": {"folderUri": "file://<resolved_path>"}}]`
+- AND neither generated JSON MUST include any `permissionGrants` field.
+
+#### Scenario: [PROJ-LN-02] Non-Git workspace retains flat folderUri resource schema
+- GIVEN a non-Git Target Project `/srv/ws/scratch-notes` with no `.git` entry and no matching project record in `~/.gemini/config/projects/`
+- WHEN `projects.get_or_create_project_id("/srv/ws/scratch-notes")` is called
+- THEN the created `<uuid>.json` MUST contain `projectResources.resources == [{"folderUri": "file:///srv/ws/scratch-notes"}]` and MUST NOT include any `permissionGrants` field.
+
+#### Scenario: [EDGE-PROJ-LN-01] Existing flat or nested project JSON files and pre-existing permissionGrants are reused idempotently without mutation
+- GIVEN two pre-existing files in `~/.gemini/config/projects/`: (a) `legacy-id.json` containing `{"folderUri": "file:///srv/hub/alpha/"}` plus existing `"permissionGrants": {"folders": ["/srv/hub/shared/knowledge"]}`, and (b) `native-id.json` containing `{"gitFolder": {"folderUri": "file:///srv/hub/beta"}}`
+- WHEN `get_or_create_project_id` is invoked twice sequentially and again after `clear_project_cache()` for `/srv/hub/alpha` and `/srv/hub/beta`
+- THEN `/srv/hub/alpha` MUST return `"legacy-id"` and `/srv/hub/beta` MUST return `"native-id"` without creating duplicate project files
+- AND `legacy-id.json` MUST remain byte-for-byte unchanged on disk with its existing `permissionGrants` intact.
+
+#### Scenario: [EDGE-PROJ-LN-02] Trailing-slash and file:// URI inputs plus null or string gitFolder records resolve idempotently without duplicates
+- GIVEN a Git-backed Target Project `/srv/hub/maya` and pre-existing project records containing `{"gitFolder": null}` and `{"gitFolder": "file:///srv/hub/str-legacy"}`
+- WHEN `get_or_create_project_id` is invoked sequentially with `"/srv/hub/maya"`, `"/srv/hub/maya/"`, and `"file:///srv/hub/maya"` (both before and after `clear_project_cache()`)
+- THEN every call for `maya` MUST return the exact same project ID and persist exactly one `<uuid>.json` file for `maya`, while `{"gitFolder": null}` is skipped cleanly and `{"gitFolder": "file:///srv/hub/str-legacy"}` remains matched for `/srv/hub/str-legacy`.
+
+#### Scenario: [ERR-PROJ-LN-01] Corrupt project JSON files are skipped safely and unwritable projects directory does not cache an unpersisted ID
+- GIVEN `~/.gemini/config/projects/` contains a malformed JSON file `corrupt.json` (`"{bad json"`) alongside a valid native project file for `/srv/hub/maya`, OR writing a new project file for `/srv/hub/unwritable` raises `PermissionError`
+- WHEN `get_or_create_project_id` executes
+- THEN `corrupt.json` MUST be skipped with a debug log while `/srv/hub/maya` still resolves its valid project ID
+- AND when writing a new project file for `/srv/hub/unwritable` raises `PermissionError` / `OSError`, the error MUST propagate without caching an unpersisted ID, such that a subsequent `get_or_create_project_id("/srv/hub/unwritable")` call after write permissions are restored MUST persist a new `<uuid>.json` file on disk.
