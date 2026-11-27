@@ -174,7 +174,22 @@ Use Tier 3 when you want **multiple independent Telegram bots** on one machine, 
    > - By default, each Tier 3 agent uses `--project-dir` as its **Home Anchor** (`LOCK_SINGLE_PROJECT=false`) and allows `/bind` or `/new --dir` inside `~/agy-workspaces`. Add `LOCK_SINGLE_PROJECT="true"` to `environments/<slug>.env` to lock an agent strictly to its own folder, or `ALLOW_DM_TOPICS="true"` if using Threaded 1-on-1 DM.
    > - Custom `/srv`-hosted deployments require explicit `WORKSPACE_ROOT` and `PROJECT_DIR` settings in `.env`.
 
-2. **Fleet Lifecycle Commands:**
+2. **Lightweight Native Assistant Provisioning & Audit (Optional):**
+   Use `--assistant` when provisioning a Git-backed Lightweight Native assistant workspace (defaulting `LOCK_SINGLE_PROJECT=true` unless `--no-lock-single-project` is passed, keeping `.env` in host configuration only, and auditing `.agents/rules/` compatibility). Pass `--strict` to fail closed on compatibility warnings, and inspect existing assistants read-only with `manage.py doctor <slug>`:
+   ```bash
+   python3 manage.py new researcher \
+     --token "123456789:ABCdefGHIjklMNOpqrsTUVwxyz" \
+     --project-dir "~/my-assistants/researcher" \
+     --allowed-users "123456789" \
+     --assistant \
+     --lock-single-project \
+     --strict
+
+   python3 manage.py doctor <slug>
+   python3 manage.py doctor <slug> --strict
+   ```
+
+3. **Fleet Lifecycle Commands:**
    ```bash
    ./manage.py list
    ./manage.py run <slug>
@@ -333,6 +348,17 @@ python3 manage.py attach ~/agy-workspaces/my-app \
   --allowed-users "123456789"
 ```
 
+To attach a Lightweight Native personal assistant workspace (storing `.env` exclusively in `~/.config/agy-telemote/<slug>.env` or `environments/<slug>.env`, excluding Reserved Hub Directories `shared/` and `exchange/`, and defaulting `LOCK_SINGLE_PROJECT=true`):
+```bash
+python3 manage.py attach ~/my-assistants/researcher \
+  --slug researcher \
+  --token "123456789:ABCdefGHIjklMNOpqrsTUVwxyz" \
+  --allowed-users "123456789" \
+  --assistant \
+  --lock-single-project \
+  --strict
+```
+
 ---
 
 ## 🔄 Updating & Maintenance
@@ -396,6 +422,8 @@ rm -rf ~/.config/agy-telemote
 | `PROJECT_DIR` | `~/agy-workspaces/default` | Default Target Project and Home Anchor hosting `.gateway/state.db` (locked strictly only when `LOCK_SINGLE_PROJECT=true`). |
 | `ALLOWED_WORKSPACE_ROOTS` | *Empty* | Comma-separated allowed workspace root directories outside `WORKSPACE_ROOT`. |
 | `LOCK_SINGLE_PROJECT` | `false` | When `true`, locks all topics strictly to `PROJECT_DIR` and disables `/bind` and `--dir`. |
+| `ASSISTANT_HUB_ROOT` | *Empty* (auto-detected via `shared/USER.md`) | Root directory containing Lightweight Native assistant workspaces; enables Reserved Hub Directory guards (`shared/`, `exchange/`). |
+| `EXCHANGE_DIR` | *Empty* (bounded sibling auto-discovery) | Explicit Exchange Directory for cross-agent Deliverable Artifacts; defaults to `<working_dir.parent>/exchange/` inside verified Assistant Hubs. |
 | `ALLOW_DM_TOPICS` | `false` | When `true`, enables Threaded 1-on-1 DM topic tabs when **Threaded Mode** is also enabled in `@BotFather`. |
 | `DEFAULT_MODEL` | `flash` | Default model tier (`flash_lite`, `flash`, `pro`). |
 | `MAX_CONCURRENT_AGENTS` | `2` | Maximum concurrent agent execution turns across all topics. |
