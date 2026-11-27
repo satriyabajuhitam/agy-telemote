@@ -766,6 +766,105 @@ def test_readme_claim_guard_err_doc_01():
     assert "LOCK_SINGLE_PROJECT" in content
 
 
+def test_path_ln_01_env_templates_optional_assistant_hub_examples():
+    """Scenario [PATH-LN-01]: .env.example and environments/example.env expose commented optional home-based ASSISTANT_HUB_ROOT and EXCHANGE_DIR examples."""
+    for rel_path in (".env.example", "environments/example.env"):
+        template_path = ROOT_DIR / rel_path
+        assert template_path.is_file(), f"{rel_path} must exist"
+        content = template_path.read_text(encoding="utf-8")
+
+        hub_commented = any(
+            line.strip().startswith("#") and "ASSISTANT_HUB_ROOT=" in line and "~/" in line
+            for line in content.splitlines()
+        )
+        exchange_commented = any(
+            line.strip().startswith("#") and "EXCHANGE_DIR=" in line and "~/" in line
+            for line in content.splitlines()
+        )
+        assert hub_commented, (
+            f"{rel_path} must include commented home-based ASSISTANT_HUB_ROOT example (e.g. # ASSISTANT_HUB_ROOT=\"~/my-assistants\")"
+        )
+        assert exchange_commented, (
+            f"{rel_path} must include commented home-based EXCHANGE_DIR example (e.g. # EXCHANGE_DIR=\"~/my-assistants/exchange\")"
+        )
+
+
+def test_err_path_ln_01_env_templates_commented_defaults_and_no_srv():
+    """Scenario [ERR-PATH-LN-01]: Parsing .env.example and environments/example.env via dotenv_values confirms ASSISTANT_HUB_ROOT and EXCHANGE_DIR are inactive and /srv/agy-workspaces is absent."""
+    from dotenv import dotenv_values
+
+    for rel_path in (".env.example", "environments/example.env"):
+        template_path = ROOT_DIR / rel_path
+        assert template_path.is_file(), f"{rel_path} must exist"
+
+        raw_text = template_path.read_text(encoding="utf-8")
+        assert "/srv/agy-workspaces" not in raw_text, (
+            f"{rel_path} must not contain /srv/agy-workspaces in active or commented lines"
+        )
+
+        parsed = dotenv_values(template_path)
+        assert "ASSISTANT_HUB_ROOT" not in parsed, (
+            f"{rel_path} must keep ASSISTANT_HUB_ROOT commented by default"
+        )
+        assert "EXCHANGE_DIR" not in parsed, (
+            f"{rel_path} must keep EXCHANGE_DIR commented by default"
+        )
+
+
+def test_readme_assistant_config_and_terminology_err_doc_ln_01():
+    """Scenarios [DOC-LN-01] and [ERR-DOC-LN-01]: README documents ASSISTANT_HUB_ROOT/EXCHANGE_DIR and preserves canonical CONTEXT.md vocabulary."""
+    import re
+
+    readme_file = ROOT_DIR / "README.md"
+    assert readme_file.exists(), "README.md must exist"
+    content = readme_file.read_text(encoding="utf-8")
+
+    # 1. Configuration Reference (.env) table documents ASSISTANT_HUB_ROOT and EXCHANGE_DIR
+    assert "### Configuration Reference (`.env`)" in content
+    config_section = content.split("### Configuration Reference (`.env`)")[1].split("\n---\n")[0]
+    rows = re.findall(r"\|\s*`([A-Z0-9_]+)`\s*\|\s*([^|]+)\|\s*([^|]+)\|", config_section)
+    table_vars = {var: (default.strip(), desc.strip()) for var, default, desc in rows}
+
+    assert "ASSISTANT_HUB_ROOT" in table_vars, (
+        "README.md Configuration Reference table must document ASSISTANT_HUB_ROOT"
+    )
+    assert "EXCHANGE_DIR" in table_vars, (
+        "README.md Configuration Reference table must document EXCHANGE_DIR"
+    )
+
+    hub_default, hub_desc = table_vars["ASSISTANT_HUB_ROOT"]
+    assert "shared/USER.md" in hub_default or "shared/USER.md" in hub_desc, (
+        "ASSISTANT_HUB_ROOT entry must mention shared/USER.md auto-detection"
+    )
+    exchange_default, exchange_desc = table_vars["EXCHANGE_DIR"]
+    assert "sibling" in exchange_default.lower() or "sibling" in exchange_desc.lower(), (
+        "EXCHANGE_DIR entry must mention bounded sibling auto-discovery"
+    )
+
+    # 2. [ERR-DOC-LN-01] Zero forbidden CONTEXT.md synonyms
+    content_lower = content.lower()
+    forbidden_synonyms = [
+        "no project",
+        "scratch",
+        "conversations",
+        "conversation context",
+        "conversation trajectory",
+        "conversation history",
+        "multi-workspace",
+        "target project repository",
+    ]
+    for term in forbidden_synonyms:
+        assert term not in content_lower, (
+            f"README.md must not contain forbidden CONTEXT.md synonym: {term!r}"
+        )
+
+    # 3. Zero implicit /srv auto-detection claims
+    assert not re.search(r"auto-detect[^\n]*/srv", content, re.IGNORECASE)
+    assert not re.search(r"implicitly[^\n]*/srv", content, re.IGNORECASE)
+    assert not re.search(r"/srv/agy-workspaces[^\n]*auto-detect", content, re.IGNORECASE)
+
+
+
 
 
 

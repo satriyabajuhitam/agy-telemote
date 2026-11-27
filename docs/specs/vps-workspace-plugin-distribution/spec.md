@@ -15,7 +15,7 @@ To facilitate adoption by public users deploying on Virtual Private Servers (VPS
 
 ## Requirements
 ### Requirement: Workspace Plugin Manifest & Asset Bundle
-The package MUST provide a canonical Workspace Plugin asset bundle in `assets/plugin-template/` containing a valid `plugin.json`, operational `rules/AGENTS.md`, and an ops skill in `skills/telemote-ops/SKILL.md` compliant with the Google Antigravity Plugin specification. Operational rules in `rules/AGENTS.md` SHALL reflect the Home Anchor + Per-Topic Binding Override architecture (ADR-0019 amending ADR-0003) and document `LOCK_SINGLE_PROJECT=true` as an opt-out strict Single-Project Mode rather than mandating unconditional Single-Project Mode.
+The package SHALL provide a canonical Workspace Plugin asset bundle in `assets/plugin-template/` containing a valid `plugin.json`, operational `rules/AGENTS.md`, and an ops skill in `skills/telemote-ops/SKILL.md` compliant with the Google Antigravity Plugin specification. Operational rules in `rules/AGENTS.md` SHALL reflect the Home Anchor + Per-Topic Binding Override architecture (ADR-0019 amending ADR-0003), document `LOCK_SINGLE_PROJECT=true` as an opt-out strict Single-Project Mode, and document ADR-0020 host-first `.env` hygiene for assistant Target Projects (`~/.config/agy-telemote/<slug>.env` or `environments/<slug>.env` instead of committing `.env` inside Git-backed assistant Target Projects) alongside **Reserved Hub Directory** (`shared/`, `exchange/`) exclusions within Assistant Hubs.
 
 #### Scenario: [PLUG-01] Valid Plugin Manifest Structure
 - GIVEN the plugin asset directory `assets/plugin-template/`
@@ -40,8 +40,20 @@ The package MUST provide a canonical Workspace Plugin asset bundle in `assets/pl
 - THEN the rules MUST NOT require all Topics to lock unconditionally to `PROJECT_DIR` without acknowledging Topic Bindings and `LOCK_SINGLE_PROJECT=true`
 - AND MUST retain explicit fail-closed allowed user checking and prohibition against tampering with the Shared Host Engine.
 
+#### Scenario: [PLUG-LN-01] Operational rules document host-first assistant .env hygiene and Reserved Hub Directory exclusions
+- GIVEN `assets/plugin-template/rules/AGENTS.md`
+- WHEN inspecting Workspace Containment and Home Anchor directives
+- THEN the rules MUST state that assistant Target Projects store `.env` exclusively in host configuration (`~/.config/agy-telemote/<slug>.env` or `environments/<slug>.env`) rather than inside the assistant's Git Target Project
+- AND MUST document that Reserved Hub Directories (`shared/`, `exchange/`) inside an Assistant Hub are excluded from Per-Topic Binding Overrides.
+
+#### Scenario: [ERR-PLUG-LN-01] Operational rules preserve all baseline Home Anchor and fail-closed assertions without mandating local .env in assistant Target Projects
+- GIVEN `assets/plugin-template/rules/AGENTS.md` validated against `tests/test_packaging.py`
+- WHEN auditing rule text for ADR-0010, ADR-0019, and ADR-0020 compliance
+- THEN all baseline `[PLUG-02]` and `[ERR-PLUG-01]` invariants (`Home Anchor`, `PROJECT_DIR`, `.gateway/state.db`, `.env`, `WORKSPACE_ROOT`, `ALLOWED_WORKSPACE_ROOTS`, `LOCK_SINGLE_PROJECT`, `.gateway/uploads`, `Shared Host Engine`, `ALLOWED_USERS`) MUST remain intact
+- AND the rules MUST NOT instruct agents to place or commit Telegram bot credentials inside assistant Git Target Projects.
+
 ### Requirement: Workspace Plugin Attach Command
-The `manage.py` CLI tool MUST provide an `attach` subcommand allowing users to link any target project directory to the shared host engine by provisioning `.agents/plugins/agy-telemote/`, initializing `.gateway/`, and verifying environment configuration.
+The `manage.py` CLI tool SHALL provide an `attach` subcommand linking a Target Project directory to the Shared Host Engine by provisioning `.agents/plugins/agy-telemote/`, initializing `.gateway/`, and managing environment configuration with **Reserved Hub Directory** protection and **Host-First Secret Hygiene** (amending ADR-0010 per ADR-0020 Decisions 1, 2, and 3). `cmd_attach` SHALL reject any target path classified by `src.workspace.is_reserved_hub_directory` as a **Reserved Hub Directory** (`shared/`, `exchange/`, nested descendants, or symbolic link aliases resolving into them inside a structurally or explicitly detected Assistant Hub) fail-closed with exit code 1 before any filesystem mutation, while allowing ordinary non-hub Target Projects named `shared` or `exchange`. `attach` SHALL accept `--assistant`, mutually exclusive `--lock-single-project` / `--no-lock-single-project`, and `--strict`. When `--assistant` is supplied OR `src.assistant_audit.is_lightweight_native_assistant(target_path)` detects a Lightweight Native assistant Target Project, `cmd_attach` SHALL store `.env` exclusively in host configuration (reusing `find_agent_config(slug)` if already present, otherwise writing `get_default_env_dir() / f"{slug}.env"` with mode `0600`), MUST NOT create, overwrite, or silently delete `<target_path>/.env` (emitting a non-destructive `[WARN]` if a legacy local `<target_path>/.env` already exists), SHALL default `LOCK_SINGLE_PROJECT=true` unless explicitly overridden via `--no-lock-single-project`, and SHALL execute `audit_assistant_workspace(target_path)` emitting non-blocking `[WARN]` diagnostics by default or failing closed with exit code 1 before any disk mutation when `--strict` is supplied. Ordinary non-assistant Target Projects SHALL retain ADR-0010 local `<target_path>/.env` creation alongside host `<slug>.env` storage, and ALL `attach` runs SHALL unconditionally ensure both `.gateway/` and `.env` are covered idempotently in `<target_path>/.gitignore`.
 
 #### Scenario: [ATCH-01] Attach to Fresh Workspace Directory
 - GIVEN a valid target project directory without existing gateway assets
@@ -60,8 +72,65 @@ The `manage.py` CLI tool MUST provide an `attach` subcommand allowing users to l
 - WHEN executing `manage.py attach <invalid_path>` without `--create-project-dir`
 - THEN the command MUST reject execution with a clear error message and exit with status code 1.
 
+#### Scenario: [ATCH-LN-01] Attach with --assistant stores .env exclusively in host config, defaults LOCK_SINGLE_PROJECT=true, and updates .gitignore
+- GIVEN a valid Lightweight Native assistant Target Project at `<hub>/maya` (with `.git`, `AGENTS.md`, `01-identity.md`, `02-soul.md`, and sibling `<hub>/shared/USER.md`)
+- WHEN executing `manage.py attach <hub>/maya --slug maya --token 123:ABC --allowed-users 12345 --assistant`
+- THEN `.agents/plugins/agy-telemote/` and `.gateway/` (`0700`) MUST be provisioned in `<hub>/maya`
+- AND the host configuration file (`get_default_env_dir() / "maya.env"`) MUST be written atomically with mode `0600` containing `PROJECT_DIR=<resolved_path>` and `LOCK_SINGLE_PROJECT=true`
+- AND `<hub>/maya/.env` MUST NOT be created inside the assistant Target Project
+- AND `<hub>/maya/.gitignore` MUST contain both `.gateway/` and `.env`.
+
+#### Scenario: [ATCH-LN-02] Automatic assistant detection enforces host-only .env while ordinary projects retain local .env and dual .gitignore entries
+- GIVEN two fresh Target Projects: (a) an assistant Target Project `<hub>/writer` inside an Assistant Hub (or containing `.agents/rules/01-identity.md`) attached WITHOUT `--assistant`, and (b) an ordinary coding Target Project `~/projects/web-app` attached WITHOUT `--assistant`
+- WHEN executing `manage.py attach` with valid `--slug`, `--token`, and `--allowed-users` on each directory
+- THEN for `<hub>/writer`, `.env` MUST be stored exclusively in host configuration (`<hub>/writer/.env` MUST NOT exist) and `LOCK_SINGLE_PROJECT=true` MUST default in host `.env`
+- AND for `~/projects/web-app`, ADR-0010 local `~/projects/web-app/.env` (`0600`) MUST still be written alongside host config
+- AND BOTH Target Projects MUST have `.gateway/` and `.env` present in their root `.gitignore`.
+
+#### Scenario: [EDGE-ATCH-LN-01] Idempotent re-attach on an assistant Target Project preserves existing host config without creating local .env or duplicate .gitignore lines
+- GIVEN an already attached assistant Target Project `<hub>/maya` with `.agents/plugins/agy-telemote/`, existing `.gitignore` containing `.gateway/` and `.env`, NO local `<hub>/maya/.env`, and existing host config at `~/.config/agy-telemote/maya.env` containing `CUSTOM_KEY=keep`
+- WHEN executing `manage.py attach <hub>/maya --slug maya` without `--overwrite`
+- THEN the command MUST resolve `~/.config/agy-telemote/maya.env` via `find_agent_config("maya")`, preserve its contents untouched with mode `0600`, and exit with status code 0
+- AND MUST NOT create `<hub>/maya/.env`, duplicate entries in `environments/maya.env`, or duplicate lines in `<hub>/maya/.gitignore`.
+
+#### Scenario: [EDGE-ATCH-LN-02] Explicit --no-lock-single-project overrides --assistant lock default and non-hub shared/exchange folders remain attachable
+- GIVEN (a) an assistant Target Project `<hub>/hub-bot` attached with `--assistant --no-lock-single-project`, and (b) ordinary non-hub Target Projects `~/repos/shared` and `~/repos/exchange` (with no sibling `shared/USER.md` and no explicit `ASSISTANT_HUB_ROOT` / `EXCHANGE_DIR`)
+- WHEN executing `manage.py attach` on each Target Project with valid credentials
+- THEN `<hub>/hub-bot` host `.env` MUST record `LOCK_SINGLE_PROJECT=false` while still keeping `.env` host-only
+- AND `~/repos/shared` and `~/repos/exchange` MUST attach cleanly with exit code 0 without false-positive Reserved Hub Directory rejections.
+
+#### Scenario: [EDGE-ATCH-LN-03] Re-attaching an assistant Target Project with a pre-existing legacy local .env stays non-destructive and updates .gitignore idempotently
+- GIVEN an assistant Target Project `<hub>/maya` that already contains a legacy local `<hub>/maya/.env` (with `LEGACY=1`) and a `.gitignore` lacking a trailing newline containing `"/.env # secrets\n.gateway"`
+- WHEN executing `manage.py attach <hub>/maya --slug maya --token 123:ABC --allowed-users 12345 --assistant --overwrite`
+- THEN `cmd_attach` MUST write the active configuration exclusively to host `.env` (`0600`) with `LOCK_SINGLE_PROJECT=true`
+- AND MUST emit a `[WARN]` advising manual removal of the legacy local `<hub>/maya/.env` without modifying, overwriting, or silently deleting `<hub>/maya/.env`
+- AND MUST recognize the existing equivalent `.env` and `.gateway` `.gitignore` rules without appending duplicate entries.
+
+#### Scenario: [ERR-ATCH-LN-01] Reserved Hub Directories, descendants, and internal or external symlink aliases inside an Assistant Hub fail closed on manage.py attach
+- GIVEN an Assistant Hub `<hub>` containing `shared/USER.md`, `shared/knowledge/`, `exchange/drafts/`, an internal symlink `<hub>/alias-shared` pointing to `<hub>/shared`, and an external symlink `<outside>/ext-exchange` pointing to `<hub>/exchange/drafts`
+- WHEN executing `manage.py attach` against `<hub>/shared`, `<hub>/exchange`, `<hub>/shared/knowledge`, `<hub>/exchange/drafts`, `<hub>/alias-shared`, or `<outside>/ext-exchange` (with or without `--create-project-dir`)
+- THEN every invocation MUST fail closed with an error naming the Reserved Hub Directory restriction and exit with status code 1
+- AND MUST NOT create `.agents/`, `.gateway/`, `.gitignore`, local `.env`, or host `.env`.
+
+#### Scenario: [ERR-ATCH-LN-02] Strict mode aborts attach before mutations on Lightweight Native audit failure while non-strict warns and succeeds
+- GIVEN an incomplete assistant Target Project `<hub>/draft-bot` missing `.git` and `.agents/rules/02-soul.md`
+- WHEN executing `manage.py attach <hub>/draft-bot --slug draft-bot --token 123:ABC --allowed-users 12345 --assistant --strict`, versus repeating the command WITHOUT `--strict`
+- THEN with `--strict`, `cmd_attach` MUST print `[FAIL]` audit diagnostics and exit with status code 1 BEFORE writing `.agents/plugins/agy-telemote/`, `.gateway/`, or host `.env`
+- AND without `--strict`, `cmd_attach` MUST print `[WARN]` diagnostics, complete provisioning with host-only `.env`, and exit with status code 0.
+
+#### Scenario: [ERR-ATCH-LN-03] Unwritable host configuration directory or .gitignore PermissionError fails safely without leaking secrets into Target Project
+- GIVEN an assistant Target Project `<hub>/maya` where writing to the host env directory raises `PermissionError` (or `<hub>/maya/.gitignore` is unwritable)
+- WHEN executing `manage.py attach <hub>/maya --slug maya --token 123:ABC --allowed-users 12345 --assistant`
+- THEN an unwritable host env directory MUST fail cleanly with exit code 1 and MUST NOT fall back to writing `<hub>/maya/.env`
+- AND a `PermissionError` updating `.gitignore` MUST log/print an actionable warning without crashing or leaving partial `.tmp` files behind.
+
+#### Scenario: [ERR-ATCH-LN-04] Conflicting --lock-single-project and --no-lock-single-project flags fail closed during attach argument parsing
+- GIVEN a CLI invocation `manage.py attach <hub>/maya --slug maya --token 123:ABC --allowed-users 12345 --lock-single-project --no-lock-single-project`
+- WHEN `manage.build_parser().parse_args(...)` parses the conflicting flags
+- THEN the mutually exclusive flag group MUST fail closed with `SystemExit(2)` and a clear usage error before any filesystem mutation occurs.
+
 ### Requirement: Interactive Setup Wizard
-The installer `install.sh` and CLI command `manage.py new` SHALL provide a non-root onboarding workflow using deterministic home-based defaults (`~/agy-workspaces/default` or `${WORKSPACE_ROOT}/default`), guiding the user through dependency verification, Telegram API validation, Target Project provisioning without `sudo`, and `systemd` user service registration.
+The installer `install.sh` and CLI command `manage.py new` SHALL provide a non-root onboarding workflow using deterministic home-based defaults (`~/agy-workspaces/default` or `${WORKSPACE_ROOT}/default`), guiding the user through dependency verification, Telegram API validation, Target Project provisioning without `sudo`, and `systemd` user service registration. `manage.py new` SHALL preserve host-only `.env` storage (never writing `<project_dir>/.env`), reject **Reserved Hub Directories** inside an Assistant Hub fail-closed, and support `--assistant`, `--lock-single-project` / `--no-lock-single-project`, and `--strict`. When `--assistant` is supplied, `manage.py new` SHALL default `LOCK_SINGLE_PROJECT=true` in the host `.env` file unless explicitly overridden by `--no-lock-single-project`, and SHALL run Lightweight Native compatibility checks via `src.assistant_audit.audit_assistant_workspace` emitting non-blocking `[WARN]` diagnostics by default or failing closed with exit code 1 before creating `.gateway/`, writing `.env`, or registering `systemd` units when `--strict` is specified.
 
 #### Scenario: [WIZ-01] Interactive Prompting and Credential Validation
 - GIVEN an interactive shell environment running `install.sh` or `manage.py new`
@@ -116,8 +185,32 @@ The installer `install.sh` and CLI command `manage.py new` SHALL provide a non-r
 - THEN `cmd_new` MUST abort cleanly with exit code 1 and a clear permission error message
 - AND MUST NOT attempt `sudo` escalation or leave partial `.env` configuration files behind.
 
+#### Scenario: [WIZ-LN-01] manage.py new --assistant preserves host-only .env, defaults LOCK_SINGLE_PROJECT=true, and emits non-blocking WARN diagnostics
+- GIVEN an assistant Target Project `<hub>/maya` lacking `.agents/rules/02-soul.md`
+- WHEN executing `manage.py new maya --token 123:ABC --project-dir <hub>/maya --allowed-users 12345 --assistant`
+- THEN `cmd_new` MUST print non-blocking `[WARN]` Lightweight Native audit diagnostics
+- AND MUST write the host `.env` file (`0600`) containing `LOCK_SINGLE_PROJECT=true` without creating `<hub>/maya/.env`
+- AND MUST exit with status code 0.
+
+#### Scenario: [EDGE-WIZ-LN-01] Explicit --lock-single-project and --no-lock-single-project govern LOCK_SINGLE_PROJECT in manage.py new
+- GIVEN headless `manage.py new` invocations: (a) with `--lock-single-project` on an ordinary Target Project, and (b) with `--assistant --no-lock-single-project` on a hub-mode assistant Target Project
+- WHEN `cmd_new` generates each host `.env` file
+- THEN invocation (a) MUST write `LOCK_SINGLE_PROJECT=true` into the host `.env`
+- AND invocation (b) MUST write `LOCK_SINGLE_PROJECT=false` into the host `.env` while still running assistant compatibility checks and preserving host-only `.env` storage.
+
+#### Scenario: [ERR-WIZ-LN-01] manage.py new rejects Reserved Hub Directories and fails closed under --strict on Lightweight Native audit errors
+- GIVEN (a) `manage.py new` targeting `<hub>/shared`, `<hub>/exchange`, or a symbolic link resolving into `<hub>/shared` inside an Assistant Hub, OR (b) `manage.py new --assistant --strict` targeting an assistant directory missing `.git` or `AGENTS.md`
+- WHEN `cmd_new` validates the Target Project
+- THEN both invocations MUST abort with exit code 1 before creating `.gateway/`, writing any host `.env`, or invoking `systemctl enable/start`.
+
+#### Scenario: [ERR-WIZ-LN-02] Conflicting lock flags fail closed and unavailable systemctl degrades cleanly during manage.py new --assistant
+- GIVEN (a) `manage.py new maya --lock-single-project --no-lock-single-project` with conflicting lock flags, OR (b) `manage.py new maya --token 123:ABC --project-dir <hub>/maya --allowed-users 12345 --assistant` on a host where `systemctl` is unavailable or `systemctl enable/start` exits non-zero
+- WHEN CLI parsing and `cmd_new` execute
+- THEN case (a) MUST fail closed at argument parsing with `SystemExit(2)` before touching disk
+- AND case (b) MUST still persist host-only `.env` (`0600`, `LOCK_SINGLE_PROJECT=true`), emit a clear systemd warning, never write `<hub>/maya/.env`, and exit cleanly with status code 0.
+
 ### Requirement: Deterministic Lifecycle Commands (Update & Teardown)
-The `manage.py` CLI MUST provide deterministic `update` and `teardown` subcommands to ensure safe ongoing maintenance and clean decommissioning without orphan processes or stale `systemd` units.
+The `manage.py` CLI SHALL provide deterministic `update` and `teardown` subcommands alongside `systemd` unit generation (`ensure_systemd_template`) ensuring safe ongoing maintenance and clean decommissioning without orphan processes or stale `systemd` units for both ADR-0010 local-env deployments and ADR-0020 host-only assistant-attached deployments. `ensure_systemd_template`, `cmd_update`, `cmd_teardown`, `cmd_run`, and `cmd_list` SHALL resolve host-stored instance configurations (`~/.config/agy-telemote/<slug>.env` and `environments/<slug>.env` via `EnvironmentFile=-...` and `find_agent_config(slug)`) seamlessly without requiring a local `<target_project>/.env`. `cmd_teardown` SHALL never delete assistant identity files (`AGENTS.md`, `.agents/rules/*`) or sibling Assistant Hub directories (`shared/`, `exchange/`), and `cmd_update` SHALL fail closed if a host `.env` resolves `PROJECT_DIR` to a Reserved Hub Directory or protected system path.
 
 #### Scenario: [LIFE-01] Update Command Execution and Service Restart
 - GIVEN an active `agy-telemote` deployment running as a systemd user service
@@ -140,8 +233,31 @@ The `manage.py` CLI MUST provide deterministic `update` and `teardown` subcomman
 - WHEN executing `manage.py teardown <slug> --purge-data`
 - THEN the command MUST permanently remove `.gateway/state.db` and uploaded artifacts from the target project.
 
+#### Scenario: [LIFE-LN-01] Systemd template generation and manage.py update resolve host-stored .env seamlessly for assistant-attached Gateways
+- GIVEN an assistant Gateway `maya` attached via `manage.py attach --assistant` with `.env` stored exclusively in host configuration (`~/.config/agy-telemote/maya.env` or `environments/maya.env`) and NO local `<hub>/maya/.env`
+- WHEN `ensure_systemd_template` generates `agy-telemote@.service` and `manage.py update --slug maya` executes
+- THEN the generated unit MUST include `EnvironmentFile=-@REPO_DIR@/environments/%I.env` (resolved) and `EnvironmentFile=-%h/.config/agy-telemote/%I.env`
+- AND `manage.py update --slug maya` MUST resolve `PROJECT_DIR` from the host `.env`, run `apply_migrations` against `<hub>/maya/.gateway/state.db`, and restart `agy-telemote@maya` with exit code 0.
+
+#### Scenario: [EDGE-LIFE-LN-01] Teardown of an assistant-attached Gateway removes host .env and plugin bundle while preserving assistant identity and hub files
+- GIVEN an assistant Gateway `maya` at `<hub>/maya` containing `AGENTS.md`, `.agents/rules/01-identity.md`, `.agents/rules/02-soul.md`, `.agents/plugins/agy-telemote/`, `.gateway/state.db`, sibling `<hub>/shared/USER.md`, `<hub>/exchange/brief.md`, and host config `maya.env` (with no local `<hub>/maya/.env`)
+- WHEN executing `manage.py teardown maya --non-interactive --purge-data`
+- THEN `cmd_teardown` MUST resolve `<hub>/maya` from the host config, remove `.agents/plugins/agy-telemote/`, purge `.gateway/state.db*` and `.gateway/uploads/`, and remove host `maya.env`
+- AND MUST leave `AGENTS.md`, `.agents/rules/01-identity.md`, `.agents/rules/02-soul.md`, `<hub>/shared/USER.md`, and `<hub>/exchange/brief.md` completely intact.
+
+#### Scenario: [ERR-LIFE-LN-01] manage.py update fails closed when host .env is missing or targets a Reserved Hub Directory
+- GIVEN `manage.py update --slug ghost` where no host `.env` exists, OR `manage.py update --slug bad-hub` whose host `.env` sets `PROJECT_DIR=<hub>/shared` inside a detected Assistant Hub
+- WHEN `cmd_update` resolves the State Database path
+- THEN both invocations MUST reject execution with a clear error message and return exit code 1 without creating `.gateway/` inside `shared/` or running migrations.
+
+#### Scenario: [ERR-LIFE-LN-02] Missing systemctl or non-zero service restart failure during host-env assistant update fails cleanly without mutating config
+- GIVEN a host-env assistant Gateway `maya` where `apply_migrations` succeeds against `<hub>/maya/.gateway/state.db` but `systemctl --user restart agy-telemote@maya` raises `FileNotFoundError` or exits with status code 1
+- WHEN executing `manage.py update --slug maya`
+- THEN `cmd_update` MUST print an explicit error message and return a non-zero exit code
+- AND MUST leave host `maya.env`, `AGENTS.md`, and `.agents/rules/*` completely untouched without creating any local `<hub>/maya/.env`.
+
 ### Requirement: User-First Public Documentation
-The root `README.md` SHALL provide an authoritative, public-friendly documentation suite organized into six modular sections: Quickstart, Workspace Plugin Integration, Telegram User Guide, Maintenance, Teardown, and Troubleshooting, accurately documenting deterministic `~/agy-workspaces` defaults, Home Anchor + Per-Topic Binding Override semantics, explicit `/srv` customization, and all configuration variables including `WORKSPACE_ROOT`, `ALLOWED_WORKSPACE_ROOTS`, and `LOCK_SINGLE_PROJECT`.
+The root `README.md` SHALL provide an authoritative, public-friendly documentation suite organized into six modular sections: Quickstart, Workspace Plugin Integration, Telegram User Guide, Maintenance, Teardown, and Troubleshooting, accurately documenting deterministic `~/agy-workspaces` defaults, Home Anchor + Per-Topic Binding Override semantics, explicit `/srv` customization, all configuration variables including `WORKSPACE_ROOT`, `ALLOWED_WORKSPACE_ROOTS`, `LOCK_SINGLE_PROJECT`, `ASSISTANT_HUB_ROOT`, and `EXCHANGE_DIR`, and Lightweight Native assistant provisioning (`manage.py new --assistant`, `manage.py attach --assistant`, `--lock-single-project`, `--strict`, and `manage.py doctor <slug>`).
 
 #### Scenario: [DOC-01] User-First Section Hierarchy and Completeness
 - GIVEN the root `README.md` file
@@ -172,8 +288,20 @@ The root `README.md` SHALL provide an authoritative, public-friendly documentati
 - THEN `README.md` MUST NOT claim that `agy-telemote` auto-detects `/srv/agy-workspaces` implicitly
 - AND MUST NOT present unconditional Single-Project Mode as disallowing Topic Bindings when `LOCK_SINGLE_PROJECT` is unset or `false`.
 
+#### Scenario: [DOC-LN-01] README documents assistant provisioning flags, manage.py doctor, and ASSISTANT_HUB_ROOT / EXCHANGE_DIR
+- GIVEN the root `README.md` file
+- WHEN inspecting CLI examples and the `Configuration Reference (.env)` table
+- THEN `README.md` MUST document `--assistant`, `--lock-single-project`, `--strict`, and `manage.py doctor <slug>` with bash examples that parse cleanly through `manage.build_parser().parse_args(...)`
+- AND the `Configuration Reference (.env)` table MUST document `ASSISTANT_HUB_ROOT` (default empty/auto-detected via `shared/USER.md`) and `EXCHANGE_DIR` (default empty/bounded sibling auto-discovery).
+
+#### Scenario: [ERR-DOC-LN-01] README assistant updates preserve canonical CONTEXT.md terminology and pass parser/drift guards
+- GIVEN the updated `README.md` evaluated against `tests/test_packaging.py` and `tests/test_ecosystem.py`
+- WHEN checking CLI block syntax and domain terminology guards
+- THEN every `manage.py` command in bash code blocks MUST parse without `SystemExit` via `manage.build_parser()`
+- AND `README.md` MUST NOT introduce forbidden domain synonyms (`no project`, `scratch`, `conversations`, `conversation context`, `conversation trajectory`, `conversation history`, `multi-workspace`, `target project repository`) or implicit `/srv` auto-detection claims.
+
 ### Requirement: Deterministic Public Workspace & Project Path Defaults
-The configuration loader (`src/config.py`), onboarding templates (`.env.example`, `environments/example.env`), container orchestration (`docker-compose.yml`), and CLI path helpers (`manage.py`) MUST deterministically default `WORKSPACE_ROOT` to `~/agy-workspaces` (`(USER_HOME_DIR / "agy-workspaces").resolve()`) and `PROJECT_DIR` to `~/agy-workspaces/default` (`(WORKSPACE_ROOT / "default").resolve()`) without probing `/srv/agy-workspaces` on disk. Tilde-prefixed (`~/`) environment overrides MUST expand cleanly against `USER_HOME_DIR` / `$HOME` (and relative path overrides MUST resolve deterministically to absolute `Path` objects), custom `/srv` paths MUST apply only when explicitly configured via `.env`, and Home Anchor runtime paths (`GATEWAY_DIR`, `DB_PATH`, `UPLOADS_DIR`) MUST remain anchored inside `PROJECT_DIR/.gateway/`.
+The configuration loader (`src/config.py`), onboarding templates (`.env.example`, `environments/example.env`), container orchestration (`docker-compose.yml`), and CLI path helpers (`manage.py`) SHALL deterministically default `WORKSPACE_ROOT` to `~/agy-workspaces` (`(USER_HOME_DIR / "agy-workspaces").resolve()`) and `PROJECT_DIR` to `~/agy-workspaces/default` (`(WORKSPACE_ROOT / "default").resolve()`) without probing `/srv/agy-workspaces` on disk. Tilde-prefixed (`~/`) environment overrides SHALL expand cleanly against `USER_HOME_DIR` / `$HOME` (and relative path overrides MUST resolve deterministically to absolute `Path` objects), custom `/srv` paths MUST apply only when explicitly configured via `.env`, Home Anchor runtime paths (`GATEWAY_DIR`, `DB_PATH`, `UPLOADS_DIR`) MUST remain anchored inside `PROJECT_DIR/.gateway/`, and `.env.example` and `environments/example.env` SHALL expose optional commented home-based `ASSISTANT_HUB_ROOT` and `EXCHANGE_DIR` examples aligned with `src/config.py` and ADR-0020.
 
 #### Scenario: [PATH-01] Deterministic home defaults without implicit /srv probing
 - GIVEN an environment where `WORKSPACE_ROOT` and `PROJECT_DIR` are unset, empty, or whitespace-only
@@ -224,6 +352,17 @@ The configuration loader (`src/config.py`), onboarding templates (`.env.example`
 - AND `config.USER_HOME_DIR` MUST fall back to `Path.home()` when `HOME` is empty or unset
 - AND invalid `WORKSPACE_ROOT` / `PROJECT_DIR` overrides MUST log a warning on `agy-telemote` and fall back deterministically to `(config.USER_HOME_DIR / "agy-workspaces").resolve()` and `(config.WORKSPACE_ROOT / "default").resolve()`.
 
+#### Scenario: [PATH-LN-01] Environment templates expose optional commented ASSISTANT_HUB_ROOT and EXCHANGE_DIR home-based examples
+- GIVEN `.env.example` and `environments/example.env`
+- WHEN inspecting optional Personal Assistant Hub variables
+- THEN both files MUST include commented optional examples for `ASSISTANT_HUB_ROOT` (e.g. `# ASSISTANT_HUB_ROOT="~/my-assistants"`) and `EXCHANGE_DIR` (e.g. `# EXCHANGE_DIR="~/my-assistants/exchange"`).
+
+#### Scenario: [ERR-PATH-LN-01] Environment template additions stay commented by default and never introduce /srv/agy-workspaces defaults
+- GIVEN `.env.example` and `environments/example.env` parsed by `dotenv.dotenv_values`
+- WHEN loading default active keys from either template
+- THEN neither `ASSISTANT_HUB_ROOT` nor `EXCHANGE_DIR` MUST be active (uncommented) by default so non-hub deployments are unaffected
+- AND neither file MUST contain `/srv/agy-workspaces` anywhere in active or commented lines.
+
 ### Requirement: Workspace Containment & Single-Project Opt-Out Configuration
 The configuration module (`src/config.py`) MUST expose `ALLOWED_WORKSPACE_ROOTS` and `LOCK_SINGLE_PROJECT` so downstream Topic Binding containment and strict Single-Project Mode opt-out operate from a validated configuration contract. `ALLOWED_WORKSPACE_ROOTS` MUST parse comma-separated filesystem paths into an immutable, deduplicated tuple of resolved `Path` objects (defaulting to `()`), and `LOCK_SINGLE_PROJECT` MUST parse boolean strings (`true`/`1`/`yes`/`on`, `false`/`0`/`no`/`off`) defaulting to `False`.
 
@@ -262,3 +401,63 @@ The configuration module (`src/config.py`) MUST expose `ALLOWED_WORKSPACE_ROOTS`
 - THEN `src/config.py` MUST NOT crash with an unhandled exception
 - AND dangerous system roots, symbolic links targeting protected roots, and malformed/unresolvable tokens MUST be excluded from `config.ALLOWED_WORKSPACE_ROOTS` with a warning logged
 - AND valid non-system roots such as `Path("/var/www").resolve()` MUST be preserved.
+
+### Requirement: Lightweight Native Assistant Compatibility Audit & Doctor Command
+The audit module (`src/assistant_audit.py`) and CLI command `manage.py doctor <slug> [--strict] [--project-dir <path>]` MUST provide a strictly read-only, non-destructive Lightweight Native compatibility and secret-hygiene inspection seam without modifying Target Project files, `.env` files, or Antigravity Desktop IDE configuration files (`~/.gemini/config/projects/*.json`). `is_lightweight_native_assistant(target_project)` MUST return `True` when `(target / ".agents" / "rules" / "01-identity.md").is_file()` OR when `is_assistant_hub(target.parent)` is `True` and `is_reserved_hub_directory(target)` is `False`, returning `False` for ordinary non-hub Target Projects and Reserved Hub Directories. `audit_assistant_workspace(target_project, *, host_env_file=None, check_secret_hygiene=False)` MUST evaluate all Lightweight Native invariants without crashing on IO, encoding, or symlink errors: (1) isolated `.git` boundary inside `target_project` (directory or worktree/submodule `.git` file); (2) clean parent hub root free of conflicting `.git` and workspace-bleeding entries (`.agents`, `.agent`, `_agents`, `_agent`, `AGENTS.md`, `GEMINI.md`); (3) absence of legacy unsupported `.agents/rules.json`; (4) `AGENTS.md` presence with at least one valid **absolute** `@[User](/abs/path/...)` include resolving to a non-empty file and zero relative or broken `@[label](path)` includes (reusing `src.identity.inspect_assistant_context` while explicitly validating `Path(inc.raw_path).is_absolute()`); (5) `.agents/rules/01-identity.md` and `.agents/rules/02-soul.md` presence with well-formed closed YAML frontmatter (`--- ... ---`) containing exact snake_case `trigger: always_on` (flagging camelCase `alwaysOn`, missing/unclosed frontmatter, or empty rule body) and valid optional `.agents/skills.json` if present; and (6) 24 KB (`<= 24_000` UTF-8 bytes, matching `MAX_EXPANDED_AGENTS_BYTES = 24_000`) expanded `AGENTS.md` context budget computed via single-pass inline expansion of resolved absolute `@[label](path)` includes (passing at `<= 24_000` UTF-8 bytes and failing at `>= 24_001` UTF-8 bytes). When `check_secret_hygiene=True` (enabled by `manage.py doctor`), it MUST additionally verify host `.env` existence and `0600` POSIX permissions, flag any local `<target_project>/.env` inside a Git-backed assistant Target Project, verify Target Project `.gitignore` covers both `.gateway/` and `.env`, and surface a strictly passive `[INFO]` Desktop IDE `permissionGrants` reminder whenever `<parent_root>/shared/knowledge/` or `<parent_root>/exchange/` exists. `manage.py doctor <slug>` MUST resolve `PROJECT_DIR` from `--project-dir` if supplied or from `find_agent_config(slug)` (`PROJECT_DIR` or `WORKSPACE_ROOT / "default"`), failing closed with exit code `1` on invalid slug, missing host config, protected system path, Reserved Hub Directory, or missing Target Project directory. By default, `manage.py doctor <slug>` MUST render non-blocking `[WARN]` diagnostics for check failures and exit `0`; when `--strict` is passed, it MUST emit `[FAIL]` diagnostics and exit `1` if any check has `status == "fail"`.
+
+#### Scenario: [DR-LN-01] Healthy Lightweight Native assistant passes all compatibility and secret-hygiene checks in manage.py doctor
+- GIVEN a registered assistant Gateway `<slug>` configured exclusively via host `.env` (`0600` permissions) pointing `PROJECT_DIR` to `<hub>/maya`
+- AND `<hub>/shared/USER.md` exists, `<hub>` contains no `.git` or workspace-bleeding entries, `<hub>/maya/.git` exists, `<hub>/maya/.gitignore` covers both `.gateway/` and `.env`, no local `<hub>/maya/.env` or `.agents/rules.json` exists, `AGENTS.md` includes `@[User](<hub>/shared/USER.md)` with an absolute path, `.agents/rules/01-identity.md` and `02-soul.md` declare `trigger: always_on` with non-empty bodies, and expanded `AGENTS.md` size is `<= 24,000` UTF-8 bytes
+- WHEN executing `manage.py doctor <slug>` and `manage.py doctor <slug> --strict`
+- THEN every compatibility and secret-hygiene check MUST report `[PASS]` with zero warnings or failures
+- AND both invocations MUST exit with status code 0 without modifying any file on disk.
+
+#### Scenario: [DR-LN-02] Passive Desktop IDE permissionGrants INFO reminder surfaces when shared/knowledge or exchange exists without mutating IDE files
+- GIVEN a registered assistant Gateway `<slug>` at `<hub>/maya` where `<hub>/shared/knowledge/` and/or `<hub>/exchange/` exists on disk
+- AND a pre-existing Antigravity project JSON file `~/.gemini/config/projects/abc.json` exists without `permissionGrants`
+- WHEN executing `manage.py doctor <slug>`
+- THEN output MUST include a passive `[INFO]` reminder advising the operator to configure Antigravity Desktop IDE Project Settings `permissionGrants` for `shared/knowledge/` and/or `exchange/` if sharing the Target Project with Desktop IDE
+- AND `manage.py doctor` MUST exit with status code 0 (including under `--strict`)
+- AND `~/.gemini/config/projects/abc.json` MUST remain byte-for-byte untouched on disk.
+
+#### Scenario: [DR-LN-03] Compatibility audit detects every Lightweight Native violation and 24 KB expanded context overflow
+- GIVEN an assistant Target Project `<hub>/broken-bot` missing `.git`, whose parent `<hub>` contains a conflicting `.git` and `AGENTS.md`, containing legacy `.agents/rules.json`, `.agents/rules/01-identity.md` with camelCase `trigger: alwaysOn`, missing `.agents/rules/02-soul.md`, `AGENTS.md` missing a valid absolute `@[User](...)` include (or whose expanded `AGENTS.md` with resolved `@[...]` includes exceeds `24,000` UTF-8 bytes)
+- WHEN `audit_assistant_workspace("<hub>/broken-bot")` executes
+- THEN the returned `AssistantAuditReport` MUST report `has_failures == True` and `ok == False`
+- AND MUST record distinct failed `AuditCheckResult` entries identifying each detected defect (missing `.git`, dirty parent root, legacy `rules.json`, missing/invalid `AGENTS.md` `@[User]` include, invalid `alwaysOn` / missing `02-soul.md` frontmatter, and `expanded_agents_bytes > 24_000`).
+
+#### Scenario: [EDGE-DR-LN-01] Non-strict manage.py doctor emits non-blocking WARN diagnostics while --strict fails closed with exit code 1
+- GIVEN a registered assistant Gateway `<slug>` whose Target Project fails one or more Lightweight Native checks (such as missing `.agents/rules/02-soul.md` or legacy `.agents/rules.json`)
+- WHEN executing `manage.py doctor <slug>` without `--strict`, followed by `manage.py doctor <slug> --strict`
+- THEN the non-strict invocation MUST print `[WARN]` diagnostics for the failed checks and return exit code 0
+- AND the `--strict` invocation MUST print `[FAIL]` diagnostics and return exit code 1.
+
+#### Scenario: [EDGE-DR-LN-02] Secret-hygiene audit flags local .env, missing .gitignore entries, and loose .env permissions without mutating files
+- GIVEN a Git-backed assistant Gateway `<slug>` configured via host `.env` with loose POSIX mode `0644`, where an accidental local `<target_project>/.env` also exists on disk and `<target_project>/.gitignore` omits `.env`
+- WHEN executing `manage.py doctor <slug>`
+- THEN the audit MUST flag the local `<target_project>/.env` secret-leakage hazard, missing `.env` `.gitignore` coverage, and non-`0600` host `.env` permissions
+- AND MUST NOT delete `<target_project>/.env`, rewrite `.gitignore`, or `chmod` any file during the read-only audit.
+
+#### Scenario: [EDGE-DR-LN-03] Exact 24,000-byte UTF-8 expanded AGENTS.md boundary and relative @[User] include rejection
+- GIVEN an otherwise healthy Lightweight Native assistant Target Project `<hub>/maya` tested under three boundary inputs: (a) expanded `AGENTS.md` (with `@[User](<abs>/USER.md)` expanded inline) totaling exactly `24,000` UTF-8 bytes, (b) expanded `AGENTS.md` containing multi-byte UTF-8 characters totaling exactly `24,001` UTF-8 bytes (even if character count `< 24,000`), and (c) `AGENTS.md` using a relative include `@[User](../shared/USER.md)` pointing to an existing file
+- WHEN `audit_assistant_workspace` evaluates each configuration
+- THEN case (a) MUST record `expanded_agents_bytes == 24_000` and pass the expanded budget check (`status == "pass"`)
+- AND case (b) MUST record `expanded_agents_bytes == 24_001` and fail the expanded budget check (`status == "fail"`)
+- AND case (c) MUST fail the `AGENTS.md` include check flagging the non-absolute `@[User]` include path.
+
+#### Scenario: [ERR-DR-LN-01] Invalid slug, missing host configuration, protected system path, or Reserved Hub Directory fails closed in manage.py doctor
+- GIVEN `manage.py doctor` invoked with an invalid slug (`"bad/slug"`), an unknown slug with no host `.env`, a host `.env` or `--project-dir` pointing to a protected system path (`"/etc"`), a Reserved Hub Directory (`<hub>/shared` or `<hub>/exchange`), or a missing Target Project directory
+- WHEN `cmd_doctor` validates arguments and resolves Gateway configuration
+- THEN each case MUST print a clear error message and exit with status code 1 without executing partial checks or mutating disk.
+
+#### Scenario: [ERR-DR-LN-02] Unreadable files, broken @[...] includes, and malformed skills.json degrade safely without crashing audit
+- GIVEN an assistant Target Project where reading `.agents/rules/01-identity.md` raises `PermissionError`, `AGENTS.md` contains a broken include `@[User](/abs/missing/USER.md)`, and `.agents/skills.json` contains malformed JSON (`"{corrupt"`)
+- WHEN `audit_assistant_workspace` and `manage.py doctor <slug>` execute
+- THEN neither call MUST crash with an unhandled exception
+- AND the report MUST record failed diagnostic checks for the unreadable rule file, broken `@[...]` include, and invalid `.agents/skills.json` while still completing all remaining checks.
+
+#### Scenario: [ERR-DR-LN-03] Malformed frontmatter, non-UTF-8 AGENTS.md, unreadable parent root, and symlink loops degrade safely without crashing
+- GIVEN assistant Target Projects exhibiting schema and filesystem faults: (a) `.agents/rules/01-identity.md` with unclosed YAML frontmatter (`"---\ntrigger: always_on\nno closing fence"`) and `.agents/rules/02-soul.md` with valid frontmatter but an empty body, (b) non-UTF-8 binary bytes (`b"\xff\xfe\x00\x80"`) in `AGENTS.md`, (c) a parent hub root raising `PermissionError` / `OSError` on inspection, or (d) an `@[User](/abs/loop/USER.md)` pointing to a circular symlink loop (`ELOOP`)
+- WHEN `audit_assistant_workspace` inspects each faulty Target Project
+- THEN it MUST NOT raise an unhandled exception (`UnicodeDecodeError`, `PermissionError`, `OSError`, `RuntimeError`) or hang indefinitely
+- AND it MUST return an `AssistantAuditReport` with `has_failures == True` containing clear failed `AuditCheckResult` entries for each encountered fault.

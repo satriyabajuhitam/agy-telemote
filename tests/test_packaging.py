@@ -1184,4 +1184,186 @@ def test_edge_wiz_01_install_sh_preserves_existing_env_and_enforces_0600(tmp_pat
     assert env_file.read_text() == custom_env_content
 
 
+def test_plugin_rules_assistant_hygiene_and_hub_exclusions_plug_ln_01():
+    """[PLUG-LN-01] Operational rules document host-first assistant .env hygiene and Reserved Hub Directory exclusions."""
+    rules_path = REPO_ROOT / "assets" / "plugin-template" / "rules" / "AGENTS.md"
+    assert rules_path.is_file(), f"rules/AGENTS.md missing at {rules_path}"
+
+    content = rules_path.read_text(encoding="utf-8")
+    content_lower = content.lower()
+
+    # 1. Host-first .env placement for assistant Target Projects
+    assert "~/.config/agy-telemote/<slug>.env" in content, (
+        "rules/AGENTS.md must document ~/.config/agy-telemote/<slug>.env for assistant Target Projects"
+    )
+    assert "environments/<slug>.env" in content, (
+        "rules/AGENTS.md must document environments/<slug>.env for assistant Target Projects"
+    )
+    assert "assistant" in content_lower and "git target project" in content_lower, (
+        "rules/AGENTS.md must state host-first .env storage rather than inside the assistant's Git Target Project"
+    )
+
+    # 2. Reserved Hub Directories (shared/, exchange/) excluded from Per-Topic Binding Overrides
+    assert "reserved hub director" in content_lower, (
+        "rules/AGENTS.md must document Reserved Hub Directories"
+    )
+    assert "assistant hub" in content_lower, (
+        "rules/AGENTS.md must reference Assistant Hub context for Reserved Hub Directories"
+    )
+    assert "shared/" in content and "exchange/" in content, (
+        "rules/AGENTS.md must list shared/ and exchange/ as Reserved Hub Directories"
+    )
+    assert "excluded" in content_lower and (
+        "per-topic binding override" in content_lower or "topic binding" in content_lower
+    ), "rules/AGENTS.md must document that Reserved Hub Directories are excluded from Per-Topic Binding Overrides"
+
+
+def test_plugin_rules_assistant_fail_closed_err_plug_ln_01():
+    """[ERR-PLUG-LN-01] Operational rules preserve all baseline invariants without mandating local .env in assistant Target Projects."""
+    # Preserve all baseline [PLUG-02] and [ERR-PLUG-01] assertions
+    test_plugin_rules_definition_plug_02()
+    test_plugin_rules_policy_compliance_err_plug_01()
+
+    rules_path = REPO_ROOT / "assets" / "plugin-template" / "rules" / "AGENTS.md"
+    content = rules_path.read_text(encoding="utf-8")
+    content_lower = content.lower()
+
+    required_tokens = [
+        "Home Anchor",
+        "PROJECT_DIR",
+        ".gateway/state.db",
+        ".env",
+        "WORKSPACE_ROOT",
+        "ALLOWED_WORKSPACE_ROOTS",
+        "LOCK_SINGLE_PROJECT",
+        ".gateway/uploads",
+        "Shared Host Engine",
+        "ALLOWED_USERS",
+    ]
+    for token in required_tokens:
+        assert token in content, f"rules/AGENTS.md missing required baseline token: {token}"
+
+    # Must forbid placing or committing Telegram bot credentials / .env inside assistant Git Target Projects
+    assert (
+        "never place" in content_lower
+        or "never commit" in content_lower
+        or "must not" in content_lower
+        or "prohibit" in content_lower
+    ) and (
+        "telegram bot credentials" in content_lower
+        or "bot token" in content_lower
+    ) and "git target project" in content_lower, (
+        "rules/AGENTS.md must prohibit placing or committing Telegram bot credentials inside assistant Git Target Projects"
+    )
+
+    import re
+
+    assert not re.search(
+        r"(?:must|should|place|store|commit)\s+(?:telegram\s+bot\s+credentials|\.env)\s+inside\s+(?:the\s+)?assistant(?:'s)?\s+git\s+target\s+project",
+        content_lower,
+    ), "rules/AGENTS.md must not instruct agents to place or commit Telegram bot credentials inside assistant Git Target Projects"
+
+
+def test_readme_assistant_cli_doc_ln_01():
+    """[DOC-LN-01] README.md documents --assistant, --lock-single-project, --strict, and manage.py doctor <slug> with valid CLI syntax."""
+    import shlex
+    import manage
+
+    readme_path = REPO_ROOT / "README.md"
+    content = readme_path.read_text(encoding="utf-8")
+
+    # Must document the flags and doctor command in README
+    for expected in ("--assistant", "--lock-single-project", "--strict", "manage.py doctor"):
+        assert expected in content, f"README.md must document {expected}"
+
+    # Extract bash code blocks
+    lines = content.splitlines()
+    in_code_block = False
+    code_blocks: list[str] = []
+    current_block: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if not in_code_block:
+                lang = stripped.lstrip("`").strip().lower()
+                if lang in ("bash", "sh", "shell"):
+                    in_code_block = True
+                    current_block = []
+            else:
+                in_code_block = False
+                code_blocks.append("\n".join(current_block))
+                current_block = []
+        elif in_code_block:
+            current_block.append(line)
+
+    parser = manage.build_parser()
+    seen_assistant = False
+    seen_lock = False
+    seen_strict = False
+    seen_doctor = False
+
+    for block in code_blocks:
+        clean_lines: list[str] = []
+        continuation = ""
+        for rline in block.splitlines():
+            line = rline.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.endswith("\\"):
+                continuation += line[:-1].strip() + " "
+            else:
+                clean_lines.append(continuation + line)
+                continuation = ""
+
+        for line in clean_lines:
+            if "manage.py" not in line:
+                continue
+            tokens = shlex.split(line)
+            manage_idx = next(
+                (i for i, tok in enumerate(tokens) if tok.endswith("manage.py")),
+                -1,
+            )
+            if manage_idx == -1:
+                continue
+            cli_args = tokens[manage_idx + 1:]
+            filtered_args: list[str] = []
+            for arg in cli_args:
+                if arg.startswith("<") and arg.endswith(">"):
+                    if "slug" in arg or "name" in arg:
+                        filtered_args.append("test-agent")
+                    elif "dir" in arg or "path" in arg:
+                        filtered_args.append("/tmp/test-project")
+                    else:
+                        filtered_args.append("dummy-val")
+                elif arg == "[--purge-data]":
+                    filtered_args.append("--purge-data")
+                elif arg.startswith("[") and arg.endswith("]"):
+                    continue
+                else:
+                    filtered_args.append(arg)
+            if not filtered_args:
+                continue
+            try:
+                parsed = parser.parse_args(filtered_args)
+            except SystemExit as exc:
+                raise AssertionError(
+                    f"Command syntax in README failed manage.build_parser(): '{line}' -> {filtered_args}"
+                ) from exc
+
+            if "--assistant" in filtered_args:
+                seen_assistant = True
+            if "--lock-single-project" in filtered_args:
+                seen_lock = True
+            if "--strict" in filtered_args:
+                seen_strict = True
+            if getattr(parsed, "command", None) == "doctor":
+                seen_doctor = True
+
+    assert seen_assistant, "README.md bash examples must include --assistant"
+    assert seen_lock, "README.md bash examples must include --lock-single-project"
+    assert seen_strict, "README.md bash examples must include --strict"
+    assert seen_doctor, "README.md bash examples must include manage.py doctor <slug>"
+
+
+
 

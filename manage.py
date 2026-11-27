@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import argparse
 import asyncio
+import errno
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 import os
 import re
@@ -10,12 +12,26 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Protocol, TypeGuard
 
 # Ensure src is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from src.assistant_audit import (
+    ENV_GITIGNORE_PATTERNS,
+    GATEWAY_GITIGNORE_PATTERNS,
+    audit_assistant_workspace,
+    format_audit_report,
+    is_lightweight_native_assistant,
+    parse_gitignore_tokens,
+)
 from src.db import apply_migrations, ensure_gateway_directory
 from src.config import BASE_DIR, USER_HOME_DIR
 from src import config
+from src.workspace import (
+    RESERVED_HUB_DIRECTORIES,
+    is_assistant_hub,
+    is_reserved_hub_directory,
+)
 import dotenv
 import httpx
 
@@ -35,15 +51,18 @@ __all__ = [
     "validate_slug",
     "mask_token",
     "write_secure_env_file",
+    "ensure_project_gitignore",
     "get_default_project_dir",
     "cmd_new",
     "cmd_attach",
+    "cmd_doctor",
     "cmd_run",
     "cmd_list",
     "cmd_lifecycle",
     "cmd_update",
     "cmd_teardown",
     "verify_no_runner_processes",
+    "build_parser",
     "main",
 ]
 
@@ -491,9 +510,31 @@ def _get_bool_arg(args: object, name: str, default: bool = False) -> bool:
     return bool(val)
 
 
+def _get_optional_bool_arg(
+    args: object,
+    name: str,
+    default: bool | None = None,
+) -> bool | None:
+    val = getattr(args, name, default)
+    if val is None or isinstance(val, bool):
+        return val
+    if type(val).__module__.startswith("unittest.mock"):
+        return default
+    return bool(val)
+
+
+def _resolve_user_home() -> Path:
+    candidate = globals().get("USER_HOME_DIR")
+    if isinstance(candidate, Path):
+        return candidate
+    if isinstance(candidate, str):
+        return Path(candidate)
+    cfg_home = getattr(config, "USER_HOME_DIR", USER_HOME_DIR)
+    return cfg_home if isinstance(cfg_home, Path) else Path(str(cfg_home))
+
+
 def _expand_manage_path(raw: str | Path | None) -> Path:
-    home = getattr(config, "USER_HOME_DIR", USER_HOME_DIR)
-    home = globals().get("USER_HOME_DIR", home)
+    home = _resolve_user_home()
     if raw is None:
         return home.resolve()
     cleaned = str(raw).strip()
@@ -504,6 +545,18 @@ def _expand_manage_path(raw: str | Path | None) -> Path:
     if cleaned.startswith("~/") or cleaned.startswith("~\\"):
         return (home / cleaned[2:]).resolve()
     return Path(cleaned).expanduser().resolve()
+
+
+def _expand_unres_manage_path(raw: str | Path | None) -> Path:
+    home = _resolve_user_home()
+    if raw is None:
+        return home
+    cleaned = str(raw).strip()
+    if not cleaned or cleaned == "~":
+        return home
+    if cleaned.startswith("~/") or cleaned.startswith("~\\"):
+        return home / cleaned[2:]
+    return Path(cleaned).expanduser()
 
 
 def get_default_project_dir() -> Path:
@@ -555,7 +608,7 @@ def get_service_status(slug: str) -> str:
         return "inactive"
 
 
-def validate_slug(slug: str | None) -> bool:
+def validate_slug(slug: object) -> TypeGuard[str]:
     if not slug or not isinstance(slug, str):
         return False
     return bool(SLUG_REGEX.match(slug))
@@ -604,7 +657,44 @@ def write_secure_env_file(target_file: Path, content: str) -> None:
                 pass
 
 
-def cmd_new(args):
+def _run_assistant_audit_or_exit(target_path: Path, *, strict: bool) -> None:
+    """Run Lightweight Native assistant compatibility audit and exit 1 under strict failures."""
+    audit_report = audit_assistant_workspace(target_path)
+    if audit_report.has_failures or audit_report.has_warnings:
+        print(format_audit_report(audit_report, strict=strict))
+    if strict and audit_report.has_failures:
+        sys.exit(1)
+
+
+def _warn_legacy_assistant_local_env(project_path: Path) -> None:
+    """Warn when an assistant workspace still contains a legacy local .env file."""
+    local_env_file = project_path / ".env"
+    if local_env_file.is_file() or local_env_file.is_symlink():
+        print(
+            f"[WARN] Legacy local secret file detected at '{local_env_file}'. "
+            "Assistant workspaces store secrets exclusively in host configuration; "
+            f"please remove '{local_env_file}' manually."
+        )
+
+
+def _resolve_lock_single_project_line(
+    lock_single_project_arg: bool | None,
+    *,
+    is_assistant: bool,
+) -> str:
+    """Return the LOCK_SINGLE_PROJECT env line when explicitly requested or defaulted for assistants."""
+    if lock_single_project_arg is not None:
+        lock_value: bool | None = lock_single_project_arg
+    elif is_assistant:
+        lock_value = True
+    else:
+        lock_value = None
+    if lock_value is None:
+        return ""
+    return f"LOCK_SINGLE_PROJECT={'true' if lock_value else 'false'}\n"
+
+
+def cmd_new(args: argparse.Namespace) -> int:
     is_interactive = hasattr(sys.stdin, "isatty") and sys.stdin.isatty()
 
     slug = getattr(args, "slug", None)
@@ -756,9 +846,17 @@ def cmd_new(args):
         print(f"Warning: {agy_msg}")
 
     proj_path = _expand_manage_path(project_dir)
+    unres_proj_path = _expand_unres_manage_path(project_dir)
     raw_proj = Path(project_dir).expanduser() if project_dir else proj_path
     if is_dangerous_system_path(raw_proj) or is_dangerous_system_path(proj_path):
         print(f"Error: Target Project directory '{proj_path}' is a protected system directory.")
+        sys.exit(1)
+
+    if is_reserved_hub_directory(proj_path) or is_reserved_hub_directory(unres_proj_path):
+        print(
+            f"Error: Target Project directory '{proj_path}' is a Reserved Hub Directory "
+            "inside an Assistant Hub and cannot be provisioned."
+        )
         sys.exit(1)
 
     create_project_dir = _get_bool_arg(args, "create_project_dir", False)
@@ -803,6 +901,15 @@ def cmd_new(args):
         print(f"Error: Target Project directory '{proj_path}' is not writable.")
         sys.exit(1)
 
+    assistant_flag = _get_bool_arg(args, "assistant", False)
+    strict_flag = _get_bool_arg(args, "strict", False)
+    lock_single_project_arg = _get_optional_bool_arg(args, "lock_single_project", None)
+    is_assistant = assistant_flag or is_lightweight_native_assistant(proj_path)
+
+    if is_assistant:
+        _run_assistant_audit_or_exit(proj_path, strict=strict_flag)
+        _warn_legacy_assistant_local_env(proj_path)
+
     try:
         ensure_gateway_directory(proj_path)
         print(f"Initialized gateway directory at {proj_path / '.gateway'}")
@@ -810,15 +917,20 @@ def cmd_new(args):
         print(f"Error: Failed to initialize gateway directory at '{proj_path}': {e}")
         sys.exit(1)
 
+    lock_line = _resolve_lock_single_project_line(
+        lock_single_project_arg,
+        is_assistant=is_assistant,
+    )
     env_content = (
         f"TELEGRAM_BOT_TOKEN={token}\n"
         f"PROJECT_DIR={proj_path}\n"
         f"TELEGRAM_ALLOWED_USERS={','.join(str(u) for u in parsed_ids)}\n"
         f"DEFAULT_MODEL={model}\n"
+        f"{lock_line}"
         "ENABLE_VOICE=false\n"
         "LOG_LEVEL=INFO\n"
     )
-    write_secure_env_file(target_env_file, env_content)
+    _write_host_env_or_exit(target_env_file, env_content)
 
     print(f"Created config at {target_env_file}")
 
@@ -870,17 +982,116 @@ def _init_gateway_assets(project_dir: Path) -> None:
             gateway_gitignore.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def cmd_attach(args) -> int:
+def _is_gitignore_entry_covered(entry: str, tokens: set[str]) -> bool:
+    if entry in GATEWAY_GITIGNORE_PATTERNS:
+        return any(tok in GATEWAY_GITIGNORE_PATTERNS for tok in tokens)
+    if entry in ENV_GITIGNORE_PATTERNS:
+        return any(tok in ENV_GITIGNORE_PATTERNS for tok in tokens)
+    stripped = entry.rstrip("/")
+    return entry in tokens or stripped in tokens or f"{stripped}/" in tokens
+
+
+def ensure_project_gitignore(
+    target_project: Path,
+    entries: tuple[str, ...] = (".gateway/", ".env"),
+) -> None:
+    """Idempotently ensure target_project/.gitignore covers required entries without crashing on PermissionError."""
+    gitignore_path = Path(target_project) / ".gitignore"
+    existing_content = ""
+    if gitignore_path.exists() or gitignore_path.is_symlink():
+        try:
+            existing_content = gitignore_path.read_text(encoding="utf-8")
+        except (PermissionError, OSError, UnicodeDecodeError) as exc:
+            print(
+                f"[WARN] Unable to read '{gitignore_path}': {exc}. "
+                f"Ensure {', '.join(entries)} are ignored manually."
+            )
+            return
+
+    tokens = parse_gitignore_tokens(existing_content)
+    missing: list[str] = []
+    for entry in entries:
+        if entry not in missing and not _is_gitignore_entry_covered(entry, tokens):
+            missing.append(entry)
+
+    if not missing:
+        return
+
+    if existing_content:
+        prefix = existing_content if existing_content.endswith("\n") else f"{existing_content}\n"
+        new_content = prefix + "\n".join(missing) + "\n"
+    else:
+        new_content = "\n".join(missing) + "\n"
+
+    temp_file = gitignore_path.with_name(f".{gitignore_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    fd: int | None = None
+    committed = False
+    try:
+        if gitignore_path.exists() and not os.access(gitignore_path, os.W_OK):
+            raise PermissionError(errno.EACCES, f"Permission denied: '{gitignore_path}'")
+        fd = os.open(temp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        payload = new_content.encode("utf-8")
+        total_written = 0
+        while total_written < len(payload):
+            total_written += os.write(fd, payload[total_written:])
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(temp_file, gitignore_path)
+        committed = True
+    except (PermissionError, OSError) as exc:
+        print(
+            f"[WARN] Unable to update '{gitignore_path}': {exc}. "
+            f"Please add {', '.join(missing)} manually."
+        )
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not committed:
+            try:
+                temp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _write_host_env_or_exit(host_env_file: Path, content: str) -> None:
+    try:
+        write_secure_env_file(host_env_file, content)
+    except (PermissionError, OSError) as exc:
+        print(f"Error: Failed to write host agent config '{host_env_file}': {exc}")
+        sys.exit(1)
+
+
+def _chmod_secure_if_posix(path: Path) -> None:
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def cmd_attach(args: argparse.Namespace) -> int:
     raw_target_dir = getattr(args, "target_dir", None)
     if not raw_target_dir or not str(raw_target_dir).strip():
         print("Error: Missing required argument 'target_dir'.")
         sys.exit(1)
 
     target_path = _expand_manage_path(raw_target_dir)
+    unres_target_path = _expand_unres_manage_path(raw_target_dir)
     create_project_dir = _get_bool_arg(args, "create_project_dir", False)
 
     if is_dangerous_system_path(target_path):
         print(f"Error: Target Project directory '{target_path}' is a protected system directory.")
+        sys.exit(1)
+
+    if is_reserved_hub_directory(target_path) or is_reserved_hub_directory(unres_target_path):
+        print(
+            f"Error: Target Project directory '{target_path}' is a Reserved Hub Directory "
+            "inside an Assistant Hub and cannot be attached."
+        )
         sys.exit(1)
 
     if not target_path.exists():
@@ -910,16 +1121,46 @@ def cmd_attach(args) -> int:
         print(f"Error: Target Project directory '{target_path}' is not writable.")
         sys.exit(1)
 
-    target_env_file = target_path / ".env"
-    existing_env = dotenv.dotenv_values(target_env_file) if target_env_file.is_file() else {}
+    assistant_flag = _get_bool_arg(args, "assistant", False)
+    strict_flag = _get_bool_arg(args, "strict", False)
+    lock_single_project_arg = _get_optional_bool_arg(args, "lock_single_project", None)
+    is_assistant = assistant_flag or is_lightweight_native_assistant(target_path)
 
-    slug = getattr(args, "slug", None)
+    target_env_file = target_path / ".env"
+    local_existing_env: dict[str, str | None] = (
+        dotenv.dotenv_values(target_env_file)
+        if (not is_assistant and target_env_file.is_file() and not target_env_file.is_symlink())
+        else {}
+    )
+
+    raw_slug = getattr(args, "slug", None)
+    slug = raw_slug.strip() if isinstance(raw_slug, str) and raw_slug.strip() else None
     if not slug:
-        slug = existing_env.get("AGY_AGENT") or target_path.name
+        raw_agent = local_existing_env.get("AGY_AGENT")
+        slug = raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else target_path.name
 
     if not validate_slug(slug):
         print(f"Error: Invalid slug '{slug}'. Must match ^[a-zA-Z0-9_-]+$")
         sys.exit(1)
+
+    existing_host_env = find_agent_config(slug)
+    host_env_file = existing_host_env if existing_host_env is not None else (get_default_env_dir() / f"{slug}.env")
+
+    if is_assistant:
+        existing_env: dict[str, str | None] = (
+            dotenv.dotenv_values(existing_host_env) if existing_host_env is not None else {}
+        )
+    else:
+        if local_existing_env:
+            existing_env = local_existing_env
+        elif existing_host_env is not None:
+            existing_env = dotenv.dotenv_values(existing_host_env)
+        else:
+            existing_env = {}
+
+    if is_assistant:
+        _run_assistant_audit_or_exit(target_path, strict=strict_flag)
+        _warn_legacy_assistant_local_env(target_path)
 
     template_dir = BASE_DIR / "assets" / "plugin-template"
     if not template_dir.is_dir():
@@ -932,31 +1173,48 @@ def cmd_attach(args) -> int:
         sys.exit(1)
 
     plugin_dir = target_path / ".agents" / "plugins" / "agy-telemote"
-    overwrite = bool(getattr(args, "overwrite", False))
+    overwrite = _get_bool_arg(args, "overwrite", False)
     has_existing_assets = plugin_dir.exists() and not overwrite
 
+    raw_token = getattr(args, "token", None)
+    has_cli_token = isinstance(raw_token, str) and bool(raw_token.strip())
+
     # Preserve established workspace assets without requiring live API token re-verification.
-    if has_existing_assets and not getattr(args, "token", None) and not overwrite:
-        print(f"Plugin bundle assets already exist at '{plugin_dir}'. Preserving existing assets and configuration.")
-        ensure_gateway_directory(target_path)
-        _init_gateway_assets(target_path)
+    if has_existing_assets and not has_cli_token and not overwrite:
+        if is_assistant:
+            if existing_host_env is not None and not existing_host_env.is_symlink():
+                _chmod_secure_if_posix(existing_host_env)
+            elif host_env_file.is_file() and not host_env_file.is_symlink():
+                _chmod_secure_if_posix(host_env_file)
+            else:
+                print(
+                    f"Error: Host configuration for assistant '{slug}' not found. "
+                    "Provide '--token' and '--allowed-users' to provision host configuration."
+                )
+                sys.exit(1)
 
-        if target_env_file.is_file() and os.name != "nt":
-            try:
-                os.chmod(target_env_file, 0o600)
-            except OSError:
-                pass
+            print(f"Plugin bundle assets already exist at '{plugin_dir}'. Preserving existing assets and configuration.")
+            _init_gateway_assets(target_path)
+            ensure_project_gitignore(target_path)
+        else:
+            print(f"Plugin bundle assets already exist at '{plugin_dir}'. Preserving existing assets and configuration.")
+            _init_gateway_assets(target_path)
+            ensure_project_gitignore(target_path)
 
-        if target_env_file.is_file():
-            host_env_dir = get_default_env_dir()
-            host_env_file = host_env_dir / f"{slug}.env"
-            if not host_env_file.exists():
-                write_secure_env_file(host_env_file, target_env_file.read_text(encoding="utf-8"))
+            if target_env_file.is_file() and not target_env_file.is_symlink():
+                _chmod_secure_if_posix(target_env_file)
+                if not host_env_file.exists():
+                    _write_host_env_or_exit(host_env_file, target_env_file.read_text(encoding="utf-8"))
+                elif host_env_file.is_file() and not host_env_file.is_symlink():
+                    _chmod_secure_if_posix(host_env_file)
+            elif host_env_file.is_file() and not host_env_file.is_symlink():
+                _chmod_secure_if_posix(host_env_file)
 
         return 0
 
-    token = getattr(args, "token", None) or existing_env.get("TELEGRAM_BOT_TOKEN")
-    allowed_users = getattr(args, "allowed_users", None) or existing_env.get("TELEGRAM_ALLOWED_USERS")
+    token = (raw_token.strip() if isinstance(raw_token, str) and raw_token.strip() else None) or existing_env.get("TELEGRAM_BOT_TOKEN")
+    raw_allowed = getattr(args, "allowed_users", None)
+    allowed_users = (raw_allowed.strip() if isinstance(raw_allowed, str) and raw_allowed.strip() else None) or existing_env.get("TELEGRAM_ALLOWED_USERS")
     raw_model = getattr(args, "model", None)
     if isinstance(raw_model, str) and raw_model.strip():
         model = raw_model.strip().lower()
@@ -991,6 +1249,28 @@ def cmd_attach(args) -> int:
         print(err)
         sys.exit(1)
 
+    lock_line = _resolve_lock_single_project_line(
+        lock_single_project_arg,
+        is_assistant=is_assistant,
+    )
+    env_content = (
+        f"TELEGRAM_BOT_TOKEN={token}\n"
+        f"PROJECT_DIR={target_path}\n"
+        f"TELEGRAM_ALLOWED_USERS={','.join(str(u) for u in parsed_ids)}\n"
+        f"DEFAULT_MODEL={model}\n"
+        f"{lock_line}"
+        "ENABLE_VOICE=false\n"
+        "LOG_LEVEL=INFO\n"
+    )
+
+    if is_assistant:
+        # Write host configuration before workspace mutations so unwritable host dirs fail closed cleanly.
+        if not host_env_file.exists() or overwrite:
+            _write_host_env_or_exit(host_env_file, env_content)
+            print(f"Created host agent config at {host_env_file}")
+        else:
+            _chmod_secure_if_posix(host_env_file)
+
     if has_existing_assets:
         print(f"Plugin bundle assets already exist at '{plugin_dir}'. Preserving existing assets and configuration.")
     else:
@@ -998,39 +1278,144 @@ def cmd_attach(args) -> int:
         shutil.copytree(template_dir, plugin_dir, dirs_exist_ok=True)
         print(f"Provisioned plugin bundle assets to {plugin_dir}")
 
-    ensure_gateway_directory(target_path)
     _init_gateway_assets(target_path)
+    ensure_project_gitignore(target_path)
 
-    env_content = (
-        f"TELEGRAM_BOT_TOKEN={token}\n"
-        f"PROJECT_DIR={target_path}\n"
-        f"TELEGRAM_ALLOWED_USERS={','.join(str(u) for u in parsed_ids)}\n"
-        f"DEFAULT_MODEL={model}\n"
-        "ENABLE_VOICE=false\n"
-        "LOG_LEVEL=INFO\n"
+    if not is_assistant:
+        if not target_env_file.exists() or overwrite:
+            write_secure_env_file(target_env_file, env_content)
+            print(f"Created secure environment file at {target_env_file}")
+        elif target_env_file.is_file() and not target_env_file.is_symlink():
+            _chmod_secure_if_posix(target_env_file)
+
+        if not host_env_file.exists() or overwrite:
+            host_content = (
+                env_content
+                if (not target_env_file.is_file() or target_env_file.is_symlink() or overwrite)
+                else target_env_file.read_text(encoding="utf-8")
+            )
+            _write_host_env_or_exit(host_env_file, host_content)
+            print(f"Created host agent config at {host_env_file}")
+        elif host_env_file.is_file() and not host_env_file.is_symlink():
+            _chmod_secure_if_posix(host_env_file)
+
+    return 0
+
+
+def _resolve_doctor_target_paths(
+    raw_project_dir: object,
+    host_env_file: Path,
+) -> tuple[Path, Path] | None:
+    """Resolve (resolved_path, unresolved_path) from --project-dir or host .env config."""
+    if raw_project_dir is not None:
+        if not isinstance(raw_project_dir, str) or not raw_project_dir.strip():
+            print("Error: '--project-dir' must be a non-empty directory path.")
+            return None
+        cleaned = raw_project_dir.strip()
+        if "\x00" in cleaned:
+            print("Error: '--project-dir' contains invalid null bytes.")
+            return None
+        try:
+            return _expand_manage_path(cleaned), _expand_unres_manage_path(cleaned)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: Invalid '--project-dir' path '{cleaned}': {exc}")
+            return None
+
+    try:
+        env_vars = dotenv.dotenv_values(host_env_file)
+    except (PermissionError, OSError, UnicodeDecodeError) as exc:
+        print(f"Error: Unable to read host configuration '{host_env_file}': {exc}")
+        return None
+
+    raw_project = env_vars.get("PROJECT_DIR")
+    if isinstance(raw_project, str) and raw_project.strip():
+        cleaned = raw_project.strip()
+        if "\x00" in cleaned:
+            print(f"Error: Host configuration '{host_env_file}' has invalid PROJECT_DIR containing null bytes.")
+            return None
+        try:
+            return _expand_manage_path(cleaned), _expand_unres_manage_path(cleaned)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: Invalid PROJECT_DIR '{cleaned}' in '{host_env_file}': {exc}")
+            return None
+
+    raw_workspace_root = env_vars.get("WORKSPACE_ROOT")
+    if isinstance(raw_workspace_root, str) and raw_workspace_root.strip():
+        ws_cleaned = raw_workspace_root.strip()
+        if "\x00" in ws_cleaned:
+            print(f"Error: Host configuration '{host_env_file}' has invalid WORKSPACE_ROOT containing null bytes.")
+            return None
+        try:
+            return (
+                (_expand_manage_path(ws_cleaned) / "default").resolve(),
+                _expand_unres_manage_path(ws_cleaned) / "default",
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: Invalid WORKSPACE_ROOT '{ws_cleaned}' in '{host_env_file}': {exc}")
+            return None
+
+    print(
+        f"Error: Host configuration '{host_env_file}' does not define PROJECT_DIR or WORKSPACE_ROOT. "
+        "Specify '--project-dir <path>' explicitly."
     )
+    return None
 
-    if not target_env_file.exists() or overwrite:
-        write_secure_env_file(target_env_file, env_content)
-        print(f"Created secure environment file at {target_env_file}")
-    elif os.name != "nt":
-        try:
-            os.chmod(target_env_file, 0o600)
-        except OSError:
-            pass
 
-    host_env_dir = get_default_env_dir()
-    host_env_file = host_env_dir / f"{slug}.env"
-    if not host_env_file.exists() or overwrite:
-        host_content = env_content if (not target_env_file.exists() or overwrite) else target_env_file.read_text(encoding="utf-8")
-        write_secure_env_file(host_env_file, host_content)
-        print(f"Created host agent config at {host_env_file}")
-    elif os.name != "nt":
-        try:
-            os.chmod(host_env_file, 0o600)
-        except OSError:
-            pass
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Run read-only Lightweight Native compatibility and secret-hygiene audit for an agent."""
+    raw_slug: object = getattr(args, "slug", None)
+    if not isinstance(raw_slug, str) or not validate_slug(raw_slug):
+        print(f"Error: Invalid slug '{raw_slug}'. Must match ^[a-zA-Z0-9_-]+$")
+        return 1
 
+    host_env_file = find_agent_config(raw_slug)
+    if host_env_file is None:
+        print(f"Error: Host configuration for agent '{raw_slug}' not found.")
+        return 1
+
+    resolved_paths = _resolve_doctor_target_paths(
+        getattr(args, "project_dir", None),
+        host_env_file,
+    )
+    if resolved_paths is None:
+        return 1
+    target_path, unres_target_path = resolved_paths
+
+    if is_dangerous_system_path(target_path) or is_dangerous_system_path(unres_target_path):
+        print(f"Error: Target Project directory '{target_path}' is a protected system directory.")
+        return 1
+
+    if is_reserved_hub_directory(target_path) or is_reserved_hub_directory(unres_target_path):
+        print(
+            f"Error: Target Project directory '{target_path}' is a Reserved Hub Directory "
+            "inside an Assistant Hub and cannot be audited as an assistant workspace."
+        )
+        return 1
+
+    try:
+        exists = target_path.exists()
+        is_dir = target_path.is_dir() if exists else False
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Error: Cannot access Target Project directory '{target_path}': {exc}")
+        return 1
+
+    if not exists:
+        print(f"Error: Target Project directory '{target_path}' does not exist.")
+        return 1
+
+    if not is_dir:
+        print(f"Error: Target Project directory '{target_path}' is not a directory.")
+        return 1
+
+    strict_flag = _get_bool_arg(args, "strict", False)
+    report = audit_assistant_workspace(
+        target_path,
+        host_env_file=host_env_file,
+        check_secret_hygiene=True,
+    )
+    print(format_audit_report(report, strict=strict_flag))
+    if strict_flag and report.has_failures:
+        return 1
     return 0
 
 
@@ -1134,65 +1519,185 @@ def _discover_agents() -> dict[str, Path]:
     return agents
 
 
+def _expand_path_pair(raw_value: object) -> tuple[Path, Path]:
+    """Expand a non-empty path value into (resolved, unresolved) or raise ValueError."""
+    if not isinstance(raw_value, (str, Path)):
+        raise ValueError("path value must be a string or Path")
+    cleaned = str(raw_value).strip()
+    if not cleaned:
+        raise ValueError("path value cannot be empty")
+    if "\x00" in cleaned:
+        raise ValueError("path contains invalid null bytes")
+    return _expand_manage_path(cleaned), _expand_unres_manage_path(cleaned)
+
+
+def _has_unresolved_reserved_hub_dir(unres_path: Path) -> bool:
+    """Check unresolved path ancestors for Reserved Hub Directories without following symlinks."""
+    unres_abs = Path(os.path.abspath(unres_path))
+    for ancestor in (unres_abs, *unres_abs.parents):
+        if (
+            ancestor.name in RESERVED_HUB_DIRECTORIES
+            and ancestor.parent != ancestor
+            and is_assistant_hub(ancestor.parent)
+        ):
+            return True
+    return False
+
+
+def _validate_target_path_safety(
+    resolved_path: Path,
+    unres_path: Path,
+    *,
+    label: str,
+    prefix: str = "Configuration",
+    protected_noun: str = "path",
+) -> str | None:
+    """Return an error string if a path targets a protected system path or Reserved Hub Directory."""
+    if is_dangerous_system_path(resolved_path) or is_dangerous_system_path(unres_path):
+        return (
+            f"Error: {prefix} {label} points to a protected system {protected_noun} "
+            f"('{resolved_path}')."
+        )
+    if (
+        is_reserved_hub_directory(resolved_path)
+        or is_reserved_hub_directory(unres_path)
+        or _has_unresolved_reserved_hub_dir(unres_path)
+    ):
+        return (
+            f"Error: {prefix} {label} points to a Reserved Hub Directory "
+            f"('{resolved_path}') inside an Assistant Hub."
+        )
+    return None
+
+
 def _check_env_protected_paths(env_vars: dict[str, str | None], agent_slug: str | None = None) -> str | None:
     prefix = f"Agent '{agent_slug}'" if agent_slug else "Configuration"
-    custom_db = env_vars.get("DB_PATH")
-    if custom_db and str(custom_db).strip():
-        db_path = _expand_manage_path(custom_db)
-        if is_dangerous_system_path(db_path):
-            return f"Error: {prefix} DB_PATH '{custom_db}' points to a protected system path ('{db_path}')."
-
-    project_dir_str = env_vars.get("PROJECT_DIR")
-    if project_dir_str and str(project_dir_str).strip():
-        project_dir = _expand_manage_path(project_dir_str)
-        if is_dangerous_system_path(project_dir):
-            return f"Error: {prefix} PROJECT_DIR '{project_dir_str}' points to a protected system path ('{project_dir}')."
-
-    workspace_root_str = env_vars.get("WORKSPACE_ROOT")
-    if workspace_root_str and str(workspace_root_str).strip():
-        workspace_root = _expand_manage_path(workspace_root_str)
-        if is_dangerous_system_path(workspace_root):
-            return f"Error: {prefix} WORKSPACE_ROOT '{workspace_root_str}' points to a protected system path ('{workspace_root}')."
-        default_proj = (workspace_root / "default").resolve()
-        if is_dangerous_system_path(default_proj):
-            return f"Error: {prefix} default project directory under WORKSPACE_ROOT points to a protected system path ('{default_proj}')."
-
+    for key in ("DB_PATH", "PROJECT_DIR", "WORKSPACE_ROOT"):
+        raw_val = env_vars.get(key)
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            continue
+        try:
+            resolved, unres = _expand_path_pair(raw_val)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return f"Error: {prefix} {key} '{raw_val}' is invalid: {exc}"
+        err = _validate_target_path_safety(
+            resolved,
+            unres,
+            label=f"{key} '{raw_val}'",
+            prefix=prefix,
+            protected_noun="path",
+        )
+        if err:
+            return err
+        if key == "WORKSPACE_ROOT":
+            default_proj = (resolved / "default").resolve()
+            unres_default_proj = unres / "default"
+            default_err = _validate_target_path_safety(
+                default_proj,
+                unres_default_proj,
+                label="default project directory under WORKSPACE_ROOT",
+                prefix=prefix,
+                protected_noun="path",
+            )
+            if default_err:
+                return default_err
     return None
 
 
 def _get_agent_db_path(env_file: Path) -> Path | None:
-    env_vars = dotenv.dotenv_values(env_file)
+    try:
+        env_vars = dotenv.dotenv_values(env_file)
+    except (PermissionError, OSError, UnicodeDecodeError):
+        return None
+
     custom_db = env_vars.get("DB_PATH")
-    if custom_db and str(custom_db).strip():
-        db_path = _expand_manage_path(custom_db)
-        if is_dangerous_system_path(db_path):
+    if isinstance(custom_db, str) and custom_db.strip():
+        try:
+            db_path, unres_db = _expand_path_pair(custom_db)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if _validate_target_path_safety(db_path, unres_db, label="DB_PATH") is not None:
             return None
         if db_path.parent:
             db_path.parent.mkdir(parents=True, exist_ok=True)
         return db_path
+
     project_dir_str = env_vars.get("PROJECT_DIR")
-    if project_dir_str and str(project_dir_str).strip():
-        project_dir = _expand_manage_path(project_dir_str)
-        if is_dangerous_system_path(project_dir):
+    if isinstance(project_dir_str, str) and project_dir_str.strip():
+        try:
+            project_dir, unres_proj = _expand_path_pair(project_dir_str)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if _validate_target_path_safety(project_dir, unres_proj, label="PROJECT_DIR") is not None:
             return None
         ensure_gateway_directory(project_dir)
         return project_dir / ".gateway" / "state.db"
+
     workspace_root_str = env_vars.get("WORKSPACE_ROOT")
-    if workspace_root_str and str(workspace_root_str).strip():
-        workspace_root = _expand_manage_path(workspace_root_str)
+    if isinstance(workspace_root_str, str) and workspace_root_str.strip():
+        try:
+            workspace_root, unres_ws = _expand_path_pair(workspace_root_str)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if _validate_target_path_safety(workspace_root, unres_ws, label="WORKSPACE_ROOT") is not None:
+            return None
         project_dir = (workspace_root / "default").resolve()
-        if is_dangerous_system_path(project_dir):
+        unres_proj = unres_ws / "default"
+        if _validate_target_path_safety(project_dir, unres_proj, label="WORKSPACE_ROOT/default") is not None:
             return None
         ensure_gateway_directory(project_dir)
         return project_dir / ".gateway" / "state.db"
+
     return None
 
 
-def cmd_update(args) -> int:
-    slug = getattr(args, "slug", None)
-    if slug is not None and not validate_slug(slug):
-        print(f"Error: Invalid slug '{slug}'. Must match ^[a-zA-Z0-9_-]+$")
+def _validate_agent_env_file(env_file: Path, slug: str) -> bool:
+    """Load an agent .env file and validate its configured paths; print error to stderr on failure."""
+    try:
+        env_vars = dotenv.dotenv_values(env_file)
+    except (PermissionError, OSError, UnicodeDecodeError) as exc:
+        print(f"Error: Unable to read configuration for agent '{slug}': {exc}", file=sys.stderr)
+        return False
+    protected_err = _check_env_protected_paths(env_vars, agent_slug=slug)
+    if protected_err:
+        print(protected_err, file=sys.stderr)
+        return False
+    return True
+
+
+def _restart_agent_service(slug: str, *, include_unit_in_error: bool = False) -> int:
+    """Restart a systemd user unit for slug, printing an explicit error on failure."""
+    try:
+        res = run_systemctl("restart", slug, check=False)
+        if res.returncode != 0:
+            if include_unit_in_error:
+                print(
+                    f"Error: systemctl restart failed for 'agy-telemote@{slug}' "
+                    f"with exit code {res.returncode}"
+                )
+            else:
+                print(f"Error: systemctl restart failed with exit code {res.returncode}")
+            return int(res.returncode)
+        return 0
+    except FileNotFoundError:
+        print("Error: systemctl not found.")
         return 1
+    except Exception as e:
+        if include_unit_in_error:
+            print(f"Error executing systemctl restart for 'agy-telemote@{slug}': {e}")
+        else:
+            print(f"Error executing systemctl restart: {e}")
+        return 1
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    raw_slug: object = getattr(args, "slug", None)
+    slug: str | None = None
+    if raw_slug is not None:
+        if not isinstance(raw_slug, str) or not validate_slug(raw_slug):
+            print(f"Error: Invalid slug '{raw_slug}'. Must match ^[a-zA-Z0-9_-]+$")
+            return 1
+        slug = raw_slug
 
     repo_dir = BASE_DIR
     git_dir = repo_dir / ".git"
@@ -1228,17 +1733,19 @@ def cmd_update(args) -> int:
         return 1
 
     print("Applying pending SQLite migrations...")
-    if slug:
+    agents: dict[str, Path] = {}
+    if slug is not None:
         env_file = find_agent_config(slug)
         if not env_file:
             print(f"Error: Configuration for agent '{slug}' not found.")
             return 1
-        env_vars = dotenv.dotenv_values(env_file)
-        protected_err = _check_env_protected_paths(env_vars, agent_slug=slug)
-        if protected_err:
-            print(protected_err, file=sys.stderr)
+        if not _validate_agent_env_file(env_file, slug):
             return 1
-        db_path = _get_agent_db_path(env_file)
+        try:
+            db_path = _get_agent_db_path(env_file)
+        except OSError as e:
+            print(f"Error resolving database path for agent '{slug}': {e}")
+            return 1
         if not db_path:
             print(f"Error: Agent '{slug}' configuration lacks PROJECT_DIR or DB_PATH.")
             return 1
@@ -1249,16 +1756,15 @@ def cmd_update(args) -> int:
             return 1
     else:
         agents = _discover_agents()
-        for s, env_file in sorted(agents.items()):
-            env_vars = dotenv.dotenv_values(env_file)
-            protected_err = _check_env_protected_paths(env_vars, agent_slug=s)
-            if protected_err:
-                print(protected_err, file=sys.stderr)
-                return 1
-
         discovered_db_paths: list[Path] = []
-        for env_file in agents.values():
-            db_p = _get_agent_db_path(env_file)
+        for s, env_file in sorted(agents.items()):
+            if not _validate_agent_env_file(env_file, s):
+                return 1
+            try:
+                db_p = _get_agent_db_path(env_file)
+            except OSError as e:
+                print(f"Error resolving database path for agent '{s}': {e}")
+                return 1
             if db_p and db_p not in discovered_db_paths:
                 discovered_db_paths.append(db_p)
 
@@ -1267,53 +1773,39 @@ def cmd_update(args) -> int:
                 for db_p in discovered_db_paths:
                     asyncio.run(apply_migrations(db_p))
             else:
-                if is_dangerous_system_path(config.DB_PATH):
-                    print(
-                        f"Error: Standalone DB_PATH '{config.DB_PATH}' is a protected system path.",
-                        file=sys.stderr,
+                for label, path_val in (("DB_PATH", config.DB_PATH), ("PROJECT_DIR", config.PROJECT_DIR)):
+                    try:
+                        resolved_val, unres_val = _expand_path_pair(path_val)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        print(f"Error: Standalone {label} '{path_val}' is invalid: {exc}", file=sys.stderr)
+                        return 1
+                    err = _validate_target_path_safety(
+                        resolved_val,
+                        unres_val,
+                        label=f"{label} '{path_val}'",
+                        prefix="Standalone",
+                        protected_noun="path",
                     )
-                    return 1
-                if is_dangerous_system_path(config.PROJECT_DIR):
-                    print(
-                        f"Error: Standalone PROJECT_DIR '{config.PROJECT_DIR}' is a protected system path.",
-                        file=sys.stderr,
-                    )
-                    return 1
+                    if err:
+                        print(err, file=sys.stderr)
+                        return 1
                 asyncio.run(apply_migrations())
         except Exception as e:
             print(f"Error applying migrations: {e}")
             return 1
 
-    if slug:
+    if slug is not None:
         print(f"Restarting service 'agy-telemote@{slug}'...")
-        try:
-            res = run_systemctl("restart", slug, check=False)
-            if res.returncode != 0:
-                print(f"Error: systemctl restart failed with exit code {res.returncode}")
-                return res.returncode
-        except FileNotFoundError:
-            print("Error: systemctl not found.")
-            return 1
-        except Exception as e:
-            print(f"Error executing systemctl restart: {e}")
-            return 1
+        return _restart_agent_service(slug, include_unit_in_error=False)
     else:
         restarted_any = False
         for s in sorted(agents.keys()):
             if get_service_status(s) == "active":
                 print(f"Restarting active service 'agy-telemote@{s}'...")
-                try:
-                    res = run_systemctl("restart", s, check=False)
-                    if res.returncode != 0:
-                        print(f"Error: systemctl restart failed for 'agy-telemote@{s}' with exit code {res.returncode}")
-                        return res.returncode
-                    restarted_any = True
-                except FileNotFoundError:
-                    print("Error: systemctl not found.")
-                    return 1
-                except Exception as e:
-                    print(f"Error executing systemctl restart for 'agy-telemote@{s}': {e}")
-                    return 1
+                rc = _restart_agent_service(s, include_unit_in_error=True)
+                if rc != 0:
+                    return rc
+                restarted_any = True
 
         if not restarted_any:
             print("No active agent services found to restart.")
@@ -1362,6 +1854,17 @@ def _is_matching_runner_process(
     return False
 
 
+class _RunnerProcessProtocol(Protocol):
+    @property
+    def pid(self) -> int: ...
+
+    def children(self, recursive: bool = False) -> Sequence["_RunnerProcessProtocol"]: ...
+
+    def terminate(self) -> None: ...
+
+    def kill(self) -> None: ...
+
+
 def verify_no_runner_processes(
     slug: str,
     project_dir: Path | None = None,
@@ -1373,7 +1876,7 @@ def verify_no_runner_processes(
         return True
 
     current_pid = os.getpid()
-    matching_procs: list[object] = []
+    matching_procs: list[_RunnerProcessProtocol] = []
 
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
@@ -1383,8 +1886,8 @@ def verify_no_runner_processes(
             continue
 
     if matching_procs:
-        seen_pids = set()
-        all_to_terminate = []
+        seen_pids: set[int | None] = set()
+        all_to_terminate: list[_RunnerProcessProtocol] = []
         for p in matching_procs:
             try:
                 children = p.children(recursive=True)
@@ -1433,11 +1936,45 @@ def verify_no_runner_processes(
     return True
 
 
+def _resolve_teardown_project_paths(
+    raw_project_dir: object,
+    slug: str,
+) -> tuple[Path | None, Path | None]:
+    """Resolve optional (resolved, unresolved) project path for teardown, raising ValueError on invalid config."""
+    if raw_project_dir is not None:
+        if not isinstance(raw_project_dir, (str, Path)) or not str(raw_project_dir).strip():
+            raise ValueError("'--project-dir' must be a non-empty directory path")
+        return _expand_path_pair(raw_project_dir)
+
+    config_path = find_agent_config(slug)
+    if config_path and config_path.is_file():
+        try:
+            env_vars = dotenv.dotenv_values(config_path)
+        except (PermissionError, OSError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Unable to read configuration '{config_path}': {exc}") from exc
+
+        p_str = env_vars.get("PROJECT_DIR")
+        if isinstance(p_str, str) and p_str.strip():
+            return _expand_path_pair(p_str)
+
+        ws_str = env_vars.get("WORKSPACE_ROOT")
+        if isinstance(ws_str, str) and ws_str.strip():
+            ws_resolved, ws_unres = _expand_path_pair(ws_str)
+            return (ws_resolved / "default").resolve(), ws_unres / "default"
+
+    cwd_candidate = Path.cwd()
+    if (cwd_candidate / ".agents" / "plugins" / "agy-telemote").exists():
+        return cwd_candidate, cwd_candidate
+
+    return None, None
+
+
 def cmd_teardown(args: argparse.Namespace) -> int:
-    slug = getattr(args, "slug", None)
-    if not validate_slug(slug):
-        print(f"Error: Invalid slug '{slug}'. Must match ^[a-zA-Z0-9_-]+$")
+    raw_slug: object = getattr(args, "slug", None)
+    if not isinstance(raw_slug, str) or not validate_slug(raw_slug):
+        print(f"Error: Invalid slug '{raw_slug}'. Must match ^[a-zA-Z0-9_-]+$")
         sys.exit(1)
+    slug: str = raw_slug
 
     non_interactive = bool(getattr(args, "non_interactive", False))
     is_interactive = hasattr(sys.stdin, "isatty") and sys.stdin.isatty() and not non_interactive
@@ -1451,6 +1988,27 @@ def cmd_teardown(args: argparse.Namespace) -> int:
         if ans not in ("y", "yes"):
             print("Teardown aborted.")
             return 0
+
+    try:
+        project_path, unres_project_path = _resolve_teardown_project_paths(
+            getattr(args, "project_dir", None),
+            slug,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Error: Invalid Target Project path for '{slug}': {exc}")
+        return 1
+
+    if project_path is not None and unres_project_path is not None:
+        safety_err = _validate_target_path_safety(
+            project_path,
+            unres_project_path,
+            label="path",
+            prefix="Target",
+            protected_noun="directory",
+        )
+        if safety_err:
+            print(safety_err)
+            return 1
 
     if is_systemd_available():
         try:
@@ -1487,30 +2045,6 @@ def cmd_teardown(args: argparse.Namespace) -> int:
             subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
         except (subprocess.SubprocessError, OSError):
             pass
-
-    project_path: Path | None = None
-    if getattr(args, "project_dir", None):
-        project_path = _expand_manage_path(args.project_dir)
-    else:
-        config_path = find_agent_config(slug)
-        if config_path and config_path.is_file():
-            env_vars = dotenv.dotenv_values(config_path)
-            p_str = env_vars.get("PROJECT_DIR")
-            if p_str:
-                project_path = _expand_manage_path(p_str)
-            else:
-                ws_str = env_vars.get("WORKSPACE_ROOT")
-                if ws_str:
-                    project_path = (_expand_manage_path(ws_str) / "default").resolve()
-
-    if project_path is None:
-        cwd_candidate = Path.cwd()
-        if (cwd_candidate / ".agents" / "plugins" / "agy-telemote").exists():
-            project_path = cwd_candidate
-
-    if project_path is not None and is_dangerous_system_path(project_path):
-        print(f"Error: Target path '{project_path}' is a protected system directory.")
-        return 1
 
     if project_path and project_path.is_dir():
         plugin_target = project_path / ".agents" / "plugins" / "agy-telemote"
@@ -1567,7 +2101,7 @@ def cmd_teardown(args: argparse.Namespace) -> int:
         BASE_DIR / "environments" / f"{slug}.env",
     ]
     for env_file in env_candidates:
-        if env_file.is_file():
+        if env_file.is_file() or env_file.is_symlink():
             try:
                 env_file.unlink()
                 print(f"Removed agent configuration at {env_file}")
@@ -1575,6 +2109,34 @@ def cmd_teardown(args: argparse.Namespace) -> int:
                 print(f"Warning: Failed to remove agent configuration '{env_file}': {e}")
 
     return 0
+
+
+def _add_assistant_cli_flags(subparser: argparse.ArgumentParser) -> None:
+    """Register --assistant, mutually exclusive lock flags, and --strict on a provisioning subparser."""
+    subparser.add_argument(
+        "--assistant",
+        action="store_true",
+        help="Treat Target Project as a Lightweight Native assistant workspace",
+    )
+    lock_group = subparser.add_mutually_exclusive_group()
+    lock_group.add_argument(
+        "--lock-single-project",
+        dest="lock_single_project",
+        action="store_true",
+        default=None,
+        help="Lock Gateway to the single Target Project (LOCK_SINGLE_PROJECT=true)",
+    )
+    lock_group.add_argument(
+        "--no-lock-single-project",
+        dest="lock_single_project",
+        action="store_false",
+        help="Disable single-project lock (LOCK_SINGLE_PROJECT=false)",
+    )
+    subparser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail closed on assistant compatibility audit errors",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1589,6 +2151,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--model", help="Default Model")
     p_new.add_argument("--overwrite", action="store_true", help="Overwrite existing configuration")
     p_new.add_argument("--create-project-dir", action="store_true", help="Create project directory if it does not exist")
+    _add_assistant_cli_flags(p_new)
     p_new.set_defaults(func=cmd_new)
 
     p_attach = subparsers.add_parser("attach", help="Attach a target workspace directory to the host gateway engine")
@@ -1599,6 +2162,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_attach.add_argument("--model", help="Default Model", default=None)
     p_attach.add_argument("--overwrite", action="store_true", help="Overwrite existing configuration and assets")
     p_attach.add_argument("--create-project-dir", action="store_true", help="Create project directory if it does not exist")
+    _add_assistant_cli_flags(p_attach)
     p_attach.set_defaults(func=cmd_attach)
 
     class _SlugAction(argparse.Action):
@@ -1617,6 +2181,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_teardown.add_argument("--purge-data", action="store_true", help="Permanently purge .gateway/state.db and uploaded artifacts")
     p_teardown.add_argument("--project-dir", help="Target Project Directory (inferred from config if omitted)", default=None)
     p_teardown.set_defaults(func=cmd_teardown)
+
+    p_doctor = subparsers.add_parser("doctor", help="Audit an assistant workspace without mutating disk")
+    p_doctor.add_argument("slug", help="Agent slug")
+    p_doctor.add_argument(
+        "--strict",
+        action="store_true",
+        help="Emit [FAIL] diagnostics and exit with code 1 if any audit check fails",
+    )
+    p_doctor.add_argument(
+        "--project-dir",
+        default=None,
+        help="Target Project Directory override (expands ~/; defaults to host config PROJECT_DIR)",
+    )
+    p_doctor.set_defaults(func=cmd_doctor)
 
     p_run = subparsers.add_parser("run", help="Run an agent in the foreground")
     p_run.add_argument("slug", help="Agent slug")
