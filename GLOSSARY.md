@@ -75,7 +75,7 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
   _Avoid_: Turn request, parsed message, payload, prompt object.
 
 - **Agent Profile**:
-  The persona metadata and operational directives defined within a Target Project (e.g. via `SOUL.md` or `AGENTS.md`) shaping the agent's identity.
+  The persona metadata (name, role, vibe, emoji, and domain scope) passively resolved from a Target Project's identity configuration to shape Gateway presentation without mutating prompts.
   _Avoid_: Persona, agent character, prompt preset.
 
 - **State Database**:
@@ -217,6 +217,23 @@ Authoritative domain vocabulary and canonical definitions for the Antigravity Te
 - **Ephemeral Status Bubble**:
   The transient, single-line Telegram progress message updated during turn execution that uses unparsed plain text (`parse_mode=None`) to guarantee delivery resilience and eliminate entity parsing exceptions.
   _Avoid_: Status text, progress banner, temp message.
+
+---
+
+### Personal Assistant Hub Domain (ADR-0020)
+
+- **Assistant Hub**:
+  A parent directory organizing isolated per-agent workspaces alongside shared user/business context (`shared/`) and optional cross-agent deliverables (`exchange/`), kept free of root-level agent configuration.
+  _Avoid_: Agent hub, assistant folder, multi-agent root.
+
+- **Reserved Hub Directory**:
+  A non-agent shared subdirectory inside an Assistant Hub (`shared/` or `exchange/`) prohibited from Topic Binding and Gateway attachment to preserve profile immutability and handoff isolation.
+  _Avoid_: Blocked folder, protected folder, system directory.
+
+- **Exchange Directory**:
+  The cross-agent deliverable directory inside an Assistant Hub where assistants publish final handoff artifacts eligible for read-only Artifact forwarding to Telegram.
+  _Avoid_: Handoff folder, dropbox, shared output.
+
 
 
 
