@@ -30,10 +30,17 @@ from ..workspace import (
     PendingBindTracker,
     WorkspaceContainmentError,
     get_allowed_containment_roots,
+    is_assistant_hub,
+    list_hub_assistants,
     resolve_workspace_target,
 )
 from ..auth import check_auth
-from ..identity import parse_agent_profile
+from ..identity import (
+    AgentProfile,
+    ContextIncludeStatus,
+    inspect_assistant_context,
+    parse_agent_profile,
+)
 from ..intake import (
     IngestedPrompt,
     PendingActionTracker,
@@ -65,6 +72,162 @@ def _get_project_display_info(custom_path: Path | str | None = None) -> tuple[st
         target.name.replace("`", ""),
         str(target).replace("`", ""),
     )
+
+
+def _sanitize_md_inline(value: str) -> str:
+    return value.replace("`", "").replace("*", "").strip()
+
+
+def _format_agent_label(profile: AgentProfile) -> str:
+    safe_emoji = _sanitize_md_inline(profile.emoji) if profile.emoji else ""
+    safe_name = _sanitize_md_inline(profile.name) or "Agent"
+    safe_role = _sanitize_md_inline(profile.archetype) if profile.archetype else ""
+    prefix = f"{safe_emoji} " if safe_emoji else ""
+    suffix = f" ({safe_role})" if safe_role else ""
+    return f"{prefix}{safe_name}{suffix}"
+
+
+def _format_profile_banner_line(target_path: Path | str) -> str:
+    profile = parse_agent_profile(target_path)
+    if profile.source not in ("identity_rule", "soul"):
+        return ""
+    return f"• Agent Profile: {_format_agent_label(profile)}\n"
+
+
+def _is_forum_threaded_root(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> bool:
+    chat = update.effective_chat
+    chat_type = getattr(chat, "type", None) if chat else None
+    thread_id = (update.message.message_thread_id or 0) if update.message else 0
+    bot = context.bot if context else None
+    bot_data_has_topics = False
+    if context and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+        bot_data_has_topics = bool(context.bot_data.get("has_topics_enabled", False))
+    return (
+        chat_type != "private"
+        and (is_threaded_mode(bot, chat) or bot_data_has_topics)
+        and thread_id == 0
+    )
+
+
+async def _resolve_start_target_dir(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> Path:
+    if bool(getattr(config, "LOCK_SINGLE_PROJECT", False)):
+        return config.PROJECT_DIR
+    if _is_forum_threaded_root(update, context):
+        return config.PROJECT_DIR
+
+    chat = update.effective_chat
+    chat_id = chat.id if chat else 0
+    thread_id = (update.message.message_thread_id or 0) if update.message else 0
+
+    try:
+        topic = await db.get_topic(chat_id, thread_id)
+    except Exception as exc:
+        config.logger.debug(
+            "Unable to query topic binding in start_handler for (%s, %s): %s",
+            chat_id,
+            thread_id,
+            exc,
+        )
+        return config.PROJECT_DIR
+
+    bound_raw = topic.get("workspace_path") if isinstance(topic, dict) else None
+    if isinstance(bound_raw, str):
+        cleaned = bound_raw.strip()
+        if cleaned and cleaned != ".":
+            if cleaned == "~":
+                return Path(getattr(config, "USER_HOME_DIR", Path.home()))
+            if cleaned.startswith("~/"):
+                return Path(getattr(config, "USER_HOME_DIR", Path.home())) / cleaned[2:]
+            return Path(cleaned)
+
+    return config.PROJECT_DIR
+
+
+def _format_hub_assistants_section(workspace_root: Path | str) -> str:
+    if not is_assistant_hub(workspace_root):
+        return ""
+    assistants = list_hub_assistants(workspace_root)
+    if not assistants:
+        return ""
+    lines = [
+        f"• `{entry.slug.replace('`', '')}` — {_format_agent_label(entry.profile)}"
+        for entry in assistants
+    ]
+    return "\n\n🤖 *Available Assistants:*\n" + "\n".join(lines)
+
+
+def _has_broken_include_for(
+    broken_includes: tuple[ContextIncludeStatus, ...],
+    filename_lower: str,
+    label_lower: str,
+) -> bool:
+    for inc in broken_includes:
+        if inc.label.strip().lower() == label_lower:
+            return True
+        try:
+            if Path(inc.raw_path).name.lower() == filename_lower:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _format_assistant_context_diagnostics(target_dir: Path, profile: AgentProfile) -> str:
+    summary = inspect_assistant_context(target_dir)
+    is_lightweight_native = (
+        profile.source == "identity_rule"
+        or summary.has_identity_rule
+        or summary.has_soul_rule
+        or summary.has_handoff_rule
+        or summary.has_skills_manifest
+        or bool(summary.includes)
+    )
+    if not is_lightweight_native:
+        return ""
+
+    user_status = (
+        "✅ present"
+        if summary.has_user_include
+        else (
+            "⚠️ missing/broken"
+            if _has_broken_include_for(summary.broken_includes, "user.md", "user")
+            else "— not included"
+        )
+    )
+    business_status = (
+        "✅ present"
+        if summary.has_business_include
+        else (
+            "⚠️ missing/broken"
+            if _has_broken_include_for(summary.broken_includes, "business.md", "business")
+            else "— not included"
+        )
+    )
+    handoff_status = "✅ present" if summary.has_handoff_rule else "— absent"
+    if summary.has_skills_manifest:
+        skills_status = "✅ valid" if summary.skills_manifest_valid else "⚠️ invalid JSON"
+    else:
+        skills_status = "— absent"
+
+    lines = [
+        "🧩 *Assistant Context:*",
+        f"• USER.md: {user_status}",
+        f"• BUSINESS.md: {business_status}",
+        f"• 03-handoff.md: {handoff_status}",
+        f"• skills.json: {skills_status}",
+    ]
+    for inc in summary.broken_includes:
+        safe_label = _sanitize_md_inline(inc.label) or "include"
+        safe_raw = inc.raw_path.replace("`", "")
+        lines.append(f"• ⚠️ Broken include ({safe_label}): `{safe_raw}` (missing)")
+
+    return "\n" + "\n".join(lines) + "\n"
 
 
 def _parse_new_command_args(
@@ -141,20 +304,17 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not check_auth(update) or not update.message:
         return
 
-    profile = parse_agent_profile(config.PROJECT_DIR)
-    safe_agent_name = profile.name.replace("`", "").replace("*", "")
-    safe_archetype = (
-        f" ({profile.archetype.replace('`', '').replace('*', '')})" if profile.archetype else ""
-    )
-
-    project_name, project_path = _get_project_display_info()
+    target_dir = await _resolve_start_target_dir(update, context)
+    profile = parse_agent_profile(target_dir)
+    agent_label = _format_agent_label(profile)
+    project_name, project_path = _get_project_display_info(target_dir)
 
     msg = (
-        f"👋 *Hello! I am {safe_agent_name}{safe_archetype}, your Antigravity assistant.*\n"
+        f"👋 *Hello! I am {agent_label}, your Antigravity assistant.*\n"
         "────────────────────────\n"
         "Currently connected directly to Target Project:\n"
         f"📁 `{project_name}` (`{project_path}`)\n\n"
-        "You can send coding instructions, upload files/photos, or send voice notes.\n\n"
+        "You can send instructions, upload files/photos, or send voice notes.\n\n"
         "💡 Need command help? Type `/help`!"
     )
     await safe_reply(update.message, msg)
@@ -342,13 +502,15 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
 
         project_name, project_path = _get_project_display_info(target_project_path)
+        profile_line = _format_profile_banner_line(target_project_path)
         safe_topic_name = topic_name.replace("`", "")
         status_msg = (
             f"🟢 Sesi baru dimulai: `{safe_topic_name}`\n"
             "────────────────────────\n"
             f"• Target Project: `{project_name}`\n"
+            f"{profile_line}"
             f"• Model: `{model}`\n\n"
-            "Send text instructions or voice notes to start coding!"
+            "Send text instructions or voice notes to get started!"
         )
         await safe_reply(update.message, status_msg)
         return
@@ -476,12 +638,14 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     safe_topic_name = topic_name.replace("`", "")
     project_name, project_path = _get_project_display_info(target_project_path)
+    profile_line = _format_profile_banner_line(target_project_path)
 
     if created_topic:
         welcome_msg = (
             f"🚀 *New Session Ready:* `{safe_topic_name}`\n"
             "────────────────────────\n"
             f"• Target Project: `{project_name}`\n"
+            f"{profile_line}"
             f"• Path: `{project_path}`\n"
             f"• AI Model: `{model}`\n"
             f"• Topic ID: `{thread_id}`\n\n"
@@ -512,8 +676,9 @@ async def new_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     else:
         status_msg = (
             f"✅ New Topic Session for Target Project `{project_name}` active in this thread!\n"
+            f"{profile_line}"
             f"• Model: `{model}`\n\n"
-            "Send text instructions or voice notes to start coding!"
+            "Send text instructions or voice notes to get started!"
         )
         if chat_id > 0:
             status_msg += (
@@ -612,6 +777,7 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
         allowed_roots = get_allowed_containment_roots()
         roots_lines = "\n".join(f"• `{r}`" for r in allowed_roots)
+        assistants_section = _format_hub_assistants_section(config.WORKSPACE_ROOT)
 
         msg = (
             "📁 *Topic Target Project Binding*\n"
@@ -620,7 +786,8 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             f"• Home Anchor: `{config.PROJECT_DIR}`\n"
             f"• Workspace Root: `{config.WORKSPACE_ROOT}`\n"
             "• Allowed Containment Roots:\n"
-            f"{roots_lines}\n\n"
+            f"{roots_lines}"
+            f"{assistants_section}\n\n"
             "💡 *Usage Examples:*\n"
             "• `/bind <shorthand>` (e.g. `/bind backend`)\n"
             "• `/bind ~/agy-workspaces/<subfolder>`\n"
@@ -746,8 +913,10 @@ async def bind_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     project_name = resolved_ws.path.name.replace("`", "")
     project_path = str(resolved_ws.path).replace("`", "")
+    profile_line = _format_profile_banner_line(resolved_ws.path)
     confirm_msg = (
         f"✅ Bound Topic to Target Project `{project_name}`!\n"
+        f"{profile_line}"
         f"• Path: `{project_path}`\n"
         "• Session trajectory has been reset."
     )
@@ -985,8 +1154,10 @@ async def bind_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     project_name = resolved_ws.path.name.replace("`", "")
     project_path = str(resolved_ws.path).replace("`", "")
+    profile_line = _format_profile_banner_line(resolved_ws.path)
     confirm_msg = (
         f"✅ Bound Topic to Target Project `{project_name}`!\n"
+        f"{profile_line}"
         f"• Path: `{project_path}`\n"
         "• Session trajectory has been reset."
     )
@@ -1550,7 +1721,11 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     topic = await db.get_topic(chat_id, thread_id) if thread_id >= 0 else None
     bound_path_raw = topic.get("workspace_path") if topic else None
-    if bound_path_raw:
+    if (
+        bound_path_raw
+        and not bool(getattr(config, "LOCK_SINGLE_PROJECT", False))
+        and not _is_forum_threaded_root(update, context)
+    ):
         target_dir = Path(str(bound_path_raw))
     else:
         target_dir = config.PROJECT_DIR
@@ -1611,9 +1786,15 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     profile = parse_agent_profile(target_dir)
     safe_profile_name = profile.name.replace("`", "")
     safe_profile_source = profile.source.replace("`", "")
+    safe_emoji = _sanitize_md_inline(profile.emoji) if profile.emoji else ""
+    persona_display = f"{safe_emoji} `{safe_profile_name}`" if safe_emoji else f"`{safe_profile_name}`"
     profile_archetype_line = (
         f"• Archetype: `{profile.archetype.replace('`', '')}`\n" if profile.archetype else ""
     )
+    profile_vibe_line = (
+        f"• Vibe: `{profile.vibe.replace('`', '')}`\n" if profile.vibe else ""
+    )
+    assistant_context_section = _format_assistant_context_diagnostics(target_dir, profile)
 
     home_anchor_note = ""
     try:
@@ -1641,9 +1822,11 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         "📊 *Assistant & Gateway Status Report*\n"
         "────────────────────────\n"
         "🤖 *Agent Profile:*\n"
-        f"• Persona: `{safe_profile_name}`\n"
+        f"• Persona: {persona_display}\n"
         f"{profile_archetype_line}"
-        f"• Identity Source: `{safe_profile_source}`\n\n"
+        f"{profile_vibe_line}"
+        f"• Identity Source: `{safe_profile_source}`\n"
+        f"{assistant_context_section}\n"
         f"{target_project_section}"
         "💬 *Active Session:*\n"
         f"• Thread: {thread_label}\n"
