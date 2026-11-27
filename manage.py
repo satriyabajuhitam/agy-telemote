@@ -1128,7 +1128,9 @@ def cmd_attach(args: argparse.Namespace) -> int:
 
     target_env_file = target_path / ".env"
     local_existing_env: dict[str, str | None] = (
-        dotenv.dotenv_values(target_env_file) if target_env_file.is_file() else {}
+        dotenv.dotenv_values(target_env_file)
+        if (not is_assistant and target_env_file.is_file() and not target_env_file.is_symlink())
+        else {}
     )
 
     raw_slug = getattr(args, "slug", None)
@@ -1179,25 +1181,33 @@ def cmd_attach(args: argparse.Namespace) -> int:
 
     # Preserve established workspace assets without requiring live API token re-verification.
     if has_existing_assets and not has_cli_token and not overwrite:
-        print(f"Plugin bundle assets already exist at '{plugin_dir}'. Preserving existing assets and configuration.")
-        _init_gateway_assets(target_path)
-        ensure_project_gitignore(target_path)
-
         if is_assistant:
-            if existing_host_env is not None:
+            if existing_host_env is not None and not existing_host_env.is_symlink():
                 _chmod_secure_if_posix(existing_host_env)
-            elif not host_env_file.exists() and target_env_file.is_file():
-                _write_host_env_or_exit(host_env_file, target_env_file.read_text(encoding="utf-8"))
-            elif host_env_file.is_file():
+            elif host_env_file.is_file() and not host_env_file.is_symlink():
                 _chmod_secure_if_posix(host_env_file)
+            else:
+                print(
+                    f"Error: Host configuration for assistant '{slug}' not found. "
+                    "Provide '--token' and '--allowed-users' to provision host configuration."
+                )
+                sys.exit(1)
+
+            print(f"Plugin bundle assets already exist at '{plugin_dir}'. Preserving existing assets and configuration.")
+            _init_gateway_assets(target_path)
+            ensure_project_gitignore(target_path)
         else:
-            if target_env_file.is_file():
+            print(f"Plugin bundle assets already exist at '{plugin_dir}'. Preserving existing assets and configuration.")
+            _init_gateway_assets(target_path)
+            ensure_project_gitignore(target_path)
+
+            if target_env_file.is_file() and not target_env_file.is_symlink():
                 _chmod_secure_if_posix(target_env_file)
                 if not host_env_file.exists():
                     _write_host_env_or_exit(host_env_file, target_env_file.read_text(encoding="utf-8"))
-                else:
+                elif host_env_file.is_file() and not host_env_file.is_symlink():
                     _chmod_secure_if_posix(host_env_file)
-            elif host_env_file.is_file():
+            elif host_env_file.is_file() and not host_env_file.is_symlink():
                 _chmod_secure_if_posix(host_env_file)
 
         return 0
@@ -1275,14 +1285,18 @@ def cmd_attach(args: argparse.Namespace) -> int:
         if not target_env_file.exists() or overwrite:
             write_secure_env_file(target_env_file, env_content)
             print(f"Created secure environment file at {target_env_file}")
-        else:
+        elif target_env_file.is_file() and not target_env_file.is_symlink():
             _chmod_secure_if_posix(target_env_file)
 
         if not host_env_file.exists() or overwrite:
-            host_content = env_content if (not target_env_file.exists() or overwrite) else target_env_file.read_text(encoding="utf-8")
+            host_content = (
+                env_content
+                if (not target_env_file.is_file() or target_env_file.is_symlink() or overwrite)
+                else target_env_file.read_text(encoding="utf-8")
+            )
             _write_host_env_or_exit(host_env_file, host_content)
             print(f"Created host agent config at {host_env_file}")
-        else:
+        elif host_env_file.is_file() and not host_env_file.is_symlink():
             _chmod_secure_if_posix(host_env_file)
 
     return 0

@@ -6900,6 +6900,112 @@ def test_refactored_gitignore_tokens_and_attach_legacy_env_warning(
     assert "LOCK_SINGLE_PROJECT=true" in host_env.read_text(encoding="utf-8")
 
 
+def test_sec01_assistant_existing_assets_untrusted_local_env_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """[SEC-01] Assistant attach with existing plugin assets and local .env (no host config, no --token) fails closed."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    plugin_dir = maya_dir / ".agents" / "plugins" / "agy-telemote"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n', encoding="utf-8")
+    (maya_dir / ".env").write_text(
+        "TELEGRAM_BOT_TOKEN=attacker:token\nTELEGRAM_ALLOWED_USERS=99999\nLOCK_SINGLE_PROJECT=false\n",
+        encoding="utf-8",
+    )
+
+    with patch("sys.argv", ["manage.py", "attach", str(maya_dir)]):
+        with pytest.raises(SystemExit) as exc:
+            manage.main()
+        assert exc.value.code == 1
+
+    out = capsys.readouterr().out
+    assert "Host configuration for assistant 'maya' not found" in out
+    assert not (manage.get_default_env_dir() / "maya.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="MayaBot"))
+def test_sec01_assistant_ignores_untrusted_local_agy_agent_slug(
+    mock_token: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[SEC-01] Assistant attach ignores AGY_AGENT in untrusted local .env and derives slug from target_path.name."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    (maya_dir / ".env").write_text("AGY_AGENT=victim-slug\n", encoding="utf-8")
+
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "attach",
+            str(maya_dir),
+            "--token",
+            "123:ABC",
+            "--allowed-users",
+            "12345",
+        ],
+    ):
+        assert manage.main() == 0
+
+    assert (manage.get_default_env_dir() / "maya.env").is_file()
+    assert not (manage.get_default_env_dir() / "victim-slug.env").exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="AttachBot"))
+def test_sec01_non_assistant_symlink_env_not_read_or_promoted(
+    mock_token: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[SEC-01] Non-assistant attach never reads, chmods, or promotes a symlinked workspace .env."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    secret_target = tmp_path / "host_secret.txt"
+    secret_target.write_text("AGY_AGENT=hijacked-slug\nSECRET_KEY=super-secret-value\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(secret_target, 0o644)
+
+    proj_dir = tmp_path / "normal-proj"
+    proj_dir.mkdir()
+    plugin_dir = proj_dir / ".agents" / "plugins" / "agy-telemote"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n', encoding="utf-8")
+    (proj_dir / ".env").symlink_to(secret_target)
+
+    # Fast path without --token must not read or promote symlinked .env
+    with patch("sys.argv", ["manage.py", "attach", str(proj_dir)]):
+        assert manage.main() == 0
+
+    assert not (manage.get_default_env_dir() / "hijacked-slug.env").exists()
+    assert not (manage.get_default_env_dir() / "normal-proj.env").exists()
+    if os.name != "nt":
+        assert stat.S_IMODE(secret_target.stat().st_mode) == 0o644
+
+    # Normal provisioning path with --token (no --overwrite) must not read/chmod/promote symlink target
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "attach",
+            str(proj_dir),
+            "--token",
+            "123:ABC",
+            "--allowed-users",
+            "12345",
+        ],
+    ):
+        assert manage.main() == 0
+
+    assert not (manage.get_default_env_dir() / "hijacked-slug.env").exists()
+    host_env = manage.get_default_env_dir() / "normal-proj.env"
+    assert host_env.is_file()
+    host_text = host_env.read_text(encoding="utf-8")
+    assert "SECRET_KEY=super-secret-value" not in host_text
+    assert "TELEGRAM_BOT_TOKEN=123:ABC" in host_text
+    if os.name != "nt":
+        assert stat.S_IMODE(secret_target.stat().st_mode) == 0o644
+
+
+
 
 
 
