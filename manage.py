@@ -647,7 +647,33 @@ def write_secure_env_file(target_file: Path, content: str) -> None:
                 pass
 
 
-def cmd_new(args):
+def _run_assistant_audit_or_exit(target_path: Path, *, strict: bool) -> None:
+    """Run Lightweight Native assistant compatibility audit and exit 1 under strict failures."""
+    audit_report = audit_assistant_workspace(target_path)
+    if audit_report.has_failures or audit_report.has_warnings:
+        print(format_audit_report(audit_report, strict=strict))
+    if strict and audit_report.has_failures:
+        sys.exit(1)
+
+
+def _resolve_lock_single_project_line(
+    lock_single_project_arg: bool | None,
+    *,
+    is_assistant: bool,
+) -> str:
+    """Return the LOCK_SINGLE_PROJECT env line when explicitly requested or defaulted for assistants."""
+    if lock_single_project_arg is not None:
+        lock_value: bool | None = lock_single_project_arg
+    elif is_assistant:
+        lock_value = True
+    else:
+        lock_value = None
+    if lock_value is None:
+        return ""
+    return f"LOCK_SINGLE_PROJECT={'true' if lock_value else 'false'}\n"
+
+
+def cmd_new(args: argparse.Namespace) -> int:
     is_interactive = hasattr(sys.stdin, "isatty") and sys.stdin.isatty()
 
     slug = getattr(args, "slug", None)
@@ -799,9 +825,17 @@ def cmd_new(args):
         print(f"Warning: {agy_msg}")
 
     proj_path = _expand_manage_path(project_dir)
+    unres_proj_path = _expand_unres_manage_path(project_dir)
     raw_proj = Path(project_dir).expanduser() if project_dir else proj_path
     if is_dangerous_system_path(raw_proj) or is_dangerous_system_path(proj_path):
         print(f"Error: Target Project directory '{proj_path}' is a protected system directory.")
+        sys.exit(1)
+
+    if is_reserved_hub_directory(proj_path) or is_reserved_hub_directory(unres_proj_path):
+        print(
+            f"Error: Target Project directory '{proj_path}' is a Reserved Hub Directory "
+            "inside an Assistant Hub and cannot be provisioned."
+        )
         sys.exit(1)
 
     create_project_dir = _get_bool_arg(args, "create_project_dir", False)
@@ -846,6 +880,21 @@ def cmd_new(args):
         print(f"Error: Target Project directory '{proj_path}' is not writable.")
         sys.exit(1)
 
+    assistant_flag = _get_bool_arg(args, "assistant", False)
+    strict_flag = _get_bool_arg(args, "strict", False)
+    lock_single_project_arg = _get_optional_bool_arg(args, "lock_single_project", None)
+    is_assistant = assistant_flag or is_lightweight_native_assistant(proj_path)
+
+    if is_assistant:
+        _run_assistant_audit_or_exit(proj_path, strict=strict_flag)
+        local_env_file = proj_path / ".env"
+        if local_env_file.is_file() or local_env_file.is_symlink():
+            print(
+                f"[WARN] Legacy local secret file detected at '{local_env_file}'. "
+                "Assistant workspaces store secrets exclusively in host configuration; "
+                f"please remove '{local_env_file}' manually."
+            )
+
     try:
         ensure_gateway_directory(proj_path)
         print(f"Initialized gateway directory at {proj_path / '.gateway'}")
@@ -853,15 +902,20 @@ def cmd_new(args):
         print(f"Error: Failed to initialize gateway directory at '{proj_path}': {e}")
         sys.exit(1)
 
+    lock_line = _resolve_lock_single_project_line(
+        lock_single_project_arg,
+        is_assistant=is_assistant,
+    )
     env_content = (
         f"TELEGRAM_BOT_TOKEN={token}\n"
         f"PROJECT_DIR={proj_path}\n"
         f"TELEGRAM_ALLOWED_USERS={','.join(str(u) for u in parsed_ids)}\n"
         f"DEFAULT_MODEL={model}\n"
+        f"{lock_line}"
         "ENABLE_VOICE=false\n"
         "LOG_LEVEL=INFO\n"
     )
-    write_secure_env_file(target_env_file, env_content)
+    _write_host_env_or_exit(target_env_file, env_content)
 
     print(f"Created config at {target_env_file}")
 
@@ -1810,6 +1864,34 @@ def cmd_teardown(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_assistant_cli_flags(subparser: argparse.ArgumentParser) -> None:
+    """Register --assistant, mutually exclusive lock flags, and --strict on a provisioning subparser."""
+    subparser.add_argument(
+        "--assistant",
+        action="store_true",
+        help="Treat Target Project as a Lightweight Native assistant workspace",
+    )
+    lock_group = subparser.add_mutually_exclusive_group()
+    lock_group.add_argument(
+        "--lock-single-project",
+        dest="lock_single_project",
+        action="store_true",
+        default=None,
+        help="Lock Gateway to the single Target Project (LOCK_SINGLE_PROJECT=true)",
+    )
+    lock_group.add_argument(
+        "--no-lock-single-project",
+        dest="lock_single_project",
+        action="store_false",
+        help="Disable single-project lock (LOCK_SINGLE_PROJECT=false)",
+    )
+    subparser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail closed on assistant compatibility audit errors",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Multi-Agent Gateway CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1822,6 +1904,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--model", help="Default Model")
     p_new.add_argument("--overwrite", action="store_true", help="Overwrite existing configuration")
     p_new.add_argument("--create-project-dir", action="store_true", help="Create project directory if it does not exist")
+    _add_assistant_cli_flags(p_new)
     p_new.set_defaults(func=cmd_new)
 
     p_attach = subparsers.add_parser("attach", help="Attach a target workspace directory to the host gateway engine")
@@ -1832,22 +1915,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_attach.add_argument("--model", help="Default Model", default=None)
     p_attach.add_argument("--overwrite", action="store_true", help="Overwrite existing configuration and assets")
     p_attach.add_argument("--create-project-dir", action="store_true", help="Create project directory if it does not exist")
-    p_attach.add_argument("--assistant", action="store_true", help="Treat Target Project as a Lightweight Native assistant workspace")
-    attach_lock_group = p_attach.add_mutually_exclusive_group()
-    attach_lock_group.add_argument(
-        "--lock-single-project",
-        dest="lock_single_project",
-        action="store_true",
-        default=None,
-        help="Lock Gateway to the single Target Project (LOCK_SINGLE_PROJECT=true)",
-    )
-    attach_lock_group.add_argument(
-        "--no-lock-single-project",
-        dest="lock_single_project",
-        action="store_false",
-        help="Disable single-project lock (LOCK_SINGLE_PROJECT=false)",
-    )
-    p_attach.add_argument("--strict", action="store_true", help="Fail closed on assistant compatibility audit errors")
+    _add_assistant_cli_flags(p_attach)
     p_attach.set_defaults(func=cmd_attach)
 
     class _SlugAction(argparse.Action):

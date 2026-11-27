@@ -5761,6 +5761,293 @@ def test_err_attach_ln_04_conflicting_lock_flags_fail_at_parse_time(tmp_path):
     assert exc.value.code == 2
 
 
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="MayaBot"))
+def test_wiz_ln_01_new_assistant_warns_non_blocking_and_writes_host_only_env(
+    mock_token, tmp_path, monkeypatch, capsys
+):
+    """[WIZ-LN-01] manage.py new --assistant warns non-blockingly on missing soul rule and writes host-only 0600 .env."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+    monkeypatch.setattr(manage, "verify_agy_binary", lambda path=None: (True, "OK"))
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya", with_soul=False)
+
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "new",
+            "maya",
+            "--token",
+            "123:ABC",
+            "--project-dir",
+            str(maya_dir),
+            "--allowed-users",
+            "12345",
+            "--assistant",
+        ],
+    ):
+        assert manage.main() == 0
+
+    out = capsys.readouterr().out
+    assert "[WARN]" in out
+    assert "02-soul.md" in out
+    assert (maya_dir / ".gateway").is_dir()
+    assert not (maya_dir / ".env").exists()
+
+    host_env = manage.get_default_env_dir() / "maya.env"
+    assert host_env.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(host_env.stat().st_mode) == 0o600
+    host_text = host_env.read_text(encoding="utf-8")
+    assert f"PROJECT_DIR={maya_dir.resolve()}" in host_text
+    assert "LOCK_SINGLE_PROJECT=true" in host_text
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="ProjBot"))
+def test_edge_wiz_ln_01_lock_flags_ordinary_and_assistant_no_lock(
+    mock_token, tmp_path, monkeypatch, capsys
+):
+    """[EDGE-WIZ-LN-01] --lock-single-project sets true on ordinary project; --assistant --no-lock-single-project sets false while running audit."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+    monkeypatch.setattr(manage, "verify_agy_binary", lambda path=None: (True, "OK"))
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    ordinary_dir = tmp_path / "projects" / "app"
+    ordinary_dir.mkdir(parents=True)
+
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "new",
+            "app",
+            "--token",
+            "123:ABC",
+            "--project-dir",
+            str(ordinary_dir),
+            "--allowed-users",
+            "12345",
+            "--lock-single-project",
+        ],
+    ):
+        assert manage.main() == 0
+
+    app_env = manage.get_default_env_dir() / "app.env"
+    assert app_env.is_file()
+    assert "LOCK_SINGLE_PROJECT=true" in app_env.read_text(encoding="utf-8")
+    assert not (ordinary_dir / ".env").exists()
+    capsys.readouterr()
+
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya", with_soul=False)
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "new",
+            "maya",
+            "--token",
+            "456:DEF",
+            "--project-dir",
+            str(maya_dir),
+            "--allowed-users",
+            "12345",
+            "--assistant",
+            "--no-lock-single-project",
+        ],
+    ):
+        assert manage.main() == 0
+
+    maya_out = capsys.readouterr().out
+    assert "[WARN]" in maya_out
+    assert not (maya_dir / ".env").exists()
+    maya_env = manage.get_default_env_dir() / "maya.env"
+    assert maya_env.is_file()
+    assert "LOCK_SINGLE_PROJECT=false" in maya_env.read_text(encoding="utf-8")
+
+
+@patch("manage.run_systemctl")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="GuardBot"))
+def test_err_wiz_ln_01_reserved_hub_dirs_and_strict_audit_fail_closed(
+    mock_token, mock_systemctl, tmp_path, monkeypatch, capsys
+):
+    """[ERR-WIZ-LN-01] Reserved Hub Directories and --assistant --strict audit failures abort with code 1 before any mutations."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+    monkeypatch.setattr(manage, "verify_agy_binary", lambda path=None: (True, "OK"))
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    hub_dir = tmp_path / "hub"
+    shared_dir = hub_dir / "shared"
+    exchange_dir = hub_dir / "exchange"
+    shared_dir.mkdir(parents=True)
+    exchange_dir.mkdir(parents=True)
+    (shared_dir / "USER.md").write_text("# User\n", encoding="utf-8")
+
+    alias_shared = hub_dir / "alias-shared"
+    alias_shared.symlink_to(shared_dir, target_is_directory=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    ext_shared = outside_dir / "ext-shared"
+    ext_shared.symlink_to(shared_dir, target_is_directory=True)
+
+    for idx, target in enumerate([shared_dir, exchange_dir, alias_shared, ext_shared, shared_dir / "new-sub"]):
+        slug = f"bad-hub-{idx}"
+        argv = [
+            "manage.py",
+            "new",
+            slug,
+            "--token",
+            "123:ABC",
+            "--project-dir",
+            str(target),
+            "--allowed-users",
+            "12345",
+        ]
+        if target.name == "new-sub":
+            argv.append("--create-project-dir")
+        with patch("sys.argv", argv):
+            with pytest.raises(SystemExit) as exc:
+                manage.main()
+            assert exc.value.code == 1
+
+        out = capsys.readouterr().out
+        assert "Reserved Hub Directory" in out
+        assert not (target / ".gateway").exists()
+        assert not (manage.get_default_env_dir() / f"{slug}.env").exists()
+        if target.name == "new-sub":
+            assert not target.exists()
+
+    broken_dir = _scaffold_assistant_project(hub_dir, "broken", with_git=False)
+    (broken_dir / "AGENTS.md").unlink()
+
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "new",
+            "broken",
+            "--token",
+            "123:ABC",
+            "--project-dir",
+            str(broken_dir),
+            "--allowed-users",
+            "12345",
+            "--assistant",
+            "--strict",
+        ],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            manage.main()
+        assert exc.value.code == 1
+
+    strict_out = capsys.readouterr().out
+    assert "[FAIL]" in strict_out
+    assert not (broken_dir / ".gateway").exists()
+    assert not (broken_dir / ".env").exists()
+    assert not (manage.get_default_env_dir() / "broken.env").exists()
+    assert not any(call.args and call.args[0] in ("enable", "start") for call in mock_systemctl.call_args_list)
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="SysBot"))
+def test_err_wiz_ln_02_conflicting_lock_flags_and_unavailable_systemctl(
+    mock_token, tmp_path, monkeypatch, capsys
+):
+    """[ERR-WIZ-LN-02] Conflicting lock flags fail with SystemExit(2); unavailable/failing systemctl warns and exits 0 while persisting host .env."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(manage, "verify_agy_binary", lambda path=None: (True, "OK"))
+    monkeypatch.setattr(manage.sys.stdin, "isatty", lambda: False)
+
+    hub_dir = tmp_path / "hub"
+    uncreated_dir = hub_dir / "never-touched"
+    parser = manage.build_parser()
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(
+            [
+                "new",
+                "maya",
+                "--token",
+                "123:ABC",
+                "--project-dir",
+                str(uncreated_dir),
+                "--allowed-users",
+                "12345",
+                "--lock-single-project",
+                "--no-lock-single-project",
+            ]
+        )
+    assert exc.value.code == 2
+    assert not uncreated_dir.exists()
+    assert not (manage.get_default_env_dir() / "maya.env").exists()
+
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: False)
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "new",
+            "maya",
+            "--token",
+            "123:ABC",
+            "--project-dir",
+            str(maya_dir),
+            "--allowed-users",
+            "12345",
+            "--assistant",
+        ],
+    ):
+        assert manage.main() == 0
+
+    out_unavail = capsys.readouterr().out
+    assert "warning" in out_unavail.lower()
+    assert "systemd" in out_unavail.lower()
+    assert not (maya_dir / ".env").exists()
+    maya_env = manage.get_default_env_dir() / "maya.env"
+    assert maya_env.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(maya_env.stat().st_mode) == 0o600
+    assert "LOCK_SINGLE_PROJECT=true" in maya_env.read_text(encoding="utf-8")
+
+    maya2_dir = _scaffold_assistant_project(hub_dir, "maya2")
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+
+    def fail_systemctl(action: str, slug: str, check: bool = True):
+        raise subprocess.CalledProcessError(1, ["systemctl", "--user", action, f"agy-telemote@{slug}"], stderr="bus error")
+
+    monkeypatch.setattr(manage, "run_systemctl", fail_systemctl)
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "new",
+            "maya2",
+            "--token",
+            "123:ABC",
+            "--project-dir",
+            str(maya2_dir),
+            "--allowed-users",
+            "12345",
+            "--assistant",
+        ],
+    ):
+        assert manage.main() == 0
+
+    out_fail = capsys.readouterr().out
+    assert "warning" in out_fail.lower()
+    assert "systemd" in out_fail.lower()
+    assert not (maya2_dir / ".env").exists()
+    maya2_env = manage.get_default_env_dir() / "maya2.env"
+    assert maya2_env.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(maya2_env.stat().st_mode) == 0o600
+    assert "LOCK_SINGLE_PROJECT=true" in maya2_env.read_text(encoding="utf-8")
+
+
 
 
 
