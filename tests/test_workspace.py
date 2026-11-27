@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 import os
 from pathlib import Path
 import socket
@@ -6,14 +7,20 @@ import unicodedata
 
 import pytest
 from src import config
+from src.identity import AgentProfile
 from src.workspace import (
+    RESERVED_HUB_DIRECTORIES,
+    HubAssistantEntry,
     PendingBindRequest,
     PendingBindTracker,
     ResolvedWorkspace,
     WorkspaceContainmentError,
     ensure_project_gateway_gitignore,
     get_allowed_containment_roots,
+    is_assistant_hub,
+    is_reserved_hub_directory,
     is_workspace_contained,
+    list_hub_assistants,
     resolve_workspace_target,
 )
 
@@ -1006,6 +1013,256 @@ def test_ensure_project_gateway_gitignore_UPLOAD_03_nonexistent_project_director
 
 setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_nonexistent_project_directory_logs_warning, "UPLOAD-03", True)
 setattr(test_ensure_project_gateway_gitignore_UPLOAD_03_nonexistent_project_directory_logs_warning, "UPLOAD_03", True)
+
+
+def _write_identity_rule(assistant_dir: Path, name: str, role: str, emoji: str) -> None:
+    rules_dir = assistant_dir / ".agents" / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    (rules_dir / "01-identity.md").write_text(
+        f"---\ntrigger: always_on\n---\n- Name: {name}\n- Role: {role}\n- Emoji: {emoji}\n",
+        encoding="utf-8",
+    )
+
+
+def test_hub_jail_01_structural_hub_detection_and_assistant_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[HUB-JAIL-01] Structural Assistant Hub detection identifies hubs and lists valid assistants excluding Reserved Hub Directories."""
+    hub_root = tmp_path / "my-assistants"
+    (hub_root / "shared").mkdir(parents=True)
+    (hub_root / "shared" / "USER.md").write_text("# User Profile\n", encoding="utf-8")
+    (hub_root / "exchange").mkdir(parents=True)
+    (hub_root / ".git").mkdir(parents=True)
+    (hub_root / "README.md").write_text("# My Assistants Hub\n", encoding="utf-8")
+
+    maya_dir = hub_root / "maya"
+    _write_identity_rule(maya_dir, name="Maya", role="Operations Strategist", emoji="🧭")
+
+    dev_dir = hub_root / "dev-buddy"
+    _write_identity_rule(dev_dir, name="Dev Buddy", role="Systems Engineer", emoji="🛠️")
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", hub_root)
+    monkeypatch.setattr(config, "ASSISTANT_HUB_ROOT", None)
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+
+    assert RESERVED_HUB_DIRECTORIES == frozenset({"shared", "exchange"})
+    assert is_assistant_hub(hub_root) is True
+
+    entries = list_hub_assistants(hub_root)
+    assert [e.slug for e in entries] == ["dev-buddy", "maya"]
+    assert all(isinstance(e, HubAssistantEntry) for e in entries)
+
+    dev_entry, maya_entry = entries
+    assert dev_entry.path == dev_dir.resolve()
+    assert isinstance(dev_entry.profile, AgentProfile)
+    assert dev_entry.profile.name == "Dev Buddy"
+    assert dev_entry.profile.archetype == "Systems Engineer"
+    assert dev_entry.profile.emoji == "🛠️"
+    assert dev_entry.profile.source == "identity_rule"
+
+    assert maya_entry.path == maya_dir.resolve()
+    assert isinstance(maya_entry.profile, AgentProfile)
+    assert maya_entry.profile.name == "Maya"
+    assert maya_entry.profile.archetype == "Operations Strategist"
+    assert maya_entry.profile.emoji == "🧭"
+    assert maya_entry.profile.source == "identity_rule"
+
+    # Frozen dataclass check
+    with pytest.raises(AttributeError):
+        maya_entry.slug = "mutated"  # type: ignore[misc]
+
+
+setattr(test_hub_jail_01_structural_hub_detection_and_assistant_discovery, "HUB-JAIL-01", True)
+setattr(test_hub_jail_01_structural_hub_detection_and_assistant_discovery, "HUB_JAIL_01", True)
+
+
+def test_edge_hub_jail_01_non_hub_coding_repos_named_shared_or_exchange_remain_bindable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-HUB-JAIL-01] Non-hub coding repositories named shared or exchange remain bindable when no Assistant Hub marker exists."""
+    coding_root = tmp_path / "coding-repos"
+    shared_repo = coding_root / "shared"
+    exchange_repo = coding_root / "exchange"
+    shared_repo.mkdir(parents=True)
+    exchange_repo.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", coding_root)
+    monkeypatch.setattr(config, "ASSISTANT_HUB_ROOT", None)
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+
+    assert is_assistant_hub(coding_root) is False
+    assert is_reserved_hub_directory(shared_repo) is False
+    assert is_reserved_hub_directory(exchange_repo) is False
+    assert is_reserved_hub_directory(shared_repo, hub_root=coding_root) is False
+
+    res_shared = resolve_workspace_target("shared")
+    assert res_shared.path == shared_repo.resolve()
+    assert res_shared.matched_root == coding_root.resolve()
+    assert res_shared.exists is True
+
+    res_exchange = resolve_workspace_target("exchange")
+    assert res_exchange.path == exchange_repo.resolve()
+    assert res_exchange.matched_root == coding_root.resolve()
+    assert res_exchange.exists is True
+
+    assert is_workspace_contained(shared_repo) is True
+    assert is_workspace_contained(exchange_repo) is True
+
+
+setattr(test_edge_hub_jail_01_non_hub_coding_repos_named_shared_or_exchange_remain_bindable, "EDGE-HUB-JAIL-01", True)
+setattr(test_edge_hub_jail_01_non_hub_coding_repos_named_shared_or_exchange_remain_bindable, "EDGE_HUB_JAIL_01", True)
+
+
+def test_edge_hub_jail_02_explicit_assistant_hub_root_or_exchange_dir_activates_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-HUB-JAIL-02] Explicit ASSISTANT_HUB_ROOT or EXCHANGE_DIR activates Assistant Hub guards even before shared/USER.md exists."""
+    allowed_parent = tmp_path / "srv"
+    custom_hub = allowed_parent / "custom-hub"
+    (custom_hub / "shared").mkdir(parents=True)
+    (custom_hub / "exchange").mkdir(parents=True)
+    alias_exchange = custom_hub / "alias-exchange"
+    alias_exchange.symlink_to(custom_hub / "exchange")
+
+    other_ws = tmp_path / "other-ws"
+    other_ws.mkdir(parents=True)
+
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", other_ws)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", (allowed_parent,))
+
+    # Mode A: Explicit ASSISTANT_HUB_ROOT without shared/USER.md
+    monkeypatch.setattr(config, "ASSISTANT_HUB_ROOT", custom_hub)
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+
+    assert is_assistant_hub(custom_hub) is True
+    for blocked in (
+        str(custom_hub / "shared"),
+        str(custom_hub / "exchange"),
+        str(alias_exchange),
+    ):
+        with pytest.raises(WorkspaceContainmentError):
+            resolve_workspace_target(blocked)
+        assert is_workspace_contained(blocked) is False
+
+    # Mode B: Explicit EXCHANGE_DIR whose basename is "exchange" without shared/USER.md
+    monkeypatch.setattr(config, "ASSISTANT_HUB_ROOT", None)
+    monkeypatch.setattr(config, "EXCHANGE_DIR", custom_hub / "exchange")
+
+    assert is_assistant_hub(custom_hub) is True
+    for blocked in (
+        str(custom_hub / "shared"),
+        str(custom_hub / "exchange"),
+        str(alias_exchange),
+    ):
+        with pytest.raises(WorkspaceContainmentError):
+            resolve_workspace_target(blocked)
+        assert is_workspace_contained(blocked) is False
+
+    # Mode C: Symlinked hub root path comparison and non-"exchange" EXCHANGE_DIR basename
+    hub_symlink = tmp_path / "hub-link"
+    hub_symlink.symlink_to(custom_hub)
+    assert is_assistant_hub(hub_symlink) is True
+
+    monkeypatch.setattr(config, "EXCHANGE_DIR", custom_hub / "custom-outbox")
+    assert is_assistant_hub(custom_hub) is False
+
+
+setattr(test_edge_hub_jail_02_explicit_assistant_hub_root_or_exchange_dir_activates_guard, "EDGE-HUB-JAIL-02", True)
+setattr(test_edge_hub_jail_02_explicit_assistant_hub_root_or_exchange_dir_activates_guard, "EDGE_HUB_JAIL_02", True)
+
+
+def test_err_hub_jail_01_reserved_hub_directories_descendants_and_aliases_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ERR-HUB-JAIL-01] Reserved Hub Directories, nested descendants, and symlink aliases inside an Assistant Hub raise WorkspaceContainmentError."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True)
+    hub_root = fake_home / "my-assistants"
+    (hub_root / "shared" / "knowledge").mkdir(parents=True)
+    (hub_root / "shared" / "USER.md").write_text("# User\n", encoding="utf-8")
+    (hub_root / "exchange" / "drafts").mkdir(parents=True)
+    (hub_root / "maya").mkdir(parents=True)
+    (hub_root / "alias-shared").symlink_to(hub_root / "shared")
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", hub_root)
+    monkeypatch.setattr(config, "ASSISTANT_HUB_ROOT", None)
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+
+    blocked_inputs = [
+        "shared",
+        "exchange",
+        "shared/knowledge",
+        "exchange/drafts",
+        "alias-shared",
+        "~/my-assistants/shared",
+    ]
+    for target in blocked_inputs:
+        with pytest.raises(WorkspaceContainmentError, match="Reserved Hub Directory"):
+            resolve_workspace_target(target)
+        assert is_workspace_contained(target) is False
+
+    # Valid assistant inside the same hub remains bindable
+    res_maya = resolve_workspace_target("maya")
+    assert res_maya.path == (hub_root / "maya").resolve()
+    assert is_workspace_contained("maya") is True
+
+    # Direct helper checks
+    assert is_reserved_hub_directory(hub_root / "shared") is True
+    assert is_reserved_hub_directory(hub_root / "exchange" / "drafts") is True
+    assert is_reserved_hub_directory(hub_root / "alias-shared") is True
+    assert is_reserved_hub_directory(hub_root / "shared" / "knowledge", hub_root=hub_root) is True
+    assert is_reserved_hub_directory(hub_root / "maya", hub_root=hub_root) is False
+
+
+setattr(test_err_hub_jail_01_reserved_hub_directories_descendants_and_aliases_rejected, "ERR-HUB-JAIL-01", True)
+setattr(test_err_hub_jail_01_reserved_hub_directories_descendants_and_aliases_rejected, "ERR_HUB_JAIL_01", True)
+
+
+def test_err_hub_jail_02_list_hub_assistants_degrades_safely_on_broken_links_vanished_and_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """[ERR-HUB-JAIL-02] Broken symlinks, mid-scan vanished dirs, and PermissionError on hub_root degrade safely in list_hub_assistants."""
+    import logging
+
+    hub_root = tmp_path / "assistants-hub"
+    (hub_root / "shared").mkdir(parents=True)
+    (hub_root / "shared" / "USER.md").write_text("# User\n", encoding="utf-8")
+    (hub_root / "maya").mkdir(parents=True)
+    (hub_root / "vanished").mkdir(parents=True)
+    (hub_root / "broken-link").symlink_to(hub_root / "does-not-exist")
+    (hub_root / "alias-shared").symlink_to(hub_root / "shared")
+
+    orig_is_dir = Path.is_dir
+
+    def flaky_is_dir(self: Path) -> bool:
+        if self.name == "vanished":
+            raise FileNotFoundError(f"Directory disappeared mid-scan: {self}")
+        return orig_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", flaky_is_dir)
+    entries = list_hub_assistants(hub_root)
+    assert [e.slug for e in entries] == ["maya"]
+
+    # PermissionError scanning hub_root logs warning and returns []
+    def denied_iterdir(self: Path) -> Iterator[Path]:
+        if self == hub_root.resolve():
+            raise PermissionError(f"Permission denied: {self}")
+        return iter(())
+
+    monkeypatch.setattr(Path, "iterdir", denied_iterdir)
+    with caplog.at_level(logging.WARNING):
+        empty_entries = list_hub_assistants(hub_root)
+
+    assert empty_entries == []
+    assert "Permission denied" in caplog.text
+
+
+setattr(test_err_hub_jail_02_list_hub_assistants_degrades_safely_on_broken_links_vanished_and_permission_error, "ERR-HUB-JAIL-02", True)
+setattr(test_err_hub_jail_02_list_hub_assistants_degrades_safely_on_broken_links_vanished_and_permission_error, "ERR_HUB_JAIL_02", True)
+
 
 
 

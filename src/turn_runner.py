@@ -171,6 +171,7 @@ def extract_artifact_candidate_path(parameters: dict[str, Any]) -> str | None:
 def is_deliverable_artifact(
     file_path: str | Path,
     parameters: dict[str, Any] | None = None,
+    working_dir: str | Path | None = None,
 ) -> bool:
     params = parameters or {}
     if params.get("ArtifactMetadata"):
@@ -180,6 +181,13 @@ def is_deliverable_artifact(
     ext = p.suffix.lower()
     parts = p.parts
     is_artifact_dir = ".scratch" in parts or (".gemini" in parts and "brain" in parts)
+    if not is_artifact_dir:
+        try:
+            p_resolved = p.resolve()
+        except (OSError, ValueError, RuntimeError):
+            p_resolved = None
+        if p_resolved is not None and _is_in_safe_exchange_dir(p_resolved, working_dir=working_dir):
+            is_artifact_dir = True
 
     if ext in SOURCE_CODE_EXTENSIONS:
         if not is_artifact_dir:
@@ -193,6 +201,187 @@ def is_deliverable_artifact(
     return False
 
 
+def _is_in_safe_exchange_dir(
+    resolved_file: Path,
+    working_dir: str | Path | None = None,
+) -> bool:
+    """Return True if resolved_file resides inside a validated Exchange Directory."""
+    exchange_root: Optional[Path] = None
+    if working_dir is not None:
+        try:
+            exchange_root = _resolve_safe_exchange_root(Path(working_dir).resolve())
+        except (OSError, ValueError, RuntimeError):
+            return False
+    else:
+        explicit_exchange = getattr(config, "EXCHANGE_DIR", None)
+        if explicit_exchange is not None:
+            if not isinstance(explicit_exchange, (str, Path)):
+                return False
+            exchange_root = _validate_exchange_candidate(
+                Path(explicit_exchange),
+                resolved_file.parent,
+                require_existing_dir=False,
+            )
+        else:
+            explicit_hub = getattr(config, "ASSISTANT_HUB_ROOT", None)
+            hub_root_resolved: Optional[Path] = None
+            if isinstance(explicit_hub, (str, Path)):
+                try:
+                    hub_root_resolved = Path(explicit_hub).resolve()
+                except (OSError, ValueError, RuntimeError):
+                    hub_root_resolved = None
+            for ancestor in resolved_file.parents:
+                if ancestor.name == "exchange" and ancestor.parent != ancestor:
+                    is_hub_exchange = hub_root_resolved is not None and ancestor.parent == hub_root_resolved
+                    if not is_hub_exchange:
+                        try:
+                            is_hub_exchange = (ancestor.parent / "shared" / "USER.md").is_file()
+                        except OSError:
+                            is_hub_exchange = False
+                    if is_hub_exchange:
+                        exchange_root = _validate_exchange_candidate(
+                            ancestor,
+                            resolved_file.parent,
+                            require_existing_dir=True,
+                        )
+                    break
+
+    return (
+        exchange_root is not None
+        and resolved_file != exchange_root
+        and resolved_file.is_relative_to(exchange_root)
+    )
+
+
+def _is_verified_assistant_hub_workspace(working_path: Path) -> bool:
+    """Return True when working_path belongs to a verified Assistant Hub."""
+    try:
+        if (working_path / ".agents" / "rules" / "03-handoff.md").is_file():
+            return True
+    except OSError:
+        pass
+    parent = working_path.parent
+    if parent != working_path:
+        try:
+            if (parent / "shared" / "USER.md").is_file():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _is_inside_detected_hub_shared(target: Path, working_path: Path) -> bool:
+    """Return True if target is at or beneath a detected Assistant Hub shared/ directory."""
+    hub_candidates: list[Path] = []
+    explicit_hub = getattr(config, "ASSISTANT_HUB_ROOT", None)
+    if isinstance(explicit_hub, (str, Path)):
+        try:
+            hub_candidates.append(Path(explicit_hub).resolve())
+        except (OSError, ValueError, RuntimeError):
+            pass
+    if _is_verified_assistant_hub_workspace(working_path) and working_path.parent != working_path:
+        hub_candidates.append(working_path.parent)
+
+    for hub_root in hub_candidates:
+        shared_dir = hub_root / "shared"
+        shared_roots = [shared_dir]
+        try:
+            shared_roots.append(shared_dir.resolve())
+        except (OSError, ValueError, RuntimeError):
+            pass
+        for sr in shared_roots:
+            try:
+                if target == sr or target.is_relative_to(sr):
+                    return True
+            except ValueError:
+                pass
+
+    for ancestor in (target, *target.parents):
+        if ancestor.name == "shared":
+            try:
+                if (ancestor / "USER.md").is_file():
+                    return True
+            except OSError:
+                pass
+
+    return False
+
+
+def _validate_exchange_candidate(
+    raw_exchange: Path,
+    working_path: Path,
+    *,
+    require_existing_dir: bool,
+) -> Optional[Path]:
+    try:
+        if raw_exchange.is_symlink() and not raw_exchange.exists():
+            logger.warning(
+                "Security warning: Broken symbolic link for Exchange Directory rejected: %s",
+                raw_exchange,
+            )
+            return None
+        if require_existing_dir and not raw_exchange.exists():
+            return None
+        resolved_exchange = raw_exchange.resolve()
+        if require_existing_dir and not resolved_exchange.is_dir():
+            return None
+        if raw_exchange.exists() and not resolved_exchange.is_dir():
+            logger.warning(
+                "Security warning: Exchange Directory path is not a directory: %s",
+                resolved_exchange,
+            )
+            return None
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.warning(
+            "Security warning: Failed to resolve Exchange Directory %s: %s",
+            raw_exchange,
+            exc,
+        )
+        return None
+
+    if config.is_dangerous_system_path(raw_exchange) or config.is_dangerous_system_path(resolved_exchange):
+        logger.warning(
+            "Security warning: Exchange Directory resolves into protected system root: %s",
+            resolved_exchange,
+        )
+        return None
+
+    if _is_inside_detected_hub_shared(raw_exchange, working_path) or _is_inside_detected_hub_shared(
+        resolved_exchange, working_path
+    ):
+        logger.warning(
+            "Security warning: Exchange Directory resolves into Assistant Hub shared/ directory: %s",
+            resolved_exchange,
+        )
+        return None
+
+    return resolved_exchange
+
+
+def _resolve_safe_exchange_root(working_path: Path) -> Optional[Path]:
+    """Resolve the active Exchange Directory via explicit EXCHANGE_DIR or verified hub sibling discovery."""
+    explicit_exchange = getattr(config, "EXCHANGE_DIR", None)
+    if explicit_exchange is not None:
+        if not isinstance(explicit_exchange, (str, Path)):
+            logger.warning("Security warning: Invalid config.EXCHANGE_DIR type: %r", explicit_exchange)
+            return None
+        return _validate_exchange_candidate(
+            Path(explicit_exchange),
+            working_path,
+            require_existing_dir=False,
+        )
+
+    if _is_verified_assistant_hub_workspace(working_path) and working_path.parent != working_path:
+        sibling_exchange = working_path.parent / "exchange"
+        return _validate_exchange_candidate(
+            sibling_exchange,
+            working_path,
+            require_existing_dir=True,
+        )
+
+    return None
+
+
 def resolve_and_validate_artifact_path(
     candidate: str | Path,
     working_dir: str | Path,
@@ -203,7 +392,9 @@ def resolve_and_validate_artifact_path(
         return None
 
     if candidate_str.startswith("file://"):
-        candidate_str = unquote(urlparse(candidate_str).path)
+        candidate_str = unquote(urlparse(candidate_str).path).strip()
+        if not candidate_str:
+            return None
 
     candidate_str = candidate_str.replace("\\", "/")
     unquoted = unquote(candidate_str)
@@ -215,11 +406,15 @@ def resolve_and_validate_artifact_path(
     try:
         candidate_path = Path(unquoted)
         working_path = Path(working_dir).resolve()
-        if candidate_path.is_absolute():
-            resolved_path = candidate_path.resolve()
-        else:
-            resolved_path = (working_path / candidate_path).resolve()
-    except (ValueError, OSError) as exc:
+        raw_candidate = candidate_path if candidate_path.is_absolute() else (working_path / candidate_path)
+        if raw_candidate.is_symlink() and not raw_candidate.exists():
+            logger.warning(
+                "Security warning: Broken symbolic link rejected in artifact path: %s",
+                raw_candidate,
+            )
+            return None
+        resolved_path = raw_candidate.resolve()
+    except (ValueError, OSError, RuntimeError) as exc:
         logger.warning(
             "Security warning: Failed to resolve artifact path %r: %s",
             candidate_str,
@@ -255,6 +450,15 @@ def resolve_and_validate_artifact_path(
                 break
         except (ValueError, AttributeError):
             pass
+
+    if not is_allowed:
+        exchange_root = _resolve_safe_exchange_root(working_path)
+        if (
+            exchange_root is not None
+            and resolved_path != exchange_root
+            and resolved_path.is_relative_to(exchange_root)
+        ):
+            is_allowed = True
 
     if not is_allowed:
         logger.warning(
@@ -1309,7 +1513,7 @@ class TurnRunner:
             for art in sess.artifacts:
                 if art and isinstance(art, (str, Path)):
                     p = resolve_and_validate_artifact_path(art, working_dir)
-                    if p is not None and is_deliverable_artifact(p):
+                    if p is not None and is_deliverable_artifact(p, working_dir=working_dir):
                         candidate_artifacts.add(p)
 
         last_action_name = ""
@@ -1495,7 +1699,9 @@ class TurnRunner:
                         candidate_str = extract_artifact_candidate_path(params)
                         if candidate_str:
                             resolved_file = resolve_and_validate_artifact_path(candidate_str, working_dir)
-                            if resolved_file is not None and is_deliverable_artifact(resolved_file, params):
+                            if resolved_file is not None and is_deliverable_artifact(
+                                resolved_file, params, working_dir=working_dir
+                            ):
                                 candidate_artifacts.add(resolved_file)
                                 await _forward_artifact(resolved_file)
 
@@ -1562,7 +1768,9 @@ class TurnRunner:
                         for art in res_artifacts:
                             if art and isinstance(art, (str, Path)):
                                 resolved_file = resolve_and_validate_artifact_path(art, working_dir)
-                                if resolved_file is not None and is_deliverable_artifact(resolved_file):
+                                if resolved_file is not None and is_deliverable_artifact(
+                                    resolved_file, working_dir=working_dir
+                                ):
                                     candidate_artifacts.add(resolved_file)
                     resp_text = res.get("response", "")
                     status = res.get("status", "SUCCESS")

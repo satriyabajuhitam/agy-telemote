@@ -9,6 +9,7 @@ from typing import Any, Callable, Optional
 import unicodedata
 
 from src import config
+from src.identity import AgentProfile, parse_agent_profile
 
 logger = logging.getLogger("agy-telemote")
 
@@ -29,6 +30,15 @@ PROTECTED_SYSTEM_ROOTS = frozenset(
         Path("/var"),
     }
 )
+
+RESERVED_HUB_DIRECTORIES: frozenset[str] = frozenset({"shared", "exchange"})
+
+
+@dataclass(frozen=True)
+class HubAssistantEntry:
+    slug: str
+    path: Path
+    profile: AgentProfile
 
 
 class WorkspaceContainmentError(Exception):
@@ -250,6 +260,147 @@ def _is_protected_system_path(resolved: Path, allowed_roots: list[Path]) -> bool
     return False
 
 
+def _safe_normalize_path(p: Path | str) -> Optional[Path]:
+    if not isinstance(p, (Path, str)):
+        return None
+    raw = unicodedata.normalize("NFC", str(p).strip())
+    if not raw or "\x00" in raw:
+        return None
+    try:
+        normalized = _normalize_root(raw)
+    except (OSError, RuntimeError, ValueError, KeyError):
+        return None
+    if str(normalized).startswith("~"):
+        return None
+    return normalized
+
+
+def _configured_hub_roots() -> tuple[Path, ...]:
+    """Return canonical hub root paths from config.ASSISTANT_HUB_ROOT and config.EXCHANGE_DIR."""
+    hub_roots: list[Path] = []
+    raw_hub_root = getattr(config, "ASSISTANT_HUB_ROOT", None)
+    if raw_hub_root is not None:
+        normalized_hub = _safe_normalize_path(raw_hub_root)
+        if normalized_hub is not None and normalized_hub not in hub_roots:
+            hub_roots.append(normalized_hub)
+
+    raw_exchange_dir = getattr(config, "EXCHANGE_DIR", None)
+    if isinstance(raw_exchange_dir, (Path, str)):
+        raw_exchange_str = unicodedata.normalize("NFC", str(raw_exchange_dir).strip())
+        if raw_exchange_str and "\x00" not in raw_exchange_str:
+            raw_exchange_path = Path(raw_exchange_str)
+            if raw_exchange_path.name == "exchange":
+                parent_hub = _safe_normalize_path(raw_exchange_path.parent)
+                if (
+                    parent_hub is not None
+                    and parent_hub != Path(parent_hub.anchor)
+                    and parent_hub not in hub_roots
+                ):
+                    hub_roots.append(parent_hub)
+    return tuple(hub_roots)
+
+
+def is_assistant_hub(root_path: Path | str) -> bool:
+    """Return True if root_path is structurally or explicitly configured as an Assistant Hub."""
+    resolved_root = _safe_normalize_path(root_path)
+    if resolved_root is None:
+        return False
+
+    if resolved_root in _configured_hub_roots():
+        return True
+
+    try:
+        return (resolved_root / "shared" / "USER.md").is_file()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _has_reserved_hub_ancestor(path: Path) -> bool:
+    """Return True if path or any of its ancestors is a Reserved Hub Directory of a detected hub."""
+    for ancestor in (path, *path.parents):
+        if (
+            ancestor.name in RESERVED_HUB_DIRECTORIES
+            and ancestor.parent != ancestor
+            and is_assistant_hub(ancestor.parent)
+        ):
+            return True
+    return False
+
+
+def is_reserved_hub_directory(
+    target_path: Path | str,
+    hub_root: Optional[Path | str] = None,
+) -> bool:
+    """Return True if target_path resolves to a Reserved Hub Directory or descendant inside an Assistant Hub."""
+    if not isinstance(target_path, (Path, str)):
+        return False
+    raw_target = unicodedata.normalize("NFC", str(target_path).strip())
+    if not raw_target or "\x00" in raw_target:
+        return False
+
+    if hub_root is not None:
+        resolved_hub = _safe_normalize_path(hub_root)
+        if resolved_hub is None or not is_assistant_hub(resolved_hub):
+            return False
+        if raw_target.startswith("~") or Path(raw_target).is_absolute():
+            resolved_target = _safe_normalize_path(raw_target)
+        else:
+            resolved_target = _safe_normalize_path(resolved_hub / raw_target)
+        if resolved_target is None or not resolved_target.is_relative_to(resolved_hub):
+            return False
+        rel = resolved_target.relative_to(resolved_hub)
+        return bool(rel.parts) and rel.parts[0] in RESERVED_HUB_DIRECTORIES
+
+    resolved_target = _safe_normalize_path(raw_target)
+    if resolved_target is None:
+        return False
+    return _has_reserved_hub_ancestor(resolved_target)
+
+
+def list_hub_assistants(hub_root: Path | str) -> list[HubAssistantEntry]:
+    """Discover valid assistant subdirectories inside an Assistant Hub, sorted deterministically."""
+    resolved_hub = _safe_normalize_path(hub_root)
+    if resolved_hub is None:
+        logger.warning("Cannot resolve Assistant Hub root %r", hub_root)
+        return []
+
+    try:
+        children = list(resolved_hub.iterdir())
+    except (PermissionError, OSError) as exc:
+        logger.warning("Failed to scan Assistant Hub directory %s: %s", resolved_hub, exc)
+        return []
+
+    entries: list[HubAssistantEntry] = []
+    for child in children:
+        slug = child.name
+        if not slug or slug.startswith(".") or slug in RESERVED_HUB_DIRECTORIES:
+            continue
+        try:
+            if not child.is_dir():
+                continue
+            resolved_child = child.resolve(strict=True)
+            if not resolved_child.is_dir():
+                continue
+            if (
+                resolved_child.parent == resolved_hub
+                and resolved_child.name in RESERVED_HUB_DIRECTORIES
+            ) or is_reserved_hub_directory(resolved_child):
+                continue
+            profile = parse_agent_profile(resolved_child)
+        except (FileNotFoundError, PermissionError, OSError):
+            continue
+        entries.append(
+            HubAssistantEntry(
+                slug=slug,
+                path=resolved_child,
+                profile=profile,
+            )
+        )
+
+    entries.sort(key=lambda entry: (entry.slug.lower(), entry.slug))
+    return entries
+
+
 def get_allowed_containment_roots(
     workspace_root: Optional[Path | str] = None,
     allowed_roots: Optional[Iterable[Path | str]] = None,
@@ -434,6 +585,12 @@ def resolve_workspace_target(
         raise WorkspaceContainmentError(
             f"Target path '{candidate}' (resolved: '{resolved_path}') is outside allowed workspace containment roots "
             f"(WORKSPACE_ROOT: {ws_root}, ALLOWED_WORKSPACE_ROOTS: {allowed_list}, PROJECT_DIR: {home_anchor})"
+        )
+
+    if is_reserved_hub_directory(resolved_path) or _has_reserved_hub_ancestor(candidate):
+        raise WorkspaceContainmentError(
+            f"Target path '{resolved_path}' is a Reserved Hub Directory inside an Assistant Hub "
+            f"and cannot be bound as a workspace"
         )
 
     exists = resolved_path.is_dir()

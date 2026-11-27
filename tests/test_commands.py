@@ -13077,3 +13077,581 @@ setattr(
     "ERR_NEWDIR_03",
     True,
 )
+
+
+@pytest.mark.asyncio
+async def test_scenario_hub_bind_01_bare_bind_assistant_discovery(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[HUB-BIND-01] Bare /bind in an Assistant Hub appends Available Assistants listing without DB mutation."""
+    user_home = tmp_path / "home"
+    hub_root = user_home / "assistant-hub"
+    (hub_root / "shared").mkdir(parents=True, exist_ok=True)
+    (hub_root / "shared" / "USER.md").write_text("# User Profile\n", encoding="utf-8")
+    (hub_root / "exchange").mkdir(parents=True, exist_ok=True)
+    (hub_root / ".git").mkdir(parents=True, exist_ok=True)
+
+    maya_rules = hub_root / "maya" / ".agents" / "rules"
+    maya_rules.mkdir(parents=True, exist_ok=True)
+    (maya_rules / "01-identity.md").write_text(
+        "---\ntrigger: always_on\n---\n- Name: Maya\n- Role: Operations Strategist\n- Emoji: 🧭\n",
+        encoding="utf-8",
+    )
+
+    researcher_rules = hub_root / "researcher" / ".agents" / "rules"
+    researcher_rules.mkdir(parents=True, exist_ok=True)
+    (researcher_rules / "01-identity.md").write_text(
+        "---\ntrigger: always_on\n---\n- Name: Atlas\n- Role: Research Analyst\n- Emoji: 🔎\n",
+        encoding="utf-8",
+    )
+
+    # Assistant missing emoji and role formats cleanly without stray spaces or empty parens
+    writer_rules = hub_root / "writer" / ".agents" / "rules"
+    writer_rules.mkdir(parents=True, exist_ok=True)
+    (writer_rules / "01-identity.md").write_text(
+        "- Name: Quill\n",
+        encoding="utf-8",
+    )
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", hub_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "ALLOWED_WORKSPACE_ROOTS", ())
+    monkeypatch.setattr(config, "ASSISTANT_HUB_ROOT", None)
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    await db.init_db(tmp_db_path)
+
+    update, context = make_mock_update(user_id=123, chat_id=-1001, thread_id=42, text="/bind")
+    await commands.bind_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert str(home_anchor.resolve()) in reply or str(home_anchor) in reply
+    assert str(hub_root.resolve()) in reply or str(hub_root) in reply
+    assert "Allowed Containment Roots" in reply
+    assert "Available Assistants" in reply
+    assert "maya" in reply
+    assert "🧭 Maya (Operations Strategist)" in reply
+    assert "researcher" in reply
+    assert "🔎 Atlas (Research Analyst)" in reply
+    assert "`writer` — Quill\n" in reply
+    assert "Quill ()" not in reply
+    assert "`shared`" not in reply
+    assert "`exchange`" not in reply
+    assert "`.git`" not in reply
+    assert await db.get_topic(-1001, 42, db_path=tmp_db_path) is None
+
+    # Non-hub workspace omits Available Assistants cleanly
+    plain_ws = tmp_path / "plain_ws"
+    (plain_ws / "alpha").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", plain_ws)
+    update_non_hub, context_non_hub = make_mock_update(
+        user_id=123, chat_id=-1001, thread_id=42, text="/bind"
+    )
+    await commands.bind_handler(update_non_hub, context_non_hub)
+    reply_non_hub = update_non_hub.message.reply_text.call_args[0][0]
+    assert "Available Assistants" not in reply_non_hub
+
+    # Empty hub (shared/USER.md only, no assistants) omits Available Assistants cleanly
+    empty_hub = tmp_path / "empty_hub"
+    (empty_hub / "shared").mkdir(parents=True, exist_ok=True)
+    (empty_hub / "shared" / "USER.md").write_text("# User\n", encoding="utf-8")
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", empty_hub)
+    update_empty_hub, context_empty_hub = make_mock_update(
+        user_id=123, chat_id=-1001, thread_id=42, text="/bind"
+    )
+    await commands.bind_handler(update_empty_hub, context_empty_hub)
+    reply_empty_hub = update_empty_hub.message.reply_text.call_args[0][0]
+    assert "Available Assistants" not in reply_empty_hub
+
+
+setattr(test_scenario_hub_bind_01_bare_bind_assistant_discovery, "HUB-BIND-01", True)
+
+
+@pytest.mark.asyncio
+async def test_scenario_hub_bind_02_topic_scoped_start_and_role_neutral_copy(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[HUB-BIND-02] Topic-scoped /start resolves bound Agent Profile with Emoji, Role, and role-neutral copy."""
+    user_home = tmp_path / "home"
+    hub_root = user_home / "assistant-hub"
+    maya_dir = hub_root / "maya"
+    maya_rules = maya_dir / ".agents" / "rules"
+    maya_rules.mkdir(parents=True, exist_ok=True)
+    (maya_rules / "01-identity.md").write_text(
+        "---\ntrigger: always_on\n---\n- Name: Maya\n- Role: Operations Strategist\n- Emoji: 🧭\n",
+        encoding="utf-8",
+    )
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", hub_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Maya Ops",
+        workspace_path=str(maya_dir.resolve()),
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(user_id=123, chat_id=-1001, thread_id=42, text="/start")
+    await commands.start_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "🧭" in reply
+    assert "Maya" in reply
+    assert "Operations Strategist" in reply
+    assert "maya" in reply
+    assert home_anchor.name not in reply
+    assert "coding instructions" not in reply.lower()
+
+
+setattr(test_scenario_hub_bind_02_topic_scoped_start_and_role_neutral_copy, "HUB-BIND-02", True)
+
+
+@pytest.mark.asyncio
+async def test_scenario_hub_bind_03_status_vibe_identity_source_and_context_diagnostics(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[HUB-BIND-03] /status surfaces Vibe, Identity Source, and passive Lightweight Native context diagnostics."""
+    user_home = tmp_path / "home"
+    hub_root = user_home / "assistant-hub"
+    shared_dir = hub_root / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    (shared_dir / "USER.md").write_text("# User\n", encoding="utf-8")
+    (shared_dir / "BUSINESS.md").write_text("# Business\n", encoding="utf-8")
+
+    maya_dir = hub_root / "maya"
+    maya_rules = maya_dir / ".agents" / "rules"
+    maya_rules.mkdir(parents=True, exist_ok=True)
+    (maya_rules / "01-identity.md").write_text(
+        "---\ntrigger: always_on\n---\n- Name: Maya\n- Role: Operations Strategist\n- Vibe: Crisp & executive\n- Emoji: 🧭\n",
+        encoding="utf-8",
+    )
+    (maya_rules / "02-soul.md").write_text("# Soul\n", encoding="utf-8")
+    (maya_rules / "03-handoff.md").write_text("# Handoff\n", encoding="utf-8")
+    (maya_dir / ".agents" / "skills.json").write_text('{"skills": []}\n', encoding="utf-8")
+    (maya_dir / "AGENTS.md").write_text(
+        "# Maya\n@[User](../shared/USER.md)\n@[Business](../shared/BUSINESS.md)\n",
+        encoding="utf-8",
+    )
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", hub_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Maya Topic",
+        workspace_path=str(maya_dir.resolve()),
+        db_path=tmp_db_path,
+    )
+
+    update, context = make_mock_update(user_id=123, chat_id=-1001, thread_id=42, text="/status")
+    await commands.status_handler(update, context)
+
+    update.message.reply_text.assert_called_once()
+    reply = update.message.reply_text.call_args[0][0]
+    assert "Vibe:" in reply
+    assert "Crisp & executive" in reply
+    assert "Identity Source:" in reply
+    assert "identity_rule" in reply
+    assert "USER.md" in reply
+    assert "BUSINESS.md" in reply
+    assert "03-handoff.md" in reply
+    assert "skills.json" in reply
+
+
+setattr(
+    test_scenario_hub_bind_03_status_vibe_identity_source_and_context_diagnostics,
+    "HUB-BIND-03",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_scenario_hub_bind_04_bind_and_new_banners_include_agent_profile(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[HUB-BIND-04] /bind confirmation and /new welcome banners include resolved Agent Profile for identity_rule and soul workspaces."""
+    user_home = tmp_path / "home"
+    hub_root = user_home / "assistant-hub"
+    (hub_root / "shared").mkdir(parents=True, exist_ok=True)
+    (hub_root / "shared" / "USER.md").write_text("# User\n", encoding="utf-8")
+
+    maya_dir = hub_root / "maya"
+    maya_rules = maya_dir / ".agents" / "rules"
+    maya_rules.mkdir(parents=True, exist_ok=True)
+    (maya_rules / "01-identity.md").write_text(
+        "- Name: Maya\n- Role: Operations Strategist\n- Emoji: 🧭\n",
+        encoding="utf-8",
+    )
+
+    soul_dir = hub_root / "strategist"
+    (soul_dir / ".agents" / "identity").mkdir(parents=True, exist_ok=True)
+    (soul_dir / ".agents" / "identity" / "SOUL.md").write_text(
+        "# Identity & Archetype\nStrategy Lead - Growth Specialist\n",
+        encoding="utf-8",
+    )
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", hub_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    monkeypatch.setattr(config, "ALLOW_DM_TOPICS", False)
+    await db.init_db(tmp_db_path)
+
+    # 1. /bind maya confirmation
+    update_bind, context_bind = make_mock_update(
+        user_id=123,
+        chat_id=-1001,
+        thread_id=42,
+        text="/bind maya",
+        args=["maya"],
+    )
+    await commands.bind_handler(update_bind, context_bind)
+    bind_reply = update_bind.message.reply_text.call_args[0][0]
+    assert "maya" in bind_reply
+    assert "🧭 Maya (Operations Strategist)" in bind_reply
+
+    # 2. /new Weekly Review --dir maya in Forum Supergroup
+    update_new_sg, context_new_sg = make_mock_update(
+        user_id=123,
+        chat_id=-1001,
+        thread_id=0,
+        text="/new Weekly Review --dir maya",
+        args=["Weekly", "Review", "--dir", "maya"],
+    )
+    update_new_sg.effective_chat.type = "supergroup"
+    update_new_sg.effective_chat.is_forum = True
+    mock_topic = MagicMock()
+    mock_topic.message_thread_id = 108
+    context_new_sg.bot.create_forum_topic = AsyncMock(return_value=mock_topic)
+
+    with patch("src.handlers.commands.deliver_text", new_callable=AsyncMock) as mock_deliver:
+        await commands.new_handler(update_new_sg, context_new_sg)
+        mock_deliver.assert_awaited_once()
+        welcome_banner = mock_deliver.call_args[0][3]
+        assert "maya" in welcome_banner
+        assert "🧭 Maya (Operations Strategist)" in welcome_banner
+
+    # 3. /new Review --dir strategist (SOUL.md) in 1-on-1 Flat DM
+    update_new_dm, context_new_dm = make_mock_update(
+        user_id=123,
+        chat_id=123,
+        thread_id=0,
+        text="/new Review --dir strategist",
+        args=["Review", "--dir", "strategist"],
+    )
+    update_new_dm.effective_chat.type = "private"
+    update_new_dm.effective_chat.is_forum = False
+    await commands.new_handler(update_new_dm, context_new_dm)
+    dm_banner = update_new_dm.message.reply_text.call_args[0][0]
+    assert "strategist" in dm_banner
+    assert "Strategy Lead (Growth Specialist)" in dm_banner
+
+    # 4. bind_callback_handler confirmation includes resolved AgentProfile when present
+    from src.workspace import PendingBindTracker
+
+    PendingBindTracker.clear()
+    req = PendingBindTracker.register(
+        chat_id=-1001,
+        thread_id=99,
+        user_id=123,
+        target_path=maya_dir.resolve(),
+    )
+    cb_update = MagicMock(spec=Update)
+    cb_update.effective_user = MagicMock(spec=User, id=123)
+    cb_update.effective_chat = MagicMock(spec=Chat, id=-1001)
+    cb_query = MagicMock()
+    cb_query.data = f"bind_confirm:{req.token}"
+    cb_query.message = MagicMock(spec=Message)
+    cb_query.message.message_thread_id = 99
+    cb_query.answer = AsyncMock()
+    cb_query.edit_message_text = AsyncMock()
+    cb_update.callback_query = cb_query
+    cb_context = MagicMock()
+    cb_context.bot_data = {}
+
+    await commands.bind_callback_handler(cb_update, cb_context)
+    cb_query.edit_message_text.assert_awaited_once()
+    cb_confirm_msg = cb_query.edit_message_text.call_args[0][0]
+    assert "maya" in cb_confirm_msg
+    assert "🧭 Maya (Operations Strategist)" in cb_confirm_msg
+
+
+setattr(test_scenario_hub_bind_04_bind_and_new_banners_include_agent_profile, "HUB-BIND-04", True)
+
+
+@pytest.mark.asyncio
+async def test_scenario_edge_hub_bind_01_concurrent_topics_isolated_profiles(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-HUB-BIND-01] Concurrent Topics bound to distinct assistants resolve isolated Agent Profiles on /start and /status without bleed."""
+    user_home = tmp_path / "home"
+    hub_root = user_home / "assistant-hub"
+
+    maya_dir = hub_root / "maya"
+    (maya_dir / ".agents" / "rules").mkdir(parents=True, exist_ok=True)
+    (maya_dir / ".agents" / "rules" / "01-identity.md").write_text(
+        "- Name: Maya\n- Role: Operations Strategist\n- Emoji: 🧭\n",
+        encoding="utf-8",
+    )
+
+    atlas_dir = hub_root / "atlas"
+    (atlas_dir / ".agents" / "rules").mkdir(parents=True, exist_ok=True)
+    (atlas_dir / ".agents" / "rules" / "01-identity.md").write_text(
+        "- Name: Atlas\n- Role: Research Analyst\n- Emoji: 🔎\n",
+        encoding="utf-8",
+    )
+
+    home_anchor = tmp_path / "default_anchor"
+    (home_anchor / ".agents" / "identity").mkdir(parents=True, exist_ok=True)
+    (home_anchor / ".agents" / "identity" / "SOUL.md").write_text(
+        "# Identity & Archetype\nHome Anchor Agent - Core Workspace\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", hub_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    await db.init_db(tmp_db_path)
+
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Maya Thread",
+        workspace_path=str(maya_dir.resolve()),
+        db_path=tmp_db_path,
+    )
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=43,
+        topic_name="Atlas Thread",
+        workspace_path=str(atlas_dir.resolve()),
+        db_path=tmp_db_path,
+    )
+
+    for tid, expected_name, unexpected_names in (
+        (42, "Maya", ("Atlas", "Home Anchor Agent")),
+        (43, "Atlas", ("Maya", "Home Anchor Agent")),
+        (44, "Home Anchor Agent", ("Maya", "Atlas")),
+    ):
+        u_start, c_start = make_mock_update(user_id=123, chat_id=-1001, thread_id=tid, text="/start")
+        await commands.start_handler(u_start, c_start)
+        start_reply = u_start.message.reply_text.call_args[0][0]
+        assert expected_name in start_reply
+        for other in unexpected_names:
+            assert other not in start_reply
+
+        u_status, c_status = make_mock_update(
+            user_id=123, chat_id=-1001, thread_id=tid, text="/status"
+        )
+        await commands.status_handler(u_status, c_status)
+        status_reply = u_status.message.reply_text.call_args[0][0]
+        assert expected_name in status_reply
+        for other in unexpected_names:
+            assert other not in status_reply
+
+    assert await db.get_topic(-1001, 44, db_path=tmp_db_path) is None
+
+
+setattr(test_scenario_edge_hub_bind_01_concurrent_topics_isolated_profiles, "EDGE-HUB-BIND-01", True)
+
+
+@pytest.mark.asyncio
+async def test_scenario_edge_hub_bind_02_start_root_deleted_dir_and_db_error_degradation(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[EDGE-HUB-BIND-02] /start on Forum Supergroup Threaded Root, deleted bound directory, or unavailable State Database degrades gracefully."""
+    import sqlite3
+
+    user_home = tmp_path / "home"
+    hub_root = user_home / "assistant-hub"
+    deleted_dir = hub_root / "deleted-agent"
+    deleted_dir.mkdir(parents=True, exist_ok=True)
+
+    home_anchor = tmp_path / "default_anchor"
+    (home_anchor / ".agents" / "identity").mkdir(parents=True, exist_ok=True)
+    (home_anchor / ".agents" / "identity" / "SOUL.md").write_text(
+        "# Identity & Archetype\nFallback Anchor - General Assistant\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", hub_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    await db.init_db(tmp_db_path)
+
+    # Case (a): Forum Supergroup Threaded Root (thread_id=0) falls back to PROJECT_DIR
+    update_root, context_root = make_mock_update(
+        user_id=123, chat_id=-1001, thread_id=0, text="/start"
+    )
+    update_root.effective_chat.type = "supergroup"
+    update_root.effective_chat.is_forum = True
+    await commands.start_handler(update_root, context_root)
+    root_reply = update_root.message.reply_text.call_args[0][0]
+    assert "Fallback Anchor" in root_reply
+    assert await db.get_topic(-1001, 0, db_path=tmp_db_path) is None
+
+    # Case (b): Topic 42 bound to deleted directory degrades to formatted basename without recreating dir
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Deleted Agent Topic",
+        workspace_path=str(deleted_dir.resolve()),
+        db_path=tmp_db_path,
+    )
+    deleted_dir.rmdir()
+    assert not deleted_dir.exists()
+
+    update_del, context_del = make_mock_update(
+        user_id=123, chat_id=-1001, thread_id=42, text="/start"
+    )
+    await commands.start_handler(update_del, context_del)
+    del_reply = update_del.message.reply_text.call_args[0][0]
+    assert "Deleted Agent" in del_reply
+    assert "coding instructions" not in del_reply.lower()
+    assert not deleted_dir.exists()
+
+    # Case (c): db.get_topic raises sqlite3.OperationalError -> graceful fallback to PROJECT_DIR
+    update_err, context_err = make_mock_update(
+        user_id=123, chat_id=-1001, thread_id=42, text="/start"
+    )
+    monkeypatch.setattr(
+        db,
+        "get_topic",
+        AsyncMock(side_effect=sqlite3.OperationalError("no such table: topics")),
+    )
+    await commands.start_handler(update_err, context_err)
+    err_reply = update_err.message.reply_text.call_args[0][0]
+    assert "Fallback Anchor" in err_reply
+
+
+setattr(
+    test_scenario_edge_hub_bind_02_start_root_deleted_dir_and_db_error_degradation,
+    "EDGE-HUB-BIND-02",
+    True,
+)
+
+
+@pytest.mark.asyncio
+async def test_scenario_err_hub_bind_01_reserved_hub_dirs_and_broken_includes(
+    tmp_db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[ERR-HUB-BIND-01] /bind and /new --dir targeting Reserved Hub Directories fail closed and /status surfaces broken include warnings safely."""
+    from src.workspace import PendingBindTracker
+
+    user_home = tmp_path / "home"
+    hub_root = user_home / "assistant-hub"
+    (hub_root / "shared").mkdir(parents=True, exist_ok=True)
+    (hub_root / "shared" / "USER.md").write_text("# User\n", encoding="utf-8")
+
+    maya_dir = hub_root / "maya"
+    (maya_dir / ".agents" / "rules").mkdir(parents=True, exist_ok=True)
+    (maya_dir / ".agents" / "rules" / "01-identity.md").write_text(
+        "- Name: Maya\n- Role: Operations Strategist\n- Emoji: 🧭\n",
+        encoding="utf-8",
+    )
+    missing_business_path = "/srv/hub/shared/MISSING_BUSINESS.md"
+    (maya_dir / "AGENTS.md").write_text(
+        f"# Maya\n@[Business]({missing_business_path})\n",
+        encoding="utf-8",
+    )
+
+    home_anchor = tmp_path / "default_anchor"
+    home_anchor.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(config, "USER_HOME_DIR", user_home)
+    monkeypatch.setattr(config, "WORKSPACE_ROOT", hub_root)
+    monkeypatch.setattr(config, "PROJECT_DIR", home_anchor)
+    monkeypatch.setattr(config, "DB_PATH", tmp_db_path)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USERS", {123})
+    monkeypatch.setattr(config, "LOCK_SINGLE_PROJECT", False)
+    await db.init_db(tmp_db_path)
+    PendingBindTracker.clear()
+
+    # 1. /bind shared and /bind exchange fail closed without Confirmation Gate or DB mutation
+    for reserved in ("shared", "exchange"):
+        u_bind, c_bind = make_mock_update(
+            user_id=123,
+            chat_id=-1001,
+            thread_id=42,
+            text=f"/bind {reserved}",
+            args=[reserved],
+        )
+        await commands.bind_handler(u_bind, c_bind)
+        bind_reply = u_bind.message.reply_text.call_args[0][0]
+        assert "Workspace binding rejected" in bind_reply
+        assert PendingBindTracker.get_pending(-1001, 42) is None
+        assert await db.get_topic(-1001, 42, db_path=tmp_db_path) is None
+    assert not (hub_root / "exchange").exists()
+
+    # 2. /new Review --dir shared and /new Review --dir exchange fail closed without topic creation or DB mutation
+    for reserved in ("shared", "exchange"):
+        u_new, c_new = make_mock_update(
+            user_id=123,
+            chat_id=-1001,
+            thread_id=0,
+            text=f"/new Review --dir {reserved}",
+            args=["Review", "--dir", reserved],
+        )
+        u_new.effective_chat.type = "supergroup"
+        u_new.effective_chat.is_forum = True
+        await commands.new_handler(u_new, c_new)
+        c_new.bot.create_forum_topic.assert_not_called()
+        new_reply = u_new.message.reply_text.call_args[0][0]
+        assert "Workspace binding rejected" in new_reply
+        assert await db.list_topics(-1001, db_path=tmp_db_path) == []
+    assert not (hub_root / "exchange").exists()
+
+    # 3. /status in Topic 42 bound to maya surfaces broken/missing include warning safely
+    await db.save_topic(
+        chat_id=-1001,
+        thread_id=42,
+        topic_name="Maya Topic",
+        workspace_path=str(maya_dir.resolve()),
+        db_path=tmp_db_path,
+    )
+    u_status, c_status = make_mock_update(user_id=123, chat_id=-1001, thread_id=42, text="/status")
+    await commands.status_handler(u_status, c_status)
+    status_reply = u_status.message.reply_text.call_args[0][0]
+    assert "MISSING_BUSINESS.md" in status_reply
+    assert "⚠️" in status_reply
+
+
+setattr(test_scenario_err_hub_bind_01_reserved_hub_dirs_and_broken_includes, "ERR-HUB-BIND-01", True)
