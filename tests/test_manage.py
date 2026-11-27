@@ -5209,5 +5209,558 @@ def test_edge_wiz_02_interactive_explicit_project_dir_precedence(
     assert f"PROJECT_DIR={expected_proj}" in env_file.read_text()
 
 
+# --- Ticket 02: Host-First Assistant Secret Hygiene & Reserved Hub Guard in manage.py attach ---
+
+
+def _setup_attach_repo_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir(exist_ok=True)
+    (repo_dir / "pyproject.toml").touch()
+    template_dir = repo_dir / "assets" / "plugin-template"
+    template_dir.mkdir(parents=True, exist_ok=True)
+    (template_dir / "plugin.json").write_text('{"name": "agy-telemote"}\n', encoding="utf-8")
+    (template_dir / "rules").mkdir(exist_ok=True)
+    (template_dir / "rules" / "AGENTS.md").write_text("# Operational Rules\n", encoding="utf-8")
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(exist_ok=True)
+
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(config, "USER_HOME_DIR", home_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", home_dir)
+    monkeypatch.setattr(config, "ASSISTANT_HUB_ROOT", None, raising=False)
+    monkeypatch.setattr(config, "EXCHANGE_DIR", None, raising=False)
+    return repo_dir, home_dir
+
+
+def _scaffold_assistant_project(
+    hub_dir: Path,
+    slug: str,
+    *,
+    with_git: bool = True,
+    with_soul: bool = True,
+    with_user_md: bool = True,
+) -> Path:
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    if with_user_md:
+        shared_dir = hub_dir / "shared"
+        shared_dir.mkdir(exist_ok=True)
+        user_md = shared_dir / "USER.md"
+        if not user_md.exists():
+            user_md.write_text("# User Profile\nName: Alex\n", encoding="utf-8")
+
+    project_dir = hub_dir / slug
+    project_dir.mkdir(parents=True, exist_ok=True)
+    if with_git:
+        (project_dir / ".git").mkdir(exist_ok=True)
+    rules_dir = project_dir / ".agents" / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    (rules_dir / "01-identity.md").write_text(
+        "---\ntrigger: always_on\n---\n# Identity\nAssistant.\n",
+        encoding="utf-8",
+    )
+    if with_soul:
+        (rules_dir / "02-soul.md").write_text(
+            "---\ntrigger: always_on\n---\n# Soul\nHelpful and concise.\n",
+            encoding="utf-8",
+        )
+    user_ref = (hub_dir / "shared" / "USER.md").resolve()
+    (project_dir / "AGENTS.md").write_text(
+        f"# {slug}\n@[User]({user_ref})\n",
+        encoding="utf-8",
+    )
+    return project_dir
+
+
+def test_attach_exports_ensure_project_gitignore_in_all():
+    """ensure_project_gitignore and build_parser are exported in manage.__all__."""
+    assert "ensure_project_gitignore" in manage.__all__
+    assert callable(manage.ensure_project_gitignore)
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="MayaBot"))
+def test_attach_ln_01_assistant_host_only_env_and_gitignore(mock_token, tmp_path, monkeypatch):
+    """[ATCH-LN-01] --assistant stores .env exclusively in host config with LOCK_SINGLE_PROJECT=true and updates .gitignore."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "my-assistants"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+
+    cli_argv = [
+        "manage.py",
+        "attach",
+        str(maya_dir),
+        "--slug",
+        "maya",
+        "--token",
+        "123:ABC",
+        "--allowed-users",
+        "12345",
+        "--assistant",
+    ]
+    with patch("sys.argv", cli_argv):
+        ret = manage.main()
+    assert ret == 0
+
+    plugin_dir = maya_dir / ".agents" / "plugins" / "agy-telemote"
+    assert (plugin_dir / "plugin.json").is_file()
+    gateway_dir = maya_dir / ".gateway"
+    assert gateway_dir.is_dir()
+    if os.name != "nt":
+        assert stat.S_IMODE(gateway_dir.stat().st_mode) == 0o700
+
+    assert not (maya_dir / ".env").exists()
+
+    host_env = manage.get_default_env_dir() / "maya.env"
+    assert host_env.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(host_env.stat().st_mode) == 0o600
+    host_text = host_env.read_text(encoding="utf-8")
+    assert f"PROJECT_DIR={maya_dir.resolve()}" in host_text
+    assert "LOCK_SINGLE_PROJECT=true" in host_text
+
+    gitignore_lines = (maya_dir / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert ".gateway/" in gitignore_lines
+    assert ".env" in gitignore_lines
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="WriterBot"))
+def test_attach_ln_02_auto_detects_assistant_vs_ordinary_project(mock_token, tmp_path, monkeypatch):
+    """[ATCH-LN-02] Auto-detected assistants use host-only .env with LOCK_SINGLE_PROJECT=true; ordinary projects keep local .env; both get dual .gitignore."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    writer_dir = _scaffold_assistant_project(hub_dir, "writer")
+
+    # Standalone project with .agents/rules/01-identity.md (no hub) should also auto-detect as assistant
+    standalone_assistant = tmp_path / "standalone-bot"
+    (standalone_assistant / ".agents" / "rules").mkdir(parents=True)
+    (standalone_assistant / ".agents" / "rules" / "01-identity.md").write_text(
+        "---\ntrigger: always_on\n---\n# Identity\nStandalone.\n",
+        encoding="utf-8",
+    )
+
+    web_app_dir = tmp_path / "projects" / "web-app"
+    web_app_dir.mkdir(parents=True)
+
+    for target, slug in [
+        (writer_dir, "writer"),
+        (standalone_assistant, "standalone-bot"),
+    ]:
+        with patch(
+            "sys.argv",
+            [
+                "manage.py",
+                "attach",
+                str(target),
+                "--slug",
+                slug,
+                "--token",
+                "123:ABC",
+                "--allowed-users",
+                "12345",
+            ],
+        ):
+            assert manage.main() == 0
+
+        assert not (target / ".env").exists()
+        host_env = manage.get_default_env_dir() / f"{slug}.env"
+        assert host_env.is_file()
+        assert "LOCK_SINGLE_PROJECT=true" in host_env.read_text(encoding="utf-8")
+        gi_lines = (target / ".gitignore").read_text(encoding="utf-8").splitlines()
+        assert ".gateway/" in gi_lines
+        assert ".env" in gi_lines
+
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "attach",
+            str(web_app_dir),
+            "--slug",
+            "web-app",
+            "--token",
+            "456:DEF",
+            "--allowed-users",
+            "67890",
+        ],
+    ):
+        assert manage.main() == 0
+
+    local_env = web_app_dir / ".env"
+    assert local_env.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(local_env.stat().st_mode) == 0o600
+    assert (manage.get_default_env_dir() / "web-app.env").is_file()
+    web_gi_lines = (web_app_dir / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert ".gateway/" in web_gi_lines
+    assert ".env" in web_gi_lines
+
+
+def test_edge_attach_ln_01_idempotent_reattach_preserves_host_config_via_find_agent_config(tmp_path, monkeypatch):
+    """[EDGE-ATCH-LN-01] Idempotent re-attach resolves ~/.config/agy-telemote/maya.env via find_agent_config without creating local .env or duplicates."""
+    repo_dir, home_dir = _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    (maya_dir / ".agents" / "plugins" / "agy-telemote").mkdir(parents=True)
+    (maya_dir / ".agents" / "plugins" / "agy-telemote" / "plugin.json").write_text(
+        '{"name": "existing"}\n',
+        encoding="utf-8",
+    )
+    original_gitignore = ".gateway/\n.env\n"
+    (maya_dir / ".gitignore").write_text(original_gitignore, encoding="utf-8")
+
+    user_cfg_dir = home_dir / ".config" / "agy-telemote"
+    user_cfg_dir.mkdir(parents=True)
+    user_host_env = user_cfg_dir / "maya.env"
+    original_env = "TELEGRAM_BOT_TOKEN=keep_tok\nCUSTOM_KEY=keep\nLOCK_SINGLE_PROJECT=true\n"
+    user_host_env.write_text(original_env, encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(user_host_env, 0o644)
+
+    with patch("sys.argv", ["manage.py", "attach", str(maya_dir), "--slug", "maya"]):
+        assert manage.main() == 0
+
+    assert not (maya_dir / ".env").exists()
+    assert not (repo_dir / "environments" / "maya.env").exists()
+    assert user_host_env.read_text(encoding="utf-8") == original_env
+    if os.name != "nt":
+        assert stat.S_IMODE(user_host_env.stat().st_mode) == 0o600
+    assert (maya_dir / ".gitignore").read_text(encoding="utf-8") == original_gitignore
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="HubBot"))
+def test_edge_attach_ln_02_no_lock_override_and_non_hub_shared_exchange(mock_token, tmp_path, monkeypatch):
+    """[EDGE-ATCH-LN-02] --no-lock-single-project sets LOCK_SINGLE_PROJECT=false while keeping host-only .env; non-hub shared/exchange attach cleanly."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    hub_bot = _scaffold_assistant_project(hub_dir, "hub-bot")
+
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "attach",
+            str(hub_bot),
+            "--slug",
+            "hub-bot",
+            "--token",
+            "123:ABC",
+            "--allowed-users",
+            "12345",
+            "--assistant",
+            "--no-lock-single-project",
+        ],
+    ):
+        assert manage.main() == 0
+
+    assert not (hub_bot / ".env").exists()
+    hub_bot_env = manage.get_default_env_dir() / "hub-bot.env"
+    assert hub_bot_env.is_file()
+    assert "LOCK_SINGLE_PROJECT=false" in hub_bot_env.read_text(encoding="utf-8")
+
+    repos_dir = tmp_path / "repos"
+    plain_shared = repos_dir / "shared"
+    plain_exchange = repos_dir / "exchange"
+    plain_shared.mkdir(parents=True)
+    plain_exchange.mkdir(parents=True)
+
+    for target, slug in [(plain_shared, "plain-shared"), (plain_exchange, "plain-exchange")]:
+        with patch(
+            "sys.argv",
+            [
+                "manage.py",
+                "attach",
+                str(target),
+                "--slug",
+                slug,
+                "--token",
+                "789:XYZ",
+                "--allowed-users",
+                "54321",
+            ],
+        ):
+            assert manage.main() == 0
+        assert (target / ".env").is_file()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="MayaBot"))
+def test_edge_attach_ln_03_legacy_local_env_warns_non_destructively_and_equivalent_gitignore(
+    mock_token, tmp_path, monkeypatch, capsys
+):
+    """[EDGE-ATCH-LN-03] Legacy local .env emits [WARN] untouched; equivalent .gitignore without trailing newline is recognized idempotently."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+    legacy_env = maya_dir / ".env"
+    legacy_env.write_text("LEGACY=1\n", encoding="utf-8")
+    original_gitignore = "/.env # secrets\n.gateway"
+    (maya_dir / ".gitignore").write_text(original_gitignore, encoding="utf-8")
+
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "attach",
+            str(maya_dir),
+            "--slug",
+            "maya",
+            "--token",
+            "123:ABC",
+            "--allowed-users",
+            "12345",
+            "--assistant",
+            "--overwrite",
+        ],
+    ):
+        assert manage.main() == 0
+
+    captured = capsys.readouterr()
+    assert "[WARN]" in captured.out
+    assert ".env" in captured.out
+    assert legacy_env.is_file()
+    assert legacy_env.read_text(encoding="utf-8") == "LEGACY=1\n"
+
+    host_env = manage.get_default_env_dir() / "maya.env"
+    assert host_env.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(host_env.stat().st_mode) == 0o600
+    host_text = host_env.read_text(encoding="utf-8")
+    assert "TELEGRAM_BOT_TOKEN=123:ABC" in host_text
+    assert "LOCK_SINGLE_PROJECT=true" in host_text
+    assert "LEGACY=1" not in host_text
+
+    assert (maya_dir / ".gitignore").read_text(encoding="utf-8") == original_gitignore
+
+
+def test_ensure_project_gitignore_appends_with_missing_trailing_newline(tmp_path):
+    """ensure_project_gitignore inserts a newline before appending missing rules when file lacks trailing newline."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    gi = proj / ".gitignore"
+    gi.write_text("node_modules", encoding="utf-8")
+
+    manage.ensure_project_gitignore(proj)
+    assert gi.read_text(encoding="utf-8") == "node_modules\n.gateway/\n.env\n"
+
+    manage.ensure_project_gitignore(proj)
+    assert gi.read_text(encoding="utf-8") == "node_modules\n.gateway/\n.env\n"
+
+
+@pytest.mark.parametrize("create_flag", [False, True])
+def test_err_attach_ln_01_reserved_hub_directories_and_symlinks_fail_closed(
+    create_flag, tmp_path, monkeypatch, capsys
+):
+    """[ERR-ATCH-LN-01] Reserved Hub Directories, descendants, and internal/external symlinks fail closed before any disk mutation."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    shared_dir = hub_dir / "shared"
+    knowledge_dir = shared_dir / "knowledge"
+    exchange_dir = hub_dir / "exchange"
+    drafts_dir = exchange_dir / "drafts"
+    knowledge_dir.mkdir(parents=True)
+    drafts_dir.mkdir(parents=True)
+    (shared_dir / "USER.md").write_text("# User\n", encoding="utf-8")
+
+    alias_shared = hub_dir / "alias-shared"
+    alias_shared.symlink_to(shared_dir, target_is_directory=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    ext_exchange = outside_dir / "ext-exchange"
+    ext_exchange.symlink_to(drafts_dir, target_is_directory=True)
+
+    targets = [
+        shared_dir,
+        exchange_dir,
+        knowledge_dir,
+        drafts_dir,
+        alias_shared,
+        ext_exchange,
+    ]
+    if create_flag:
+        targets.append(shared_dir / "new-subdir")
+
+    for idx, target in enumerate(targets):
+        slug = f"bad-target-{idx}"
+        argv = [
+            "manage.py",
+            "attach",
+            str(target),
+            "--slug",
+            slug,
+            "--token",
+            "123:ABC",
+            "--allowed-users",
+            "12345",
+        ]
+        if create_flag:
+            argv.append("--create-project-dir")
+
+        with patch("sys.argv", argv):
+            with pytest.raises(SystemExit) as exc:
+                manage.main()
+            assert exc.value.code == 1
+
+        captured = capsys.readouterr()
+        assert "Reserved Hub Directory" in captured.out
+        assert not (manage.get_default_env_dir() / f"{slug}.env").exists()
+        for forbidden in (".agents", ".gateway", ".gitignore", ".env"):
+            assert not (target / forbidden).exists()
+        if target.name == "new-subdir":
+            assert not target.exists()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="DraftBot"))
+def test_err_attach_ln_02_strict_aborts_before_mutation_while_non_strict_warns(
+    mock_token, tmp_path, monkeypatch, capsys
+):
+    """[ERR-ATCH-LN-02] --assistant --strict prints [FAIL] and exits 1 before mutations; non-strict prints [WARN] and succeeds."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    draft_bot = _scaffold_assistant_project(hub_dir, "draft-bot", with_git=False, with_soul=False)
+
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "attach",
+            str(draft_bot),
+            "--slug",
+            "draft-bot",
+            "--token",
+            "123:ABC",
+            "--allowed-users",
+            "12345",
+            "--assistant",
+            "--strict",
+        ],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            manage.main()
+        assert exc.value.code == 1
+
+    strict_out = capsys.readouterr().out
+    assert "[FAIL]" in strict_out
+    assert not (draft_bot / ".agents" / "plugins" / "agy-telemote").exists()
+    assert not (draft_bot / ".gateway").exists()
+    assert not (draft_bot / ".gitignore").exists()
+    assert not (manage.get_default_env_dir() / "draft-bot.env").exists()
+
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "attach",
+            str(draft_bot),
+            "--slug",
+            "draft-bot",
+            "--token",
+            "123:ABC",
+            "--allowed-users",
+            "12345",
+            "--assistant",
+        ],
+    ):
+        assert manage.main() == 0
+
+    non_strict_out = capsys.readouterr().out
+    assert "[WARN]" in non_strict_out
+    assert (draft_bot / ".agents" / "plugins" / "agy-telemote" / "plugin.json").is_file()
+    assert (draft_bot / ".gateway").is_dir()
+    assert not (draft_bot / ".env").exists()
+    assert (manage.get_default_env_dir() / "draft-bot.env").is_file()
+
+
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="MayaBot"))
+def test_err_attach_ln_03_unwritable_host_env_and_gitignore_permission_error(
+    mock_token, tmp_path, monkeypatch, capsys
+):
+    """[ERR-ATCH-LN-03] Unwritable host env fails with exit 1 without local .env fallback; .gitignore PermissionError warns cleanly without .tmp artifacts."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    hub_dir = tmp_path / "hub"
+    maya_dir = _scaffold_assistant_project(hub_dir, "maya")
+
+    def fail_host_write(target_file: Path, content: str) -> None:
+        raise PermissionError(f"Permission denied: {target_file}")
+
+    monkeypatch.setattr(manage, "write_secure_env_file", fail_host_write)
+    with patch(
+        "sys.argv",
+        [
+            "manage.py",
+            "attach",
+            str(maya_dir),
+            "--slug",
+            "maya",
+            "--token",
+            "123:ABC",
+            "--allowed-users",
+            "12345",
+            "--assistant",
+        ],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            manage.main()
+        assert exc.value.code == 1
+
+    assert not (maya_dir / ".env").exists()
+    capsys.readouterr()
+
+    # Now restore write_secure_env_file and make .gitignore read-only
+    monkeypatch.undo()
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    gi_file = maya_dir / ".gitignore"
+    gi_file.write_text("# locked\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(gi_file, 0o444)
+
+    try:
+        with patch(
+            "sys.argv",
+            [
+                "manage.py",
+                "attach",
+                str(maya_dir),
+                "--slug",
+                "maya",
+                "--token",
+                "123:ABC",
+                "--allowed-users",
+                "12345",
+                "--assistant",
+            ],
+        ):
+            assert manage.main() == 0
+    finally:
+        if os.name != "nt" and gi_file.exists():
+            os.chmod(gi_file, 0o644)
+
+    warn_out = capsys.readouterr().out
+    assert "warn" in warn_out.lower()
+    assert ".gitignore" in warn_out
+    assert not list(maya_dir.glob("*.tmp"))
+    assert not list(maya_dir.glob(".*.tmp"))
+
+
+def test_err_attach_ln_04_conflicting_lock_flags_fail_at_parse_time(tmp_path):
+    """[ERR-ATCH-LN-04] Conflicting --lock-single-project and --no-lock-single-project fail closed with SystemExit(2)."""
+    parser = manage.build_parser()
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(
+            [
+                "attach",
+                str(tmp_path / "maya"),
+                "--slug",
+                "maya",
+                "--token",
+                "123:ABC",
+                "--allowed-users",
+                "12345",
+                "--lock-single-project",
+                "--no-lock-single-project",
+            ]
+        )
+    assert exc.value.code == 2
+
+
+
 
 

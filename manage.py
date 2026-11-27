@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import asyncio
+import errno
 import logging
 from dataclasses import dataclass
 import os
@@ -13,9 +14,15 @@ from pathlib import Path
 
 # Ensure src is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from src.assistant_audit import (
+    audit_assistant_workspace,
+    format_audit_report,
+    is_lightweight_native_assistant,
+)
 from src.db import apply_migrations, ensure_gateway_directory
 from src.config import BASE_DIR, USER_HOME_DIR
 from src import config
+from src.workspace import is_reserved_hub_directory
 import dotenv
 import httpx
 
@@ -35,6 +42,7 @@ __all__ = [
     "validate_slug",
     "mask_token",
     "write_secure_env_file",
+    "ensure_project_gitignore",
     "get_default_project_dir",
     "cmd_new",
     "cmd_attach",
@@ -44,6 +52,7 @@ __all__ = [
     "cmd_update",
     "cmd_teardown",
     "verify_no_runner_processes",
+    "build_parser",
     "main",
 ]
 
@@ -491,9 +500,31 @@ def _get_bool_arg(args: object, name: str, default: bool = False) -> bool:
     return bool(val)
 
 
+def _get_optional_bool_arg(
+    args: object,
+    name: str,
+    default: bool | None = None,
+) -> bool | None:
+    val = getattr(args, name, default)
+    if val is None or isinstance(val, bool):
+        return val
+    if type(val).__module__.startswith("unittest.mock"):
+        return default
+    return bool(val)
+
+
+def _resolve_user_home() -> Path:
+    candidate = globals().get("USER_HOME_DIR")
+    if isinstance(candidate, Path):
+        return candidate
+    if isinstance(candidate, str):
+        return Path(candidate)
+    cfg_home = getattr(config, "USER_HOME_DIR", USER_HOME_DIR)
+    return cfg_home if isinstance(cfg_home, Path) else Path(str(cfg_home))
+
+
 def _expand_manage_path(raw: str | Path | None) -> Path:
-    home = getattr(config, "USER_HOME_DIR", USER_HOME_DIR)
-    home = globals().get("USER_HOME_DIR", home)
+    home = _resolve_user_home()
     if raw is None:
         return home.resolve()
     cleaned = str(raw).strip()
@@ -504,6 +535,18 @@ def _expand_manage_path(raw: str | Path | None) -> Path:
     if cleaned.startswith("~/") or cleaned.startswith("~\\"):
         return (home / cleaned[2:]).resolve()
     return Path(cleaned).expanduser().resolve()
+
+
+def _expand_unres_manage_path(raw: str | Path | None) -> Path:
+    home = _resolve_user_home()
+    if raw is None:
+        return home
+    cleaned = str(raw).strip()
+    if not cleaned or cleaned == "~":
+        return home
+    if cleaned.startswith("~/") or cleaned.startswith("~\\"):
+        return home / cleaned[2:]
+    return Path(cleaned).expanduser()
 
 
 def get_default_project_dir() -> Path:
@@ -870,17 +913,146 @@ def _init_gateway_assets(project_dir: Path) -> None:
             gateway_gitignore.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def cmd_attach(args) -> int:
+_GATEWAY_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
+    {
+        ".gateway",
+        ".gateway/",
+        "/.gateway",
+        "/.gateway/",
+        "**/.gateway",
+        "**/.gateway/",
+        ".gateway/*",
+        "/.gateway/*",
+        "**/.gateway/*",
+    }
+)
+
+_ENV_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
+    {
+        ".env",
+        "/.env",
+        "**/.env",
+        ".env*",
+        "/.env*",
+        "**/.env*",
+    }
+)
+
+
+def _is_gitignore_entry_covered(entry: str, tokens: set[str]) -> bool:
+    if entry in _GATEWAY_GITIGNORE_PATTERNS:
+        return any(tok in _GATEWAY_GITIGNORE_PATTERNS for tok in tokens)
+    if entry in _ENV_GITIGNORE_PATTERNS:
+        return any(tok in _ENV_GITIGNORE_PATTERNS for tok in tokens)
+    stripped = entry.rstrip("/")
+    return entry in tokens or stripped in tokens or f"{stripped}/" in tokens
+
+
+def ensure_project_gitignore(
+    target_project: Path,
+    entries: tuple[str, ...] = (".gateway/", ".env"),
+) -> None:
+    """Idempotently ensure target_project/.gitignore covers required entries without crashing on PermissionError."""
+    gitignore_path = Path(target_project) / ".gitignore"
+    existing_content = ""
+    if gitignore_path.exists() or gitignore_path.is_symlink():
+        try:
+            existing_content = gitignore_path.read_text(encoding="utf-8")
+        except (PermissionError, OSError, UnicodeDecodeError) as exc:
+            print(
+                f"[WARN] Unable to read '{gitignore_path}': {exc}. "
+                f"Ensure {', '.join(entries)} are ignored manually."
+            )
+            return
+
+    tokens = {
+        line.split("#", 1)[0].strip()
+        for line in existing_content.splitlines()
+        if line.split("#", 1)[0].strip()
+    }
+    missing: list[str] = []
+    for entry in entries:
+        if entry not in missing and not _is_gitignore_entry_covered(entry, tokens):
+            missing.append(entry)
+
+    if not missing:
+        return
+
+    if existing_content:
+        prefix = existing_content if existing_content.endswith("\n") else f"{existing_content}\n"
+        new_content = prefix + "\n".join(missing) + "\n"
+    else:
+        new_content = "\n".join(missing) + "\n"
+
+    temp_file = gitignore_path.with_name(f".{gitignore_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    fd: int | None = None
+    committed = False
+    try:
+        if gitignore_path.exists() and not os.access(gitignore_path, os.W_OK):
+            raise PermissionError(errno.EACCES, f"Permission denied: '{gitignore_path}'")
+        fd = os.open(temp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        payload = new_content.encode("utf-8")
+        total_written = 0
+        while total_written < len(payload):
+            total_written += os.write(fd, payload[total_written:])
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(temp_file, gitignore_path)
+        committed = True
+    except (PermissionError, OSError) as exc:
+        print(
+            f"[WARN] Unable to update '{gitignore_path}': {exc}. "
+            f"Please add {', '.join(missing)} manually."
+        )
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not committed:
+            try:
+                temp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _write_host_env_or_exit(host_env_file: Path, content: str) -> None:
+    try:
+        write_secure_env_file(host_env_file, content)
+    except (PermissionError, OSError) as exc:
+        print(f"Error: Failed to write host agent config '{host_env_file}': {exc}")
+        sys.exit(1)
+
+
+def _chmod_secure_if_posix(path: Path) -> None:
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def cmd_attach(args: argparse.Namespace) -> int:
     raw_target_dir = getattr(args, "target_dir", None)
     if not raw_target_dir or not str(raw_target_dir).strip():
         print("Error: Missing required argument 'target_dir'.")
         sys.exit(1)
 
     target_path = _expand_manage_path(raw_target_dir)
+    unres_target_path = _expand_unres_manage_path(raw_target_dir)
     create_project_dir = _get_bool_arg(args, "create_project_dir", False)
 
     if is_dangerous_system_path(target_path):
         print(f"Error: Target Project directory '{target_path}' is a protected system directory.")
+        sys.exit(1)
+
+    if is_reserved_hub_directory(target_path) or is_reserved_hub_directory(unres_target_path):
+        print(
+            f"Error: Target Project directory '{target_path}' is a Reserved Hub Directory "
+            "inside an Assistant Hub and cannot be attached."
+        )
         sys.exit(1)
 
     if not target_path.exists():
@@ -910,16 +1082,54 @@ def cmd_attach(args) -> int:
         print(f"Error: Target Project directory '{target_path}' is not writable.")
         sys.exit(1)
 
-    target_env_file = target_path / ".env"
-    existing_env = dotenv.dotenv_values(target_env_file) if target_env_file.is_file() else {}
+    assistant_flag = _get_bool_arg(args, "assistant", False)
+    strict_flag = _get_bool_arg(args, "strict", False)
+    lock_single_project_arg = _get_optional_bool_arg(args, "lock_single_project", None)
+    is_assistant = assistant_flag or is_lightweight_native_assistant(target_path)
 
-    slug = getattr(args, "slug", None)
+    target_env_file = target_path / ".env"
+    local_existing_env: dict[str, str | None] = (
+        dotenv.dotenv_values(target_env_file) if target_env_file.is_file() else {}
+    )
+
+    raw_slug = getattr(args, "slug", None)
+    slug = raw_slug.strip() if isinstance(raw_slug, str) and raw_slug.strip() else None
     if not slug:
-        slug = existing_env.get("AGY_AGENT") or target_path.name
+        raw_agent = local_existing_env.get("AGY_AGENT")
+        slug = raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else target_path.name
 
     if not validate_slug(slug):
         print(f"Error: Invalid slug '{slug}'. Must match ^[a-zA-Z0-9_-]+$")
         sys.exit(1)
+
+    existing_host_env = find_agent_config(slug)
+    host_env_file = existing_host_env if existing_host_env is not None else (get_default_env_dir() / f"{slug}.env")
+
+    if is_assistant:
+        existing_env: dict[str, str | None] = (
+            dotenv.dotenv_values(existing_host_env) if existing_host_env is not None else {}
+        )
+    else:
+        if local_existing_env:
+            existing_env = local_existing_env
+        elif existing_host_env is not None:
+            existing_env = dotenv.dotenv_values(existing_host_env)
+        else:
+            existing_env = {}
+
+    if is_assistant:
+        audit_report = audit_assistant_workspace(target_path)
+        if audit_report.has_failures or audit_report.has_warnings:
+            print(format_audit_report(audit_report, strict=strict_flag))
+        if strict_flag and audit_report.has_failures:
+            sys.exit(1)
+
+    if is_assistant and (target_env_file.is_file() or target_env_file.is_symlink()):
+        print(
+            f"[WARN] Legacy local secret file detected at '{target_env_file}'. "
+            "Assistant workspaces store secrets exclusively in host configuration; "
+            f"please remove '{target_env_file}' manually."
+        )
 
     template_dir = BASE_DIR / "assets" / "plugin-template"
     if not template_dir.is_dir():
@@ -932,31 +1142,40 @@ def cmd_attach(args) -> int:
         sys.exit(1)
 
     plugin_dir = target_path / ".agents" / "plugins" / "agy-telemote"
-    overwrite = bool(getattr(args, "overwrite", False))
+    overwrite = _get_bool_arg(args, "overwrite", False)
     has_existing_assets = plugin_dir.exists() and not overwrite
 
+    raw_token = getattr(args, "token", None)
+    has_cli_token = isinstance(raw_token, str) and bool(raw_token.strip())
+
     # Preserve established workspace assets without requiring live API token re-verification.
-    if has_existing_assets and not getattr(args, "token", None) and not overwrite:
+    if has_existing_assets and not has_cli_token and not overwrite:
         print(f"Plugin bundle assets already exist at '{plugin_dir}'. Preserving existing assets and configuration.")
-        ensure_gateway_directory(target_path)
         _init_gateway_assets(target_path)
+        ensure_project_gitignore(target_path)
 
-        if target_env_file.is_file() and os.name != "nt":
-            try:
-                os.chmod(target_env_file, 0o600)
-            except OSError:
-                pass
-
-        if target_env_file.is_file():
-            host_env_dir = get_default_env_dir()
-            host_env_file = host_env_dir / f"{slug}.env"
-            if not host_env_file.exists():
-                write_secure_env_file(host_env_file, target_env_file.read_text(encoding="utf-8"))
+        if is_assistant:
+            if existing_host_env is not None:
+                _chmod_secure_if_posix(existing_host_env)
+            elif not host_env_file.exists() and target_env_file.is_file():
+                _write_host_env_or_exit(host_env_file, target_env_file.read_text(encoding="utf-8"))
+            elif host_env_file.is_file():
+                _chmod_secure_if_posix(host_env_file)
+        else:
+            if target_env_file.is_file():
+                _chmod_secure_if_posix(target_env_file)
+                if not host_env_file.exists():
+                    _write_host_env_or_exit(host_env_file, target_env_file.read_text(encoding="utf-8"))
+                else:
+                    _chmod_secure_if_posix(host_env_file)
+            elif host_env_file.is_file():
+                _chmod_secure_if_posix(host_env_file)
 
         return 0
 
-    token = getattr(args, "token", None) or existing_env.get("TELEGRAM_BOT_TOKEN")
-    allowed_users = getattr(args, "allowed_users", None) or existing_env.get("TELEGRAM_ALLOWED_USERS")
+    token = (raw_token.strip() if isinstance(raw_token, str) and raw_token.strip() else None) or existing_env.get("TELEGRAM_BOT_TOKEN")
+    raw_allowed = getattr(args, "allowed_users", None)
+    allowed_users = (raw_allowed.strip() if isinstance(raw_allowed, str) and raw_allowed.strip() else None) or existing_env.get("TELEGRAM_ALLOWED_USERS")
     raw_model = getattr(args, "model", None)
     if isinstance(raw_model, str) and raw_model.strip():
         model = raw_model.strip().lower()
@@ -991,6 +1210,36 @@ def cmd_attach(args) -> int:
         print(err)
         sys.exit(1)
 
+    if lock_single_project_arg is not None:
+        lock_single_project_value: bool | None = lock_single_project_arg
+    elif is_assistant:
+        lock_single_project_value = True
+    else:
+        lock_single_project_value = None
+
+    lock_line = (
+        f"LOCK_SINGLE_PROJECT={'true' if lock_single_project_value else 'false'}\n"
+        if lock_single_project_value is not None
+        else ""
+    )
+    env_content = (
+        f"TELEGRAM_BOT_TOKEN={token}\n"
+        f"PROJECT_DIR={target_path}\n"
+        f"TELEGRAM_ALLOWED_USERS={','.join(str(u) for u in parsed_ids)}\n"
+        f"DEFAULT_MODEL={model}\n"
+        f"{lock_line}"
+        "ENABLE_VOICE=false\n"
+        "LOG_LEVEL=INFO\n"
+    )
+
+    if is_assistant:
+        # Write host configuration before workspace mutations so unwritable host dirs fail closed cleanly.
+        if not host_env_file.exists() or overwrite:
+            _write_host_env_or_exit(host_env_file, env_content)
+            print(f"Created host agent config at {host_env_file}")
+        else:
+            _chmod_secure_if_posix(host_env_file)
+
     if has_existing_assets:
         print(f"Plugin bundle assets already exist at '{plugin_dir}'. Preserving existing assets and configuration.")
     else:
@@ -998,38 +1247,22 @@ def cmd_attach(args) -> int:
         shutil.copytree(template_dir, plugin_dir, dirs_exist_ok=True)
         print(f"Provisioned plugin bundle assets to {plugin_dir}")
 
-    ensure_gateway_directory(target_path)
     _init_gateway_assets(target_path)
+    ensure_project_gitignore(target_path)
 
-    env_content = (
-        f"TELEGRAM_BOT_TOKEN={token}\n"
-        f"PROJECT_DIR={target_path}\n"
-        f"TELEGRAM_ALLOWED_USERS={','.join(str(u) for u in parsed_ids)}\n"
-        f"DEFAULT_MODEL={model}\n"
-        "ENABLE_VOICE=false\n"
-        "LOG_LEVEL=INFO\n"
-    )
+    if not is_assistant:
+        if not target_env_file.exists() or overwrite:
+            write_secure_env_file(target_env_file, env_content)
+            print(f"Created secure environment file at {target_env_file}")
+        else:
+            _chmod_secure_if_posix(target_env_file)
 
-    if not target_env_file.exists() or overwrite:
-        write_secure_env_file(target_env_file, env_content)
-        print(f"Created secure environment file at {target_env_file}")
-    elif os.name != "nt":
-        try:
-            os.chmod(target_env_file, 0o600)
-        except OSError:
-            pass
-
-    host_env_dir = get_default_env_dir()
-    host_env_file = host_env_dir / f"{slug}.env"
-    if not host_env_file.exists() or overwrite:
-        host_content = env_content if (not target_env_file.exists() or overwrite) else target_env_file.read_text(encoding="utf-8")
-        write_secure_env_file(host_env_file, host_content)
-        print(f"Created host agent config at {host_env_file}")
-    elif os.name != "nt":
-        try:
-            os.chmod(host_env_file, 0o600)
-        except OSError:
-            pass
+        if not host_env_file.exists() or overwrite:
+            host_content = env_content if (not target_env_file.exists() or overwrite) else target_env_file.read_text(encoding="utf-8")
+            _write_host_env_or_exit(host_env_file, host_content)
+            print(f"Created host agent config at {host_env_file}")
+        else:
+            _chmod_secure_if_posix(host_env_file)
 
     return 0
 
@@ -1599,6 +1832,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_attach.add_argument("--model", help="Default Model", default=None)
     p_attach.add_argument("--overwrite", action="store_true", help="Overwrite existing configuration and assets")
     p_attach.add_argument("--create-project-dir", action="store_true", help="Create project directory if it does not exist")
+    p_attach.add_argument("--assistant", action="store_true", help="Treat Target Project as a Lightweight Native assistant workspace")
+    attach_lock_group = p_attach.add_mutually_exclusive_group()
+    attach_lock_group.add_argument(
+        "--lock-single-project",
+        dest="lock_single_project",
+        action="store_true",
+        default=None,
+        help="Lock Gateway to the single Target Project (LOCK_SINGLE_PROJECT=true)",
+    )
+    attach_lock_group.add_argument(
+        "--no-lock-single-project",
+        dest="lock_single_project",
+        action="store_false",
+        help="Disable single-project lock (LOCK_SINGLE_PROJECT=false)",
+    )
+    p_attach.add_argument("--strict", action="store_true", help="Fail closed on assistant compatibility audit errors")
     p_attach.set_defaults(func=cmd_attach)
 
     class _SlugAction(argparse.Action):
