@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import sys
 import types
 import warnings
@@ -280,6 +281,48 @@ logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
 )
 logger = logging.getLogger("agy-telemote")
+
+_BOT_URL_TOKEN_RE = re.compile(r"/bot[0-9]+:[A-Za-z0-9_-]+/")
+
+
+class _TokenMaskFilter(logging.Filter):
+    """Mask Telegram Bot API token segments in HTTP client log messages."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str) and "/bot" in record.msg:
+            record.msg = _BOT_URL_TOKEN_RE.sub("/bot***...***/", record.msg)
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: (
+                        _BOT_URL_TOKEN_RE.sub("/bot***...***/", v)
+                        if isinstance(v, str)
+                        else v
+                    )
+                    for k, v in record.args.items()
+                }
+            elif isinstance(record.args, tuple):
+                record.args = tuple(
+                    _BOT_URL_TOKEN_RE.sub("/bot***...***/", a)
+                    if isinstance(a, str)
+                    else a
+                    for a in record.args
+                )
+        return True
+
+
+def configure_http_client_logging() -> None:
+    """Silence verbose httpx/httpcore INFO logs and guard against bot token URL leakage."""
+    filter_instance = _TokenMaskFilter()
+    for logger_name in ("httpx", "httpcore"):
+        client_logger = logging.getLogger(logger_name)
+        if not any(isinstance(f, _TokenMaskFilter) for f in client_logger.filters):
+            client_logger.addFilter(filter_instance)
+        if client_logger.level == logging.NOTSET or client_logger.level < logging.WARNING:
+            client_logger.setLevel(logging.WARNING)
+
+
+configure_http_client_logging()
 
 _TRUTHY_BOOLEAN_STRINGS = frozenset({"true", "1", "yes", "on"})
 _FALSY_BOOLEAN_STRINGS = frozenset({"false", "0", "no", "off"})

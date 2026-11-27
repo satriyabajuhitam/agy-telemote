@@ -7005,6 +7005,134 @@ def test_sec01_non_assistant_symlink_env_not_read_or_promoted(
         assert stat.S_IMODE(secret_target.stat().st_mode) == 0o644
 
 
+def test_ux01_manage_auto_reexecs_into_repo_venv_or_guides_missing_deps(tmp_path: Path) -> None:
+    """[UX-01] Invoking manage.py with a python missing dotenv/httpx auto-reexecs into .venv or prints guidance."""
+    import shutil
+
+    repo_copy = tmp_path / "repo"
+    repo_copy.mkdir()
+    (repo_copy / "manage.py").write_text(
+        (Path(manage.__file__).resolve()).read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    bin_dir = repo_copy / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    fake_venv_py = bin_dir / "python"
+    fake_venv_py.write_text("#!/bin/sh\necho REEXEC_CALLED:$@\nexit 0\n", encoding="utf-8")
+    fake_venv_py.chmod(0o755)
+
+    sys_python = shutil.which("python3") or sys.executable
+    res = subprocess.run(
+        [sys_python, str(repo_copy / "manage.py"), "list"],
+        cwd=repo_copy,
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)},
+    )
+    assert res.returncode == 0
+    assert "REEXEC_CALLED:" in res.stdout
+
+    fake_venv_py.unlink()
+    res_no_venv = subprocess.run(
+        [sys_python, str(repo_copy / "manage.py"), "list"],
+        cwd=repo_copy,
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)},
+    )
+    assert res_no_venv.returncode == 1
+    assert "./install.sh" in res_no_venv.stderr
+    assert "Traceback" not in res_no_venv.stderr
+
+
+def test_ux04_discover_agents_and_find_config_ignore_repo_example_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """[UX-04] manage.py list and find_agent_config exclude BASE_DIR/environments/example.env template."""
+    repo_dir = tmp_path / "repo"
+    env_dir = repo_dir / "environments"
+    env_dir.mkdir(parents=True)
+    (repo_dir / "pyproject.toml").touch()
+    (env_dir / "example.env").write_text(
+        "TELEGRAM_BOT_TOKEN=your_bot_token_here\nPROJECT_DIR=~/agy-workspaces/default\n",
+        encoding="utf-8",
+    )
+    (env_dir / "real-bot.env").write_text(
+        "TELEGRAM_BOT_TOKEN=123456:ABCDEF\nPROJECT_DIR=~/agy-workspaces/real\n",
+        encoding="utf-8",
+    )
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(manage, "BASE_DIR", repo_dir)
+    monkeypatch.setattr(manage, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(config, "USER_HOME_DIR", fake_home)
+    monkeypatch.setattr(manage, "get_service_status", lambda slug: "inactive")
+
+    assert manage.find_agent_config("example") is None
+    assert manage.find_agent_config("real-bot") == env_dir / "real-bot.env"
+
+    assert manage.cmd_list(MagicMock()) == 0
+    out = capsys.readouterr().out
+    assert "real-bot" in out
+    assert "example" not in out
+
+
+@patch("manage.run_systemctl")
+@patch("manage.ensure_systemd_template")
+@patch("manage.validate_token", return_value=manage.TokenValidationResult(is_valid=True, bot_username="AttachBot"))
+def test_ux03_attach_prints_next_steps_and_supports_start_flag(
+    mock_token: MagicMock,
+    mock_template: MagicMock,
+    mock_systemctl: MagicMock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """[UX-03] attach ensures systemd template, prints actionable next steps, and supports --start."""
+    _setup_attach_repo_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(manage, "is_systemd_available", lambda: True)
+
+    hub = tmp_path / "my-assistants"
+    (hub / "shared").mkdir(parents=True)
+    (hub / "shared" / "USER.md").write_text("# User\n", encoding="utf-8")
+    maya = hub / "maya"
+    (maya / ".git").mkdir(parents=True)
+    (maya / ".agents" / "rules").mkdir(parents=True)
+    (maya / ".agents" / "rules" / "01-identity.md").write_text("---\ntrigger: always_on\n---\n- **Name:** Maya\n", encoding="utf-8")
+    (maya / ".agents" / "rules" / "02-soul.md").write_text("---\ntrigger: always_on\n---\nSharp.\n", encoding="utf-8")
+    (maya / "AGENTS.md").write_text(f"@[User]({hub / 'shared' / 'USER.md'})\n", encoding="utf-8")
+
+    with patch(
+        "sys.argv",
+        ["manage.py", "attach", str(maya), "--slug", "maya", "--token", "123:ABC", "--allowed-users", "12345", "--assistant"],
+    ):
+        assert manage.main() == 0
+
+    out = capsys.readouterr().out
+    assert mock_template.called
+    assert not mock_systemctl.called
+    assert "systemctl --user enable --now agy-telemote@maya" in out
+    assert "manage.py doctor maya" in out
+
+    bob = hub / "bob"
+    (bob / ".git").mkdir(parents=True)
+    (bob / ".agents" / "rules").mkdir(parents=True)
+    (bob / ".agents" / "rules" / "01-identity.md").write_text("---\ntrigger: always_on\n---\n- **Name:** Bob\n", encoding="utf-8")
+    (bob / ".agents" / "rules" / "02-soul.md").write_text("---\ntrigger: always_on\n---\nSharp.\n", encoding="utf-8")
+    (bob / "AGENTS.md").write_text(f"@[User]({hub / 'shared' / 'USER.md'})\n", encoding="utf-8")
+
+    with patch(
+        "sys.argv",
+        ["manage.py", "attach", str(bob), "--slug", "bob", "--token", "123:ABC", "--allowed-users", "12345", "--assistant", "--start"],
+    ):
+        assert manage.main() == 0
+
+    assert mock_systemctl.call_count == 2
+    assert mock_systemctl.call_args_list[0].args == ("enable", "bob")
+    assert mock_systemctl.call_args_list[1].args == ("start", "bob")
+
+
 
 
 

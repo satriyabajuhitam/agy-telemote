@@ -2,7 +2,6 @@
 import argparse
 import asyncio
 import errno
-import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 import os
@@ -14,9 +13,42 @@ import time
 from pathlib import Path
 from typing import Protocol, TypeGuard
 
+
+def _ensure_venv_python() -> None:
+    """Re-execute manage.py inside repo .venv when invoked with a Python missing deps."""
+    try:
+        import dotenv  # noqa: F401
+        import httpx  # noqa: F401
+        return
+    except ModuleNotFoundError as exc:
+        repo_dir = Path(__file__).resolve().parent
+        venv_python = (
+            repo_dir
+            / ".venv"
+            / ("Scripts" if os.name == "nt" else "bin")
+            / ("python.exe" if os.name == "nt" else "python")
+        )
+        if os.environ.get("AGY_MANAGE_REEXEC") != "1" and venv_python.is_file():
+            env = os.environ.copy()
+            env["AGY_MANAGE_REEXEC"] = "1"
+            os.execve(
+                str(venv_python),
+                [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]],
+                env,
+            )
+        print(
+            f"Error: Missing Python dependency '{exc.name}' in {sys.executable}. "
+            f"Run './install.sh' first or invoke '{venv_python} manage.py ...'.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+_ensure_venv_python()
+
 # Ensure src is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from src.assistant_audit import (
+from src.assistant_audit import (  # noqa: E402
     ENV_GITIGNORE_PATTERNS,
     GATEWAY_GITIGNORE_PATTERNS,
     audit_assistant_workspace,
@@ -24,16 +56,16 @@ from src.assistant_audit import (
     is_lightweight_native_assistant,
     parse_gitignore_tokens,
 )
-from src.db import apply_migrations, ensure_gateway_directory
-from src.config import BASE_DIR, USER_HOME_DIR
-from src import config
-from src.workspace import (
+from src.db import apply_migrations, ensure_gateway_directory  # noqa: E402
+from src.config import BASE_DIR, USER_HOME_DIR  # noqa: E402
+from src import config  # noqa: E402
+from src.workspace import (  # noqa: E402
     RESERVED_HUB_DIRECTORIES,
     is_assistant_hub,
     is_reserved_hub_directory,
 )
-import dotenv
-import httpx
+import dotenv  # noqa: E402
+import httpx  # noqa: E402
 
 __all__ = [
     "TokenValidationResult",
@@ -65,35 +97,6 @@ __all__ = [
     "build_parser",
     "main",
 ]
-
-# Prevent httpx from logging bot tokens in URLs
-class _TokenMaskFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str) and "/bot" in record.msg:
-            record.msg = re.sub(r"/bot[0-9]+:[A-Za-z0-9_-]+/", "/bot***...***/", record.msg)
-        if record.args:
-            if isinstance(record.args, dict):
-                record.args = {
-                    k: (
-                        re.sub(r"/bot[0-9]+:[A-Za-z0-9_-]+/", "/bot***...***/", v)
-                        if isinstance(v, str)
-                        else v
-                    )
-                    for k, v in record.args.items()
-                }
-            elif isinstance(record.args, tuple):
-                record.args = tuple(
-                    re.sub(r"/bot[0-9]+:[A-Za-z0-9_-]+/", "/bot***...***/", a)
-                    if isinstance(a, str)
-                    else a
-                    for a in record.args
-                )
-        return True
-
-_httpx_logger = logging.getLogger("httpx")
-_httpx_logger.addFilter(_TokenMaskFilter())
-if _httpx_logger.level == logging.NOTSET:
-    _httpx_logger.setLevel(logging.WARNING)
 
 SLUG_REGEX = re.compile(r"^[a-zA-Z0-9_-]+$")
 TOKEN_PATTERN = re.compile(r"^[0-9]+:[A-Za-z0-9_-]+\Z")
@@ -569,6 +572,17 @@ def get_default_project_dir() -> Path:
 
 
 
+def _is_template_env_file(path: Path) -> bool:
+    """Return True if path points to the checked-in environments/example.env template."""
+    if path.name != "example.env":
+        return False
+    repo_example = BASE_DIR / "environments" / "example.env"
+    try:
+        return path.resolve() == repo_example.resolve()
+    except OSError:
+        return path.parent == repo_example.parent
+
+
 def find_agent_config(slug: str) -> Path | None:
     """Resolve an agent configuration file path by precedence.
 
@@ -581,7 +595,7 @@ def find_agent_config(slug: str) -> Path | None:
         BASE_DIR / "environments" / f"{slug}.env",
     ]
     for candidate in candidates:
-        if candidate.is_file():
+        if candidate.is_file() and not _is_template_env_file(candidate):
             return candidate
     return None
 
@@ -1299,6 +1313,34 @@ def cmd_attach(args: argparse.Namespace) -> int:
         elif host_env_file.is_file() and not host_env_file.is_symlink():
             _chmod_secure_if_posix(host_env_file)
 
+    ensure_systemd_template(BASE_DIR)
+    start_flag = _get_bool_arg(args, "start", False)
+    started_via_systemd = False
+    if start_flag:
+        if is_systemd_available():
+            try:
+                run_systemctl("enable", slug, check=True)
+                run_systemctl("start", slug, check=True)
+                started_via_systemd = True
+                print(f"Enabled and started systemd unit agy-telemote@{slug}")
+            except FileNotFoundError:
+                print("Warning: systemctl not found, skipping service start.")
+            except (subprocess.SubprocessError, OSError) as e:
+                msg = getattr(e, "stderr", None) or str(e)
+                print(f"Warning: Failed to enable/start systemd unit: {msg}")
+        else:
+            print(f"Warning: systemd is not available; run './manage.py run {slug}' for foreground execution.")
+
+    if not started_via_systemd:
+        print("\nNext steps:")
+        if is_assistant:
+            print(f"  1. Audit workspace:   python3 manage.py doctor {slug}")
+            print(f"  2. Start service:     systemctl --user enable --now agy-telemote@{slug}")
+            print(f"     (or foreground:    ./manage.py run {slug})")
+        else:
+            print(f"  1. Start service:     systemctl --user enable --now agy-telemote@{slug}")
+            print(f"     (or foreground:    ./manage.py run {slug})")
+
     return 0
 
 
@@ -1419,25 +1461,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_list(args):
-    agents = {}
-
-    # Scan directories in precedence order: user config dir, repo environments
-    env_dirs = [
-        USER_HOME_DIR / ".config" / "agy-telemote",
-        BASE_DIR / "environments",
-    ]
-    seen_dirs = set()
-    for d in env_dirs:
-        try:
-            resolved = d.resolve() if d.exists() else d
-        except Exception:
-            resolved = d
-        if resolved not in seen_dirs and d.is_dir():
-            seen_dirs.add(resolved)
-            for p in d.glob("*.env"):
-                if p.stem not in agents:
-                    agents[p.stem] = p
+def cmd_list(args: argparse.Namespace) -> int:
+    agents = _discover_agents()
 
     print(f"{'Agent Slug':<20} | {'Target Project Path':<40} | {'Token':<15} | {'Status'}")
     print("-" * 95)
@@ -1445,10 +1470,11 @@ def cmd_list(args):
     for slug in sorted(agents.keys()):
         env_file = agents[slug]
         env_vars = dotenv.dotenv_values(env_file)
-        project = env_vars.get("PROJECT_DIR", "Default")
-        token = env_vars.get("TELEGRAM_BOT_TOKEN", "")
+        project = env_vars.get("PROJECT_DIR") or "Default"
+        token = env_vars.get("TELEGRAM_BOT_TOKEN") or ""
         status = get_service_status(slug)
         print(f"{slug:<20} | {project:<40} | {mask_token(token):<15} | {status}")
+    return 0
 
 def cmd_run(args, runner=None) -> int:
     slug = getattr(args, "slug", None)
@@ -1514,6 +1540,8 @@ def _discover_agents() -> dict[str, Path]:
         if resolved not in seen_dirs and d.is_dir():
             seen_dirs.add(resolved)
             for p in sorted(d.glob("*.env")):
+                if _is_template_env_file(p):
+                    continue
                 if p.stem not in agents and validate_slug(p.stem):
                     agents[p.stem] = p
     return agents
@@ -2162,6 +2190,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_attach.add_argument("--model", help="Default Model", default=None)
     p_attach.add_argument("--overwrite", action="store_true", help="Overwrite existing configuration and assets")
     p_attach.add_argument("--create-project-dir", action="store_true", help="Create project directory if it does not exist")
+    p_attach.add_argument("--start", action="store_true", help="Enable and start systemd unit agy-telemote@<slug> after attaching")
     _add_assistant_cli_flags(p_attach)
     p_attach.set_defaults(func=cmd_attach)
 
