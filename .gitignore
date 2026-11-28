@@ -15,6 +15,3 @@ systemd/*.service
 uv.lock
 .gateway/
 build/
-
-# Machine-local agy-matt plugin symlink (ADR 0010)
-.agents/plugins/agy-matt
